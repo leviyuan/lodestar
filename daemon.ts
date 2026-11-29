@@ -95,7 +95,7 @@ import {
 } from './src/temp-session-runtime'
 import { chatWasDissolved, createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
 import { cardActionRequesterTenant, messageRequesterTenant, shouldSeedDebugContext } from './src/requester-tenant'
-import { isP2pMessage, replyP2pPanel, type P2pPanelDeps } from './src/p2p-panel'
+import { isP2pMessage, refreshP2pPanel, replyP2pPanel, type P2pPanelDeps } from './src/p2p-panel'
 import { readAllAccountUsage } from './src/account-usage'
 import { readSysInfo } from './src/sysinfo'
 
@@ -462,7 +462,7 @@ const notifyReplies = createNotifyReplyRuntime({
   onWaitingChanged: chatId => sessions.get(chatId)?.refreshPendingAsks(),
   logError,
 })
-// 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息。
+// 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息或更新面板。
 const p2pPanelDeps: P2pPanelDeps = {
   runningSessions: () => [...Session.all].filter(session => session.isRunning()),
   listChatOwners: feishu.listChatOwners,
@@ -473,6 +473,8 @@ const p2pPanelDeps: P2pPanelDeps = {
   readSysInfo: () => readSysInfo(config.runtime.projects_root),
   sendCard: feishu.sendCard,
   sendTextRaw: feishu.sendTextRaw,
+  // 刷新按钮原地更新面板：飞书明确拒绝时立即失败，马上改发新面板，不等一分钟的输出宽限期。
+  updateCard: feishu.updateCardFailFast,
 }
 
 async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> {
@@ -664,7 +666,7 @@ function cardActionLabel(kind: string): string {
     token_source_enable: '启用账号',
     agent_identity_page: 'Agent 身份翻页',
     notify_callback: '通知反馈', notify_reply: '通知回复', notify_reply_cancel: '取消通知回复',
-    agent_project_cancel: '停止项目任务',
+    agent_project_cancel: '停止项目任务', p2p_panel_refresh: '刷新面板',
   }
   return labels[kind] ?? kind
 }
@@ -865,6 +867,17 @@ async function handleCardAction(data: any): Promise<any> {
       String(value.run_id ?? ''), chatId, String(data?.context?.open_message_id ?? ''), userId,
     )
     return withBusinessOutcome({ toast: { type: 'success', content: cancelled ? '项目任务已停止' : '项目任务已结束' } }, true)
+  }
+
+  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，原卡能更新就原地更新，不能就发新的；
+  // 结果由面板模块自己呈现（更新、新卡或文字说明），不再发通用回执。只读：不建会话、不写状态。
+  if (value.kind === 'p2p_panel_refresh') {
+    // 面板只发在单聊里；出现在群里的（例如转发后仍可点）不在群里重读谁的面板。
+    if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {
+      return withBusinessOutcome({ toast: { type: 'error', content: '单聊面板只能在单聊里刷新' } }, false)
+    }
+    const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)
+    return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')
   }
 
   // Interactive /notify cards must route even when no Session exists for

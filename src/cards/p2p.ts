@@ -3,6 +3,7 @@
  * 标题副标题写运行中的项目数，标签写出等审批、工作中的项目数和挂掉的服务数；活跃项目每个多行，
  * 账号与当前模型同一行，账号额度每个账号一块、每个窗口一行。模板不判断可见性，只渲染调用方给的行，
  * 也不区分读者：谁能拿到这张面板就看到同样的账号、模型、主机和额度。正文用辅助字号、间距收紧，整张卡更紧凑。
+ * 唯一的按钮是结尾的「刷新」：只重读这张面板（`p2p_panel_refresh`），不碰任何项目。
  */
 import type { AccountUsage } from '../account-usage'
 import { mainSessionName } from '../session-name'
@@ -12,8 +13,10 @@ import { consoleHostElement, errorDetailsElement, failedServiceCount, fmtUptime,
 import { ELEMENTS } from './elements'
 import { sessionWorkloadLabel } from './task-kind'
 
-/** 单聊面板底部的一行说明：单聊没有任何操作。 */
+/** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
 export const P2P_CONSOLE_HINT = '单聊只能查看；在项目群里发 hi / btw 使用。'
+/** 结尾刷新按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。 */
+export const P2P_REFRESH_ACTION = { kind: 'p2p_panel_refresh' } as const
 
 /** 一个 markdown 元素最多放这么多块（同 bl），避免项目或账号很多时单元素内容超限；卡片组件数也远低于 200。 */
 const PROJECTS_PER_MARKDOWN = 20
@@ -106,7 +109,25 @@ function textTag(content: string, color: string): object {
   return { tag: 'text_tag', text: { tag: 'plain_text', content }, color }
 }
 
-/** 单聊（1:1）只读面板：没有会话名、全局当前模型和按钮；每个项目的账号行带它的当前模型。 */
+/** 卡片结尾一行：左边是单聊说明，右边是刷新按钮，两边垂直居中，不另占一行。
+ * 点了按点击人重读整张面板：原卡能更新就原地更新，不能就发一张新的（`p2p-panel.ts` 的 `refreshP2pPanel`）。 */
+function footerElement(): object {
+  return {
+    tag: 'column_set',
+    columns: [
+      { tag: 'column', width: 'weighted', weight: 3, vertical_align: 'center', elements: [md(P2P_CONSOLE_HINT)] },
+      {
+        tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+        elements: [{
+          tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
+          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION } }],
+        }],
+      },
+    ],
+  }
+}
+
+/** 单聊（1:1）只读面板：没有会话名和全局当前模型，唯一的按钮是结尾的刷新；每个项目的账号行带它的当前模型。 */
 export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   const count = (status: ConsolePeer['status']) => opts.peers.filter(peer => peer.status === status).length
   const awaiting = count('awaiting_permission')
@@ -137,7 +158,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
         projectsSection(opts.peers),
         usageSection(opts.accountUsages),
         consoleHostElement(opts.sysinfo),
-        md(P2P_CONSOLE_HINT),
+        footerElement(),
       ],
     },
   }

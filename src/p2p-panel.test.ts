@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import {
   chatMemberChecks, preferredChatForSession, resetFeishuMock, sentCards, sentRawTexts,
-  setChatMemberCheckError, setChatMembers, setChatOwners, setChatOwnersError,
+  setChatMemberCheckError, setChatMembers, setChatOwners, setChatOwnersError, setUpdateCardHandler, updatedCards,
 } from './feishu-test-mock'
 import type { AccountUsage } from './account-usage'
 import type { ChatOwner } from './feishu'
@@ -15,8 +15,8 @@ import type { SysInfo } from './sysinfo'
 
 const feishu = await import('./feishu')
 const {
-  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY,
-  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pSessionVisible, replyP2pPanel,
+  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY, P2P_REFRESH_TIMEOUT_TEXT,
+  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pSessionVisible, refreshP2pPanel, replyP2pPanel,
 } = await import('./p2p-panel')
 type P2pPanelDeps = import('./p2p-panel').P2pPanelDeps
 type P2pPanelSession = import('./p2p-panel').P2pPanelSession
@@ -60,6 +60,8 @@ interface Harness {
   calls: string[]
   memberChecks: Array<[string, string]>
   cards: any[]
+  /** Cards written over an existing message by a refresh: [message_id, card]. */
+  updates: Array<[string, any]>
 }
 
 function harness(opts: {
@@ -70,6 +72,8 @@ function harness(opts: {
   members?: Record<string, string[]>
   memberErrors?: Record<string, unknown>
   sendCard?: P2pPanelDeps['sendCard']
+  /** Thrown by `updateCard` after the attempt is recorded (the clicked card cannot be updated). */
+  updateError?: unknown
   deadlineMs?: number
   /** A lookup is recorded when it is issued, then waits here before answering (a stalled request). */
   ownersGate?: Promise<unknown>
@@ -78,6 +82,7 @@ function harness(opts: {
   const calls: string[] = []
   const memberChecks: Array<[string, string]> = []
   const cards: any[] = []
+  const updates: Array<[string, any]> = []
   const deps: P2pPanelDeps = {
     runningSessions: () => { calls.push('runningSessions'); return opts.sessions },
     listChatOwners: async () => {
@@ -99,9 +104,14 @@ function harness(opts: {
     readSysInfo: async () => { calls.push('readSysInfo'); return sysinfo },
     sendCard: opts.sendCard ?? (async (_chatId, card) => { calls.push('sendCard'); cards.push(card); return 'om_card' }),
     sendTextRaw: async (_chatId, text) => { calls.push(`sendTextRaw:${text}`); return 'om_text' },
+    updateCard: async (messageId, card) => {
+      calls.push('updateCard')
+      updates.push([messageId, card])
+      if (opts.updateError !== undefined) throw opts.updateError
+    },
     ...(opts.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
   }
-  return { deps, calls, memberChecks, cards }
+  return { deps, calls, memberChecks, cards, updates }
 }
 
 const EMPTY_PROJECTS = "<font color='grey'>暂无运行中的项目</font>"
@@ -529,6 +539,139 @@ describe('1:1 reply', () => {
   })
 })
 
+/** The refresh callback value carried by a panel card. */
+function refreshValues(card: any): unknown[] {
+  const values: unknown[] = []
+  JSON.stringify(card, (_key, node) => {
+    if (node && typeof node === 'object' && node.type === 'callback') values.push(node.value)
+    return node
+  })
+  return values
+}
+
+describe('1:1 refresh', () => {
+  test('rebuilds the panel for the clicker and updates the clicked card in place, touching nothing but reads', async () => {
+    const unexpected: string[] = []
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo', '工作订阅', unexpected), fakeSession('bar', 'oc_bar', undefined, unexpected)],
+      members: { oc_foo: [REQUESTER], oc_bar: [SOMEONE_ELSE] },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
+
+    expect(h.calls).toEqual([
+      'runningSessions', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'readSysInfo', 'updateCard',
+    ])
+    // Visibility follows whoever clicked, exactly as for a message.
+    expect(h.memberChecks).toEqual([['oc_foo', REQUESTER], ['oc_bar', REQUESTER]])
+    expect(h.updates).toHaveLength(1)
+    const [messageId, card] = h.updates[0]!
+    expect(messageId).toBe('om_panel')
+    expect(names(card)).toEqual(['foo'])
+    // The refreshed panel keeps its refresh button, so it can be refreshed again.
+    expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh' }])
+    expect(h.cards).toEqual([])
+    expect(unexpected).toEqual([])
+  })
+
+  test('a card that cannot be updated is answered with a new panel right away', async () => {
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo')],
+      members: { oc_foo: [REQUESTER] },
+      updateError: sdkRejection(230001, 'definitive rejection'),
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_old_panel', REQUESTER, h.deps)).toBe('sent')
+
+    expect(h.calls.slice(-2)).toEqual(['updateCard', 'sendCard'])
+    // The very card that could not be written over goes out as a new message, with no text alongside.
+    expect(h.cards).toEqual([h.updates[0]![1]])
+    expect(names(h.cards[0])).toEqual(['foo'])
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+  })
+
+  test('when neither the update nor a new card gets through, the reason goes out as text without member ids', async () => {
+    const hidden = `ou_${'0a1b2c3d'.repeat(4)}`
+    const h = harness({
+      sessions: [],
+      updateError: new Error('message.patch rejected'),
+      sendCard: async (_chatId, _card, onFailure) => {
+        onFailure?.({ code: 230013, msg: `bot is invisible to user ids: [${hidden}]`, error: { log_id: 'log-refresh' } })
+        return null
+      },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+
+    const texts = h.calls.filter(call => call.startsWith('sendTextRaw:'))
+    expect(texts).toHaveLength(1)
+    expect(texts[0]).toContain('❌ 面板发送失败')
+    expect(texts[0]).toContain('code=230013')
+    expect(texts[0]).toContain('log_id=log-refresh')
+    expect(texts[0]).not.toContain(hidden)
+  })
+
+  test('a build failure leaves the clicked card alone and explains why in text', async () => {
+    const leaked = `ou_${'5e6f7a8b'.repeat(4)}`
+    const broken = fakeSession('foo', 'oc_foo')
+    ;(broken as any).peerSnapshot = () => { throw new Error(`snapshot broke for ${leaked}`) }
+    const h = harness({ sessions: [broken], members: { oc_foo: [REQUESTER] } })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+
+    expect(h.calls.filter(call => call.startsWith('sendTextRaw:')))
+      .toEqual(['sendTextRaw:❌ 面板生成失败：snapshot broke for …'])
+    expect(h.updates).toEqual([])
+    expect(h.cards).toEqual([])
+  })
+
+  test('a stalled refresh keeps the clicked card as it was and says so, instead of blanking it with MISS', async () => {
+    for (const stall of ['owners', 'membership'] as const) {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const h = harness({
+        sessions: [fakeSession('foo', 'oc_foo', '工作订阅'), fakeSession('bar', 'oc_bar')],
+        owners: [{ chatId: 'oc_foo', name: 'foo', ownerOpenId: REQUESTER }],
+        bindings: { foo: 'oc_foo' },
+        members: { oc_bar: [REQUESTER] },
+        deadlineMs: 20,
+        ...(stall === 'owners' ? { ownersGate: gate } : { memberGate: gate }),
+      })
+      const started = Date.now()
+      expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('failed')
+      expect(Date.now() - started).toBeLessThan(5_000)
+
+      // The last good snapshot stays on the card; only a short text explains the refresh timed out.
+      expect(h.updates).toEqual([])
+      expect(h.cards).toEqual([])
+      expect(h.calls.filter(call => call.startsWith('sendTextRaw:'))).toEqual([`sendTextRaw:${P2P_REFRESH_TIMEOUT_TEXT}`])
+      // The abandoned build issues nothing more once the stalled lookup answers.
+      const issued = [...h.calls]
+      release()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(h.calls).toEqual(issued)
+      expect(h.updates).toEqual([])
+      expect(h.cards).toEqual([])
+    }
+  })
+
+  test('a panel with some lookups failed is still a fresh read and replaces the card', async () => {
+    const h = harness({
+      sessions: [fakeSession('alpha', 'oc_alpha'), fakeSession('beta', 'oc_beta')],
+      members: { oc_alpha: [REQUESTER], oc_beta: [REQUESTER] },
+      memberErrors: { oc_beta: sdkRejection(99991400, 'request trigger frequency limit') },
+    })
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
+    const card = h.updates[0]![1]
+    expect(names(card)).toEqual(['alpha'])
+    expect(card.body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
+  })
+
+  // The daemon's admission already rejects callbacks without open_message_id; this only guards direct calls.
+  test('given no message id it never patches and sends a new panel', async () => {
+    const h = harness({ sessions: [] })
+    expect(await refreshP2pPanel('oc_p2p', '', REQUESTER, h.deps)).toBe('sent')
+    expect(h.calls).not.toContain('updateCard')
+    expect(h.cards).toHaveLength(1)
+  })
+})
+
 describe('1:1 panel with the Feishu helpers', () => {
   beforeEach(() => { resetFeishuMock() })
 
@@ -542,6 +685,7 @@ describe('1:1 panel with the Feishu helpers', () => {
       readSysInfo: async () => sysinfo,
       sendCard: feishu.sendCard,
       sendTextRaw: feishu.sendTextRaw,
+      updateCard: feishu.updateCardFailFast,
     }
   }
 
@@ -568,6 +712,22 @@ describe('1:1 panel with the Feishu helpers', () => {
 
     expect(names(sentCards[0])).toEqual(['bar'])
     expect((sentCards[0] as any).body.elements[0].content).toBe(P2P_LOOKUP_FAILED_NOTE)
+    expect(sentRawTexts).toEqual([])
+  })
+
+  test('a refresh writes over the clicked card, and falls back to one new card when that is refused', async () => {
+    setChatMembers('oc_bar', [REQUESTER])
+    const deps = feishuDeps([fakeSession('bar', 'oc_bar')])
+    expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, deps)).toBe('updated')
+    expect(updatedCards.map(([messageId]) => messageId)).toEqual(['om_panel'])
+    expect(names(updatedCards[0]![1])).toEqual(['bar'])
+    expect(sentCards).toEqual([])
+
+    setUpdateCardHandler(async () => { throw new Error('message.patch refused') })
+    expect(await refreshP2pPanel('oc_p2p', 'om_old_panel', REQUESTER, deps)).toBe('sent')
+    expect(updatedCards.map(([messageId]) => messageId)).toEqual(['om_panel', 'om_old_panel'])
+    expect(sentCards).toHaveLength(1)
+    expect(names(sentCards[0])).toEqual(['bar'])
     expect(sentRawTexts).toEqual([])
   })
 })
@@ -648,6 +808,31 @@ describe('daemon routing for 1:1 chats', () => {
       readSysInfo: '() => readSysInfo(config.runtime.projects_root)',
       sendCard: 'feishu.sendCard',
       sendTextRaw: 'feishu.sendTextRaw',
+      // 刷新用快速失败的更新：飞书明确拒绝时马上改发新面板，不等一分钟的输出宽限期。
+      updateCard: 'feishu.updateCardFailFast',
     })
+  })
+
+  // The refresh button has no Session behind it: it must be routed before the "会话不存在" guard,
+  // refuse chats that are known groups, and only re-read the panel for whoever clicked.
+  test('the refresh button is routed before the session guard and only re-reads the panel', () => {
+    const handler = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'handleCardAction')
+    const statements = [...handler!.body!.statements]
+    const route = statements.findIndex(statement => ts.isIfStatement(statement)
+      && statement.expression.getText(source) === "value.kind === 'p2p_panel_refresh'")
+    const sessionGuard = statements.findIndex(statement => /\bsessions\.get\(chatId\)/.test(statement.getText(source)))
+    expect(route).toBeGreaterThan(-1)
+    expect(sessionGuard).toBeGreaterThan(route)
+    const branch = ((statements[route] as ts.IfStatement).thenStatement as ts.Block).statements.map(statement => statement.getText(source))
+    expect(branch).toHaveLength(3)
+    expect(branch[0]).toStartWith('if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {')
+    expect(branch[0]).not.toMatch(/refreshP2pPanel|replyP2pPanel|sendCard|sendText/)
+    expect(branch[1]).toBe("const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)")
+    // The panel module presents every outcome itself (updated card, new card or text), so no generic receipt follows.
+    expect(branch[2]).toBe("return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')")
+    // The clicker is the callback's operator, never anything carried by the button.
+    const userId = statements.find(statement => /^const userId = /.test(statement.getText(source)))
+    expect(userId?.getText(source)).toBe("const userId = data?.operator?.open_id ?? ''")
   })
 })

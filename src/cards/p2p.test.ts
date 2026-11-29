@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { P2P_CONSOLE_HINT, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
+import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
 import type { SysInfo } from '../sysinfo'
 import type { AccountUsage } from '../account-usage'
 
@@ -32,6 +32,33 @@ function section(card: any, id: string): any {
 /** Every project block of the active-projects section, in display order. */
 function blocks(card: any): string[] {
   return section(card, 'console_projects').elements.flatMap((element: any) => element.content.split('\n\n'))
+}
+
+/** Every interactive element anywhere in the card: buttons and callback values. */
+function interactions(card: any): { buttons: any[]; callbacks: unknown[] } {
+  const buttons: any[] = []
+  const callbacks: unknown[] = []
+  JSON.stringify(card, (_key, node) => {
+    if (node && typeof node === 'object' && node.tag === 'button') buttons.push(node)
+    if (node && typeof node === 'object' && node.type === 'callback') callbacks.push(node.value)
+    return node
+  })
+  return { buttons, callbacks }
+}
+
+/** The last row: the 1:1 hint on the left, the refresh button on the right, both vertically centred. */
+function expectFooter(card: any): void {
+  const footer = card.body.elements.at(-1)
+  expect(footer.tag).toBe('column_set')
+  const [hint, action] = footer.columns
+  expect(footer.columns).toHaveLength(2)
+  expect(hint).toMatchObject({ tag: 'column', width: 'weighted', weight: 3, vertical_align: 'center' })
+  expect(hint.elements).toEqual([{ tag: 'markdown', text_size: 'notation', content: P2P_CONSOLE_HINT }])
+  expect(action).toMatchObject({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center' })
+  expect(action.elements).toEqual([{
+    tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
+    behaviors: [{ type: 'callback', value: { kind: 'p2p_panel_refresh' } }],
+  }])
 }
 
 describe('1:1 read-only panel card', () => {
@@ -71,11 +98,26 @@ describe('1:1 read-only panel card', () => {
     expect(host.header.title.content).toBe('🖥 主机')
     // 硬盘按工作目录所在的磁盘显示占用与剩余。
     expect(host.elements[0].content).toContain('**硬盘**　占用 80% · 剩余 15G')
-    expect(card.body.elements.at(-1)).toEqual({ tag: 'markdown', text_size: 'notation', content: P2P_CONSOLE_HINT })
-    const body = JSON.stringify(card)
-    expect(body).not.toContain('当前')
-    expect(body).not.toContain('"button"')
-    expect(body).not.toContain('callback')
+    expectFooter(card)
+    expect(JSON.stringify(card)).not.toContain('当前')
+    // The refresh is the panel's only button; nothing on it acts on a project.
+    expect(interactions(card)).toEqual({ buttons: [expect.objectContaining({ text: { tag: 'plain_text', content: '刷新' } })], callbacks: [P2P_REFRESH_ACTION] })
+  })
+
+  test('every variant of the panel ends with the same refresh, and nothing else is clickable', () => {
+    const failed: AccountUsage = { id: 'glm', label: 'GLM', usage: { state: 'network', reason: 'offline', windows: [] } }
+    const variants = [
+      p2pConsoleCard({ peers, sysinfo, accountUsages }),
+      p2pConsoleCard({ peers: [], notice: '⚠️ 部分项目读取失败，已隐藏：读取超时', accountUsages: [failed] }),
+      p2pConsoleCard({ peers: [{ name: 'bar', status: 'awaiting_permission' }], sysinfo: { ...sysinfo, servicesError: 'launchctl MISS' } }),
+    ] as any[]
+    for (const card of variants) {
+      expectFooter(card)
+      expect(interactions(card).callbacks).toEqual([{ kind: 'p2p_panel_refresh' }])
+      expect(interactions(card).buttons).toHaveLength(1)
+    }
+    // Refreshing patches the card that was sent, so it stays a shared, updatable card.
+    expect(variants.every(card => card.config.update_multi === true)).toBe(true)
   })
 
   test('approvals and failed services are called out in the header, approvals in orange', () => {
@@ -119,7 +161,7 @@ describe('1:1 read-only panel card', () => {
     expect(elements[0]).toEqual({ tag: 'markdown', text_size: 'notation', content: '⚠️ 部分项目读取失败，已隐藏' })
     expect(elements[1].header.title.content).toBe('🗂 活跃项目 (0)')
     expect(elements[1].elements).toEqual([{ tag: 'markdown', text_size: 'notation', content: "<font color='grey'>暂无运行中的项目</font>" }])
-    expect(elements.at(-1).content).toBe(P2P_CONSOLE_HINT)
+    expectFooter(card)
     expect(card.header.subtitle).toBeUndefined()
     expect(card.header.text_tag_list).toBeUndefined()
     expect(card.header.template).toBe('green')

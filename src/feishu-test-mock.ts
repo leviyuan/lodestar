@@ -252,6 +252,11 @@ mock.module('./feishu', () => ({
     updatedCards.push([messageId, card])
     if (updateCardHandler) await updateCardHandler(messageId, card)
   },
+  // 单聊面板刷新用的快速失败版本，与 updateCard 共用记录和失败注入。
+  updateCardFailFast: async (messageId: string, card: object) => {
+    updatedCards.push([messageId, card])
+    if (updateCardHandler) await updateCardHandler(messageId, card)
+  },
   addReaction: async (messageId: string, emojiType: string) => {
     addedReactions.push([messageId, emojiType])
     return `reaction_${addedReactions.length}`

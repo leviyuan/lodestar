@@ -346,6 +346,51 @@ test('interactive card replacement requires explicit API confirmation', async ()
   `)
 })
 
+test('the 1:1 panel refresh update fails fast on a definitive rejection and retries transient errors only within 20 seconds', async () => {
+  await runIsolated(`
+    const card = { schema: '2.0', body: { elements: [] } }
+    // A definitive rejection (e.g. a message too old to update) is thrown at once: no retry and
+    // no one-minute output grace period, so the caller can send a new panel straight away.
+    let attempts = 0
+    let started = now
+    feishu.client.im.v1.message.patch = async () => { attempts++; return { code: 230001, msg: 'definitive rejection' } }
+    await assert.rejects(feishu.updateCardFailFast('om_secret_panel', card), error => {
+      assert.match(String(error.message), /feishu message\\.patch/)
+      // The error never names the message.
+      assert.doesNotMatch(String(error.message), /om_secret_panel/)
+      return true
+    })
+    assert.equal(attempts, 1)
+    assert.equal(now - started, 0)
+
+    // A transient failure is retried with the usual backoff.
+    attempts = 0
+    started = now
+    feishu.client.im.v1.message.patch = async args => {
+      assert.equal(args.path.message_id, 'om_panel')
+      assert.deepEqual(JSON.parse(args.data.content), card)
+      return ++attempts === 1 ? { code: 230020, msg: 'temporary limit' } : { code: 0 }
+    }
+    await feishu.updateCardFailFast('om_panel', card)
+    assert.equal(attempts, 2)
+    assert.equal(now - started, 3000)
+
+    // One that never recovers gives up when the 20-second window closes, not after a minute.
+    attempts = 0
+    started = now
+    feishu.client.im.v1.message.patch = async () => { attempts++; return { code: 230020, msg: 'temporary limit' } }
+    await assert.rejects(feishu.updateCardFailFast('om_panel', card), /temporary limit/)
+    assert.equal(attempts, 3)
+    assert.equal(now - started, 20000)
+
+    // Success still needs the explicit API confirmation.
+    for (const response of [undefined, {}, { code: '0' }]) {
+      feishu.client.im.v1.message.patch = async () => response
+      await assert.rejects(feishu.updateCardFailFast('om_panel', card), /feishu message\\.patch failed/)
+    }
+  `)
+})
+
 test('simultaneous same-name attachments retain separate bytes in the shared inbox', async () => {
   await runIsolated(`
     const { readFileSync, rmSync } = await import('node:fs')

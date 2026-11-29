@@ -1861,6 +1861,22 @@ export async function updateCard(messageId: string, card: object): Promise<void>
   })
 }
 
+/**
+ * 单聊面板「刷新」原地更新被点的那张卡（`message.patch`）。与 `updateCard` 不同：飞书明确拒绝（消息太旧、已撤回等）
+ * 立即抛出，不等满一分钟的输出宽限期，调用方马上改发新面板；已知瞬态错误只在 20 秒窗口内按既有退避重试，
+ * 每次请求（含取令牌）的超时取单次上限与窗口剩余时间的较小值。标签与错误不带消息 ID。
+ */
+export async function updateCardFailFast(messageId: string, card: object): Promise<void> {
+  const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
+  await inLookupWindow(lookupWindow(undefined), 'feishu message.patch', async () => {
+    const res: any = await client.im.v1.message.patch({
+      path: { message_id: messageId },
+      data: { content },
+    })
+    if (res?.code !== 0) throw sdkApiError('feishu message.patch', res)
+  })
+}
+
 /** Last-resort text send that bypasses the lark SDK and uses raw fetch
  * (which is what cardkit.ts uses and has never had stability issues on
  * this runtime). Used by callers that need to *surface a failure when

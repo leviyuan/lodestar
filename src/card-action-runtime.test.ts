@@ -13,6 +13,7 @@ import {
 } from './card-action-runtime'
 import { drainDynamicWork, trackWork } from './inflight-work'
 import { agentRunElement } from './cards/agents'
+import { p2pConsoleCard } from './cards/p2p'
 import type { AgentRunSnapshot } from './agent-run-types'
 import { modelActionCompletion, type ModelActionResult } from './session-util'
 
@@ -140,6 +141,17 @@ describe('card action identity', () => {
     expect(validateCardActionAdmission(data(values[0]!))).toBeNull()
     expect(cardActionDedupeKey(data({ kind: 'agent_project_cancel', run_id: 'run_a' })))
       .not.toBe(cardActionDedupeKey(data({ kind: 'agent_project_cancel', run_id: 'run_b' })))
+  })
+
+  test('admits the 1:1 panel refresh exactly as its card emits it', () => {
+    const values: Array<Record<string, unknown>> = []
+    JSON.stringify(p2pConsoleCard({ peers: [] }), (_key, node) => {
+      if (node && typeof node === 'object' && node.type === 'callback' && node.value) values.push(node.value)
+      return node
+    })
+    expect(values).toEqual([{ kind: 'p2p_panel_refresh' }])
+    // Rejected at admission, the button would only toast 不支持的操作.
+    expect(validateCardActionAdmission(data(values[0]!))).toBeNull()
   })
 
   test('uses event_id and semantic keys together', () => {
@@ -455,6 +467,30 @@ describe('CardActionAdmission integration', () => {
       expect(h.admission.accept(event)).toEqual({ state: 'completed' })
     }
     expect(h.executeCalls()).toBe(3)
+  })
+
+  test('the 1:1 panel refresh runs again once done, while a double-click and a redelivery stay merged', async () => {
+    const barrier = deferred<void>()
+    const h = admissionHarness({ afterAck: () => barrier.promise })
+    const value = { kind: 'p2p_panel_refresh' }
+    const first = actionEvent('refresh-1', 'oc_p2p', value)
+
+    expect(h.admission.accept(first)).toEqual({ state: 'accepted' })
+    // A second click on the same card while it is still refreshing is merged into the first.
+    expect(h.admission.accept(actionEvent('refresh-2', 'oc_p2p', value))).toEqual({ state: 'inflight' })
+    barrier.resolve()
+    await h.drain()
+    // Feishu redelivering the same event does not refresh twice...
+    expect(h.admission.accept(first)).toEqual({ state: 'completed' })
+    // ...but clicking again right afterwards refreshes again, including after a failed refresh.
+    expect(h.admission.accept(actionEvent('refresh-3', 'oc_p2p', value))).toEqual({ state: 'accepted' })
+    await h.drain()
+    expect(h.executeCalls()).toBe(2)
+
+    const failing = admissionHarness({ execute: async () => ({ __businessOk: false }) })
+    expect(failing.admission.accept(actionEvent('refresh-failed', 'oc_p2p', value))).toEqual({ state: 'accepted' })
+    await failing.drain()
+    expect(failing.admission.accept(actionEvent('refresh-retry', 'oc_p2p', value))).toEqual({ state: 'accepted' })
   })
 
   test('model list edits can repeat after a reverse edit while duplicate events stay suppressed', async () => {

@@ -12,6 +12,7 @@ export const SUPPORTED_CARD_ACTION_KINDS = new Set([
   'token_source_enable',
   'agent_identity_page', 'model_page', 'notify_callback', 'notify_reply', 'notify_reply_cancel',
   'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'agent_project_cancel',
+  'p2p_panel_refresh',
 ])
 
 /** Admission validation runs synchronously before actor/dedupe reservation;
@@ -230,7 +231,8 @@ export function cardActionDedupeIdentity(data: any): CardActionDedupeIdentity {
   return {
     ...(eventId ? { deliveryKey: `event\u0000${eventId}` } : {}),
     businessKey: `semantic\u0000${cardActionSemanticKey(data)}`,
-    ...(['agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
+    // 单聊面板的刷新可以一再点：处理中的双击仍按 inflight 合并，处理完马上能再刷。
+    ...(['agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply', 'p2p_panel_refresh'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
   }
 }
 
