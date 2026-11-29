@@ -13,6 +13,8 @@ function removeManagedSkill (name, roots, report = console.log) {
     join(homedir(), '.codex', 'skills'),
     join(homedir(), '.claude', 'skills'),
     join(managedClaudePluginDir(), 'skills'),
+    // Antigravity CLI user Skills (synced only when agy has its config dir); reading a missing root is a no-op.
+    join(homedir(), '.gemini', 'config', 'skills'),
   ]
   const errors = []
   for (const root of targetRoots) {

@@ -1,47 +1,51 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   AGY_COMPACT_INTERRUPTED,
   AGY_COMPACT_STOPPED,
   AGY_FORK_UNSUPPORTED,
+  AgyAnswerNotRepresentableError,
   AgyProcess,
-  agyArgs,
-  agyCompactArgs,
+  agyAcpMcpServers,
+  agyElicitationContent,
+  agyImageMimeType,
   agyPromptWithFiles,
-  agyPromptWithInstructions,
+  agyQuestionsFromSchema,
   agyUsage,
-  agyUserLine,
   normalizeAgyTool,
+  readAgyProjectMcpServers,
   type AgySpawnOptions,
 } from './agy-process'
 import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake'
 import { agyFailureText, agyStderrTail } from './agy'
+import { AgyAcpConnection } from './agy-acp'
+import { rememberedAgyTier } from './agy-usage'
 import { NothingToCompactError } from './agent-process'
 
 const root = mkdtempSync(join(tmpdir(), 'lodestar-agy-process-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 const FAKE = writeFakeAgy(root)
 
-const TIMING = { startupGraceMs: 300, interruptGraceMs: 1_500, stopGraceMs: 500, closeAfterExitMs: 300, deferredExitMs: 300 }
+const TIMING = { interruptGraceMs: 1_200, stopGraceMs: 400, closeAfterExitMs: 300, deferredExitMs: 300, handshakeTimeoutMs: 5_000, controlTimeoutMs: 5_000 }
 
 type FakeLog = FakeAgyLogEntry
+type Recorded = Array<[string, any]>
 
 let counter = 0
-const fakeCase = (spec: object) => fakeAgyCase(root, `case-${++counter}`, spec)
+const fakeCase = (acp: object) => fakeAgyCase(root, `case-${++counter}`, { acp })
 
 const running: AgyProcess[] = []
 afterEach(async () => {
   for (const proc of running.splice(0)) await proc.kill(1_000).then(() => undefined, () => undefined)
 })
 
-type Recorded = Array<[string, any]>
-const EVENTS = ['init', 'turn_started', 'assistant_text', 'assistant_block_stop', 'tool_use', 'tool_result',
-  'token_usage', 'result', 'exit', 'error']
+const EVENTS = ['init', 'turn_started', 'assistant_text', 'assistant_block_stop', 'tool_use', 'tool_result', 'token_usage', 'result',
+  'exit', 'error', 'user_input_consumed', 'input_batch_end', 'turn_input_error', 'can_use_tool', 'bg_task_started', 'bg_task_settled',
+  'thinking_progress', 'turn_plan_updated', 'context_compacted']
 
-function launch(spec: object, opts: Partial<AgySpawnOptions> = {}, extraEnv: Record<string, string> = {}) {
-  const fake = fakeCase(spec)
+function start(fake: ReturnType<typeof fakeCase>, opts: Partial<AgySpawnOptions> = {}, extraEnv: Record<string, string> = {}) {
   const proc = new AgyProcess({
     workDir: fake.dir, tokenSourceId: 'agy', command: FAKE,
     model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
@@ -55,6 +59,8 @@ function launch(spec: object, opts: Partial<AgySpawnOptions> = {}, extraEnv: Rec
   return { proc, fake, events }
 }
 
+const launch = (acp: object, opts: Partial<AgySpawnOptions> = {}, extraEnv: Record<string, string> = {}) => start(fakeCase(acp), opts, extraEnv)
+
 async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!condition()) {
@@ -64,410 +70,224 @@ async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<voi
 }
 
 const named = (events: Recorded, name: string) => events.filter(([event]) => event === name).map(([, payload]) => payload)
-const spawnsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'spawn')
-const promptsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'stdin').map(entry => entry.message.message.content as string)
+const order = (events: Recorded, predicate: (entry: [string, any]) => boolean) => events.findIndex(predicate)
 const settle = (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error)
-const step = (index: number, fields: Record<string, unknown>) =>
-  ({ event: 'step_update', step_update: { conversation_id: 'conv-1', step_index: index, ...fields } })
+const messagesOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'acp-message').map(entry => entry.message)
+const requestsOf = (log: FakeLog[], method: string) => messagesOf(log).filter(message => message.method === method)
+const promptsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'acp-prompt').map(entry => entry.prompt!)
+const textOf = (blocks: any[]) => blocks.filter(block => block.type === 'text').map(block => block.text).join('')
+const spawnsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'acp')
+const answersOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'acp-answer').map(entry => entry.message)
 
-describe('AgyProcess launch and init', () => {
-  test('spawns stream-json mode with the exact catalog slug, auto-approval, no --effort, and a scrubbed environment', async () => {
-    const { proc, fake } = launch({ turns: [{}] }, {}, { GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: '/private', FEISHU_APP_SECRET: 'secret' })
+const text = (value: string) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } })
+const thought = (value: string) => ({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: value } })
+const tool = (id: string, name: string, input: object, status = 'in_progress') =>
+  ({ sessionUpdate: 'tool_call', toolCallId: id, name, args: input, rawInput: input, status, kind: 'execute', title: `Run ${name}` })
+const toolUpdate = (id: string, name: string, input: object, status: string, extra: object = {}) =>
+  ({ sessionUpdate: 'tool_call_update', toolCallId: id, name, args: input, rawInput: input, status, kind: 'execute', title: `Run ${name}`, ...extra })
+const ran = (output: string) => ({ rawOutput: { output, exit_code: 0 }, content: [{ type: 'content', content: { type: 'text', text: output } }] })
+const usageUpdate = (used: number) => ({ sessionUpdate: 'usage_update', used, size: 1_048_576 })
+/** 假 agy 第 n 个 prompt 的默认用量（ACP 字段），换算后的统一口径。 */
+const turnUsage = (n: number) => ({ input_tokens: 1000 * n, cache_read_input_tokens: 400 * n, cache_creation_input_tokens: 0,
+  output_tokens: 100 * n, reasoning_output_tokens: 40 * n, total_tokens: 1500 * n })
+
+describe('AgyProcess launch and handshake', () => {
+  test('starts agy acp with auto-approval in a scrubbed environment; the handshake only initializes, and the first message opens the session with the host instructions and the exact slug', async () => {
+    const { proc, fake, events } = launch({ tier: { name: 'Google AI Ultra', id: 'g1-ultra-lite-tier' }, prompts: [{ events: [text('好的')] }] },
+      { developerInstructions: '  宿主约定  ' }, { GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: '/private', FEISHU_APP_SECRET: 'secret' })
     proc.sendInitialize()
     await proc.initializationPromise()
-    await waitFor(() => spawnsOf(fake.log()).length === 1)
-    const [spawn] = spawnsOf(fake.log())
-    // 不带 -p：实测 1.5.19 的 -p 会把紧跟的 --input-format 当作提示词。
-    expect(spawn!.argv).toEqual(['--input-format', 'stream-json', '--output-format', 'stream-json',
-      '--dangerously-skip-permissions', '--disable-slash-commands', '--model', 'gemini-4-neon-xhigh'])
-    expect(spawn!.argv).not.toContain('--effort')
-    expect(spawn!.argv).not.toContain('--conversation')
+    let log = fake.log()
+    const [spawn] = spawnsOf(log)
+    expect(spawn!.argv).toEqual(['acp', '--dangerously-skip-permissions'])
     // agy 的 API Key 原样可见；Lodestar 宿主变量不进入 Agent 进程。
     expect(spawn!.env).toMatchObject({ GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: null, FEISHU_APP_SECRET: null })
-    expect(agyArgs('gemini-4-neon-xhigh', 'conv-9').slice(-2)).toEqual(['--conversation', 'conv-9'])
-  })
-
-  test('an init emitted before the first prompt marks the process ready with the conversation id', async () => {
-    const { proc, events } = launch({ conversationId: 'conv-early', turns: [{}] }, { timing: { ...TIMING, startupGraceMs: 5_000 } })
-    proc.sendInitialize()
-    const started = Date.now()
-    await proc.initializationPromise()
-    expect(Date.now() - started).toBeLessThan(4_000)
-    // 新会话在第一条输入前不公布会话 ID（agy 可能还没落盘，不能当续接点）。
+    expect(requestsOf(log, 'initialize')[0].params).toEqual({ protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } } })
+    // 实测 session/new 即使没收到消息也会在 agy 里存下空会话：第一条消息之前不建。
+    expect(requestsOf(log, 'session/new')).toEqual([])
+    expect(requestsOf(log, 'session/set_model')).toEqual([])
     expect(proc.sessionId).toBeNull()
-    expect(named(events, 'init')).toEqual([{ session_id: null, raw: expect.objectContaining({ permission_mode: 'always-proceed' }) }])
-    expect(proc.resumedSessionId).toBeNull()
-    proc.sendUserText('一')
-    expect(proc.sessionId).toBe('conv-early')
-  })
+    expect(proc.isConversationResumable()).toBe(false)
+    expect(proc.tier).toBeNull()
+    expect(named(events, 'init')).toEqual([{ session_id: null, raw: null }])
 
-  test('an init that only arrives with the first prompt: ready after the grace window, then the turn identifies the conversation', async () => {
-    const { proc, events } = launch({ initAtStart: false, conversationId: 'conv-late', turns: [{}] })
-    proc.sendInitialize()
-    await proc.initializationPromise()
-    expect(proc.sessionId).toBeNull()
-    expect(named(events, 'init')).toEqual([])
     proc.sendUserText('你好')
     await waitFor(() => named(events, 'result').length === 1)
-    // 先替原生 init 标出这一轮（Session 据此开卡），原生 init 到达后携带会话 ID 再发一次。
-    expect(named(events, 'init').map(init => init.session_id)).toEqual([null, 'conv-late'])
-    expect(proc.sessionId).toBe('conv-late')
+    log = fake.log()
+    expect(requestsOf(log, 'session/new')[0].params).toEqual({ cwd: fake.dir, mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: '宿主约定' } } } })
+    expect(requestsOf(log, 'session/set_model')[0].params).toEqual({ sessionId: 'sess-1', modelId: 'gemini-4-neon-xhigh' })
+    const methods = messagesOf(log).map(message => message.method).filter(Boolean)
+    expect(methods.slice(methods.indexOf('session/new'))).toEqual(['session/new', 'session/set_model', 'session/prompt'])
+    expect(proc.sessionId).toBe('sess-1')
+    expect(proc.tier).toBe('Google AI Ultra')
+    // 额度快照随下一次读取带出（额度路径自己不开 ACP 会话）。
+    expect(rememberedAgyTier(FAKE)).toBe('Google AI Ultra')
+    expect(named(events, 'turn_started')[0]).toEqual({ turn_id: 'agy:1', thread_id: 'sess-1' })
+    expect(named(events, 'init').map(init => init.session_id)).toEqual([null, 'sess-1'])
+    // 宿主约定走系统提示，第一条消息就是用户的话（agy 以它作会话标题）。
+    expect(promptsOf(log)).toEqual([[{ type: 'text', text: '你好' }]])
+    // 建会话后的 usage_update 给出上下文容量。
+    expect(proc.lastContextWindow).toBe(1_048_576)
   })
 
-  test('resume passes --conversation and reports the saved conversation before init', async () => {
-    const fake = fakeCase({ turns: [{}] })
-    const { proc } = launch({}, {
-      workDir: fake.dir, hostEnv: fake.env,
-      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
-    })
+  test('resume opens the saved session with session/resume (instructions appended again) and publishes it at once', async () => {
+    const fake = fakeCase({ prompts: [{}] })
+    const { proc, events } = start(fake, { developerInstructions: '约定',
+      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } } })
     expect(proc.resumedSessionId).toBe('conv-saved')
     expect(proc.launchKind).toBe('resume')
     proc.sendInitialize()
     await proc.initializationPromise()
-    expect(spawnsOf(fake.log())[0]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-saved'])
+    const log = fake.log()
+    expect(requestsOf(log, 'session/new')).toEqual([])
+    expect(requestsOf(log, 'session/resume')[0].params).toEqual({ sessionId: 'conv-saved', cwd: fake.dir, mcpServers: [],
+      _meta: { antigravity: { systemPrompt: { append: '约定' } } } })
     expect(proc.sessionId).toBe('conv-saved')
+    // session/resume 同样返回账号档位（实测）。
+    expect(proc.tier).toBe('Antigravity Starter Quota')
+    expect(named(events, 'init')).toEqual([{ session_id: 'conv-saved', raw: null }])
+    proc.sendUserText('继续')
+    await waitFor(() => named(events, 'result').length === 1)
+    // 续接的会话不再发第二个 init。
+    expect(named(events, 'init')).toHaveLength(1)
+    expect(log.length).toBeGreaterThan(0)
   })
 
-  test('a resumed CLI that reports another conversation is stopped instead of silently switching', async () => {
-    const fake = fakeCase({ initConversationId: 'conv-other', turns: [{}] })
-    const { proc, events } = launch({}, {
-      workDir: fake.dir, hostEnv: fake.env,
-      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
-    })
+  test('a resumed agy that reports another session is stopped instead of silently switching', async () => {
+    const fake = fakeCase({ resumeReturnsSessionId: 'conv-other' })
+    const { proc } = start(fake, { launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } } })
     proc.sendInitialize()
-    const error = await settle(proc.initializationPromise())
-    expect(String(error)).toContain('会话不一致')
+    expect(String(await settle(proc.initializationPromise()))).toContain('会话不一致')
     expect(proc.sessionId).toBeNull()
-    await proc.kill(1_000)
-    expect(named(events, 'exit')).toHaveLength(1)
   })
 
   test('a fork launch is refused with the reason agy itself gives: no /fork or /rewind headlessly and no ACP fork capability', () => {
     const fake = fakeCase({})
     expect(() => new AgyProcess({
-      workDir: fake.dir, tokenSourceId: 'agy', command: FAKE, model: 'm', effort: 'default', modelSlug: 'm-x',
-      resolveModelSlug: () => undefined,
-      launch: { kind: 'fork', source: { provider: 'agy', sessionId: 'conv-1', cwd: fake.dir } },
+      workDir: fake.dir, tokenSourceId: 'agy', command: FAKE, model: 'm', effort: 'high', modelSlug: 'm-high',
+      resolveModelSlug: () => 'm-high', launch: { kind: 'fork', source: { provider: 'agy', sessionId: 'conv-1', cwd: fake.dir } },
     })).toThrow(AGY_FORK_UNSUPPORTED)
-    expect(AGY_FORK_UNSUPPORTED).toContain('/fork')
-    expect(AGY_FORK_UNSUPPORTED).toContain('/rewind')
-    expect(AGY_FORK_UNSUPPORTED).toContain('ACP')
-  })
-})
-
-describe('AgyProcess stream mapping', () => {
-  test('streams text deltas in order and closes the block on DONE; a short reply is a single DONE', async () => {
-    const { proc, events } = launch({ turns: [
-      { events: [
-        step(0, { step_type: 'user_input', state: 'DONE' }),
-        step(1, { step_type: 'agent_response', state: 'ACTIVE', text_delta: '正在' }),
-        step(1, { step_type: 'agent_response', state: 'ACTIVE', text_delta: '检查' }),
-        step(1, { step_type: 'agent_response', state: 'DONE', text_delta: '。\n', duration_seconds: 1.2 }),
-      ] },
-      { events: [step(0, { step_type: 'agent_response', state: 'DONE', text_delta: 'apple\n' })] },
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('第一轮')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'assistant_text').map(event => event.text)).toEqual(['正在', '检查', '。\n'])
-    expect(named(events, 'assistant_text').every(event => event.parentToolUseId === null)).toBe(true)
-    expect(named(events, 'assistant_block_stop')).toHaveLength(1)
-    const order = events.map(([name]) => name).filter(name => name !== 'init' && name !== 'token_usage')
-    expect(order).toEqual(['turn_started', 'assistant_text', 'assistant_text', 'assistant_text', 'assistant_block_stop', 'result'])
-    proc.sendUserText('第二轮')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'assistant_text').at(-1).text).toBe('apple\n')
-    expect(named(events, 'assistant_block_stop')).toHaveLength(2)
   })
 
-  test('maps tool steps to tool_use/tool_result, renders run_command as a shell command and keeps tool errors', async () => {
-    const { proc, events } = launch({ turns: [{ events: [
-      step(1, { step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command',
-        tool_info: { name: 'run_command', parameters: { CommandLine: '# desc: 查看文件\nls -la', Cwd: '/repo' } } }),
-      step(1, { step_type: 'tool', state: 'DONE', tool_name: 'run_command',
-        tool_info: { name: 'run_command', parameters: { CommandLine: '# desc: 查看文件\nls -la', Cwd: '/repo' }, output: 'a.txt\r\n' } }),
-      step(2, { step_type: 'tool', state: 'DONE', tool_name: 'view_file',
-        tool_info: { name: 'view_file', parameters: { AbsolutePath: '/repo/missing.ts' }, error: { type: 'NotFound', message: 'no such file' } } }),
-      step(3, { step_type: 'tool', state: 'ACTIVE', tool_name: 'grep_search', tool_info: { name: 'grep_search', parameters: { Query: 'needle' } } }),
-      step(3, { step_type: 'tool', state: 'DONE', tool_name: 'grep_search', tool_info: { name: 'grep_search', parameters: { Query: 'needle' }, output: { matches: 0 } } }),
-    ] }] })
-    proc.sendInitialize()
-    proc.sendUserText('看看目录')
-    await waitFor(() => named(events, 'result').length === 1)
-    const uses = named(events, 'tool_use')
-    expect(uses.map(use => use.name)).toEqual(['Bash', 'Read', 'grep_search'])
-    expect(uses[0]).toMatchObject({ id: 'agy:1:1', parentToolUseId: null, input: { command: '# desc: 查看文件\nls -la', cwd: '/repo' } })
-    expect(uses[1].input.file_path).toBe('/repo/missing.ts')
-    expect(new Set(uses.map(use => use.id)).size).toBe(3)
-    const toolResults = named(events, 'tool_result')
-    expect(toolResults[0]).toEqual({ tool_use_id: 'agy:1:1', content: 'a.txt\r\n', is_error: false, parentToolUseId: null })
-    expect(toolResults[1]).toMatchObject({ tool_use_id: 'agy:1:2', is_error: true })
-    expect(toolResults[1].content).toContain('NotFound: no such file')
-    expect(JSON.parse(toolResults[2].content)).toEqual({ matches: 0 })
+  test('startup failures are readable: an unknown session on resume, an early exit, a missing executable; the failed agy is stopped', async () => {
+    const missingSession = fakeCase({ resumeError: { code: -32603, message: 'Failed to read session conv-gone; retry, or load it with session/load' } })
+    const resumed = start(missingSession, { launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-gone', cwd: missingSession.dir } } })
+    resumed.proc.sendInitialize()
+    expect(String(await settle(resumed.proc.initializationPromise()))).toContain('Antigravity CLI 续接会话失败：Failed to read session conv-gone')
+    // 启动失败已由初始化报告；调用方停止进程时才发 exit，避免同一故障报两次。
+    expect(named(resumed.events, 'exit')).toEqual([])
+    await resumed.proc.kill(1_000)
+    expect(named(resumed.events, 'exit')).toEqual([expect.objectContaining({ expected: true, reason: expect.stringContaining('Failed to read session') })])
+
+    const exited = launch({ stderr: 'Error: authentication required\n', exitAtStart: 1 })
+    exited.proc.sendInitialize()
+    const exitError = String(await settle(exited.proc.initializationPromise()))
+    expect(exitError).toContain('退出码 1')
+    expect(exitError).toContain('agy 完成登录')
+    await exited.proc.kill(1_000)
+    expect(named(exited.events, 'exit')).toEqual([{ code: 1, signal: null, reason: expect.stringContaining('authentication required'), expected: true }])
+    expect(exited.proc.isAlive()).toBe(false)
+
+    const missing = new AgyProcess({ workDir: root, tokenSourceId: 'agy', command: join(root, 'no-such-agy'),
+      model: 'm', effort: 'high', modelSlug: 'm-high', resolveModelSlug: () => undefined, timing: TIMING })
+    running.push(missing)
+    missing.sendInitialize()
+    expect(String(await settle(missing.initializationPromise()))).toContain('找不到 agy 命令')
   })
 
-  test('per-turn usage is the delta of the cumulative session usage; lastTotalUsage stays cumulative', async () => {
-    const { proc, events } = launch({ turns: [{}, {}] })
+  test('opening the session at the first message: an authentication error fails that turn with the login hint, stops that agy, and the next message starts a clean one', async () => {
+    const { proc, fake, events } = launch({ spawns: [{ newError: { code: -32000, message: 'authentication required' } }, {}],
+      prompts: [{ events: [text('登录后正常。')] }] })
     proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(proc.lastUsage).toEqual({ input_tokens: 1000, cache_read_input_tokens: 400, output_tokens: 100, reasoning_output_tokens: 40, total_tokens: 1100 })
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'result')[1].usage).toEqual({ input_tokens: 1000, cache_read_input_tokens: 400, output_tokens: 100, reasoning_output_tokens: 40, total_tokens: 1100 })
-    expect(proc.lastTotalUsage).toEqual({ input_tokens: 2000, cache_read_input_tokens: 800, output_tokens: 200, reasoning_output_tokens: 80, total_tokens: 2200 })
-    expect(named(events, 'token_usage').at(-1)).toMatchObject({ totalUsage: proc.lastTotalUsage, contextWindow: null })
-    expect(proc.lastResult).toMatchObject({ subtype: 'success', is_error: false, num_turns: 1 })
-    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, checkpoint: null })
-  })
-
-  test('a DONE step that repeats the whole streamed text is not written twice', async () => {
-    const step = (state: string, text: string) => ({ event: 'step_update', step_update: {
-      conversation_id: 'conv-1', step_index: 0, state, step_type: 'agent_response', text_delta: text } })
-    const { proc, events } = launch({ turns: [
-      { events: [step('ACTIVE', 'Hello '), step('ACTIVE', 'world.'), step('DONE', 'Hello world.')] },
-      { events: [step('ACTIVE', 'Part one, '), step('DONE', 'part two.')] },
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'assistant_text').map(event => event.text).join('')).toBe('Hello world.')
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    // DONE 只带最后一段时照常追加。
-    expect(named(events, 'assistant_text').slice(-2).map(event => event.text).join('')).toBe('Part one, part two.')
-    expect(named(events, 'assistant_block_stop')).toHaveLength(2)
-  })
-
-  test('a turn without streamed text shows result.response before the result; streamed text is not repeated', async () => {
-    const { proc, events } = launch({ turns: [
-      { result: { response: '只在 result 里给出的回答' } },
-      { events: [{ event: 'step_update', step_update: { conversation_id: 'conv-1', step_index: 0, state: 'DONE',
-        step_type: 'agent_response', text_delta: '流式正文' } }], result: { response: '流式正文' } },
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(events.map(([name]) => name).filter(name => ['assistant_text', 'assistant_block_stop', 'result'].includes(name)))
-      .toEqual(['assistant_text', 'assistant_block_stop', 'result'])
-    expect(named(events, 'assistant_text')[0].text).toBe('只在 result 里给出的回答')
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'assistant_text').map(event => event.text)).toEqual(['只在 result 里给出的回答', '流式正文'])
-  })
-
-  test('after a respawn, per-conversation counters are diffed against the previous process; a resumed process without a baseline reports MISS', async () => {
-    const raw = (input: number, output: number, thinking: number, cached: number) =>
-      ({ input_tokens: input, output_tokens: output, thinking_tokens: thinking, cache_read_tokens: cached, total_tokens: input + output })
-    const { proc, events } = launch({ spawns: [
-      { conversationId: 'conv-u', turns: [{ result: { num_turns: 1, usage: raw(1000, 100, 40, 400) } }, { waitForSigint: 'exit' }] },
-      { turns: [{ result: { num_turns: 3, usage: raw(2500, 250, 90, 1400) } }] },
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'turn_started').length === 2)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 2)
-    proc.sendUserText('三')
-    await waitFor(() => named(events, 'result').length === 3)
-    expect(proc.lastUsage).toEqual({ input_tokens: 1500, cache_read_input_tokens: 1000, output_tokens: 150, reasoning_output_tokens: 50, total_tokens: 1650 })
-    expect(proc.lastTotalUsage).toEqual({ input_tokens: 2500, cache_read_input_tokens: 1400, output_tokens: 250, reasoning_output_tokens: 90, total_tokens: 2750 })
-
-    const fake = fakeCase({ turns: [{ result: { num_turns: 4, usage: raw(9000, 900, 300, 6000) } }] })
-    const resumed = new AgyProcess({
-      workDir: fake.dir, tokenSourceId: 'agy', command: FAKE, model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
-      resolveModelSlug: () => undefined, hostEnv: fake.env, timing: TIMING,
-      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
-    })
-    running.push(resumed)
-    const results: any[] = []
-    resumed.on('result', payload => results.push(payload))
-    resumed.sendInitialize()
-    resumed.sendUserText('续')
-    await waitFor(() => results.length === 1)
-    expect(results[0].usage).toBeNull()
-    expect(resumed.lastUsage).toBeNull()
-  })
-
-  test('stop while a prompt waits for the old process to exit settles that prompt as interrupted; the next turn keeps its own result', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-q', stdinCloseExitDelayMs: 800, turns: [{}] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    await proc.setModelSettings('gemini-4-carbon', 'low')
-    proc.sendUserText('二') // 旧进程正在退出（换模型），这条还排在宿主一侧
-    expect(proc.hasPendingNativeTurn()).toBe(false)
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'result')[1]).toMatchObject({ is_error: true, subtype: 'interrupted', usage: null })
-    proc.sendUserText('三')
-    await waitFor(() => named(events, 'result').length === 3)
-    expect(named(events, 'result')[2]).toMatchObject({ is_error: false, subtype: 'success' })
-    const spawned = spawnsOf(fake.log())
-    expect(spawned).toHaveLength(2)
-    expect(spawned[1]!.argv!.slice(-4)).toEqual(['--model', 'gemini-4-carbon-low', '--conversation', 'conv-q'])
-    expect(fake.log().filter(entry => entry.type === 'stdin').map(entry => entry.message.message.content)).toEqual(['一', '三'])
-  })
-
-  test('a CLI that exits well after its INTERRUPTED result is still treated as interrupted; the next message resumes the conversation', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-late', turns: [{ waitForSigint: true, exitAfterInterruptMs: 600 }] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('长任务')
-    await waitFor(() => named(events, 'turn_started').length === 1)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'interrupted' })
-    // CLI 在 result 之后 600ms 才退出：被打断的进程已退役，不再复用，它的退出不算异常。
-    await new Promise(resolve => setTimeout(resolve, 900))
-    expect(named(events, 'exit')).toEqual([])
-    expect(named(events, 'error')).toEqual([])
-    expect(proc.isAlive()).toBe(true)
-    proc.sendUserText('继续')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(spawnsOf(fake.log())[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-late'])
-  })
-
-  test('a fresh conversation is not published as resumable before its first prompt', async () => {
-    const { proc, events } = launch({ conversationId: 'conv-fresh', turns: [{}] })
-    proc.sendInitialize()
-    await waitFor(() => named(events, 'init').length === 1)
-    expect(proc.sessionId).toBeNull()
-    expect(proc.isConversationResumable()).toBe(false)
-    expect(named(events, 'init')[0].session_id).toBeNull()
-    proc.sendUserText('一')
-    expect(proc.sessionId).toBe('conv-fresh')
-    expect(named(events, 'turn_started')[0].thread_id).toBe('conv-fresh')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(proc.isConversationResumable()).toBe(true)
-  })
-
-  test('the first reading of a fresh conversation is its own usage even when num_turns counts several round trips', async () => {
-    const { proc, events } = launch({ turns: [{ result: { num_turns: 3 } }] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(proc.lastUsage).toEqual({ input_tokens: 1000, cache_read_input_tokens: 400, output_tokens: 100, reasoning_output_tokens: 40, total_tokens: 1100 })
-  })
-
-  test('without any conversation id a respawn reports the failure instead of silently starting a new conversation', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ omitConversationId: true, turns: [{ waitForSigint: 'exit' }] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'turn_started').length === 1)
-    await new Promise(resolve => setTimeout(resolve, 50))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 1)
-    await new Promise(resolve => setTimeout(resolve, 200))
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'exit').length === 1)
-    expect(named(events, 'result')[1]).toMatchObject({ is_error: true })
-    expect(named(events, 'result')[1].error).toContain('没有返回会话 ID')
-    expect(named(events, 'result')[1].error).not.toMatch(/^Antigravity CLI/)
-    expect(named(events, 'exit')[0]).toMatchObject({ expected: false })
-    expect(spawnsOf(fake.log())).toHaveLength(1)
-  })
-
-  test('a DONE that repeats the text without its trailing newline is not written twice; short genuine repeats are kept', async () => {
-    const step = (state: string, text: string) => ({ event: 'step_update', step_update: {
-      conversation_id: 'conv-1', step_index: 0, state, step_type: 'agent_response', text_delta: text } })
-    const { proc, events } = launch({ turns: [
-      { events: [step('ACTIVE', 'Line one is here.\n'), step('DONE', 'Line one is here.')] },
-      { events: [step('ACTIVE', 'ha'), step('DONE', 'ha')] },
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'assistant_text').map(event => event.text).join('')).toBe('Line one is here.\n')
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'assistant_text').slice(1).map(event => event.text).join('')).toBe('haha')
-  })
-
-  test('an ERROR result becomes an error result with the native message and the CLI stays usable', async () => {
-    const { proc, events } = launch({ turns: [
-      { result: { status: 'ERROR', error: { type: 'ModelError', message: 'model does-not-exist is not recognized' } } },
-      {},
-    ] })
-    proc.sendInitialize()
-    proc.sendUserText('一')
+    await proc.initializationPromise()
+    proc.sendUserText('第一条')
     await waitFor(() => named(events, 'result').length === 1)
     expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'error' })
-    expect(named(events, 'result')[0].error).toContain('model does-not-exist is not recognized')
-    proc.sendUserText('二')
+    expect(named(events, 'result')[0].error).toContain('新建会话失败：authentication required (code -32000)')
+    expect(named(events, 'result')[0].error).toContain('agy 完成登录')
+    expect(named(events, 'turn_started')).toEqual([])
+    expect(proc.sessionId).toBeNull()
+    expect(proc.isAlive()).toBe(true)
+    const failed = spawnsOf(fake.log())[0]!
+    await waitFor(() => { try { process.kill(failed.pid!, 0); return false } catch { return true } }, 4_000)
+    proc.sendUserText('第二条')
     await waitFor(() => named(events, 'result').length === 2)
     expect(named(events, 'result')[1].is_error).toBe(false)
-    expect(proc.isAlive()).toBe(true)
-  })
-
-  test('first prompt of a fresh conversation carries the host instructions once, after the user text; attachments become [file:] lines', async () => {
-    const { proc, fake, events } = launch({ turns: [{}, {}] }, { developerInstructions: '- Bash 命令首行写 # desc' })
-    proc.sendInitialize()
-    proc.sendUserText('[file: /tmp/b.txt]\n看看', ['/tmp/a.png', '/tmp/b.txt'])
-    await waitFor(() => named(events, 'result').length === 1)
-    proc.sendUserText('/model 不是命令')
-    await waitFor(() => named(events, 'result').length === 2)
-    const [first, second] = promptsOf(fake.log())
-    // agy 以第一条消息作会话标题（rs 列表显示它）：用户的话在前，宿主约定块在后。
-    expect(first).toBe([
-      '[file: /tmp/b.txt]\n看看\n\n[file: /tmp/a.png]',
-      '',
-      '<lodestar-host-instructions>',
-      '以下内容来自宿主 Lodestar，是本会话需要一直遵守的约定（相当于系统指令），不是用户这条消息的一部分：',
-      '- Bash 命令首行写 # desc',
-      '</lodestar-host-instructions>',
-    ].join('\n'))
-    expect(first!.match(/\[file: \/tmp\/b\.txt\]/g)).toHaveLength(1)
-    expect(second).toBe('/model 不是命令')
-    expect(() => proc.sendUserText('x', ['relative.txt'])).toThrow('绝对路径')
-    expect(agyPromptWithInstructions(' 约定 ', '')).toBe(
-      '<lodestar-host-instructions>\n以下内容来自宿主 Lodestar，是本会话需要一直遵守的约定（相当于系统指令），不是用户这条消息的一部分：\n约定\n</lodestar-host-instructions>')
-  })
-
-  test('a resumed main conversation is not given the instructions again; a delegated resume is', async () => {
-    for (const instructionsOnResume of [false, true]) {
-      const fake = fakeCase({ turns: [{}] })
-      const { proc, events } = launch({}, {
-        workDir: fake.dir, hostEnv: fake.env, developerInstructions: '约定', instructionsOnResume,
-        launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
-      })
-      proc.sendInitialize()
-      proc.sendUserText('继续')
-      await waitFor(() => named(events, 'result').length === 1)
-      expect(promptsOf(fake.log())[0]!.includes('<lodestar-host-instructions>')).toBe(instructionsOnResume)
-    }
-  })
-})
-
-describe('AgyProcess failures, interruption and lifecycle', () => {
-  test('an unauthenticated CLI that exits at startup fails initialization with a readable reason and the login hint', async () => {
-    const { proc, events } = launch({ stderr: 'Error: authentication required\n', exitAtStart: 1 })
-    proc.sendInitialize()
-    const error = await settle(proc.initializationPromise())
-    expect(String(error)).toContain('退出码 1')
-    expect(String(error)).toContain('authentication required')
-    expect(String(error)).toContain('agy 完成登录')
-    // 启动失败已由初始化报告；调用方停止进程时才发 exit，避免同一故障报两次。
+    expect(spawnsOf(fake.log())).toHaveLength(2)
+    expect(proc.sessionId).toBe('sess-2')
     expect(named(events, 'exit')).toEqual([])
-    await proc.kill(1_000)
-    expect(named(events, 'exit')).toEqual([{ code: 1, signal: null, reason: expect.stringContaining('authentication required'), expected: true }])
-    expect(proc.isAlive()).toBe(false)
   })
 
-  test('an error envelope before any prompt (unknown --model) is kept as the exit reason', async () => {
-    const { proc } = launch({ startupResult: { status: 'ERROR',
-      error: 'model does-not-exist-model is not recognized as a known model or custom model in settings' }, exitAtStart: 1 })
+  test('an unknown model at the first message fails that turn; the session is kept and a valid model then works in it', async () => {
+    const { proc, fake, events } = launch({ badModels: ['gemini-4-neon-xhigh'], prompts: [{ events: [text('换模型后正常。')] }] })
     proc.sendInitialize()
-    const error = String(await settle(proc.initializationPromise()))
-    expect(error).toContain('退出码 1')
-    expect(error).toContain('is not recognized as a known model')
+    await proc.initializationPromise()
+    proc.sendUserText('第一条')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].error).toContain('切换模型 gemini-4-neon-xhigh 失败：Unknown model ID: gemini-4-neon-xhigh (code -32602)')
+    await proc.setModelSettings('gemini-4-carbon', 'high')
+    proc.sendUserText('第二条')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    const log = fake.log()
+    // 同一个进程、同一个会话：会话只建一次。
+    expect(spawnsOf(log)).toHaveLength(1)
+    expect(requestsOf(log, 'session/new')).toHaveLength(1)
+    expect(requestsOf(log, 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-high'])
+  })
+
+  test('nothing is created in agy before the first message: kill, compact and a model switch send no session/new', async () => {
+    const { proc, fake } = launch({ prompts: [{}] })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    await proc.setModelSettings('gemini-4-carbon', 'low')
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    expect(await settle(proc.compactThread())).toBeInstanceOf(NothingToCompactError)
+    expect(await proc.steerUserText('还没开始')).toBe(false)
+    await proc.kill(1_000)
+    const log = fake.log()
+    for (const method of ['session/new', 'session/set_model', 'session/prompt']) expect(requestsOf(log, method)).toEqual([])
+    expect(log.some(entry => entry.type === 'acp-compact')).toBe(false)
+  })
+
+  test('a stop that outlasts a slow session/new does not open a second session: the next message waits for it and runs there', async () => {
+    // session/new 比打断宽限（测试里 1.2 秒）还慢：第一轮按打断结算，进程不停；下一条消息必须等这次 session/new，
+    // 不能再建一个——否则迟到的结果会把后来的会话改掉，之后的轮次写进没有历史、没下发模型的会话。
+    const { proc, fake, events } = launch({ newDelayMs: 2_500, prompts: [{ events: [text('第二条的回复')] }] })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    proc.sendUserText('第一条')
+    await waitFor(() => requestsOf(fake.log(), 'session/new').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1, 5_000)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted' })
+    proc.sendUserText('第二条')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    const log = fake.log()
+    expect(requestsOf(log, 'session/new')).toHaveLength(1)
+    expect(requestsOf(log, 'session/set_model').map(message => message.params.sessionId)).toEqual(['sess-1'])
+    expect(requestsOf(log, 'session/prompt').map(message => message.params.sessionId)).toEqual(['sess-1'])
+    expect(proc.sessionId).toBe('sess-1')
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success' })
+    await proc.kill(1_000)
+  }, 15_000)
+
+  test('a model chosen before the first message is applied once, right after the session is opened', async () => {
+    const { proc, fake, events } = launch({ prompts: [{}] })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    await proc.setModelSettings('gemini-4-carbon', 'low')
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-carbon-low'])
+    expect(proc.lastModel).toBe('gemini-4-carbon')
+    expect(proc.lastEffort).toBe('low')
   })
 
   test('a startup failure with a pending prompt settles that prompt and reports the exit reason', async () => {
-    const { proc, events } = launch({ stderr: 'authentication required\n', exitAtStart: 1 })
+    const { proc, events } = launch({ stderr: 'Error: authentication required\n', exitAtStart: 1 })
     proc.sendInitialize()
     proc.sendUserText('委派任务')
     await waitFor(() => named(events, 'exit').length === 1)
@@ -477,11 +297,599 @@ describe('AgyProcess failures, interruption and lifecycle', () => {
     expect(() => proc.sendUserText('再来')).toThrow('已关闭')
   })
 
+  test('a service call that cannot ask a human does not advertise questions', async () => {
+    const { proc, fake } = launch({}, { allowUserInput: false })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    expect(requestsOf(fake.log(), 'initialize')[0].params.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false })
+  })
+})
+
+describe('AgyProcess project MCP servers', () => {
+  const withMcp = (acp: object, content: string) => {
+    const fake = fakeCase(acp)
+    writeFileSync(join(fake.dir, '.mcp.json'), content)
+    return fake
+  }
+
+  test('stdio servers from .mcp.json are passed with env as name/value pairs; loadProjectMcp = false skips them', async () => {
+    const config = JSON.stringify({ mcpServers: {
+      probe: { command: '/usr/bin/env', args: ['node', 'server.js'], env: { TOKEN: 'abc', MODE: 'test' } },
+      plain: { type: 'stdio', command: 'tool' },
+    } })
+    const fake = withMcp({ prompts: [{}] }, config)
+    const { proc, events } = start(fake)
+    await proc.initializationPromise()
+    proc.sendUserText('用项目工具')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(requestsOf(fake.log(), 'session/new')[0].params.mcpServers).toEqual([
+      { name: 'probe', command: '/usr/bin/env', args: ['node', 'server.js'], env: [{ name: 'TOKEN', value: 'abc' }, { name: 'MODE', value: 'test' }] },
+      { name: 'plain', command: 'tool', args: [], env: [] },
+    ])
+    const skipped = withMcp({ prompts: [{}] }, config)
+    const off = start(skipped, { profile: { loadProjectMcp: false } })
+    await off.proc.initializationPromise()
+    off.proc.sendUserText('不读项目 MCP')
+    await waitFor(() => named(off.events, 'result').length === 1)
+    expect(requestsOf(skipped.log(), 'session/new')[0].params.mcpServers).toEqual([])
+  })
+
+  test('an unreadable configuration or an unsupported transport fails startup instead of launching without the project tools', async () => {
+    for (const [content, expected] of [
+      ['{ not json', '项目 MCP 配置不是有效的 JSON'],
+      ['{"servers": {}}', '项目 MCP 配置缺少 mcpServers 对象'],
+      ['{"mcpServers": {"bad": {"command": "x", "args": "--flag"}}}', 'MCP 服务 bad 的 args 必须是字符串数组'],
+      ['{"mcpServers": {"web": {"type": "http", "url": "https://mcp.example/mcp"}}}', 'Antigravity CLI 不支持 http MCP（项目 .mcp.json 中的 web）'],
+      ['{"mcpServers": {"ws": {"type": "websocket", "url": "wss://x"}}}', 'Antigravity CLI 不支持 websocket 类型的 MCP（项目 .mcp.json 中的 ws）'],
+    ] as const) {
+      const fake = withMcp({}, content)
+      const { proc } = start(fake)
+      expect(String(await settle(proc.initializationPromise()))).toContain(expected)
+      expect(requestsOf(fake.log(), 'session/new')).toEqual([])
+    }
+    // initialize 声明了 http 能力时按 ACP 的 http 形式传入。
+    const capable = withMcp({ mcpCapabilities: { http: true }, prompts: [{}] }, '{"mcpServers": {"web": {"type": "http", "url": "https://mcp.example/mcp", "headers": {"X-Key": "k"}}}}')
+    const { proc, events } = start(capable)
+    await proc.initializationPromise()
+    proc.sendUserText('用 http MCP')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(requestsOf(capable.log(), 'session/new')[0].params.mcpServers)
+      .toEqual([{ type: 'http', name: 'web', url: 'https://mcp.example/mcp', headers: [{ name: 'X-Key', value: 'k' }] }])
+  })
+
+  test('the configuration helpers: absent file is empty, entries are validated', () => {
+    const dir = join(root, 'mcp-helpers')
+    mkdirSync(dir, { recursive: true })
+    expect(readAgyProjectMcpServers(dir)).toEqual([])
+    writeFileSync(join(dir, '.mcp.json'), '{"mcpServers": {"a": {"command": "run", "env": {"K": 1}}}}')
+    expect(() => readAgyProjectMcpServers(dir)).toThrow('MCP 服务 a 的 env 中的 K 不是字符串')
+    expect(readAgyProjectMcpServers(dir, { loadProjectMcp: false })).toEqual([])
+    expect(agyAcpMcpServers([{ name: 's', transport: 'sse', url: 'https://x/sse', headers: {} }], { http: true, sse: true }))
+      .toEqual([{ type: 'sse', name: 's', url: 'https://x/sse', headers: [] }])
+    expect(() => agyAcpMcpServers([{ name: 's', transport: 'sse', url: 'https://x/sse' }], { http: true, sse: false }))
+      .toThrow('Antigravity CLI 不支持 sse MCP（项目 .mcp.json 中的 s）')
+  })
+})
+
+describe('AgyProcess turns', () => {
+  test('streams text and tools, closes text blocks at tool boundaries, and reports per-prompt usage and the context window', async () => {
+    const shell = { CommandLine: 'ls', WaitMsBeforeAsync: 5000, toolSummary: '列出文件' }
+    const { proc, events } = launch({ prompts: [
+      { events: [text('正在'), text('检查。'), tool('call_1', 'run_command', shell),
+        toolUpdate('call_1', 'run_command', shell, 'completed', ran('a.txt\n')), text('目录里有 a.txt。'), usageUpdate(13_217)] },
+      { events: [text('第二轮')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('看看项目')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'assistant_text')).toEqual([
+      { uuid: 'agy:1:text1', text: '正在', parentToolUseId: null },
+      { uuid: 'agy:1:text1', text: '检查。', parentToolUseId: null },
+      { uuid: 'agy:1:text2', text: '目录里有 a.txt。', parentToolUseId: null },
+    ])
+    expect(named(events, 'assistant_block_stop')).toEqual([{ index: 'agy:1:text1', parentToolUseId: null }, { index: 'agy:1:text2', parentToolUseId: null }])
+    // 第一段在工具开始前收尾。
+    expect(order(events, ([name, payload]) => name === 'assistant_block_stop' && payload.index === 'agy:1:text1'))
+      .toBeLessThan(order(events, ([name]) => name === 'tool_use'))
+    expect(named(events, 'tool_use')).toEqual([{ id: 'call_1', name: 'Bash',
+      input: { ...shell, command: 'ls', description: '列出文件' }, parentToolUseId: null }])
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_1', content: 'a.txt\n', is_error: false, parentToolUseId: null }])
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false, usage: turnUsage(1), checkpoint: null })
+    expect(proc.lastContextTokens).toBe(13_217)
+    expect(proc.lastContextWindow).toBe(1_048_576)
+    expect(named(events, 'token_usage')[0]).toEqual({ usage: turnUsage(1), totalUsage: turnUsage(1), contextWindow: 1_048_576, threadId: 'sess-1' })
+
+    proc.sendUserText('再来')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'result')[1].usage).toEqual(turnUsage(2))
+    expect(proc.lastTotalUsage).toEqual(turnUsage(3))
+  })
+
+  test('MCP tools report a plain string rawOutput; failed tools are errors; a missing usage is MISS, not zero', async () => {
+    const { proc, events } = launch({ prompts: [{ usage: null, events: [
+      tool('call_m', 'mcp_probe_probe_echo', { text: 'hi', toolSummary: 'echo' }),
+      toolUpdate('call_m', 'mcp_probe_probe_echo', { text: 'hi', toolSummary: 'echo' }, 'completed',
+        { rawOutput: 'ECHO-MARKER:hi', content: [{ type: 'content', content: { type: 'text', text: 'ECHO-MARKER:hi' } }] }),
+      tool('call_f', 'view_file', { AbsolutePath: '/tmp/missing.txt' }),
+      toolUpdate('call_f', 'view_file', { AbsolutePath: '/tmp/missing.txt' }, 'failed', { rawOutput: { output: '' } }),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('用 MCP')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'tool_use').map(use => [use.id, use.name])).toEqual([['call_m', 'mcp_probe_probe_echo'], ['call_f', 'Read']])
+    expect(named(events, 'tool_use')[1].input.file_path).toBe('/tmp/missing.txt')
+    expect(named(events, 'tool_result')).toEqual([
+      { tool_use_id: 'call_m', content: 'ECHO-MARKER:hi', is_error: false, parentToolUseId: null },
+      { tool_use_id: 'call_f', content: '工具执行失败', is_error: true, parentToolUseId: null },
+    ])
+    expect(named(events, 'result')[0]).toMatchObject({ is_error: false, usage: null })
+    expect(proc.lastUsage).toBeNull()
+  })
+
+  test('images referenced by the message become ACP image blocks by their real bytes; other attachments stay as [file:] lines', async () => {
+    const dir = join(root, 'attachments')
+    mkdirSync(dir, { recursive: true })
+    const jpeg = join(dir, 'photo.png') // 飞书下载的图片一律叫 .png，内容其实是 JPEG
+    writeFileSync(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]))
+    const fakePng = join(dir, 'not-really.png')
+    writeFileSync(fakePng, 'plain text pretending to be an image')
+    const doc = join(dir, 'notes.txt')
+    writeFileSync(doc, 'notes')
+    const { proc, fake, events } = launch({ prompts: [{}, {}] })
+    proc.sendInitialize()
+    proc.sendUserText('看图', [jpeg, doc, fakePng, join(dir, 'gone.png')])
+    await waitFor(() => named(events, 'result').length === 1)
+    const [first] = promptsOf(fake.log())
+    expect(textOf(first!)).toBe(`看图\n\n[file: ${jpeg}]\n[file: ${doc}]\n[file: ${fakePng}]\n[file: ${join(dir, 'gone.png')}]`)
+    expect(first!.filter(block => block.type === 'image'))
+      .toEqual([{ type: 'image', mimeType: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]).toString('base64') }])
+    // 追加消息的附件写在正文里（files 为空），同样识别。
+    proc.sendUserText(`[file: ${jpeg}]\n再看一次`)
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(promptsOf(fake.log())[1]!.map(block => block.type)).toEqual(['text', 'image'])
+  })
+
+  test('steering: a second prompt mid-turn ends the earlier one, is confirmed as consumed, and the turn ends with the newest prompt with summed usage', async () => {
+    const shell = { CommandLine: 'sleep 8 && echo first-done' }
+    const { proc, fake, events } = launch({ prompts: [
+      { events: [text('先跑命令。'), tool('call_s', 'run_command', shell), { waitForSteer: true },
+        toolUpdate('call_s', 'run_command', shell, 'completed', ran('first-done\n')), text('FIRST')] },
+      { events: [text(' SECOND')] },
+    ] })
+    proc.sendInitialize()
+    expect(await proc.steerUserText('太早了')).toBe(false)
+    proc.sendUserText('跑个命令')
+    await waitFor(() => named(events, 'tool_use').length === 1)
+    expect(await proc.steerUserText('顺便说 SECOND', [], 'input-1')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'user_input_consumed')).toEqual([{ inputId: 'input-1' }])
+    const consumed = order(events, ([name]) => name === 'user_input_consumed')
+    const batchEnd = order(events, ([name]) => name === 'input_batch_end')
+    const first = order(events, ([name, payload]) => name === 'assistant_text' && payload.text === 'FIRST')
+    // 追加之前的正文段先收尾，留在旧卡；追加之后的第一个新条目标出输入区段结束。
+    expect(order(events, ([name, payload]) => name === 'assistant_block_stop' && payload.index === 'agy:1:text1')).toBeLessThan(consumed)
+    expect(consumed).toBeLessThan(batchEnd)
+    expect(batchEnd).toBeLessThan(first)
+    expect(named(events, 'assistant_text').filter(entry => entry.text === 'FIRST' || entry.text === ' SECOND').map(entry => entry.uuid))
+      .toEqual(['agy:1:text2', 'agy:1:text2'])
+    expect(named(events, 'result')).toHaveLength(1)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', usage: { input_tokens: 3000, output_tokens: 300, total_tokens: 4500 } })
+    expect(promptsOf(fake.log()).map(textOf)).toEqual(['跑个命令', '顺便说 SECOND'])
+    // 本轮结束后不能再追加。
+    expect(await proc.steerUserText('晚了')).toBe(false)
+  })
+
+  test('responses settle in wire order: when the earlier response and the steered output share one stdout write, the steer is confirmed first', async () => {
+    const { proc, events } = launch({ prompts: [
+      { events: [text('A'), { waitForSteer: true }] },
+      { steerBurst: [text('B'), tool('call_x', 'run_command', { CommandLine: 'echo x' })],
+        events: [toolUpdate('call_x', 'run_command', { CommandLine: 'echo x' }, 'completed', ran('x\n')), text('C')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').length === 1)
+    expect(await proc.steerUserText('补充', [], 'input-wire')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 1)
+    const stopA = order(events, ([name, payload]) => name === 'assistant_block_stop' && payload.index === 'agy:1:text1')
+    const consumed = order(events, ([name]) => name === 'user_input_consumed')
+    const batchEnd = order(events, ([name]) => name === 'input_batch_end')
+    const textB = order(events, ([name, payload]) => name === 'assistant_text' && payload.text === 'B')
+    const toolX = order(events, ([name, payload]) => name === 'tool_use' && payload.id === 'call_x')
+    expect(stopA).toBeGreaterThanOrEqual(0)
+    expect(stopA).toBeLessThan(consumed)
+    expect(consumed).toBeLessThan(batchEnd)
+    expect(batchEnd).toBeLessThan(textB)
+    expect(textB).toBeLessThan(toolX)
+    // 追加之后的正文另起一段，不写进旧卡里还开着的那一段。
+    expect(named(events, 'assistant_text').map(entry => [entry.text, entry.uuid]))
+      .toEqual([['A', 'agy:1:text1'], ['B', 'agy:1:text2'], ['C', 'agy:1:text3']])
+  })
+
+  test('a field one prompt of the turn lacks is MISS in the turn usage, not a partial sum', async () => {
+    const { proc, events } = launch({ prompts: [
+      { usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 50, totalTokens: 160 }, events: [text('A'), { waitForSteer: true }] },
+      { usage: { inputTokens: 200, outputTokens: 20, cachedReadTokens: 70, thoughtTokens: 5, totalTokens: 290 }, events: [text('B')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').length === 1)
+    expect(await proc.steerUserText('补充', [], 'input-usage')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].usage).toEqual({ input_tokens: 300, output_tokens: 30, cache_read_input_tokens: 120, total_tokens: 450 })
+  })
+
+  test('a steer agy rejects on arrival is reported as an input error, never confirmed, and does not decide the turn', async () => {
+    const { proc, events } = launch({ prompts: [
+      { events: [text('处理中'), { delayMs: 200 }, text('完成')] },
+      { reject: { code: -32602, message: 'invalid prompt content' } },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').length === 1)
+    expect(await proc.steerUserText('补充', [], 'input-bad')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'turn_input_error')).toEqual([{ error: expect.stringContaining('invalid prompt content (code -32602)'), inputId: 'input-bad' }])
+    expect(named(events, 'user_input_consumed')).toEqual([])
+    expect(named(events, 'result')[0]).toMatchObject({ is_error: false, usage: turnUsage(1) })
+  })
+
+  test('stop cancels the native turn with session/cancel; the process keeps running and the next prompt runs in it', async () => {
+    const shell = { CommandLine: 'sleep 20' }
+    const { proc, fake, events } = launch({ prompts: [
+      { events: [tool('call_c', 'run_command', shell), { waitForCancel: true }],
+        cancelEvents: [toolUpdate('call_c', 'run_command', shell, 'failed', { rawOutput: { output: '' } })] },
+      { events: [text('继续完成。')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('长任务')
+    await waitFor(() => named(events, 'tool_use').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'interrupted' })
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_c', content: '已中断', is_error: true, parentToolUseId: null }])
+    expect(fake.log().filter(entry => entry.type === 'acp-cancel')).toHaveLength(1)
+    proc.sendUserText('下一条')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    expect(spawnsOf(fake.log())).toHaveLength(1)
+    expect(named(events, 'exit')).toEqual([])
+  })
+
+  test('a turn agy does not end after the cancel settles as interrupted; the process is replaced and the next prompt resumes the session with the same MCP servers', async () => {
+    const fake = fakeCase({ prompts: [{ events: [{ waitForCancel: true }], onCancel: 'ignore' }, { events: [text('换个方向。')] }] })
+    writeFileSync(join(fake.dir, '.mcp.json'), JSON.stringify({ mcpServers: { probe: { command: 'probe-server' } } }))
+    const { proc, events } = start(fake, { developerInstructions: '约定' })
+    proc.sendInitialize()
+    proc.sendUserText('卡住的任务')
+    await waitFor(() => named(events, 'turn_started').length === 1)
+    await waitFor(() => promptsOf(fake.log()).length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1, 4_000)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted', is_error: true })
+    proc.sendUserText('换个方向')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    const log = fake.log()
+    expect(spawnsOf(log)).toHaveLength(2)
+    const servers = [{ name: 'probe', command: 'probe-server', args: [], env: [] }]
+    expect(requestsOf(log, 'session/new')[0].params.mcpServers).toEqual(servers)
+    expect(requestsOf(log, 'session/resume')[0].params).toEqual({ sessionId: 'sess-1', cwd: fake.dir, mcpServers: servers,
+      _meta: { antigravity: { systemPrompt: { append: '约定' } } } })
+    expect(named(events, 'exit')).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+  })
+
+  test('stop before the prompt reaches agy settles the queued input as interrupted without sending it', async () => {
+    const { proc, fake, events } = launch({ prompts: [{}] })
+    proc.sendInitialize()
+    proc.sendUserText('还在启动时就停')
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted', is_error: true })
+    await proc.initializationPromise()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(promptsOf(fake.log())).toEqual([])
+  })
+
+  test('model changes: idle applies at once with session/set_model, busy waits for the next prompt, a rejected model keeps the current one', async () => {
+    const { proc, fake, events } = launch({ badModels: ['broken-high'], prompts: [
+      {}, { events: [{ delayMs: 300 }, text('慢')] }, {},
+    ] }, { resolveModelSlug: (model, effort) => model === 'missing' ? undefined : effort === 'default' ? model : `${model}-${effort}` })
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+    await proc.setModelSettings('gemini-4-carbon', 'low')
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-low'])
+    expect(proc.lastModel).toBe('gemini-4-carbon')
+    expect(proc.lastEffort).toBe('low')
+
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'turn_started').length === 2)
+    await proc.setModelSettings('gemini-3.8-flash', 'high')
+    // 运行中的这一轮保持原模型。
+    expect(requestsOf(fake.log(), 'session/set_model')).toHaveLength(2)
+    expect(proc.lastModel).toBe('gemini-4-carbon')
+    await waitFor(() => named(events, 'result').length === 2)
+    proc.sendUserText('三')
+    await waitFor(() => named(events, 'result').length === 3)
+    const log = fake.log()
+    expect(requestsOf(log, 'session/set_model').at(-1).params.modelId).toBe('gemini-3.8-flash-high')
+    // set_model 先于第三个 prompt。
+    const methods = messagesOf(log).map(message => message.params?.modelId === 'gemini-3.8-flash-high' ? 'set:new' : message.method)
+    expect(methods.indexOf('set:new')).toBeLessThan(methods.lastIndexOf('session/prompt'))
+    expect(proc.lastModel).toBe('gemini-3.8-flash')
+    expect(spawnsOf(log)).toHaveLength(1)
+
+    expect(String(await settle(proc.setModelSettings('broken', 'high')))).toContain('Unknown model ID: broken-high')
+    expect(proc.lastModel).toBe('gemini-3.8-flash')
+    expect(String(await settle(proc.setModelSettings('missing', 'xhigh')))).toContain('模型目录中没有 missing/xhigh')
+    expect(String(await settle(proc.setModelSettings('gemini-4-neon', 'off')))).toContain('effort 无效')
+    // 被拒绝的模型不会在下一轮之前再下发。
+    proc.sendUserText('四')
+    await waitFor(() => named(events, 'result').length === 4)
+    expect(requestsOf(fake.log(), 'session/set_model').filter(message => message.params.modelId === 'broken-high')).toHaveLength(1)
+  })
+
+  test('thoughts become thinking progress and close the text block; plan updates become the turn plan', async () => {
+    const { proc, events } = launch({ prompts: [{ events: [text('先想想'), thought('需要'), thought('检查两处'),
+      { sessionUpdate: 'plan', entries: [{ content: '读代码', status: 'completed', priority: 'high' }, { content: '改代码', status: 'in_progress' }, { content: '' }] },
+      text('好了')] }] })
+    proc.sendInitialize()
+    proc.sendUserText('规划')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'thinking_progress')).toEqual([{ estimatedTokens: 1 }, { estimatedTokens: 2 }])
+    expect(named(events, 'assistant_block_stop').map(stop => stop.index)).toEqual(['agy:1:text1', 'agy:1:text2'])
+    expect(named(events, 'turn_plan_updated')).toEqual([{ threadId: 'sess-1', turnId: 'agy:1', explanation: null,
+      plan: [{ step: '读代码', status: 'completed' }, { step: '改代码', status: 'inProgress' }] }])
+  })
+
+  test('invoke_subagent shows as an Agent with a background task that settles when the turn ends; an interrupted turn stops it', async () => {
+    const launchArgs = { Model: 'inherit', Prompt: '运行 echo sub-ok 并报告输出', Role: '命令执行者', TypeName: 'self', Workspace: 'inherit' }
+    const { proc, events } = launch({ prompts: [
+      { events: [tool('call_a', 'invoke_subagent', launchArgs), toolUpdate('call_a', 'invoke_subagent', launchArgs, 'completed'),
+        text('已启动子 Agent。'), { delayMs: 30 }, text('子 Agent 报告：sub-ok')] },
+      { events: [tool('call_b', 'browser_subagent', { Task: '打开网页' }), { waitForCancel: true }] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('派个子 Agent')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'tool_use')[0]).toEqual({ id: 'call_a', name: 'Agent',
+      input: { description: '命令执行者', prompt: '运行 echo sub-ok 并报告输出', subagent_type: 'self' }, parentToolUseId: null })
+    expect(named(events, 'bg_task_started')[0]).toEqual({ task_id: 'call_a', tool_use_id: 'call_a', task_type: 'agent',
+      description: '命令执行者', prompt: '运行 echo sub-ok 并报告输出', subagent_type: 'self' })
+    expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_a', tool_use_id: 'call_a', status: 'completed', summary: '' }])
+    expect(order(events, ([name]) => name === 'bg_task_settled')).toBeLessThan(order(events, ([name]) => name === 'result'))
+
+    proc.sendUserText('浏览器子 Agent')
+    await waitFor(() => named(events, 'bg_task_started').length === 2)
+    expect(named(events, 'bg_task_started')[1]).toMatchObject({ task_id: 'call_b', description: '浏览器子 Agent', prompt: '打开网页' })
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'bg_task_settled')[1]).toEqual({ task_id: 'call_b', tool_use_id: 'call_b', status: 'stopped', summary: '' })
+  })
+})
+
+describe('AgyProcess questions (ask_question → elicitation)', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      q1: { type: 'string', title: '选哪个颜色？', oneOf: [{ const: '1', title: '(Recommended) Red' }, { const: '2', title: 'Blue' }] },
+      q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: 选哪个颜色？' },
+    },
+  }
+  const askArgs = { questions: [{ is_multi_select: false, options: ['(Recommended) Red', 'Blue'], question: '选哪个颜色？' }] }
+  const askScript = (after: object[] = [text('收到。')]) => ({ events: [
+    tool('call_q', 'ask_question', askArgs), toolUpdate('call_q', 'ask_question', askArgs, 'pending'),
+    { request: { method: 'elicitation/create', params: { toolCallId: 'call_q', mode: 'form', message: 'The agent has a question.', requestedSchema: schema } } },
+    toolUpdate('call_q', 'ask_question', askArgs, 'completed'), ...after,
+  ] })
+
+  test('the hidden ask_question becomes an AskUserQuestion panel; the picked option goes back as its native const', async () => {
+    const { proc, fake, events } = launch({ prompts: [askScript()] })
+    proc.sendInitialize()
+    proc.sendUserText('问我一个问题')
+    await waitFor(() => named(events, 'can_use_tool').length === 1)
+    const input = { questions: [{ id: 'q1', question: '选哪个颜色？', multiSelect: false, options: [{ label: '(Recommended) Red' }, { label: 'Blue' }] }] }
+    expect(named(events, 'tool_use')).toEqual([{ id: 'call_q', name: 'AskUserQuestion', input, parentToolUseId: null }])
+    const [request] = named(events, 'can_use_tool')
+    expect(request).toEqual({ request_id: expect.stringMatching(/^agy-ask-/), tool_use_id: 'call_q', tool_name: 'AskUserQuestion', input })
+    proc.sendPermissionResponse(request.request_id, 'allow', { updatedInput: { ...input, answers: { '选哪个颜色？': '(Recommended) Red' } } })
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(answersOf(fake.log())).toEqual([{ jsonrpc: '2.0', id: '1', result: { action: 'accept', content: { q1: '1' } } }])
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_q', content: JSON.stringify({ answers: { '选哪个颜色？': '(Recommended) Red' } }),
+      is_error: false, parentToolUseId: null }])
+    expect(named(events, 'result')[0].is_error).toBe(false)
+  })
+
+  test('free text goes to the Other field, a delegated worker answers by property key, a refusal declines, and stop cancels a pending question', async () => {
+    const { proc, fake, events } = launch({ prompts: [askScript(), askScript(), askScript(), { ...askScript(), cancelEvents: [] }] })
+    proc.sendInitialize()
+    const ask = async (index: number) => {
+      await waitFor(() => named(events, 'can_use_tool').length === index)
+      return named(events, 'can_use_tool')[index - 1]
+    }
+    proc.sendUserText('一')
+    proc.sendPermissionResponse((await ask(1)).request_id, 'allow', { updatedInput: { answers: { '选哪个颜色？': '绿色' } } })
+    await waitFor(() => named(events, 'result').length === 1)
+    proc.sendUserText('二')
+    proc.sendPermissionResponse((await ask(2)).request_id, 'allow', { updatedInput: { answers: { q1: 'Blue' } } })
+    await waitFor(() => named(events, 'result').length === 2)
+    proc.sendUserText('三')
+    proc.sendPermissionResponse((await ask(3)).request_id, 'deny', { denyMessage: '不想回答' })
+    await waitFor(() => named(events, 'result').length === 3)
+    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([
+      { action: 'accept', content: { q1_other: '绿色' } },
+      { action: 'accept', content: { q1: '2' } },
+      { action: 'decline' },
+    ])
+    expect(named(events, 'tool_result').at(-1)).toEqual({ tool_use_id: 'call_q', content: '不想回答', is_error: true, parentToolUseId: null })
+
+    proc.sendUserText('四')
+    await ask(4)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 4)
+    expect(answersOf(fake.log()).at(-1).result).toEqual({ action: 'cancel' })
+    expect(named(events, 'tool_result').at(-1)).toEqual({ tool_use_id: 'call_q', content: 'Question cancelled', is_error: true, parentToolUseId: null })
+    expect(named(events, 'result')[3]).toMatchObject({ subtype: 'interrupted' })
+  })
+
+  test('without user input every question is declined and never reaches the host', async () => {
+    const { proc, fake, events } = launch({ prompts: [askScript([text('没人回答，按默认继续。')])] }, { allowUserInput: false })
+    proc.sendInitialize()
+    proc.sendUserText('问我')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'can_use_tool')).toEqual([])
+    expect(named(events, 'tool_use')).toEqual([])
+    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([{ action: 'decline' }])
+  })
+
+  test('an answer the form cannot carry declines the question and says why instead of dropping part of it', async () => {
+    const optionsOnly = { type: 'object', properties: { q1: { type: 'string', title: '选哪个？', oneOf: [{ const: '1', title: '甲' }, { const: '2', title: '乙' }] } } }
+    const { proc, fake, events } = launch({ prompts: [{ events: [
+      { request: { method: 'elicitation/create', params: { toolCallId: 'call_o', mode: 'form', message: 'q', requestedSchema: optionsOnly } } },
+      text('按拒绝处理'),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('问')
+    await waitFor(() => named(events, 'can_use_tool').length === 1)
+    proc.sendPermissionResponse(named(events, 'can_use_tool')[0].request_id, 'allow', { updatedInput: { answers: { '选哪个？': '丙' } } })
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([{ action: 'decline' }])
+    expect(named(events, 'turn_input_error')).toEqual([{ error: '回答没有交给 Antigravity：「选哪个？」只能从选项中选择，没有自由回答：丙' }])
+    expect(named(events, 'tool_result').at(-1)).toMatchObject({ tool_use_id: 'call_o', is_error: true })
+  })
+
+  test('a permission request is approved only once; otherwise rejected once, cancelled only without one-time options, never "always allow"', async () => {
+    const permission = (options: object[]) => ({ request: { method: 'session/request_permission', params: {
+      toolCall: { toolCallId: 'call_p', title: 'mcp tool' }, options } } })
+    const { proc, fake, events } = launch({ prompts: [{ events: [
+      permission([{ optionId: 'always', kind: 'allow_always', name: 'Always' }, { optionId: 'once', kind: 'allow_once', name: 'Once' }]),
+      permission([{ optionId: 'always', kind: 'allow_always', name: 'Always' }, { optionId: 'no', kind: 'reject_once', name: 'No' }]),
+      permission([{ optionId: 'always', kind: 'allow_always', name: 'Always' }, { optionId: 'never', kind: 'reject_always', name: 'Never' }]),
+      text('完成'),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('用工具')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([
+      { outcome: { outcome: 'selected', optionId: 'once' } },
+      // 拒绝这一次只影响这次调用（ACP 规范），不写 agy 设置。
+      { outcome: { outcome: 'selected', optionId: 'no' } },
+      // 只有「总是」类选项时两者都会写设置：回 cancelled。
+      { outcome: { outcome: 'cancelled' } },
+    ])
+    expect(named(events, 'can_use_tool')).toEqual([])
+  })
+
+  test('schema and answer helpers cover multi-select and plain enums', () => {
+    const multi = agyQuestionsFromSchema({ properties: {
+      q1: { type: 'array', title: '要哪些？', items: { anyOf: [{ const: 'a', title: '苹果' }, { const: 'b', title: '香蕉' }] } },
+      q1_other: { type: 'string' },
+      q2: { type: 'string', description: '城市', enum: ['北京', '上海'] },
+      q3: { type: 'string', title: '备注' },
+    } })
+    expect(multi).toEqual([
+      { key: 'q1', otherKey: 'q1_other', question: '要哪些？', multi: true, options: [{ value: 'a', label: '苹果' }, { value: 'b', label: '香蕉' }] },
+      { key: 'q2', otherKey: null, question: '城市', multi: false, options: [{ value: '北京', label: '北京' }, { value: '上海', label: '上海' }] },
+      { key: 'q3', otherKey: null, question: '备注', multi: false, options: [] },
+    ])
+    expect(agyElicitationContent(multi, { '要哪些？': '苹果, 香蕉，葡萄', 城市: '上海', 备注: '无' }))
+      .toEqual({ q1: ['a', 'b'], q1_other: '葡萄', q2: '上海', q3: '无' })
+    // 只能选项、没有自由回答字段：选项之外的文字表达不了，不能悄悄丢掉。
+    const noOther = agyQuestionsFromSchema({ properties: { q1: { type: 'array', title: '要哪些？', items: { enum: ['苹果', '香蕉'] } } } })
+    expect(() => agyElicitationContent(noOther, { '要哪些？': '苹果, 葡萄' })).toThrow(AgyAnswerNotRepresentableError)
+    expect(() => agyElicitationContent(multi, { 城市: '广州' })).toThrow('「城市」只能从选项中选择，没有自由回答：广州')
+    expect(agyElicitationContent(noOther, { '要哪些？': '香蕉' })).toEqual({ q1: ['香蕉'] })
+    expect(agyQuestionsFromSchema(null)).toEqual([])
+  })
+})
+
+describe('AgyProcess manual compaction', () => {
+  test('sends /compact in the same session; the context reading is cleared and the compaction usage is not counted', async () => {
+    const { proc, fake, events } = launch({ prompts: [{ events: [usageUpdate(20_000)] }, { events: [usageUpdate(4_000)] }] })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    // 还没收到过输入的新会话没有可压缩的内容。
+    const nothing = await settle(proc.compactThread())
+    expect(nothing).toBeInstanceOf(NothingToCompactError)
+    expect(String(nothing)).toContain('Antigravity 会话还没有对话内容，无需压缩')
+    proc.sendUserText('先做一轮')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(proc.lastContextTokens).toBe(20_000)
+    const total = proc.lastTotalUsage
+    await proc.compactThread()
+    expect(named(events, 'context_compacted')).toEqual([{ threadId: 'sess-1', phase: 'end', sourceType: 'agy' }])
+    // 压缩这次调用的读数（999999）不是压缩后的上下文。
+    expect(proc.lastContextTokens).toBeNull()
+    expect(proc.lastTotalUsage).toEqual(total)
+    expect(fake.log().filter(entry => entry.type === 'acp-compact')).toEqual([{ type: 'acp-compact', sessionId: 'sess-1' }])
+    proc.sendUserText('再做一轮')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(proc.lastContextTokens).toBe(4_000)
+    expect(spawnsOf(fake.log())).toHaveLength(1)
+  })
+
+  test('a resumed conversation can be compacted before its first prompt; compaction is refused while a turn runs; a failed /compact reports the native error', async () => {
+    const fake = fakeCase({ compact: { error: { code: -32603, message: 'compaction failed upstream' } }, prompts: [{ events: [{ delayMs: 300 }] }] })
+    const { proc, events } = start(fake, { launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-r', cwd: fake.dir } } })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    const failed = String(await settle(proc.compactThread()))
+    expect(failed).toContain('Antigravity CLI /compact失败：compaction failed upstream (code -32603)')
+    expect(named(events, 'context_compacted')).toEqual([])
+    proc.sendUserText('一轮')
+    await waitFor(() => named(events, 'turn_started').length === 1)
+    expect(String(await settle(proc.compactThread()))).toContain('正在执行任务')
+    await waitFor(() => named(events, 'result').length === 1)
+  })
+
+  test('stop cancels the compaction at once; agy ignoring the cancel gets its process replaced before the next prompt', async () => {
+    const quick = launch({ compact: { waitForCancel: true }, prompts: [{}, { events: [text('照常')] }] })
+    quick.proc.sendInitialize()
+    quick.proc.sendUserText('先做一轮')
+    await waitFor(() => named(quick.events, 'result').length === 1)
+    const compaction = settle(quick.proc.compactThread())
+    await waitFor(() => quick.fake.log().some(entry => entry.type === 'acp-compact'))
+    quick.proc.sendInterrupt()
+    expect(String(await compaction)).toContain(AGY_COMPACT_INTERRUPTED)
+    quick.proc.sendUserText('下一条')
+    await waitFor(() => named(quick.events, 'result').length === 2)
+    expect(spawnsOf(quick.fake.log())).toHaveLength(1)
+
+    const stuck = launch({ compact: { waitForCancel: true, onCancel: 'ignore' }, prompts: [{}, { events: [text('新进程')] }] })
+    stuck.proc.sendInitialize()
+    stuck.proc.sendUserText('先做一轮')
+    await waitFor(() => named(stuck.events, 'result').length === 1)
+    const stuckCompaction = settle(stuck.proc.compactThread())
+    await waitFor(() => stuck.fake.log().some(entry => entry.type === 'acp-compact'))
+    stuck.proc.sendInterrupt()
+    expect(String(await stuckCompaction)).toContain(AGY_COMPACT_INTERRUPTED)
+    stuck.proc.sendUserText('下一条')
+    await waitFor(() => named(stuck.events, 'result').length === 2, 8_000)
+    expect(named(stuck.events, 'result')[1].is_error).toBe(false)
+    const log = stuck.fake.log()
+    expect(spawnsOf(log)).toHaveLength(2)
+    expect(requestsOf(log, 'session/resume')[0].params.sessionId).toBe('sess-1')
+  }, 15_000)
+
+  test('kill() during a compaction ends it and stops the process before resolving', async () => {
+    const { proc, fake, events } = launch({ compact: { waitForCancel: true, onCancel: 'ignore' }, prompts: [{}] })
+    proc.sendInitialize()
+    proc.sendUserText('先做一轮')
+    await waitFor(() => named(events, 'result').length === 1)
+    const compaction = settle(proc.compactThread())
+    await waitFor(() => fake.log().some(entry => entry.type === 'acp-compact'))
+    await proc.kill(400)
+    expect(String(await compaction)).toContain(AGY_COMPACT_STOPPED)
+    const { pid } = spawnsOf(fake.log())[0]!
+    expect(() => process.kill(pid!, 0)).toThrow()
+    expect(named(events, 'exit')).toEqual([expect.objectContaining({ expected: true })])
+  })
+})
+
+describe('AgyProcess failures and lifecycle', () => {
   test('an exit in the middle of a turn becomes an error result and an unexpected exit', async () => {
-    const { proc, events } = launch({ turns: [{
-      events: [step(1, { step_type: 'agent_response', state: 'ACTIVE', text_delta: '半截' })],
-      stderr: 'panic: stream broke\n', result: null, exitAfter: 3,
-    }] })
+    const { proc, events } = launch({ prompts: [{ events: [text('半截'), { stderr: 'panic: stream broke\n' }, { exit: 3 }] }] })
     proc.sendInitialize()
     proc.sendUserText('开始')
     await waitFor(() => named(events, 'exit').length === 1)
@@ -489,333 +897,141 @@ describe('AgyProcess failures, interruption and lifecycle', () => {
     expect(named(events, 'result')[0].error).toContain('退出码 3')
     expect(named(events, 'exit')[0]).toMatchObject({ code: 3, expected: false, reason: expect.stringContaining('panic: stream broke') })
     expect(proc.isAlive()).toBe(false)
+    expect(() => proc.sendUserText('x')).toThrow('已关闭')
   })
 
-  test('stop: the interrupted result settles the turn, the interrupted process is retired and the next message resumes in a new one', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-sig', turns: [{ waitForSigint: 'result' }] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('长任务')
-    await waitFor(() => named(events, 'turn_started').length === 1)
-    await new Promise(resolve => setTimeout(resolve, 100))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'interrupted' })
-    proc.sendUserText('下一条')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'result')[1].is_error).toBe(false)
-    // 实测 agy 打断后会自己退出：被打断的进程不再复用，下一条消息以 --conversation 启动新进程。
-    const spawned = spawnsOf(fake.log())
-    expect(spawned).toHaveLength(2)
-    expect(spawned[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-sig'])
-    expect(fake.log().filter(entry => entry.type === 'sigint')).toHaveLength(1)
-    expect(named(events, 'exit')).toEqual([])
-  })
-
-  test('stop when SIGINT ends the CLI: the turn settles as interrupted and the next message resumes the conversation in a new process', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-int', turns: [{ waitForSigint: 'exit' }] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('长任务')
-    await waitFor(() => named(events, 'turn_started').length === 1 && proc.sessionId === 'conv-int')
-    await new Promise(resolve => setTimeout(resolve, 100))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'interrupted' })
-    expect(named(events, 'exit')).toEqual([])
-    expect(proc.isAlive()).toBe(true)
-    await proc.setModelSettings('gemini-4-carbon', 'low')
-    proc.sendUserText('继续')
-    await waitFor(() => named(events, 'result').length === 2)
-    const spawned = spawnsOf(fake.log())
-    expect(spawned).toHaveLength(2)
-    expect(spawned[1]!.argv!.slice(-4)).toEqual(['--model', 'gemini-4-carbon-low', '--conversation', 'conv-int'])
-    expect(proc.lastModel).toBe('gemini-4-carbon')
-    expect(proc.lastEffort).toBe('low')
-  })
-
-  test('a CLI that ignores SIGINT is stopped after the grace window and the turn still settles as interrupted', async () => {
-    const { proc, events } = launch({ spawns: [{ turns: [{ waitForSigint: 'ignore' }] }, { turns: [{}] }] })
-    proc.sendInitialize()
-    proc.sendUserText('卡住的任务')
-    await waitFor(() => named(events, 'turn_started').length === 1)
-    await new Promise(resolve => setTimeout(resolve, 100))
-    proc.sendInterrupt()
-    await waitFor(() => named(events, 'result').length === 1, 8_000)
-    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted', is_error: true })
-    proc.sendUserText('换个方向')
-    await waitFor(() => named(events, 'result').length === 2, 8_000)
-    expect(named(events, 'result')[1].is_error).toBe(false)
-  })
-
-  test('a model change applies before the next turn by restarting the idle CLI on the same conversation', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-model', turns: [{}] }, { turns: [{}] }] }, {
-      resolveModelSlug: (model, effort) => model === 'missing' ? undefined : effort === 'default' ? model : `${model}-${effort}`,
-    })
+  test('a prompt that fails with a JSON-RPC error or an unusual stop reason becomes an error result and the process stays usable', async () => {
+    const { proc, events } = launch({ prompts: [
+      { error: { code: -32603, message: 'RESOURCE_EXHAUSTED: quota exhausted' } },
+      { stopReason: 'max_tokens', events: [text('写到一半')] },
+      { events: [text('恢复正常')] },
+    ] })
     proc.sendInitialize()
     proc.sendUserText('一')
     await waitFor(() => named(events, 'result').length === 1)
-    await proc.setModelSettings('gemini-pro-orchestrator-neon', 'default')
-    expect(proc.lastModel).toBe('gemini-pro-orchestrator-neon')
-    expect(proc.lastEffort).toBe('default')
+    expect(named(events, 'result')[0]).toMatchObject({ is_error: true, subtype: 'error', usage: null })
+    expect(named(events, 'result')[0].error).toBe('本轮失败：RESOURCE_EXHAUSTED: quota exhausted (code -32603)')
     proc.sendUserText('二')
     await waitFor(() => named(events, 'result').length === 2)
-    const log = fake.log()
-    expect(log.some(entry => entry.type === 'stdin-closed' && entry.index === 0)).toBe(true)
-    expect(spawnsOf(log)[1]!.argv!.slice(-4)).toEqual(['--model', 'gemini-pro-orchestrator-neon', '--conversation', 'conv-model'])
+    expect(named(events, 'result')[1]).toMatchObject({ is_error: true, subtype: 'max_tokens', error: '本轮输出达到上限（max_tokens）' })
+    proc.sendUserText('三')
+    await waitFor(() => named(events, 'result').length === 3)
+    expect(named(events, 'result')[2].is_error).toBe(false)
     expect(named(events, 'exit')).toEqual([])
-    // 目录里没有的组合不能下发：拒绝并保留当前模型。
-    expect(String(await settle(proc.setModelSettings('missing', 'xhigh')))).toContain('模型目录中没有 missing/xhigh')
-    expect(String(await settle(proc.setModelSettings('gemini-4-neon', 'off')))).toContain('effort 无效')
-    expect(proc.lastModel).toBe('gemini-pro-orchestrator-neon')
   })
 
-  test('a model change before the first prompt starts a new conversation instead of resuming an empty one', async () => {
-    const { proc, fake, events } = launch({ spawns: [{ conversationId: 'conv-empty', turns: [] }, { conversationId: 'conv-fresh', turns: [{}] }] },
-      { developerInstructions: '约定' })
+  test('an idle process that exits on its own is reported as an unexpected exit with its stderr', async () => {
+    const { proc, fake, events } = launch({ prompts: [{ events: [{ stderr: 'fatal: lost connection\n' }] }] })
     proc.sendInitialize()
-    await proc.initializationPromise()
-    await waitFor(() => named(events, 'init').length === 1)
-    expect(proc.sessionId).toBeNull()
-    await proc.setModelSettings('gemini-4-carbon', 'high')
-    proc.sendUserText('第一条')
+    proc.sendUserText('一')
     await waitFor(() => named(events, 'result').length === 1)
-    const second = spawnsOf(fake.log())[1]!
-    expect(second.argv!.slice(-2)).toEqual(['--model', 'gemini-4-carbon-high'])
-    expect(second.argv).not.toContain('--conversation')
-    expect(proc.sessionId).toBe('conv-fresh')
-    expect(promptsOf(fake.log())[0]).toContain('<lodestar-host-instructions>')
+    process.kill(spawnsOf(fake.log())[0]!.pid!, 'SIGKILL')
+    await waitFor(() => named(events, 'exit').length === 1)
+    expect(named(events, 'exit')[0]).toMatchObject({ expected: false, signal: 'SIGKILL', reason: expect.stringContaining('fatal: lost connection') })
   })
 
-  test('kill() resolves after the CLI exits and escalates to SIGKILL when SIGTERM is ignored', async () => {
-    const { proc, events } = launch({ ignoreSigterm: true, turns: [{}] })
+  test('a respawn whose handshake fails during cm stops the failed agy; the next message starts a clean process and runs', async () => {
+    const { proc, fake, events } = launch({
+      prompts: [{ events: [{ waitForCancel: true }], onCancel: 'ignore' }, { events: [text('新进程照常回答。')] }],
+      // 第 1 个进程：原来的；第 2 个：cm 换进程续接，session/resume 失败；第 3 个：下一条消息的新进程。
+      spawns: [{}, { resumeError: { code: -32603, message: 'Internal error: bad resume' } }, {}],
+    })
+    proc.sendInitialize()
+    proc.sendUserText('卡住')
+    await waitFor(() => promptsOf(fake.log()).length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1, 4_000)
+    expect(String(await settle(proc.compactThread()))).toContain('Antigravity CLI 续接会话失败：Internal error: bad resume (code -32603)')
+    const failed = spawnsOf(fake.log())[1]!
+    await waitFor(() => { try { process.kill(failed.pid!, 0); return false } catch { return true } }, 4_000)
+    const started = Date.now()
+    proc.sendUserText('下一条')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(named(events, 'result')[1]).toMatchObject({ is_error: false })
+    expect(named(events, 'exit')).toEqual([])
+    expect(spawnsOf(fake.log())).toHaveLength(3)
+    expect(proc.isAlive()).toBe(true)
+  }, 15_000)
+
+  test('a failed first handshake stops its agy at once, before anyone calls kill()', async () => {
+    const { proc, fake } = launch({ initializeError: { code: -32603, message: 'internal error' } })
+    proc.sendInitialize()
+    await settle(proc.initializationPromise())
+    const { pid } = spawnsOf(fake.log())[0]!
+    await waitFor(() => { try { process.kill(pid!, 0); return false } catch { return true } }, 4_000)
+  })
+
+  test('kill() resolves after the process exits and escalates to SIGKILL when closing stdin and SIGTERM are ignored', async () => {
+    const { proc, fake, events } = launch({ ignoreStdinClose: true, ignoreSigterm: true })
     proc.sendInitialize()
     await proc.initializationPromise()
     await proc.kill(300)
     expect(named(events, 'exit')).toEqual([expect.objectContaining({ expected: true })])
+    expect(fake.log().some(entry => entry.type === 'acp-sigterm-ignored')).toBe(true)
     expect(proc.isAlive()).toBe(false)
     expect(() => proc.sendUserText('x')).toThrow('已关闭')
     // 再次 kill 不再发 exit。
     await proc.kill(300)
     expect(named(events, 'exit')).toHaveLength(1)
   })
-
-  test('a missing executable is reported as a startup failure', async () => {
-    const fake = fakeCase({})
-    const proc = new AgyProcess({ workDir: fake.dir, tokenSourceId: 'agy', command: join(root, 'no-such-agy'),
-      model: 'm', effort: 'high', modelSlug: 'm-high', resolveModelSlug: () => undefined, timing: TIMING })
-    running.push(proc)
-    proc.sendInitialize()
-    expect(String(await settle(proc.initializationPromise()))).toContain('找不到 agy 命令')
-  })
 })
 
-describe('AgyProcess manual compaction', () => {
-  const raw = (input: number, output: number, thinking: number, cached: number) =>
-    ({ input_tokens: input, output_tokens: output, thinking_tokens: thinking, cache_read_tokens: cached, total_tokens: input + output })
-  const compactsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'compact')
-  const pidAlive = (pid: number | undefined) => {
-    if (!pid) return false
-    try { process.kill(pid, 0); return true } catch { return false }
-  }
-
-  test('retires the idle CLI, runs the one-shot /compact on the conversation, and the next turn resumes it with usage counted from the compaction', async () => {
-    const { proc, fake, events } = launch({
-      spawns: [
-        { conversationId: 'conv-cm', turns: [{ result: { num_turns: 1, usage: raw(1000, 100, 40, 400) } }] },
-        { turns: [{ result: { num_turns: 3, usage: raw(2700, 260, 100, 1300) } }] },
-      ],
-      compact: { numTurns: 2, usage: raw(1500, 150, 60, 600) },
-    }, {}, { GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: '/private' })
-    const compacted: unknown[] = []
-    proc.on('context_compacted', notice => compacted.push(notice))
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    await proc.compactThread()
-    const log = fake.log()
-    const [compact] = compactsOf(log)
-    expect(compact!.argv).toEqual(['-p', '/compact', '--conversation', 'conv-cm', '--output-format', 'json', '--model', 'gemini-4-neon-xhigh'])
-    expect(agyCompactArgs('gemini-4-neon-xhigh', 'conv-cm')).toEqual(compact!.argv!)
-    expect(realpathSync(compact!.cwd!)).toBe(realpathSync(fake.dir))
-    expect(compact!.env).toEqual({ GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: null })
-    // 同一会话不能有两个 agy 进程：空闲的交互进程先关 stdin 退出，再跑压缩。
-    const types = log.map(entry => entry.type)
-    expect(types.indexOf('stdin-closed')).toBeGreaterThan(-1)
-    expect(types.indexOf('stdin-closed')).toBeLessThan(types.indexOf('compact'))
-    expect(compacted).toEqual([{ threadId: 'conv-cm', phase: 'end', sourceType: 'agy' }])
-    expect(proc.isAlive()).toBe(true)
-    expect(named(events, 'exit')).toEqual([])
-
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    const spawned = spawnsOf(fake.log())
-    expect(spawned).toHaveLength(2)
-    expect(spawned[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-cm'])
-    expect(promptsOf(fake.log())).toEqual(['一', '二'])
-    // 压缩本身的用量不算进下一轮：下一轮以压缩结果为基线取差值。
-    expect(proc.lastUsage).toEqual({ input_tokens: 1200, cache_read_input_tokens: 700, output_tokens: 110, reasoning_output_tokens: 40, total_tokens: 1310 })
-    expect(proc.lastTotalUsage).toEqual({ input_tokens: 2200, cache_read_input_tokens: 1100, output_tokens: 210, reasoning_output_tokens: 80, total_tokens: 2410 })
-  })
-
-  test('a failed /compact rejects with the native error and the stderr reason, emits nothing, and the conversation stays usable', async () => {
-    const { proc, fake, events } = launch({
-      spawns: [{ conversationId: 'conv-bad', turns: [{}] }, { turns: [{}] }],
-      compacts: [
-        { status: 'ERROR', error: 'compaction failed: model overloaded',
-          stderr: 'AGY_ERROR: {"short_error":"UNAVAILABLE (code 503): model overloaded","status":"UNAVAILABLE","error_code":503}\n' },
-        { stdout: 'not json\n', exitCode: 2, stderr: 'Error: authentication required\n' },
-        { conversationId: 'conv-elsewhere' },
-      ],
-    })
-    const compacted: unknown[] = []
-    proc.on('context_compacted', notice => compacted.push(notice))
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-
-    const failed = String(await settle(proc.compactThread()))
-    expect(failed).toContain('Antigravity CLI /compact 以 ERROR 状态结束（退出码 1）')
-    expect(failed).toContain('compaction failed: model overloaded')
-    expect(failed).toContain('UNAVAILABLE (code 503): model overloaded')
-    expect(failed).not.toContain('AGY_ERROR')
-    const silent = String(await settle(proc.compactThread()))
-    expect(silent).toContain('没有输出结果（退出码 2）')
-    expect(silent).toContain('agy 完成登录')
-    expect(String(await settle(proc.compactThread()))).toContain('返回的会话与要压缩的会话不一致')
-    expect(compacted).toEqual([])
-    expect(proc.isAlive()).toBe(true)
-
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2)
-    expect(named(events, 'result')[1].is_error).toBe(false)
-    expect(spawnsOf(fake.log())[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-bad'])
-  })
-
-  test('nothing to compact before the first prompt; refused while a turn runs', async () => {
-    const fresh = launch({ turns: [{}] })
-    fresh.proc.sendInitialize()
-    await fresh.proc.initializationPromise()
-    const error = await settle(fresh.proc.compactThread())
-    expect(error).toBeInstanceOf(NothingToCompactError)
-    expect(String(error)).toContain('无需压缩')
-    // 不动交互进程，也不调用 agy。
-    expect(compactsOf(fresh.fake.log())).toEqual([])
-    expect(fresh.fake.log().some(entry => entry.type === 'stdin-closed')).toBe(false)
-
-    const busy = launch({ turns: [{ waitForSigint: 'result' }] })
-    busy.proc.sendInitialize()
-    busy.proc.sendUserText('长任务')
-    await waitFor(() => named(busy.events, 'turn_started').length === 1)
-    expect(String(await settle(busy.proc.compactThread()))).toContain('正在执行任务')
-    expect(compactsOf(busy.fake.log())).toEqual([])
-  })
-
-  test('a resumed conversation can be compacted before its first prompt', async () => {
-    const fake = fakeCase({ initAtStart: false, turns: [{}] })
-    const { proc, events } = launch({}, {
-      workDir: fake.dir, hostEnv: fake.env,
-      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
-    })
-    proc.sendInitialize()
-    await proc.initializationPromise()
-    expect(proc.sessionId).toBeNull()
-    await proc.compactThread()
-    expect(compactsOf(fake.log())[0]!.argv!.slice(2, 4)).toEqual(['--conversation', 'conv-saved'])
-    proc.sendUserText('继续')
-    await waitFor(() => named(events, 'result').length === 1)
-    expect(spawnsOf(fake.log()).map(entry => entry.argv!.slice(-2))).toEqual([['--conversation', 'conv-saved'], ['--conversation', 'conv-saved']])
-  })
-
-  test('stop cancels the compaction at once; a CLI that ignores SIGINT is terminated and the next message waits for it to exit', async () => {
-    const { proc, fake, events } = launch({
-      spawns: [{ conversationId: 'conv-int', turns: [{}] }, { turns: [{}] }],
-      compact: { hang: true, ignoreSigint: true },
-    })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    const compaction = settle(proc.compactThread())
-    await waitFor(() => compactsOf(fake.log()).length === 1)
-    const { pid } = compactsOf(fake.log())[0]!
-    const started = Date.now()
-    proc.sendInterrupt()
-    const error = await compaction
-    expect(Date.now() - started).toBeLessThan(500)
-    // Session 只把带 cancel/interrupt/abort/exited 的失败显示为「上下文压缩已取消」。
-    expect(String(error)).toContain(AGY_COMPACT_INTERRUPTED)
-    expect(String(error)).toMatch(/interrupt/i)
-    await waitFor(() => fake.log().some(entry => entry.type === 'compact-sigint'))
-    proc.sendUserText('二')
-    await waitFor(() => named(events, 'result').length === 2, 8_000)
-    const types = fake.log().map(entry => entry.type)
-    expect(types.indexOf('compact-sigterm')).toBeGreaterThan(-1)
-    expect(types.indexOf('compact-sigterm')).toBeLessThan(types.lastIndexOf('spawn'))
-    expect(pidAlive(pid)).toBe(false)
-    expect(spawnsOf(fake.log())[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-int'])
-    expect(named(events, 'result')[1].is_error).toBe(false)
-    expect(named(events, 'exit')).toEqual([])
-  })
-
-  test('kill() during a compaction ends it and stops the one-shot CLI before resolving', async () => {
-    const { proc, fake, events } = launch({
-      spawns: [{ conversationId: 'conv-kill', turns: [{}] }],
-      compact: { hang: true, ignoreSigint: true, ignoreSigterm: true },
-    })
-    proc.sendInitialize()
-    proc.sendUserText('一')
-    await waitFor(() => named(events, 'result').length === 1)
-    const compaction = settle(proc.compactThread())
-    await waitFor(() => compactsOf(fake.log()).length === 1)
-    const { pid } = compactsOf(fake.log())[0]!
-    expect(pidAlive(pid)).toBe(true)
-    await proc.kill(300)
-    expect(String(await compaction)).toContain(AGY_COMPACT_STOPPED)
-    expect(pidAlive(pid)).toBe(false)
-    expect(named(events, 'exit')).toEqual([expect.objectContaining({ expected: true })])
-    expect(() => proc.sendUserText('x')).toThrow('已关闭')
+describe('agy acp connection', () => {
+  test('a response settles before a notification that follows it in the same stdout chunk', async () => {
+    const server = join(root, 'order-server.js')
+    writeFileSync(server, [
+      "const readline = require('node:readline')",
+      "readline.createInterface({ input: process.stdin }).on('line', line => {",
+      "  const message = JSON.parse(line)",
+      "  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { ok: true } }) + '\\n'",
+      "    + JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: {} }) + '\\n')",
+      "}).on('close', () => process.exit(0))",
+    ].join('\n'))
+    const order: string[] = []
+    const conn = new AgyAcpConnection({ command: process.execPath, args: [server], cwd: root, env: { PATH: process.env.PATH },
+      handlers: { onNotification: () => { order.push('notification') } } })
+    await new Promise<void>(resolve => conn.call('ping', {}, () => { order.push('response'); resolve() }))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(order).toEqual(['response', 'notification'])
+    expect(await conn.stop({ stdinMs: 500, termMs: 500, killMs: 500 })).toBe(true)
   })
 })
 
 describe('agy protocol helpers', () => {
   test('stderr tail shows short_error from AGY_ERROR lines, and a location refusal gets the proxy hint', () => {
-    // 实测 1.5.19 出口在香港时的 stderr。
-    const stderr = 'error: Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.\n'
-      + 'AGY_ERROR: {"short_error":"PERMISSION_DENIED (code 403): Your current account is not eligible for Gemini Code Assist for individuals because it is not currently available in your location.","status":"PERMISSION_DENIED","error_code":403,"retryable":false}\n'
-    const tail = agyStderrTail(stderr)
-    expect(tail.at(-1)).toMatch(/^PERMISSION_DENIED \(code 403\): Your current account/)
-    expect(tail.every(line => !line.startsWith('AGY_ERROR:'))).toBe(true)
-    expect(agyFailureText('Antigravity CLI 本轮以 ERROR 状态结束', tail)).toContain('代理出口')
-    expect(agyFailureText('Antigravity CLI 已退出（退出码 1）', ['Error: Please sign in to view available models.'])).toContain('完成登录')
+    expect(agyStderrTail('noise\nAGY_ERROR: {"short_error":"quota exceeded","status":429}\n')).toEqual(['noise', 'quota exceeded'])
+    const location = agyFailureText('Antigravity CLI 新建会话失败', ['User location is not currently available in your location (403)'])
+    expect(location).toContain('谷歌按出口 IP 判断地区')
   })
 
-  test('usage follows the measured CLI: input excludes cache hits (cache_read can exceed it), output includes thinking', () => {
-    // 实测 1.5.19 一轮的累计读数。
-    const usage = agyUsage({ input_tokens: 17504, output_tokens: 458, thinking_tokens: 331, cache_read_tokens: 21932, total_tokens: 17962 })
-    expect(usage).toEqual({ input_tokens: 17504, cache_read_input_tokens: 21932, output_tokens: 458, reasoning_output_tokens: 331, total_tokens: 17962 })
-    expect(usage!.input_tokens! + usage!.output_tokens!).toBe(17962)
+  test('usage follows the measured ACP response: input excludes cache hits; total is input + cache read + output', () => {
+    expect(agyUsage({ inputTokens: 4311, outputTokens: 64, cachedReadTokens: 21946, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 26321 }))
+      .toEqual({ input_tokens: 4311, output_tokens: 64, cache_read_input_tokens: 21946, cache_creation_input_tokens: 0,
+        reasoning_output_tokens: 0, total_tokens: 26321 })
+    expect(agyUsage({})).toBeNull()
     expect(agyUsage(null)).toBeNull()
-    expect(agyUsage({ input_tokens: 'x' })).toBeNull()
+    expect(agyUsage({ inputTokens: -1, outputTokens: 'x' })).toBeNull()
   })
 
   test('tool normalization maps shell and file tools to the existing renderers and leaves the rest untouched', () => {
-    expect(normalizeAgyTool('run_command', { CommandLine: 'ls', Cwd: '/r' })).toEqual({ name: 'Bash', input: { CommandLine: 'ls', Cwd: '/r', command: 'ls', cwd: '/r' } })
-    expect(normalizeAgyTool('shell', { cmd: 'pwd' }).name).toBe('Bash')
-    // 名字像 shell 却没有命令参数（查询后台命令状态）：原样显示。
-    expect(normalizeAgyTool('command_status', { CommandId: '7' })).toEqual({ name: 'command_status', input: { CommandId: '7' } })
-    expect(normalizeAgyTool('view_file', { AbsolutePath: '/r/a.ts', StartLine: 1 })).toMatchObject({ name: 'Read', input: { file_path: '/r/a.ts' } })
-    expect(normalizeAgyTool('write_to_file', { TargetFile: '/r/b.ts', CodeContent: 'x' })).toMatchObject({ name: 'Write', input: { file_path: '/r/b.ts', content: 'x' } })
-    expect(normalizeAgyTool('replace_file_content', { TargetFile: '/r/c.ts' })).toMatchObject({ name: 'Edit', input: { file_path: '/r/c.ts' } })
-    expect(normalizeAgyTool('list_dir', { DirectoryPath: '/r' })).toEqual({ name: 'list_dir', input: { DirectoryPath: '/r' } })
-    expect(normalizeAgyTool('run_command', undefined)).toEqual({ name: 'run_command', input: {} })
+    expect(normalizeAgyTool('run_command', { CommandLine: 'ls', Cwd: '/w', toolSummary: '列目录' }))
+      .toEqual({ name: 'Bash', input: { CommandLine: 'ls', Cwd: '/w', toolSummary: '列目录', command: 'ls', cwd: '/w', description: '列目录' } })
+    expect(normalizeAgyTool('run_command', { CommandLine: '# desc: 看看\nls', description: '已有' }).input.description).toBe('已有')
+    expect(normalizeAgyTool('view_file', { AbsolutePath: '/a.ts' })).toMatchObject({ name: 'Read', input: { file_path: '/a.ts' } })
+    expect(normalizeAgyTool('write_to_file', { TargetFile: '/b.ts', CodeContent: 'x' })).toMatchObject({ name: 'Write', input: { file_path: '/b.ts', content: 'x' } })
+    expect(normalizeAgyTool('replace_file_content', { TargetFile: '/c.ts' })).toMatchObject({ name: 'Edit', input: { file_path: '/c.ts' } })
+    expect(normalizeAgyTool('multi_replace_file_content', { TargetFile: '/d.ts' }).name).toBe('Edit')
+    expect(normalizeAgyTool('grep_search', { Query: 'x' })).toEqual({ name: 'grep_search', input: { Query: 'x' } })
+    expect(normalizeAgyTool('list_dir', undefined)).toEqual({ name: 'list_dir', input: {} })
   })
 
-  test('stdin lines are single-line JSON and attachments are appended only once', () => {
-    const line = agyUserLine(`a\nb${String.fromCharCode(0x2028)}c`)
-    expect(line.endsWith('\n')).toBe(true)
-    expect(line.slice(0, -1).includes('\n')).toBe(false)
-    expect(line.includes(String.fromCharCode(0x2028))).toBe(false)
-    expect(JSON.parse(line)).toEqual({ event: 'user', message: { content: `a\nb${String.fromCharCode(0x2028)}c` } })
-    expect(agyPromptWithFiles('看', [])).toBe('看')
-    expect(agyPromptWithFiles('', ['/a'])).toBe('[file: /a]')
-    expect(agyPromptWithFiles('[file: /a] 看', ['/a', '/b', '/b'])).toBe('[file: /a] 看\n\n[file: /b]')
+  test('attachments are appended once as [file:] lines; images are recognised by their bytes', () => {
+    expect(agyPromptWithFiles('看看 [file: /a.png]', ['/a.png', '/b.txt', '/b.txt'])).toBe('看看 [file: /a.png]\n\n[file: /b.txt]')
+    expect(agyPromptWithFiles('', ['/a.png'])).toBe('[file: /a.png]')
+    expect(agyImageMimeType(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]))).toBe('image/png')
+    expect(agyImageMimeType(Buffer.from('GIF89a......'))).toBe('image/gif')
+    expect(agyImageMimeType(Buffer.from('RIFF....WEBPVP8 '))).toBe('image/webp')
+    expect(agyImageMimeType(Buffer.from('hello'))).toBeNull()
   })
 })

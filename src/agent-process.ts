@@ -203,8 +203,9 @@ export type AgentProcessEventMap = {
   }
   turn_started: { turn_id?: string | null; thread_id?: string | null; retry?: boolean }
   turn_retry: AgentTurnRetry
-  /** Native input consumption, continuation, or cancellation failed. */
-  turn_input_error: { error: string }
+  /** Native input consumption, continuation, or cancellation failed. `inputId` names the steering input the
+   * backend explicitly rejected (Antigravity CLI): it was not delivered and must not wait for consumption. */
+  turn_input_error: { error: string; inputId?: string }
   /** Native execution reached this submitted input. Emitted in output order;
    * the transport acknowledgement alone is not a consumption boundary. */
   user_input_consumed: { inputId: string }

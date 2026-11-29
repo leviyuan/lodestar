@@ -13,6 +13,11 @@ const USAGE_REFRESH_MS = 60_000
 // Keep both periodic reads and failed refreshes within the same cadence.
 const CODEX_MODEL_REFRESH_MS = 2 * 60 * 60_000
 const CODEX_USAGE_REFRESH_MS = 2 * 60 * 60_000
+// Each Antigravity quota read starts a whole `agy` process (about 7 s and 200 MB), so the
+// background read runs every 5 minutes; a finished agy turn asks for one more read instead.
+const AGY_USAGE_REFRESH_MS = 5 * 60_000
+/** A turn-end read is skipped when the last read started less than this long ago. */
+export const TURN_END_USAGE_REFRESH_MIN_MS = 60_000
 const metadata = new WeakMap<TokenSource, CachedSource>()
 const modelLoads = new Map<string, { configuration: string; promise: Promise<{ source: TokenSource; error?: unknown }> }>()
 
@@ -22,6 +27,8 @@ interface CachedSource {
   configuration: string
   model?: BackgroundRefresh
   usage?: BackgroundRefresh
+  /** When the latest quota read started (0 before the first one). */
+  usageStartedAt?(): number
   snapshot(): UsageSnapshotUnified | undefined
   children: Map<string, { revision: string; source: TokenSource }>
   active(): boolean
@@ -179,10 +186,12 @@ export function cachedTokenSource(
   if (old?.identity === identity) restoreCatalog(committed, previous!, cfg)
   const source: TokenSource = { ...committed }
   const codexSubscription = committed.kind === 'codex-subscription'
+  const agy = committed.kind === 'agy'
   const modelRefreshMs = codexSubscription ? CODEX_MODEL_REFRESH_MS : MODEL_REFRESH_MS
-  const usageRefreshMs = codexSubscription ? CODEX_USAGE_REFRESH_MS : USAGE_REFRESH_MS
+  const usageRefreshMs = codexSubscription ? CODEX_USAGE_REFRESH_MS : agy ? AGY_USAGE_REFRESH_MS : USAGE_REFRESH_MS
   let active = true
   let usageSnapshot = old?.identity === identity ? old.snapshot() : undefined
+  let usageStartedAt = old?.identity === identity ? old.usageStartedAt?.() ?? 0 : 0
   const children: CachedSource['children'] = new Map()
 
   const publish = (next: TokenSource): void => {
@@ -238,6 +247,7 @@ export function cachedTokenSource(
     publish(next)
   }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0)
   const usage = new BackgroundRefresh('usage', usageRefreshMs, async () => {
+    usageStartedAt = Date.now()
     let snapshot: UsageSnapshotUnified
     try { snapshot = await committed.readUsage() }
     catch (error) {
@@ -253,7 +263,7 @@ export function cachedTokenSource(
     if (snapshot.state !== 'ok' && snapshot.state !== 'not_applicable' && snapshot.state !== 'no_credentials') {
       throw Object.assign(new Error(snapshot.reason ?? snapshot.state), { retryAfterMs: snapshot.retryAfterMs })
     }
-  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription ? usageRefreshMs : 0)
+  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription || agy ? usageRefreshMs : 0)
   source.refreshModels = () => model.refresh()
   const snapshot = (): UsageSnapshotUnified | undefined => !currentIdentity()
     ? { state: 'no_credentials', windows: [], reason: '账号认证身份已变化，后台刷新中' }
@@ -282,6 +292,7 @@ export function cachedTokenSource(
     }
   }
   metadata.set(source, { baseIdentity, identity, configuration, model, usage, children, snapshot, active: () => active,
+    usageStartedAt: () => usageStartedAt,
     dispose() {
       active = false
       model.dispose(); usage.dispose()
@@ -296,6 +307,16 @@ export function removeCachedTokenSourceAccount(source: TokenSource | undefined, 
   const cache = source && metadata.get(source)
   const child = cache?.children.get(accountId)
   if (child) { disposeCachedTokenSource(child.source); cache!.children.delete(accountId) }
+}
+
+/** After a turn on a source whose background quota read is slower than once a minute (Antigravity),
+ * read its quota once more so hi, the 1:1 panel and the next footer show the turn. Never awaited by
+ * the caller; skipped while a read is running or one started within `minIntervalMs`. */
+export function refreshTokenSourceUsageSoon(source: TokenSource, minIntervalMs = TURN_END_USAGE_REFRESH_MIN_MS): void {
+  const cache = metadata.get(source)
+  if (!cache?.usage || !cache.active() || Date.now() - (cache.usageStartedAt?.() ?? 0) < minIntervalMs) return
+  // Failures are recorded by the refresh itself; the cached snapshot keeps its own explicit state.
+  void cache.usage.refresh().catch(() => {})
 }
 
 /** Used only by initial warmup and explicit invalidation, never by interactive reads. */

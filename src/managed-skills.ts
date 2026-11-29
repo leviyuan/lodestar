@@ -11,16 +11,27 @@ export interface ManagedSkill {
   body: string
 }
 
-/** Version-locked, idempotent sync for daemon-owned skills on both supported
- * main-agent backends. */
+/** Antigravity CLI 的用户级 Skill 目录：实测 agy 1.5.20 读取 `~/.gemini/config/skills/<name>/SKILL.md`
+ * （不读 `~/.claude/skills`）。只在 agy 已经建立过自己的配置目录时同步，不为没装 agy 的用户创建 `~/.gemini`；
+ * 不写跨工具共用的 `~/.agents/skills`，免得 Codex 等同时读到重复的 Skill。 */
+export function agyManagedSkillRoot(home = homedir()): string | null {
+  const configDir = join(home, '.gemini', 'config')
+  return existsSync(configDir) ? join(configDir, 'skills') : null
+}
+
+/** 受管 Skill 的默认目标目录：Codex、Claude Code，以及已初始化的 Antigravity CLI。 */
+export function defaultManagedSkillRoots(home = homedir()): string[] {
+  const agy = agyManagedSkillRoot(home)
+  return [join(home, '.codex', 'skills'), join(home, '.claude', 'skills'), ...(agy ? [agy] : [])]
+}
+
+/** Version-locked, idempotent sync for daemon-owned skills on every supported
+ * main-agent backend that reads standalone Skill files. */
 export function syncManagedSkill(skill: ManagedSkill, roots?: string[]): void {
   if (process.env.LODESTAR_DISABLE_SKILL_SYNC === '1') {
     return
   }
-  const targetRoots = roots ?? [
-    join(homedir(), '.codex', 'skills'),
-    join(homedir(), '.claude', 'skills'),
-  ]
+  const targetRoots = roots ?? defaultManagedSkillRoots()
   for (const root of targetRoots) {
     const skillFile = join(root, skill.name, 'SKILL.md')
     try {

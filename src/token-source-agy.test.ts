@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { TokenSourceConfig } from './config'
 import {
   AGY_HOST_INSTRUCTIONS_TITLE,
+  AGY_LOCATION_HINT,
   AGY_LOGIN_HINT,
   agyLaunchModel,
   agySessionTitle,
@@ -14,6 +15,7 @@ import {
   listAgyConversations,
   parseAgyModels,
   readAgyModels,
+  runAgyCommand,
 } from './agy'
 import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake'
 import { tokenSourceFactories, type TokenSource } from './token-source'
@@ -145,6 +147,64 @@ describe('readAgyModels', () => {
     const empty = fake('agy-empty', `exit 0`)
     expect(String(await readAgyModels(empty, { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('没有列出任何模型')
     expect(String(await readAgyModels(join(root, 'missing-agy'), { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('命令不存在')
+  })
+
+  test('a CLI that ignores SIGTERM still settles at the timeout instead of leaving the catalog refresh pending', async () => {
+    const stuck = fake('agy-stuck', `trap '' TERM; exec sleep 5`)
+    const started = Date.now()
+    const error = String(await readAgyModels(stuck, { PATH: process.env.PATH }, root, 300).then(() => 'resolved', reason => reason))
+    expect(error).toContain('agy models 查询失败（超时（0.3s））')
+    expect(Date.now() - started).toBeLessThan(2_000)
+  })
+})
+
+describe('runAgyCommand (one-shot agy reads)', () => {
+  const env = { PATH: process.env.PATH }
+  const alive = (pid: number): boolean => {
+    try { process.kill(pid, 0); return true } catch { return false }
+  }
+  const dead = async (pid: number, withinMs: number): Promise<boolean> => {
+    const deadline = Date.now() + withinMs
+    while (alive(pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+    return !alive(pid)
+  }
+
+  test('a child that ignores SIGTERM and keeps its output open settles at the timeout, then is killed after the grace', async () => {
+    const pidFile = join(root, 'stuck-child.pid')
+    const script = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); `
+      + `process.on('SIGTERM', () => {}); process.stdout.write('partial'); setInterval(() => {}, 1000)`
+    const started = Date.now()
+    const result = await runAgyCommand(process.execPath, ['-e', script], { env, cwd: root, timeoutMs: 800, killGraceMs: 200 })
+    const elapsed = Date.now() - started
+    expect(result.failure).toBe('超时（0.8s）')
+    expect(elapsed).toBeGreaterThanOrEqual(750)
+    expect(elapsed).toBeLessThan(2_500)
+    expect(await dead(Number(readFileSync(pidFile, 'utf8')), 3_000)).toBe(true)
+  })
+
+  test.skipIf(process.platform === 'win32')('a child that exits while a grandchild keeps its output open settles right after the exit', async () => {
+    const started = Date.now()
+    const result = await runAgyCommand('/bin/sh', ['-c', 'sleep 5 & echo $!; echo partial; exit 3'], { env, cwd: root, timeoutMs: 4_000, drainMs: 200 })
+    const elapsed = Date.now() - started
+    try {
+      expect(result).toMatchObject({ failure: null, exitCode: 3, signal: null })
+      expect(result.stdout).toContain('partial')
+      expect(elapsed).toBeLessThan(2_000)
+    } finally {
+      const grandchild = Number(result.stdout.split('\n')[0])
+      if (grandchild > 0) { try { process.kill(grandchild, 'SIGKILL') } catch {} }
+    }
+  })
+
+  test('collects output and the exit code; a missing command and an oversized output are reported', async () => {
+    const ok = await runAgyCommand(process.execPath, ['-e', `process.stdout.write('out'); process.stderr.write('err'); process.exitCode = 2`], { env, cwd: root, timeoutMs: 5_000 })
+    expect(ok).toEqual({ stdout: 'out', stderr: 'err', exitCode: 2, signal: null, failure: null })
+    expect((await runAgyCommand(join(root, 'no-such-agy'), [], { env, cwd: root, timeoutMs: 5_000 })).failure).toBe('命令不存在')
+    const started = Date.now()
+    const big = await runAgyCommand(process.execPath, ['-e', `process.stdout.write('x'.repeat(4096)); setInterval(() => {}, 1000)`],
+      { env, cwd: root, timeoutMs: 5_000, killGraceMs: 100, maxBuffer: 1024 })
+    expect(big.failure).toBe('输出超过 1KB 上限')
+    expect(Date.now() - started).toBeLessThan(4_000)
   })
 })
 
@@ -312,7 +372,7 @@ describe('Antigravity token source', () => {
     expect(bad.modelCatalogState!.error).toBe('[token_source.agy].bin 指向的文件不存在: /nope/agy')
   })
 
-  test('loads the native catalog, passes the scrubbed environment through, and reads no quota', async () => {
+  test('loads the native catalog and passes the scrubbed environment through', async () => {
     const calls = installed()
     const source = build()
     expect(source.enabled).toBe(true)
@@ -330,7 +390,25 @@ describe('Antigravity token source', () => {
     expect(env).toEqual(base)
     expect(env).not.toBe(base)
     expect(source.resolveSpawnModel('gemini-4-neon')).toBe('gemini-4-neon')
-    expect(await source.readUsage()).toMatchObject({ state: 'not_applicable', windows: [] })
+  })
+
+  test('reads quota through the local agy with the scrubbed environment and classifies failures', async () => {
+    installed()
+    const reads: Array<{ bin: string; env: NodeJS.ProcessEnv }> = []
+    const snapshot = { state: 'ok' as const, fetchedAt: 1, windows: [{ kind: 'agy:weekly:0:gemini-weekly', label: 'Gemini 周', percent: 12, resetsAt: null }] }
+    agyRuntime.usage = async (bin, env) => { reads.push({ bin, env }); return snapshot }
+    const source = build()
+    expect(await source.readUsage()).toBe(snapshot)
+    expect(reads[0]!.bin).toBe('/opt/agy')
+    expect(reads[0]!.env.LODESTAR_DATA_DIR).toBeUndefined()
+
+    agyRuntime.usage = async () => { throw new Error(`agy /usage 额度查询失败（退出码 1）：authentication required。${AGY_LOGIN_HINT}`) }
+    expect(await source.readUsage()).toMatchObject({ state: 'no_credentials', windows: [], reason: expect.stringContaining(AGY_LOGIN_HINT) })
+    // 地区不受支持同样是 403，但不是没登录：按读取失败显示，缓存保留上次成功的额度。
+    agyRuntime.usage = async () => { throw new Error(`agy /usage 额度查询失败（退出码 3）：not currently available in your location (403)。${AGY_LOCATION_HINT}`) }
+    expect(await source.readUsage()).toMatchObject({ state: 'network', reason: expect.stringContaining(AGY_LOCATION_HINT) })
+    agyRuntime.usage = async () => { throw new Error('agy /usage 额度查询失败（超时（30s））') }
+    expect(await source.readUsage()).toMatchObject({ state: 'network', windows: [], reason: 'agy /usage 额度查询失败（超时（30s））' })
   })
 
   test('the configured default model and effort are validated against the catalog', async () => {

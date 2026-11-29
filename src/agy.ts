@@ -3,12 +3,12 @@
  * 以及经官方 ACP 服务（`agy acp`）列出历史会话。
  * 登录（OAuth）或 API Key 由用户在 agy 里自行配置；Lodestar 只调用本机命令，不读写 agy 的凭据或设置。
  */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
-import { createInterface } from 'node:readline'
 import { AGY_REASONING_EFFORTS, type AgentReasoningEffort, type AgyReasoningEffort } from './agent-process'
+import { AgyAcpConnection, AgyAcpRpcError } from './agy-acp'
 import type { ConversationSummary } from './conversation'
 import { logDiagnostic } from './log'
 import { terminateProcessTree } from './process-tree'
@@ -20,9 +20,10 @@ export const AGY_MODELS_TIMEOUT_MS = 30_000
 export const AGY_ACP_TIMEOUT_MS = 20_000
 /** 作为参数传给 agy 的值（slug、会话 ID）：经 argv 数组传递、不经 shell，仍拒绝以 `-` 开头或含空白的值。 */
 export const AGY_SAFE_ARG = /^[A-Za-z0-9][\w./:@+-]*$/
-/** 宿主约定块的开头标签：AgyProcess 把它附在新会话第一条输入里。 */
+/** 旧版 Lodestar（stream-json 后端）把宿主约定块放进新会话的第一条输入；现在约定经 ACP 的系统提示追加下发，
+ * 这个标签只用来识别旧会话的标题。 */
 export const AGY_HOST_INSTRUCTIONS_TAG = '<lodestar-host-instructions>'
-/** agy 以第一条用户消息作会话标题；旧版 Lodestar 把宿主约定放在第一条输入开头，这类会话的标题只剩约定块的标签。 */
+/** agy 以第一条用户消息作会话标题；更早的版本把宿主约定放在第一条输入开头，这类会话的标题只剩约定块的标签。 */
 export const AGY_HOST_INSTRUCTIONS_TITLE = '（Lodestar 会话，开头为宿主约定）'
 
 /** 认证失败时 agy 的报错（官方：未认证的无头运行以 `authentication required` 失败）。 */
@@ -191,7 +192,8 @@ export function canonicalDir(path: string): string {
 
 /** rs 列表展示的会话标题：以宿主约定块开头的（旧版 Lodestar 建的会话）换成中性占位，不显示原始标签。 */
 export function agySessionTitle(title: string): string {
-  const trimmed = title.trim()
+  // agy 按字节截断长标题再加 `..`，会把汉字切成替换字符（实测 `有哪些？��..`）：去掉这些残字。
+  const trimmed = title.replace(/�+/g, '').trim()
   return trimmed.startsWith(AGY_HOST_INSTRUCTIONS_TAG) ? AGY_HOST_INSTRUCTIONS_TITLE : trimmed
 }
 
@@ -230,121 +232,62 @@ function acpPage(result: unknown): { sessions: AgyAcpSession[]; nextCursor: stri
   return { sessions, nextCursor: typeof cursor === 'string' && cursor ? cursor : null }
 }
 
-function acpErrorText(error: unknown): string {
-  if (error && typeof error === 'object') {
-    const record = error as Record<string, unknown>
-    const message = typeof record.message === 'string' ? record.message.trim() : ''
-    const code = typeof record.code === 'number' ? ` (code ${record.code})` : ''
-    if (message || code) return `${message || 'MISS'}${code}`
-  }
-  return typeof error === 'string' && error.trim() ? error.trim() : 'MISS'
-}
-
-/** 关闭 stdin 让它自行退出；1 秒内没退出就 SIGTERM，再 2 秒还没退出就 SIGKILL。不会留下仍在运行的 `agy acp`。 */
-async function stopAcpChild(child: ChildProcess, closed: Promise<void>, isClosed: () => boolean): Promise<void> {
-  // 没能启动（没有 pid）的进程不会再有 close 事件，也没有可结束的对象。
-  if (isClosed() || child.pid === undefined) return
-  const within = (ms: number) => new Promise<boolean>(done => {
-    const timer = setTimeout(() => done(false), ms)
-    timer.unref?.()
-    void closed.then(() => { clearTimeout(timer); done(true) })
-  })
-  const signal = (value: NodeJS.Signals) => {
-    if (terminateProcessTree(child, value)) return
-    try { child.kill(value) } catch {}
-  }
-  try { child.stdin?.end() } catch {}
-  if (await within(1_000)) return
-  signal('SIGTERM')
-  if (await within(2_000)) return
-  signal('SIGKILL')
-  await within(1_000)
-}
-
-/** `agy acp`（换行分隔的 JSON-RPC 2.0）：initialize 后逐页 `session/list`。失败、超时如实报错，不返回部分结果。 */
+/** `agy acp`（换行分隔的 JSON-RPC 2.0）：initialize 后逐页 `session/list`。失败、超时如实报错，不返回部分结果。
+ * 查完关闭 stdin 让它退出；1 秒内没退出就 SIGTERM，再 2 秒还没退出就 SIGKILL，不会留下仍在运行的 `agy acp`。 */
 function readAgyAcpSessions(command: string, env: Record<string, string | undefined>, cwd: string, timeoutMs: number): Promise<AgyAcpSession[]> {
   return new Promise((resolvePromise, reject) => {
     if (!existsSync(cwd)) {
       reject(new Error('工作目录不存在，无法查询 Antigravity CLI 会话列表'))
       return
     }
-    let child: ChildProcess
-    try {
-      child = spawn(command, ['acp'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true })
-    } catch (error) {
-      reject(new Error(agyFailureText(`agy acp 会话列表查询失败（${agySpawnFailureText(error)}）`)))
-      return
-    }
-    let stderr = ''
-    let closed = false
     let settled = false
-    let nextId = 0
-    const waiting = new Map<number, (message: Record<string, unknown>) => void>()
     const sessions: AgyAcpSession[] = []
-    const closedPromise = new Promise<void>(done => child.once('close', () => { closed = true; done() }))
     let timer: ReturnType<typeof setTimeout> | undefined
+    // 列会话用不到 agy 发来的请求（权限、读文件等）：连接默认回 Method not found，免得它一直等。
+    let connection: AgyAcpConnection
     const finish = (error: Error | null) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
-      waiting.clear()
-      void stopAcpChild(child, closedPromise, () => closed).then(() => {
+      void connection.stop({ stdinMs: 1_000, termMs: 2_000, killMs: 1_000 }).then(() => {
         if (error) reject(error)
         else resolvePromise(sessions)
       })
     }
+    try {
+      connection = new AgyAcpConnection({
+        command, args: ['acp'], cwd, env,
+        // 列表返回前就退出：等 stderr 排空（close）再报告；后台孙进程占着管道时最多再等 1 秒。
+        closeAfterExitMs: 1_000,
+        handlers: {
+          onClose: () => {
+            const stderr = agyStderrTail(connection.stderr)
+            if (connection.spawnError) {
+              finish(new Error(agyFailureText(`agy acp 会话列表查询失败（${agySpawnFailureText(connection.spawnError)}）`, stderr)))
+              return
+            }
+            const signal = connection.exitSignal
+            finish(new Error(agyFailureText(
+              `agy acp 在会话列表返回前已退出（${signal ? `被信号 ${signal} 终止` : `退出码 ${connection.exitCode ?? 'MISS'}`}）`, stderr)))
+          },
+        },
+      })
+    } catch (error) {
+      reject(new Error(agyFailureText(`agy acp 会话列表查询失败（${agySpawnFailureText(error)}）`)))
+      return
+    }
     timer = setTimeout(() => finish(new Error(agyFailureText(
-      `agy acp 会话列表查询超时（${Math.round(timeoutMs / 1000)}s）`, agyStderrTail(stderr)))), timeoutMs)
+      `agy acp 会话列表查询超时（${Math.round(timeoutMs / 1000)}s）`, agyStderrTail(connection.stderr)))), timeoutMs)
     timer.unref?.()
-    child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-8192) })
-    child.stdin?.on('error', () => {}) // EPIPE after an early exit; the exit itself reports the failure
-    child.on('error', error => finish(new Error(agyFailureText(`agy acp 会话列表查询失败（${agySpawnFailureText(error)}）`,
-      agyStderrTail(stderr)))))
-    child.on('exit', (code, signal) => {
-      // 列表返回前就退出：等 stderr 排空（close）再报告；后台孙进程占着管道时最多再等 1 秒。
-      const report = () => finish(new Error(agyFailureText(
-        `agy acp 在会话列表返回前已退出（${signal ? `被信号 ${signal} 终止` : `退出码 ${code ?? 'MISS'}`}）`, agyStderrTail(stderr))))
-      const fallback = setTimeout(report, 1_000)
-      fallback.unref?.()
-      void closedPromise.then(() => { clearTimeout(fallback); report() })
-    })
-    const send = (message: Record<string, unknown>) => {
-      try { child.stdin?.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n') }
-      catch (error) { finish(new Error(`agy acp 无法写入请求：${error instanceof Error ? error.message : String(error)}`)) }
+    const request = async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+      try { return await connection.request(method, params) }
+      catch (error) {
+        if (error instanceof AgyAcpRpcError) {
+          throw new Error(agyFailureText(`agy acp ${method} 失败`, [error.message, ...agyStderrTail(connection.stderr)]))
+        }
+        throw error
+      }
     }
-    if (child.stdout) {
-      createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
-        if (settled || !line.trim()) return
-        let message: Record<string, unknown>
-        try {
-          const parsed = JSON.parse(line)
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
-          message = parsed
-        } catch {
-          logDiagnostic('agy: acp non-JSON line')
-          return
-        }
-        const hasMethod = typeof message.method === 'string'
-        if (!hasMethod && typeof message.id === 'number' && waiting.has(message.id)) {
-          waiting.get(message.id)!(message)
-          return
-        }
-        // agy 发来的请求（权限、读文件等）：列会话用不到，回 Method not found，免得它一直等。
-        if (hasMethod && message.id !== undefined && message.id !== null) {
-          send({ id: message.id, error: { code: -32601, message: 'Method not supported by Lodestar session listing' } })
-        }
-      })
-    }
-    const request = (method: string, params: Record<string, unknown>) => new Promise<unknown>((resolveRequest, rejectRequest) => {
-      const id = ++nextId
-      waiting.set(id, message => {
-        waiting.delete(id)
-        if (message.error !== undefined && message.error !== null) {
-          rejectRequest(new Error(agyFailureText(`agy acp ${method} 失败`, [acpErrorText(message.error), ...agyStderrTail(stderr)])))
-        } else resolveRequest(message.result)
-      })
-      send({ id, method, params })
-    })
     const run = async () => {
       await request('initialize', {
         protocolVersion: 1,
@@ -373,47 +316,175 @@ function readAgyAcpSessions(command: string, env: Record<string, string | undefi
  * agy 返回本机全部会话，这里按目录过滤：两侧都取 realpath 后比较。行里的 cwd 统一写成 workDir，
  * 与 Session 的工作目录一致（续接时据此校验）。查询失败如实报错，不返回编造或部分的列表。
  */
+/**
+ * `session/list` 报告的工作目录可能按 URI 转义：实测 agy 1.5.20 把 WT 目录 `test-mac[gemini]` 报成 `test-mac%5Bgemini%5D`
+ * （空格、中文等同理）。比较时原样路径与解码后的路径都试；解码失败（不成对的 `%`）只用原样路径。
+ */
+export function agyCwdCandidates(cwd: string): string[] {
+  if (!cwd.includes('%')) return [cwd]
+  try {
+    const decoded = decodeURIComponent(cwd)
+    return decoded === cwd ? [cwd] : [cwd, decoded]
+  } catch { return [cwd] }
+}
+
 export async function listAgyConversations(
   command: string, env: Record<string, string | undefined>, workDir: string, timeoutMs = AGY_ACP_TIMEOUT_MS,
 ): Promise<ConversationSummary[]> {
   const sessions = await readAgyAcpSessions(command, env, workDir, timeoutMs)
   const target = canonicalDir(workDir)
   const canonical = new Map<string, string>()
+  const canonicalOf = (path: string): string => {
+    let dir = canonical.get(path)
+    if (dir === undefined) {
+      dir = canonicalDir(path)
+      canonical.set(path, dir)
+    }
+    return dir
+  }
   const rows: ConversationSummary[] = []
   const seen = new Set<string>()
   for (const session of sessions) {
-    let dir = canonical.get(session.cwd)
-    if (dir === undefined) {
-      dir = canonicalDir(session.cwd)
-      canonical.set(session.cwd, dir)
-    }
-    if (dir !== target || seen.has(session.sessionId)) continue
+    if (!agyCwdCandidates(session.cwd).some(candidate => canonicalOf(candidate) === target) || seen.has(session.sessionId)) continue
     seen.add(session.sessionId)
     rows.push({ provider: 'agy', sessionId: session.sessionId, cwd: workDir, preview: agySessionTitle(session.title), ts: session.updatedAt })
   }
   return rows.sort((a, b) => b.ts - a.ts)
 }
 
-/** 只读查询本机目录：经清洗的环境、中性工作目录、有界超时；失败如实报错，不猜测模型。 */
-export function readAgyModels(bin: string, env: NodeJS.ProcessEnv, cwd: string, timeoutMs = AGY_MODELS_TIMEOUT_MS): Promise<AgyCatalogEntry[]> {
-  return new Promise((resolve, reject) => {
-    execFile(bin, ['models'], { env, cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error) {
-          const code = (error as NodeJS.ErrnoException).code as unknown
-          const reason = code === 'ENOENT' ? '命令不存在'
-            : typeof code === 'string' ? `命令无法执行（${code}）`
-            : error.killed ? `超时（${timeoutMs / 1000}s）`
-            : `退出码 ${typeof code === 'number' ? code : 'MISS'}`
-          reject(new Error(agyFailureText(`agy models 查询失败（${reason}）`, agyStderrTail(String(stderr)))))
-          return
-        }
-        const entries = parseAgyModels(String(stdout))
-        if (!entries.length) {
-          reject(new Error(agyFailureText('agy models 没有列出任何模型（输出为空或格式无法识别）', agyStderrTail(String(stderr)))))
-          return
-        }
-        resolve(entries)
-      })
+/** 一次性 agy 子命令超时后，SIGTERM 到 SIGKILL 的宽限。 */
+export const AGY_KILL_GRACE_MS = 2_000
+/** 子进程退出后等输出排空（close）的上限：它的孙进程可能一直占着管道。 */
+const AGY_DRAIN_AFTER_EXIT_MS = 2_000
+const AGY_STDOUT_CAP = 4 * 1024 * 1024
+const AGY_STDERR_TAIL = 64 * 1024
+
+export interface AgyCommandResult {
+  stdout: string
+  /** 只保留末尾一段，供失败提示使用。 */
+  stderr: string
+  /** 退出码；被信号终止时为 null。 */
+  exitCode: number | null
+  signal: string | null
+  /** 没能运行、输出超限或超时（`命令不存在`、`命令无法执行（EACCES）`、`超时（30s）`）：此时不看退出码与输出。 */
+  failure: string | null
+}
+
+export interface AgyCommandOptions {
+  env: NodeJS.ProcessEnv
+  cwd: string
+  timeoutMs: number
+  killGraceMs?: number
+  drainMs?: number
+  maxBuffer?: number
+}
+
+function commandSpawnFailure(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code as unknown
+  return code === 'ENOENT' ? '命令不存在'
+    : `命令无法执行（${typeof code === 'string' ? code : error instanceof Error ? error.message : String(error)}）`
+}
+
+/** 退出状态的说明：`退出码 N` 或 `被信号 SIGKILL 终止`。 */
+export function agyExitText(result: Pick<AgyCommandResult, 'exitCode' | 'signal'>): string {
+  return result.signal ? `被信号 ${result.signal} 终止` : `退出码 ${result.exitCode ?? 'MISS'}`
+}
+
+/**
+ * 一次性只读运行本机 agy 子命令（`agy models`、`agy -p /usage` 等）：argv 数组、不经 shell、隐藏窗口，stdin 接空，
+ * stdout 有上限、stderr 只留末尾。总是结算：超时那一刻就以超时结束，同时 SIGTERM（Windows 结束整个进程树），
+ * 宽限后 SIGKILL；不等子进程关闭——Bun 的 execFile 在子进程忽略 SIGTERM 时永远不回调，后台刷新会一直挂着。
+ * 子进程退出后最多再等 `drainMs` 排空输出，占着管道的孙进程不会让读取悬着。只返回结果，不抛错。
+ */
+export function runAgyCommand(bin: string, args: readonly string[], options: AgyCommandOptions): Promise<AgyCommandResult> {
+  return new Promise(resolvePromise => {
+    let child: ChildProcess
+    try {
+      child = spawn(bin, [...args], { cwd: options.cwd, env: options.env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true })
+    } catch (error) {
+      resolvePromise({ stdout: '', stderr: '', exitCode: null, signal: null, failure: commandSpawnFailure(error) })
+      return
+    }
+    const maxBuffer = options.maxBuffer ?? AGY_STDOUT_CAP
+    const stdout: Buffer[] = []
+    let stdoutBytes = 0
+    let stderr = Buffer.alloc(0)
+    let exitCode: number | null = null
+    let signal: string | null = null
+    let exited = false
+    let settled = false
+    const timers = new Set<ReturnType<typeof setTimeout>>()
+    const send = (value: NodeJS.Signals) => {
+      // 没能启动的子进程没有 pid：kill 可能落到 daemon 自己的进程组上，什么也不发。
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+      if (terminateProcessTree(child, value)) return
+      try { child.kill(value) } catch {}
+    }
+    const stop = () => {
+      send('SIGTERM')
+      // 结算之后仍要确保它退出；这个计时不拖住事件循环。
+      const kill = setTimeout(() => send('SIGKILL'), options.killGraceMs ?? AGY_KILL_GRACE_MS)
+      kill.unref?.()
+    }
+    const finish = (failure: string | null) => {
+      if (settled) return
+      settled = true
+      for (const timer of timers) clearTimeout(timer)
+      timers.clear()
+      // 不再读取：子进程或占着管道的孙进程都不能让这次读取悬着。
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      resolvePromise({ stdout: Buffer.concat(stdout).toString('utf8'), stderr: stderr.toString('utf8'), exitCode, signal, failure })
+    }
+    const after = (ms: number, run: () => void) => {
+      const timer = setTimeout(() => { timers.delete(timer); run() }, Math.max(0, ms))
+      timers.add(timer)
+    }
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length
+      if (stdoutBytes > maxBuffer) {
+        stop()
+        finish(`输出超过 ${Math.round(maxBuffer / 1024)}KB 上限`)
+        return
+      }
+      stdout.push(chunk)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = Buffer.concat([stderr, chunk])
+      if (stderr.length > AGY_STDERR_TAIL * 2) stderr = stderr.subarray(stderr.length - AGY_STDERR_TAIL)
+    })
+    child.stdout?.on('error', () => {})
+    child.stderr?.on('error', () => {})
+    child.on('error', error => {
+      // 启动失败（ENOENT、EACCES）不一定再有 exit/close；运行中的 error（如发信号失败）等退出或超时。
+      if (child.pid === undefined) finish(commandSpawnFailure(error))
+    })
+    child.on('exit', (code, value) => {
+      exited = true
+      exitCode = code
+      signal = value
+      after(options.drainMs ?? AGY_DRAIN_AFTER_EXIT_MS, () => finish(null))
+    })
+    child.on('close', (code, value) => {
+      if (!exited) { exitCode = code; signal = value }
+      finish(null)
+    })
+    after(options.timeoutMs, () => {
+      // 已经退出、只是在等输出排空：按退出结算，不算超时。
+      if (exited) { finish(null); return }
+      stop()
+      finish(`超时（${options.timeoutMs / 1000}s）`)
+    })
   })
+}
+
+/** 只读查询本机目录：经清洗的环境、中性工作目录、有界超时；失败如实报错，不猜测模型。 */
+export async function readAgyModels(bin: string, env: NodeJS.ProcessEnv, cwd: string, timeoutMs = AGY_MODELS_TIMEOUT_MS): Promise<AgyCatalogEntry[]> {
+  const result = await runAgyCommand(bin, ['models'], { env, cwd, timeoutMs })
+  const stderr = agyStderrTail(result.stderr)
+  const reason = result.failure ?? (result.exitCode !== 0 || result.signal ? agyExitText(result) : null)
+  if (reason) throw new Error(agyFailureText(`agy models 查询失败（${reason}）`, stderr))
+  const entries = parseAgyModels(result.stdout)
+  if (!entries.length) throw new Error(agyFailureText('agy models 没有列出任何模型（输出为空或格式无法识别）', stderr))
+  return entries
 }

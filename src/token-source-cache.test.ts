@@ -151,6 +151,86 @@ describe('Token Source cache boundary', () => {
     expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
   })
 
+  test('Antigravity quota reads every 5 minutes in the background and once more after a turn, at most once a minute', () => {
+    const script = `
+      import assert from 'node:assert/strict'
+      import { cachedTokenSource, disposeCachedTokenSource, refreshTokenSourceUsage, refreshTokenSourceUsageSoon } from './src/token-source-cache'
+      import { startBackgroundRefresh, stopBackgroundRefresh } from './src/background-refresh'
+      let now = 0
+      const timers = new Map()
+      Date.now = () => now
+      globalThis.setTimeout = (fn, delay) => {
+        const handle = { unref() {} }
+        timers.set(handle, { fn, at: now + delay })
+        return handle
+      }
+      globalThis.clearTimeout = handle => timers.delete(handle)
+      const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve() }
+      const advance = async milliseconds => {
+        const target = now + milliseconds
+        for (;;) {
+          const next = [...timers.entries()].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0]
+          if (!next) break
+          now = next[1].at
+          timers.delete(next[0]); next[1].fn(); await flush()
+        }
+        now = target
+      }
+      const state = { usage: 0, usageError: undefined }
+      const create = kind => () => {
+        const raw = {
+          id: kind, kind, agent: kind === 'agy' ? 'agy' : 'claude', display: 'Test', enabled: true, models: [], defaultModel: '',
+          modelCatalogState: { status: 'ready', updatedAt: 0 }, spawnEnv: env => env, resolveSpawnModel: model => model,
+          async refreshModels() {},
+          async readUsage() {
+            state.usage++
+            if (state.usageError) throw state.usageError
+            return { state: 'ok', windows: [] }
+          },
+        }
+        return raw
+      }
+      const source = cachedTokenSource(create('agy'), {}, 'agy', 'same-settings')
+      try {
+        await refreshTokenSourceUsage(source)
+        assert.equal(state.usage, 1)
+        startBackgroundRefresh()
+        // A turn that ends right after a read does not start another one.
+        refreshTokenSourceUsageSoon(source); await flush()
+        assert.equal(state.usage, 1)
+        await advance(59999)
+        refreshTokenSourceUsageSoon(source); await flush()
+        assert.equal(state.usage, 1)
+        await advance(1)
+        refreshTokenSourceUsageSoon(source); await flush()
+        assert.equal(state.usage, 2)
+        refreshTokenSourceUsageSoon(source); await flush()
+        assert.equal(state.usage, 2)
+        // The background read runs 5 minutes after the latest read, never every minute.
+        await advance(299999)
+        assert.equal(state.usage, 2)
+        await advance(1)
+        assert.equal(state.usage, 3)
+        // Failed background reads retry no sooner than the same 5 minutes.
+        state.usageError = new Error('agy /usage 额度查询失败（超时（30s））')
+        await assert.rejects(refreshTokenSourceUsage(source), /超时/)
+        assert.equal(state.usage, 4)
+        await advance(299999)
+        assert.equal(state.usage, 4)
+        await advance(1)
+        assert.equal(state.usage, 5)
+        state.usageError = undefined
+      } finally {
+        stopBackgroundRefresh(); disposeCachedTokenSource(source)
+        assert.equal(timers.size, 0)
+      }
+    `
+    const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+      cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+    })
+    expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+  })
+
   test('account catalogs and quota are fenced by each account revision, including a late default-account refresh', async () => {
     const revisions: Record<string, string> = { default: 'old', named: 'stable' }
     let barrier = Promise.resolve()

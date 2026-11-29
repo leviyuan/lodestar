@@ -42,6 +42,24 @@ describe('clear account quota detail', () => {
     expect(render({ windowDurationMins: 300 })).toEqual(['5h　MISS', weekly])
   })
 
+  test('a window that has not started reads 未开始, a used one without a reset keeps 重置时间 MISS, and a native tier leads the facts', () => {
+    const usage = { state: 'ok' as const, tier: 'Google *AI* Ultra', credits: { hasCredits: true, unlimited: false, balance: 50 }, windows: [
+      { kind: 'agy:5h:1:3p-5h', label: 'Claude/GPT 5h', percent: 0, resetsAt: null, notStarted: true },
+      { kind: 'agy:weekly:1:3p-weekly', label: 'Claude/GPT 周', percent: 40, resetsAt: null },
+      // 来自中转站脚本的非布尔值不算「未开始」。
+      { kind: 'relay', label: '日', percent: 10, resetsAt: null, notStarted: 'yes' as unknown as boolean },
+    ] }
+    expect(consoleUnifiedUsageContent(usage).split('\n')).toEqual([
+      'Google &#42;AI&#42; Ultra · 积分 50',
+      `Claude/GPT 5h　${bar(0)} 0%　${grey('未开始')}`,
+      `Claude/GPT 周　${bar(2)} 40%　${grey('重置时间 MISS')}`,
+      `日　${bar(1)} 10%　${grey('重置时间 MISS')}`,
+    ])
+    expect(accountUsageBlock({ id: 'agy', label: 'Antigravity', usage }).split('\n')[0]).toBe('**Antigravity**　Google &#42;AI&#42; Ultra · 积分 50')
+    // footer 用的单行摘要不带档位。
+    expect(unifiedUsageSummary(usage)).not.toContain('Ultra')
+  })
+
   test('main consumable credits and reset cards lead the detail, alongside unchanged percentages', () => {
     const main = { limitId: 'codex', primary: { usedPercent: 100, windowDurationMins: 10080 },
       credits: { hasCredits: true, unlimited: false, balance: '62500.25' } }

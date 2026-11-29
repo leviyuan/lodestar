@@ -176,9 +176,10 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
       modelSlug,
       resolveModelSlug,
       launch: opts.launch,
+      // 经 ACP 的系统提示追加下发：新建与续接（含委派续跑）都以本次启动的约定为准。
       developerInstructions: opts.developerInstructions,
-      // 委派续跑同样以本轮归属的约定为准（AGENTS.md：新建和续跑都追加），主会话续接不重复注入。
-      instructionsOnResume: opts.hostEnv?.LODESTAR_AGENT_ROLE === 'worker',
+      ...(opts.allowUserInput === false ? { allowUserInput: false } : {}),
+      ...(opts.profile ? { profile: opts.profile } : {}),
       hostEnv: opts.hostEnv,
       transformEnv,
     }), sourceRevision }

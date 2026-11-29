@@ -45,6 +45,11 @@ export interface UsageWindowUnified {
   resetsAt: Date | null
   used?: number
   total?: number
+  /** 该窗口适用的模型显示名（原生额度接口报告的原文，如 Antigravity 的模型组）；未报告时省略。 */
+  models?: string[]
+  /** 窗口还没开始计时：原生报告满额且没有重置时间（Antigravity 的窗口在首次使用时才开始，重置于首次使用后 5h / 7d）。
+   * 此时 `resetsAt` 为 null，面板写「未开始」，不是 MISS，也不估算重置时间。 */
+  notStarted?: boolean
 }
 
 export type UsageStateUnified =
@@ -60,6 +65,10 @@ export interface UsageSnapshotUnified {
   balance?: { remaining: number; currency: string }
   quota?: { remaining: number | null; limit: number | null; currency: string }
   planLabel?: string
+  /** 原生报告的账号档位名（如 Antigravity 的 `Google AI Ultra`）。额度明细把它写在账号行的第一项，不进回复 footer；
+   * `planLabel` 仍按约定不展示。Antigravity 只在 ACP `session/new` 报告档位，而它会留下会话，所以额度读取不调用它，
+   * 只能由已经在运行的会话握手提供；没有来源时省略。 */
+  tier?: string
   windows: UsageWindowUnified[]
   reason?: string
   fetchedAt?: number

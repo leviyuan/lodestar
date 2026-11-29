@@ -3,26 +3,35 @@
  * 这里不读取、不写入、不注入任何凭据或 agy 设置。
  *
  * 启用 = 找得到 agy 命令（`[token_source.agy].bin`、PATH 或官方默认安装目录）；`enabled = false` 关闭。
- * 模型 = 每次目录刷新执行一次 `agy models`；额度不读取（不适用）。
+ * 模型 = 每次目录刷新执行一次 `agy models`。
+ * 额度 = 只读的 `agy -p /usage --output-format json`（按模型组的 5h / 周窗口，不耗额度）与按需的 `/credits`（G1 积分），
+ * 见 `agy-usage.ts`；每次读取都要起一个 agy 进程，所以后台每 5 分钟读一次，另在 agy 回合结束后补读（`token-source-cache.ts`）。
  */
 import { isAgyReasoningEffort } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
-import { AGY_DISPLAY, findAgy, groupAgyModels, readAgyModels, type AgyCatalogEntry } from './agy'
+import { AGY_DISPLAY, AGY_LOCATION_HINT, AGY_LOGIN_HINT, findAgy, groupAgyModels, readAgyModels, type AgyCatalogEntry } from './agy'
+import { readAgyQuota } from './agy-usage'
 import { ensureDataDir } from './log'
 import { DATA_DIR } from './paths'
-import { registerTokenSourceFactory, type TokenSource } from './token-source'
+import { registerTokenSourceFactory, type TokenSource, type UsageSnapshotUnified } from './token-source'
 import { modelList } from './token-source-visibility'
+import { isUsageAuthError } from './usage-cache'
 
 const DISABLED_REASON = 'Antigravity CLI 已在 Lodestar 中禁用；将 [token_source.agy] 的 enabled 改为 true 或删除该行后启用'
 const MISSING_REASON = '未检测到 agy 命令；在运行 Lodestar 的本机安装 Antigravity CLI 后自动启用，也可在 [token_source.agy] 用 bin 指定路径'
 
-/** 测试替换命令查找与目录读取，不探测开发机上真实的 agy。 */
+/** 测试替换命令查找、目录与额度读取，不探测开发机上真实的 agy。 */
 export const agyRuntime = {
   find: (bin: string | undefined): string | null => process.env.NODE_ENV === 'test' ? null : findAgy(bin),
   models: (bin: string, env: NodeJS.ProcessEnv): Promise<AgyCatalogEntry[]> => {
     // 目录查询在 Lodestar 私有数据目录下执行，不碰任何项目目录。
     ensureDataDir()
     return readAgyModels(bin, env, DATA_DIR)
+  },
+  usage: (bin: string, env: NodeJS.ProcessEnv): Promise<UsageSnapshotUnified> => {
+    // 与目录查询相同：私有数据目录、清洗后的环境，只运行不耗额度的只读斜杠命令。
+    ensureDataDir()
+    return readAgyQuota(bin, env, DATA_DIR)
   },
 }
 
@@ -82,8 +91,17 @@ registerTokenSourceFactory({
           throw error
         }
       },
-      async readUsage() {
-        return { state: 'not_applicable', windows: [], reason: bin ? 'Lodestar 不读取 Antigravity CLI 额度' : unavailable }
+      async readUsage(): Promise<UsageSnapshotUnified> {
+        if (!bin) return { state: 'not_applicable', windows: [], reason: unavailable }
+        try {
+          return await agyRuntime.usage(bin, source.spawnEnv(scrubAgentHostEnv({ ...process.env })))
+        } catch (error) {
+          // 原因里已有 agy 的原生错误、stderr 末尾与登录/地区提示；认证失败按未登录显示，其余按读取失败（缓存保留上次成功）。
+          // 地区不受支持也是 403，不能当成未登录。
+          const reason = error instanceof Error ? error.message : String(error)
+          const auth = reason.includes(AGY_LOGIN_HINT) || isUsageAuthError(reason) && !reason.includes(AGY_LOCATION_HINT)
+          return { state: auth ? 'no_credentials' : 'network', windows: [], reason }
+        }
       },
     }
     return source

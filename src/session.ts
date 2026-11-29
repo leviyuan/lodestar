@@ -87,6 +87,8 @@ import { captureCodexUsageCache } from './usage'
 import { codexCreditsSummary } from './cards/usage'
 import { readCodexAccountUsage, readTokenSourceAccountUsage, tokenSourceUsageAccount, type AccountUsage } from './account-usage'
 import { claudeWeeklyUsageWindow } from './claude-usage'
+import { agyModelUsageWindows } from './agy-usage'
+import { refreshTokenSourceUsageSoon } from './token-source-cache'
 import {
   contextLimitFromAppServer,
   contextTokensFromUsage,
@@ -202,6 +204,18 @@ const MID_TURN_HANDOFF_SUFFIX = '📨 转交新卡'
  * Still give synchronous/early startup failures a chance to surface before
  * presenting the session as ready. */
 const CLAUDE_STARTUP_GRACE_MS = 250
+
+/** A mid-turn batch handed to `steerUserText`, kept until native consumption or turn end. */
+interface SubmittedSteering {
+  proc: AgentProcess; epoch: number; generation: number; turn: TurnState
+  consumed: boolean
+  /** `steerUserText` resolved true or failed; false while the submission is still in flight. */
+  submitted: boolean
+  /** The turn's result arrived while the submission was in flight; the submission settles it. */
+  turnEnded: boolean
+  batch: Array<{ text: string; wireText: string; userOpenId: string; msgId: string }>
+  reactions: Map<string, string>
+}
 
 interface TurnOpenOwner {
   token: number
@@ -413,12 +427,7 @@ export class Session {
   pendingMidTurnMsgs: Array<{ text: string; wireText: string; userOpenId: string; msgId: string }> = []
   private steeringSend: Promise<void> | null = null
   private steeringGeneration = 0
-  private submittedSteering = new Map<string, {
-    proc: AgentProcess; epoch: number; generation: number; turn: TurnState
-    consumed: boolean
-    batch: Array<{ text: string; wireText: string; userOpenId: string; msgId: string }>
-    reactions: Map<string, string>
-  }>()
+  private submittedSteering = new Map<string, SubmittedSteering>()
   private steeringBoundary: {
     turn: TurnState; proc: AgentProcess; epoch: number; generation: number
     inputs: string[]; inputIds: string[]; collecting: boolean; start: () => void
@@ -2388,7 +2397,8 @@ export class Session {
       // both only with its first native message, which needs an input: a restored Claude process is
       // ready once initialized, before any init (the state the first ordinary message after a restore
       // is delivered in), and is identified by the saved conversation it resumes in place.
-      // Antigravity CLI may emit its init only after the first prompt as well; it is treated the same way.
+      // Antigravity CLI (ACP) emits init once its handshake has resumed the session, so a restored process
+      // normally has initCount >= 1; a process identified only by its resumed session id is accepted the same way.
       const initialized = this.initCount >= 1 || proc?.provider === 'claude' || proc?.provider === 'agy'
       const procSessionId = proc?.sessionId ?? proc?.resumedSessionId ?? null
       if (this.daemonRestoreRequired || this.status !== 'idle' || !initialized || !proc?.isAlive()
@@ -2725,7 +2735,8 @@ export class Session {
       const msg = this.withModelAndAccount(this.withWorktreeInstructionNotice(
         init.state === 'waiting_quota' ? '⏳ 账号额度用尽 · 等待后自动恢复原会话'
         : this.selectedProvider === 'claude' && init.state === 'ready'
-          // Antigravity 的原生 init 若还没到，续接要等第一条输入时才由 CLI 确认。
+          // Antigravity 经 ACP 的 session/resume 确认续接的会话并随即公布；没有公布（只有 resumedSessionId）时
+          // 续接要等第一条输入时才算确认。
           || this.selectedProvider === 'agy' && !proc.sessionId
           ? `✅ 已准备恢复上一会话 thread=${prevThreadLabel}`
           : `✅ 已恢复上一会话 thread=${prevThreadLabel}`,
@@ -2930,8 +2941,8 @@ export class Session {
           restore()
           return false
         }
-        // 就地续接（Antigravity 的 rs：agy 不能分叉）：本群从此写所选会话。它的原生 init 可能要等第一条输入
-        // 才出现，进程恢复后就改绑续接点，否则 daemon 重启或进程存活时的 rs 会回到旧会话。
+        // 就地续接（Antigravity 的 rs：agy 不能分叉）：本群从此写所选会话。进程以 session/resume 恢复后就改绑续接点，
+        // 不等第一条输入，否则 daemon 重启或进程存活时的 rs 会回到旧会话。
         const inPlace = launch.kind === 'resume' ? launch.source : null
         if (nextBranchState || inPlace) {
           try {
@@ -4469,8 +4480,16 @@ export class Session {
       this.currentTurnUsageBaseline = total ? { ...total } : null
       this.currentTurnUsageBaselineKnown = true
     })
-    on('turn_input_error', ({ error }) => {
+    on('turn_input_error', ({ error, inputId }) => {
       logError('session: native input processing failed', error)
+      // 后端明确拒绝的追加（带 inputId）：它没有送达，结清这条追加并撤掉等待表情，本轮结束时不再报「缺少确认」。
+      const rejected = inputId ? this.submittedSteering.get(inputId) : undefined
+      if (inputId && rejected && rejected.proc === p) {
+        this.submittedSteering.delete(inputId)
+        this.releaseSteeringReactions(rejected)
+        void feishu.sendTextRaw(this.chatId, `⚠️ ${this.backendLabel(p.provider)} 追加消息未送达，未自动重发：${error}`)
+        return
+      }
       void feishu.sendTextRaw(this.chatId, `⚠️ ${this.backendLabel(p.provider)} 输入处理错误：${error}`)
     })
     on('model_refusal', notice => {
@@ -4832,9 +4851,9 @@ export class Session {
     // Claude result.usage is scoped to the just-finished SDK query; after a
     // resumed session starts with no local total baseline, this is the only
     // accurate per-turn figure we have.
-    // Antigravity's result.usage is always this turn's own figure (AgyProcess derives it from the
-    // CLI's cumulative counter) and null when unknown: use it directly, because a difference of
-    // totals would turn a missing reading (crash, interrupt, usage-less result) into zeros, not MISS.
+    // Antigravity's result.usage is always this turn's own figure (AgyProcess sums the per-request usage of the
+    // ACP prompt responses that made up the turn) and null when any is unknown: use it directly, because a difference
+    // of totals would turn a missing reading (crash, interrupt, usage-less result) into zeros, not MISS.
     const u = this.proc?.provider === 'agy'
       ? r.usage ? { ...r.usage } : null
       : this.currentTurnUsageBaselineKnown
@@ -4864,8 +4883,8 @@ export class Session {
    * 的输入侧占用(proc.lastContextTokens = input+cache_read+cache_creation,
    * 不含 output);Codex 路径继续用 lastUsage.total_tokens。 */
   private currentContextTokens(proc: AgentProcess | null = this.proc): number | null {
-    // Antigravity 只报告整轮累计用量，没有当前上下文占用：lastContextTokens 恒 null（MISS），
-    // 不能像 Codex 那样拿本轮 total 冒充占用。
+    // Antigravity 的占用来自 ACP usage_update（最近一次模型调用的上下文大小）；还没有读数或刚压缩完时为 null
+    // （MISS），不能像 Codex 那样拿本轮 total 冒充占用。
     if (proc?.provider === 'claude' || proc?.provider === 'dsh' || proc?.provider === 'agy') {
       return proc.lastContextTokens ?? null
     }
@@ -4892,12 +4911,21 @@ export class Session {
     const batch = this.pendingMidTurnMsgs.splice(0)
     const reactions = this.pendingReactionIds
     const inputId = randomUUID()
-    const input = { proc, epoch, generation, turn, batch, reactions, consumed: false }
+    const input: SubmittedSteering = { proc, epoch, generation, turn, batch, reactions, consumed: false, submitted: false, turnEnded: false }
     this.submittedSteering.set(inputId, input)
     let retained = false
     let accepted = false
     const ownsInput = () => this.proc === proc && this.procEpoch === epoch
       && this.steeringGeneration === generation && proc.isAlive()
+    // The turn's result can arrive while this submission is still in flight (a backend may still be
+    // reading an attached image). That result's unconsumed-input check leaves the entry to this
+    // submission, which settles it once its outcome is known.
+    const settleAfterTurnEnd = (report: boolean): void => {
+      if (!input.turnEnded || input.consumed || this.submittedSteering.get(inputId) !== input) return
+      this.submittedSteering.delete(inputId)
+      this.releaseSteeringReactions(input)
+      if (report) this.reportUnconsumedSteering(input.batch.length)
+    }
     const operation = Promise.resolve().then(async () => {
       if (!ownsInput()) return
       const blocked = this.disabledClaudeSourceMessage(proc.tokenSourceId)
@@ -4912,9 +4940,14 @@ export class Session {
         retained = true
         return
       }
+      input.submitted = true
       // Only user_input_consumed owns the rendering boundary. The backend
       // can acknowledge a queued message well before the model sees it.
+      settleAfterTurnEnd(true)
     }).catch(async error => {
+      input.submitted = true
+      // The failure message below already tells the user; don't also report it as unconfirmed.
+      settleAfterTurnEnd(false)
       logError('session: steering input failed', error)
       await feishu.sendTextRaw(this.chatId, `❌ 追加消息${input.consumed ? '已确认进入执行流，但提交回执异常' : '提交未获确认，未自动重发'}：${messageOf(error)}`)
     }).finally(() => {
@@ -4947,15 +4980,24 @@ export class Session {
     let count = 0
     for (const [id, input] of this.submittedSteering) {
       if (input.proc !== proc) continue
+      if (!input.submitted) {
+        // Still being submitted: its own outcome settles it (a backend that declines returns false
+        // and the batch runs as the next input, which must not be reported as unconfirmed).
+        input.turnEnded = true
+        continue
+      }
       this.submittedSteering.delete(id)
       this.releaseSteeringReactions(input)
       count += input.batch.length
     }
-    if (count) {
-      const message = `本轮已结束，但 ${count} 条追加消息缺少原生处理位置确认，未据此换卡或自动重发。`
-      logDiagnostic('session: additional input consumption unconfirmed')
-      void feishu.sendTextRaw(this.chatId, `⚠️ ${message}`)
-    }
+    this.reportUnconsumedSteering(count)
+  }
+
+  private reportUnconsumedSteering(count: number): void {
+    if (!count) return
+    const message = `本轮已结束，但 ${count} 条追加消息缺少原生处理位置确认，未据此换卡或自动重发。`
+    logDiagnostic('session: additional input consumption unconfirmed')
+    void feishu.sendTextRaw(this.chatId, `⚠️ ${message}`)
   }
 
   /** Freeze the presentation at the native input item, not at request ACK.
@@ -6524,7 +6566,17 @@ export class Session {
   ): Promise<string> {
     if (selectedTokenSourceId && (!ts || !ts.enabled || ts.agent !== provider)) return '  |  额度 MISS'
     if (ts?.agent === provider && ts.enabled && (provider === 'claude' || provider === 'dsh' || provider === 'agy' || ts.codexApiProvider)) {
+      // Antigravity 的后台额度每 5 分钟才读一次（每次要起一个 agy 进程）：一轮结束后补读一次（60 秒内至多一次），
+      // 供 hi、单聊面板与下一轮 footer 使用；这一次 footer 只读缓存，不等它。
+      if (ts.kind === 'agy') refreshTokenSourceUsageSoon(ts)
       const snap = await ts.readUsage()
+      if (snap.state === 'ok' && snap.kind !== 'balance' && ts.kind === 'agy') {
+        // 同组模型共用 5h 与周额度：只显示当前模型所在组的窗口；认不出所在组时为 MISS，不拿别组的额度充数。
+        const windows = agyModelUsageWindows(snap, { id: model ?? '', display: model ? tokenSourceRuntimeModel(ts, model)?.display : null })
+        const credits = snap.credits !== undefined ? codexCreditsSummary(snap.credits) : null
+        return (windows ? this.fmtDualWindowSuffix(windows.fiveHour, windows.weekly) : '  |  额度 MISS')
+          + (credits ? ` · ${credits}` : '')
+      }
       if (snap.state === 'ok' && snap.kind !== 'balance') {
         const fiveHour = snap.windows.find(w => w.kind === 'fiveHour')
         if (ts.kind === 'claude-subscription' || ts.kind === 'reclaude') {
@@ -6753,10 +6805,10 @@ export class Session {
     if (opts.hasFreshResult) {
       const ctxTokens = snapshot.contextTokens
       const ctxMax = snapshot.contextLimit
-      // Claude 路径分母已是 SDK 实测窗口、分子是输入侧占用,走纯除法(baseline=0);
-      // Codex 路径保留 12K baseline 扣减。
-      const isClaude = turn.provider === 'claude'
-      const ctxPercent = cards.footerContextPercentLabel(ctxTokens, ctxMax, isClaude ? 0 : undefined)
+      // Claude 路径分母已是 SDK 实测窗口、分子是输入侧占用,走纯除法(baseline=0);Antigravity 的 usage_update
+      // 报的就是实际上下文大小与容量,同样不扣;Codex 路径保留 12K baseline 扣减。
+      const rawContext = turn.provider === 'claude' || turn.provider === 'agy'
+      const ctxPercent = cards.footerContextPercentLabel(ctxTokens, ctxMax, rawContext ? 0 : undefined)
       if (ctxPercent) line1Parts.push(`🧠 ${ctxPercent}`)
       const cost = snapshot.lastTurnDelta?.costUsd ?? 0
       if (cost > 0) line1Parts.push(`💰 $${cost.toFixed(3)}`)

@@ -875,7 +875,7 @@ type ResumeFinish = (
 ) => TempSelectionResult
 
 /**
- * Antigravity CLI 的 rs：agy 不能分叉，所选会话在本群就地续接（`--conversation`）。已被别的群使用
+ * Antigravity CLI 的 rs：agy 不能分叉，所选会话在本群就地续接（ACP `session/resume`）。已被别的群使用
  * （保存的续接点或存活的进程）的会话拒绝续接，本群绑定不变：两个群续接同一会话会同时写入它。
  */
 async function resumeInPlace(
@@ -902,7 +902,8 @@ async function resumeInPlace(
     if (claimedAgyConversations.get(sourceId) === s.sessionName) claimedAgyConversations.delete(sourceId)
   }
   const proc = s.proc
-  // 以进程确实恢复在所选会话上为准；原生 init 可能等第一条输入才出现，在那之前用 resumedSessionId 识别。
+  // 以进程确实恢复在所选会话上为准：session/resume 成功后进程即公布该会话（已接入）；没有公布时只能用
+  // resumedSessionId 识别，等第一条消息再确认。
   if (!proc?.isAlive() || proc.provider !== 'agy' || (proc.sessionId ?? proc.resumedSessionId) !== sourceId
     || s.lastSessionId !== sourceId) {
     return finish(false, '续接进程没有确认所选会话；为避免误判，本次不标记为续接成功', 'unknown', proc?.sessionId ?? null)

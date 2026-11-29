@@ -33,7 +33,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 
 ## 模块边界
 
-- 一个群只有一个 Session 和一个当前主进程。Codex 使用 app-server JSON-RPC，Claude Code 及其第三方来源使用 Agent SDK streaming input，DSH 使用独立 Node 子进程和 Cordis stdio 桥接，Antigravity CLI 使用本机 `agy` 的无头 stream-json 子进程（stdin/stdout 逐行 JSON，一轮一个 result）；不引入 tmux、JSONL 队列或旁路进程控制。
+- 一个群只有一个 Session 和一个当前主进程。Codex 使用 app-server JSON-RPC，Claude Code 及其第三方来源使用 Agent SDK streaming input，DSH 使用独立 Node 子进程和 Cordis stdio 桥接，Antigravity CLI 使用本机 `agy acp` 子进程（官方 ACP 服务，stdin/stdout 换行分隔的 JSON-RPC 2.0，一次输入一个 `session/prompt`）；不引入 tmux、JSONL 队列或旁路进程控制。
 - 单聊（p2p）不对应项目：不建 Session、不写状态、不启动任何东西，任何消息只回只读面板（`p2p-panel.ts`），没有按钮，操作都留在群里。跨项目总览（读者看得到的全部活跃项目、全部账号额度、主机）只在单聊面板，群里的 `hi` 只显示本项目的状态、模型、实际账号及其额度。细节见 `src/AGENTS.md`。
 - 启动、重启与恢复类状态卡/通知（`🚀 启动`、`🔁 重启`、`🔁 恢复上一会话`、`✅ 已就绪 / 已恢复` 等）在模型行后标注本次账号分配结果：`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`；订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，显式 `hi 备注` 在启动前就写该账号。冷启动第 1 个 turn 从 `Waiting...(0s)` 起同样标注，且「📥 收到 (N) 🚀」标题在 🚀 后写同一个账号（开卡时写计划中的分配，进程就绪后用实际分配的账号原地重绘该面板）；开始回答后及后续 turn 的 footer 仍固定为 `agent · 模型名/effort`。
 - DSH 的 `deepseek-harness` 与 Claude 兼容的 `deepseek` 共用 DeepSeek 凭据和平台地址；`dsh-glm` 与 `glm` 共用 GLM Coding Plan 账号，前者通过原生 pi-ai 适配器接入。共享凭据只存一份，模型、effort 和可见性按 Agent 保留；旧配置冲突必须明确报错，任一 setup 入口均更新共享账号。运行时经更新器选择 latest，子进程需要 Node 22.19+（22.x）或 24+；`src/dsh-bridge.ts` 仅在该子进程加载。启动补丁按实际安装的 profile 判断是否已自带 ask-user 工具，避免重复注册；模型接入链需要的 credentials 服务保持启用，凭据仍只由环境变量注入。
@@ -49,7 +49,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - Token Source 统一管理账号、凭据、模型目录、启动环境和额度。内置来源通过 factory 注册（`token-source-builtins.ts`）；模型与 Agent 身份动态读取来源目录，沿用目录声明的 effort；来源禁用或刷新失败显示 `MISS`。
   - Claude Code 订阅（`claude-sub`）独立复用本机原生登录态，可与第三方来源共存。
   - reclaude（来源 id 与类型均为 `reclaude`，Agent 为 Claude Code）是第三方 Claude Code 启动器：登录态、组织绑定和网络路由归 reclaude 管理，Lodestar 只经它启动 Claude Code，不读取、不保存其凭据。PATH 或 `~/.local/bin` 中找到 `reclaude` 命令（或 `[token_source.reclaude].bin` 指定）即自动启用，`enabled = false` 关闭；`org` 固定组织，省略时跟随 `reclaude org use` 的当前组织。进程以 `reclaude --org <组织 ID> cli <Claude Code 参数>` 启动。reclaude 的会话记录保存在各组织自己的绑定目录，与其他 Claude 来源共用的原生目录相互独立：`rs` 只列当前来源的目录，跨目录续接明确报错，不交给原生报找不到会话。细节见 `src/AGENTS.md`。
-  - Antigravity CLI（来源 id、类型与 Agent 均为 `agy`）：Lodestar 只调用本机安装的 agy，登录（OAuth）或 API Key 由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置。`[token_source.agy].bin` 指定、PATH 或官方默认安装目录（`~/.local/bin/agy`，Windows `%LOCALAPPDATA%\agy\bin\agy.exe`）找到命令即自动启用，`enabled = false` 关闭；模型目录来自 `agy models`，额度不读取（不适用）。细节见 `src/AGENTS.md`。
+  - Antigravity CLI（来源 id、类型与 Agent 均为 `agy`）：Lodestar 只调用本机安装的 agy，登录（OAuth）或 API Key 由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置。`[token_source.agy].bin` 指定、PATH 或官方默认安装目录（`~/.local/bin/agy`，Windows `%LOCALAPPDATA%\agy\bin\agy.exe`）找到命令即自动启用，`enabled = false` 关闭；模型目录来自 `agy models`；额度来自只读的 `agy -p /usage --output-format json`（按模型组给出 5h 与周窗口，不启动回合、不耗额度）与 `agy -p /credits`（G1 积分，免费账号没有、不显示）。细节见 `src/AGENTS.md`。
   - 通用中转站按 `[relay.<site_id>]` 配置，由 `token-source-relay.ts` 生成来源（id `relay:<site_id>:<agent>`）：`anthropic` 类型只提供 Claude Code，`openai` 类型同时生成 Codex 与 DeepSeek Harness 两个来源。站点只保存 API Key、地址、协议类型和可选余额脚本，不绑定具体厂商。旧 `packy`、`packy-secondary`、`packy-codex` 来源与其配置已移除，残留在配置里的这些节不再读取，也不阻断启动。
 - MD 首页与模型目录：
   - 首页按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，底层 Agent id 仍为 `claude`、`codex`、`dsh`、`agy`；reclaude 列在 Claude Code 组；各组的中转站站点收在一行「中转站」下，点开后再选站点。两个 DeepSeek 来源都显示为 DeepSeek。
@@ -61,12 +61,12 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - 缓存与刷新节奏：
   - footer 固定为 `agent · 模型名/effort`。`md` 首页、额度与身份面板等普通交互只读缓存；用户手动点开账号模型列表可立即按需刷新，翻页与显隐重绘复用快照。
   - Codex 订阅模型目录和额度的主动轮询均为每 2 小时，主动失败重试不早于该间隔。同账号存在运行中的原生 Codex 进程时，额度优先复用其连接，每分钟兜底并在额度通知及回合结束时及时回读；同账号并发合并，原生通知仅作刷新信号，不直接写额度；运行连接失败不隐式退回冷启动。手动目录查询和常驻 Codex 自身刷新属于允许额外消耗的被动刷新，不受主动周期限制。
-  - 其他来源按模型目录每 5 分钟、额度每 60 秒刷新，启动首次预热可等待。reclaude 例外：额度随每次目录刷新（每 5 分钟及手动刷新模型列表）与目录一并读取，不按 60 秒单独查询。
+  - 其他来源按模型目录每 5 分钟、额度每 60 秒刷新，启动首次预热可等待。reclaude 例外：额度随每次目录刷新（每 5 分钟及手动刷新模型列表）与目录一并读取，不按 60 秒单独查询。Antigravity CLI 例外：每次读额度都要起一个 agy 进程（实测约 7 秒、200 MB），后台每 5 分钟读一次（失败重试同样不早于 5 分钟），另在 agy 回复 footer 生成时补读一次（60 秒内至多一次，不等结果，footer 只读缓存）。
   - 用户任务首次启动或真实耗尽换号在没有可选缓存时允许一次按需额度回读，已观测的真实重置时间到达时可按账号和时间去重确认一次；每分钟等待只读缓存，不能以兜底唤醒时间触发冷查询。额度按账号和平台共享缓存及并发请求。
   - Codex 额度查询的瞬态连接错误先在同一共享请求内最多尝试 3 次（间隔 1s、4s），真实限频与认证失败不立即重试；主动查询最终失败后不早于对应正常间隔重试；运行连接的被动额度刷新沿用共享失败冷却，两者均遵守上游更长 Retry-After。
   - 回复 footer 最终刷新失败可按原格式直接展示同账号成功缓存，不加缓存或刷新失败标注，无缓存或认证失败仍 MISS；主动额度面板同样只读缓存，诊断保留在后台日志和账号状态。
 - 额度展示与 Codex 选号：
-  - 窗口额度保留原紧凑倒计时格式 `4.1h·7%·[6.9d·17%]`，reclaude 与 Claude 订阅窗口格式相同；Codex 有消费积分时追加 `积分 62.5k`，积分未知显示 MISS、确认没有则省略；订阅窗口耗尽且没有积分才判定额度用光。余额显示 `余额 $…` / `余额 ¥…`。
+  - 窗口额度保留原紧凑倒计时格式 `4.1h·7%·[6.9d·17%]`，reclaude 与 Claude 订阅窗口格式相同；Antigravity 同组模型共用额度，footer 只取当前模型所在模型组的 5h 与周窗口（认不出所在组为 MISS，不拿别组充数），有 G1 积分时追加 `积分 N`；Codex 有消费积分时追加 `积分 62.5k`，积分未知显示 MISS、确认没有则省略；订阅窗口耗尽且没有积分才判定额度用光。余额显示 `余额 $…` / `余额 ¥…`。
   - Codex 只展示接口实际返回的窗口，成功响应未返回短窗时不补造 5h、满额或重置时间；查询失败和已返回窗口缺值仍保留错误或 MISS。
   - 仅剩积分的账号排在有订阅余量的账号后，按积分余额降序。Plus 未返回短窗时按实际周额度评分，可参与 Ultra 自动选择，无需消费积分；返回短窗的 Plus 仍需本计量桶可用积分才能参与 Ultra，无积分排除、积分未知显示 MISS。有积分的 Pro 不受 Ultra 的 0.5 份周余量门槛限制。
   - 不据积分绕过模型权限或强制计费来源；`ordinaryUsageAllowed=false` 与 `rate_limit_reached` 仅表示套餐内额度不可用，有本计量桶积分时仍可选；工作区积分/用量限制、消费限制和真实请求耗尽仍有效。
@@ -74,9 +74,9 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - Lodestar Agent 不支持调用 Claude 订阅，遵守 Claude 用户协议；中转站等第三方来源的 Claude 模型仍可调用。reclaude 运行在订阅登录上，与 Claude 订阅一样排除。身份目录与新建/续跑入口仅按来源 ID 与类型排除 Claude 订阅与 reclaude，不按模型名称或显示名限制。此限制只作用于 Lodestar Agent，不影响主会话的 Claude 订阅/reclaude 能力或原生委派工具。
 - `AgentService` 的委派进程与主会话共用启动入口。主 Agent、委派 Agent 和原生子 Agent 均可继续派工，不设置 Lodestar 委派层数上限，保留原生委派工具；独立服务/软件的项目调用不提供提问或回答接口，新建和续跑均须自主执行、验证直至完整完成目标，不能以索取输入、计划或部分工作结束；真实阻断和故障须如实报告；后续委派继承项目、对话 ID（`chat_id`）和交互约定，并纳入父任务的取消树。会话委派与 `--project` 项目调用都只返回结果和本地文件路径，由调用方处理交付；不注入主会话交付提示词，不执行结果中的交付标记，新建与续跑一致。具体生命周期约束见 `src/AGENTS.md`。
 - Agent 执行任务中的调用必须绑定会话，不得通过 `--project`、清除环境或借用项目凭据脱离会话；独立服务/软件调用必须显式 `--project`。项目调用默认不建卡（结果只回调用方），需要群内可见时由调用方显式请求：CLI `--card`、HTTP `display: "card"`；会话委派始终使用自己的卡片，`display: "silent"` 对会话调用报错。对话 ID（`chat_id`）标识调用绑定对象；原生 `session_id` 是后端会话唯一 ID，与对话 ID 不同，`run_id` 仅标识一次调用。恢复限同一项目、同一对话 ID，允许会话/项目两种绑定之间续跑；未知归属、跨项目和跨对话 ID 均报错。会话委派与项目调用均不设置本地并发或任务数量上限，上游限制与启动失败按实际错误报告。
-- `managed-skills.ts` 同源生成 Codex/Claude standalone Skill 和 Claude 本地插件。GLM/DeepSeek 通过插件加载 Skill，不为此重新引入 user settings 和凭据。
-- 同 provider/source 调用 `setModelSettings`；Claude 后续 turn 生效，Codex 持久设置在重启后生效，Antigravity 在下一轮之前以 `--conversation` 换新进程生效。跨 provider/source 只在空闲时换进程，resume id 按 provider 隔离。
-- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。Antigravity CLI 本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）、回合中追加输入和交互提问：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 以一次性 `agy -p /compact` 完成。共享接口须表达后端差异。
+- `managed-skills.ts` 同源生成 Codex/Claude standalone Skill 和 Claude 本地插件。GLM/DeepSeek 通过插件加载 Skill，不为此重新引入 user settings 和凭据。Antigravity CLI 读取 `~/.gemini/config/skills/<name>/SKILL.md`（实测不读 `~/.claude/skills`），只在 agy 已建立 `~/.gemini/config` 时同步，不为没装 agy 的用户建目录；不写跨工具共用的 `~/.agents/skills`（Codex 等会读到重复的 Skill）。
+- 同 provider/source 调用 `setModelSettings`；Claude 后续 turn 生效，Codex 持久设置在重启后生效，Antigravity 经 ACP `session/set_model` 生效（空闲时立即下发，执行中则在下一轮之前下发，不换进程）。跨 provider/source 只在空闲时换进程，resume id 按 provider 隔离。
+- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。Antigravity CLI 经 ACP 支持回合中追加（再发一个 `session/prompt` 即 steer）、交互提问（`elicitation/create` 转为 AskUserQuestion 卡）、图片输入、上下文占用（`usage_update`）、`session/cancel` 打断与项目 `.mcp.json`；它本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 在同一 ACP 会话里发送 `/compact`。共享接口须表达后端差异。
 - Claude 原生安全分类器拦截（SDK `model_refusal_fallback` / `model_refusal_no_fallback`）必须在群里另发独立提醒卡，写明原模型、降级模型与类别，不能当未知事件丢弃；会话级降级后 footer 显示实际在答的模型，`md` 重选原模型必须真正切回。实现约束见 `src/AGENTS.md`。
 - `cardkit.ts` 独占生产卡的队列、sequence、TTL 重开、元素计数和写入失败状态。正文按完整 block 插入静态元素，footer 用 replace；模板和 Session 不直调 Card Kit HTTP。
 - 飞书群解散事件 `im.chat.disbanded_v1` 必须注册（处理在 `chat-disband.ts`，daemon 只接线）：收到后停止该群的 Session（`announce: false`）、`dispose`、从 registry 删除并刷新 alive marker；群名绑定确实指向该群时才 `clearSessionConversationState(sessionName, chatId)`（它按群名无条件清理，所以 stop 结束后才挑名字、每个名字清理前再核对一次，stop 期间同名群改走的绑定不清），否则只清该群自己的活跃时间、租约和群名缓存（`forgetChatState`），同名的另一个群不受影响；项目目录和云空间文件不删除。应用需在开放平台订阅该事件。
@@ -84,12 +84,12 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - `worktree.ts` 管理 `work/*` 分支和同级 `<project>[name]` 工作区。
 - 文件交付（`[[send: /abs/path]]`）：
   - 按每个文件的实际大小自动选择交付方式：不超过 30 MB（30 × 1024 × 1024 字节）走聊天附件，超过则上传云空间，同轮可混合。没有 `files` 命令或工作目录开关。不按轮次或进程固定交付模式，不追加提示词或重启进程。
-  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；各后端及两种交付方式共用同一份中文原文（Antigravity CLI 没有系统提示词参数，放在新会话的第一条输入里、接在用户正文之后）。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
+  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；各后端及两种交付方式共用同一份中文原文（Antigravity CLI 经 ACP 的 `_meta.antigravity.systemPrompt.append` 追加到系统提示，新建与续接会话都带上）。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
   - `group-file-delivery.ts` 按项目主群 chat_id 持久绑定唯一云空间目录，首次交付大文件时创建，目录名与主群实时群名一致，跨轮次和重启复用；WT 群与 BTW/FK 临时群一律进主群目录，临时群自己不建目录，解析不到主群时明确报错。不同主群之间不能混用目录，失效绑定不得自动重建空目录。忽略旧 v1/v2 的群和工作目录开关，保留已有文件夹绑定、管理者及远端文件。
   - 云空间卡只列本轮云空间文件，管理按钮打开本群全部历史云空间交付文件的原生飞书目录；交付发起人获 full_access、群获 view，不转移所有权或开放公网分享。超过 20 MB 分片上传，限额由上游判断，失败不自动切换通道。
   - 原附件/图片通道保留，旧聊天附件不删除、不自动迁移。记录由 `paths.ts` 定义，远端文件不自动清理，模板不读取文件。
 - Codex 生图超过 30 MB 时自动转云空间交付；其余图片与提示词默认放在同一个折叠面板，提示词包含完成事件补回的内容，不在折叠标题中展开。图片成功嵌入后不再单发；无法嵌入时按用户要求单独发图。关闭或换卡前等待所属图片上传和写入完成。
-- 单聊面板的账号额度展示全部已配置账号，一账号一块（首行账号名，每个窗口一行，如 `5h　▰▰▱▱▱▱ 34%　4.1h`；总周额度 `周` 固定排在最后，模型专属周额度只写模型名 `Fable`、`Opus`，不再重复「周」字）；DeepSeek、GLM 不按 Agent 重复展示。群里 `hi` 只显示本项目进程实际使用的那一个账号的额度。Codex 只显示主额度，不显示 Spark/gpt-reserve；Codex 账号可用的重置卡次数来自 `account/rateLimits/read` 的 `rateLimitResetCredits.availableCount`，写作 `重置卡 N`，这不是飞书换卡计数，也不加入回复 footer。GLM 月工具只显示百分比，无底部说明。
+- 单聊面板的账号额度展示全部已配置账号，一账号一块（首行账号名，每个窗口一行，如 `5h　▰▰▱▱▱▱ 34%　4.1h`；总周额度 `周` 固定排在最后，模型专属周额度只写模型名 `Fable`、`Opus`，不再重复「周」字）；DeepSeek、GLM 不按 Agent 重复展示；Antigravity 每个模型组的每个窗口各占一行（`Gemini 周`、`Claude/GPT 5h`、`Claude/GPT 周`，组按接口顺序、组内 5h 在前；已用百分比取 100 减 agy 自己显示的剩余百分比，两边相加恰为 100%；还没开始计时的窗口（agy 报告满额且重置时间为 1970-01-01）显示「未开始」，不估算重置时间——实测窗口在首次使用时才开始计时，重置为首次使用加 5 小时/7 天）。群里 `hi` 只显示本项目进程实际使用的那一个账号的额度。Codex 只显示主额度，不显示 Spark/gpt-reserve；Codex 账号可用的重置卡次数来自 `account/rateLimits/read` 的 `rateLimitResetCredits.availableCount`，写作 `重置卡 N`，这不是飞书换卡计数，也不加入回复 footer。GLM 月工具只显示百分比，无底部说明。
 - Claude 订阅账号的额度明细显示到登录最早可能结束的剩余时间（`凭据剩余 23.2d`；单聊面板跟在账号名后，群里 `hi` 为额度面板首行），只来自原生 `claude auth status --json` 的 `loginExpiresAt`，不读取钥匙串、凭据文件或令牌，也不改用其他来源；按原生口径取最晚到期前 3 天为最早结束，倒计时格式同距重置，显示不超过 7.0d 橙色，显示为小时或分钟（`凭据剩余 21.6h`）或已过最早结束（`凭据可能已到期`）红色；缺失或原生输出无法识别为 `凭据 MISS`，额度查询失败时不显示，不加入回复 footer。实现约束见 `src/AGENTS.md`。
 - 群里 `hi` 的状态行与 `bl` 在会话状态后追加仍在运行的子 Agent 与后台进程数，单聊面板的活跃项目把它写在项目名下面的单独一行并接着写运行时长，实际账号与当前模型写在同一行，主机区另有工作目录所在磁盘的 `占用 80% · 剩余 15G`，写法同运行任务卡预览：子 Agent 用 🤖、后台进程用 ⏳，紧接数量（`🤖2·⏳1`，0 省略），使主线程空闲但后台仍在工作的会话不再只显示「空闲」；后台进程优先取后端实时集合（Claude SDK 电平、Codex 后台终端），读取失败显示 `⏳MISS`，不当作 0。实现约束见 `src/AGENTS.md`。
 - `codex-reset [备注]` 显式使用一次账号重置卡；省略备注只取当前运行账号，账号未知时要求指定。调用原生 `account/rateLimitResetCredit/consume`，同一消息及其网络重试复用幂等标识；按四种原生 outcome 展示结果，之后重新读额度，不能推算卡数或掩盖已扣卡后的刷新/关闭失败。

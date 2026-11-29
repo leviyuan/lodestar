@@ -128,7 +128,7 @@ test('the shared Claude launch passes the selected OpenRouter slug to its role e
   }
 })
 
-test('Antigravity launches pass the exact catalog slug, never fork, and give delegated resumes their instructions', () => {
+test('Antigravity launches pass the exact catalog slug, never fork, and carry the instructions, user-input mode and project profile', () => {
   const previous = listTokenSources()
   resetTokenSourceRegistry()
   const source: TokenSource = {
@@ -154,18 +154,25 @@ test('Antigravity launches pass the exact catalog slug, never fork, and give del
     expect(proc.opts.command).toBe('/opt/agy')
     expect(proc.opts.modelSlug).toBe('gemini-4-neon-xhigh')
     expect(proc.opts.resolveModelSlug('gemini-5-preview', 'default')).toBe('gemini-5-preview')
-    expect(proc.opts.instructionsOnResume).toBe(false)
+    expect(proc.opts.developerInstructions).toBe('约定')
+    expect(proc.opts.allowUserInput).toBeUndefined()
+    expect(proc.opts.profile).toBeUndefined()
     expect(proc.isAlive()).toBe(true)
+    const service = createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', allowUserInput: false,
+      profile: { loadProjectMcp: false } }).process as any
+    expect(service.opts.allowUserInput).toBe(false)
+    expect(service.opts.profile).toEqual({ loadProjectMcp: false })
     // 档位在目录里但没有原生 slug：不拼接，直接报错。
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'max' })).toThrow('Antigravity 模型目录中没有 gemini-4-neon/max')
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'low' })).toThrow('model effort unavailable')
     const ref = { provider: 'agy' as const, sessionId: 'conv-1', cwd: '/tmp' }
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'fork', source: ref } }))
       .toThrow('Antigravity CLI 本身不支持分叉或回退会话：无头模式拒绝 /fork、/rewind，ACP 也没有 fork 能力')
+    // 续接（含委派续跑）同样带上本次的约定：经 ACP 系统提示追加，新建与续接一致。
     const worker = createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'resume', source: ref },
-      hostEnv: { LODESTAR_AGENT_ROLE: 'worker' } }).process as any
+      developerInstructions: 'worker 约定', hostEnv: { LODESTAR_AGENT_ROLE: 'worker' } }).process as any
     expect(worker.resumedSessionId).toBe('conv-1')
-    expect(worker.opts.instructionsOnResume).toBe(true)
+    expect(worker.opts.developerInstructions).toBe('worker 约定')
     source.enabled = false
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high' })).toThrow('token source disabled: agy')
   } finally {

@@ -8,7 +8,8 @@ import { codexCreditsSummary, fmtCountdown } from './usage'
 // - 每个额度窗口单独一行：`名称　进度条 已用%　N`；距重置与凭据共用 fmtCountdown（m / 一位小数的 h、d），
 //   倒计时后不再跟「后重置」。
 // - 总周额度排在最后一行；模型专属周额度只写模型名（`Fable`、`Opus`、`OAuth 应用`），不再重复「周」字。
-// - 整窗未知只写一次 MISS；已用已知而重置时间未知写「重置时间 MISS」；GLM 月工具只显示百分比。
+// - 整窗未知只写一次 MISS；已用已知而重置时间未知写「重置时间 MISS」；还没开始计时的窗口写「未开始」；GLM 月工具只显示百分比。
+// - 原生报告的账号档位（Antigravity）写在账号行第一项。
 // - 积分、重置卡确认为零时省略，未知写 MISS；金额符号紧贴数字，与回复 footer 一致。
 // - 颜色只看显示值（百分比、进度条与凭据倒计时），同一文案颜色不变。
 
@@ -85,12 +86,14 @@ function resetText(window: UsageWindowUnified): string | null {
   return remaining <= 0 ? '已重置' : fmtCountdown(remaining)
 }
 
-/** 一个窗口一行：`5h　▰▰▱▱▱▱ 34%　4.1h`。整窗未知只写一次 MISS，所以 `名称　MISS` 只表示什么都不知道。 */
+/** 一个窗口一行：`5h　▰▰▱▱▱▱ 34%　4.1h`。整窗未知只写一次 MISS，所以 `名称　MISS` 只表示什么都不知道。
+ * 还没开始计时的窗口（首次使用才开始，原生没有重置时间）写灰色「未开始」，不是 MISS。 */
 function windowLine(window: UsageWindowUnified): string {
   const label = escape(windowLabel(window))
   const shown = shownPercent(window.percent)
   const used = shown === null ? 'MISS' : `${usageBar(shown)} ${percentText(shown)}`
   if (window.kind === 'monthly') return `${label}　${used}`
+  if (window.notStarted === true) return shown === null ? `${label}　MISS` : `${label}　${used}　${grey('未开始')}`
   const reset = resetText(window)
   if (reset === null) return shown === null ? `${label}　MISS` : `${label}　${used}　${grey('重置时间 MISS')}`
   return `${label}　${used}　${grey(reset)}`
@@ -165,7 +168,9 @@ function usageDetail(snapshot: UsageSnapshotUnified | undefined): AccountUsageDe
   // 脚本给的不是窗口对象时，这一项按整窗未知处理。
   const windows = weeklyLast(snapshot.windows)
     .map(window => typeof window === 'object' && window !== null ? windowLine(window) : '额度　MISS')
-  const facts: string[] = windows.length ? [] : ['额度 MISS']
+  // 原生报告的账号档位（Antigravity 的 `Google AI Ultra` 等）是账号行的第一项。
+  const tier = typeof snapshot.tier === 'string' ? snapshot.tier.trim() : ''
+  const facts: string[] = [...(tier ? [escape(tier)] : []), ...(windows.length ? [] : ['额度 MISS'])]
   const credits = snapshot.credits !== undefined ? codexCreditsSummary(snapshot.credits) : null
   if (credits) facts.push(credits)
   if (snapshot.resetCredits !== undefined && snapshot.resetCredits !== 0) facts.push(`重置卡 ${resetCardCount(snapshot.resetCredits)}`)

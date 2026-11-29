@@ -2,9 +2,28 @@ import { describe, expect, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { removeManagedSkill, syncClaudePluginSkill, syncManagedSkill } from './managed-skills'
+import { agyManagedSkillRoot, defaultManagedSkillRoots, removeManagedSkill, syncClaudePluginSkill, syncManagedSkill } from './managed-skills'
 
 describe('managed skill sync', () => {
+  test('Antigravity CLI gets the Skills in its own user Skill directory only once agy has a config directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'lodestar-managed-agy-'))
+    try {
+      // 没装或没运行过 agy：不创建 ~/.gemini，也不把它列为目标目录。
+      expect(agyManagedSkillRoot(home)).toBeNull()
+      expect(defaultManagedSkillRoots(home)).toEqual([join(home, '.codex', 'skills'), join(home, '.claude', 'skills')])
+      expect(existsSync(join(home, '.gemini'))).toBe(false)
+
+      mkdirSync(join(home, '.gemini', 'config'), { recursive: true })
+      const agyRoot = join(home, '.gemini', 'config', 'skills')
+      expect(agyManagedSkillRoot(home)).toBe(agyRoot)
+      expect(defaultManagedSkillRoots(home)).toEqual([join(home, '.codex', 'skills'), join(home, '.claude', 'skills'), agyRoot])
+      syncManagedSkill({ name: 'feishu-notify', body: 'notify-v1\n' }, defaultManagedSkillRoots(home))
+      expect(readFileSync(join(agyRoot, 'feishu-notify', 'SKILL.md'), 'utf8')).toBe('notify-v1\n')
+      // 不写跨工具共用的 ~/.agents/skills（Codex 等也会读，造成重复）。
+      expect(existsSync(join(home, '.agents'))).toBe(false)
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+
   test('installs to every backend root and updates daemon-owned content', () => {
     const root = mkdtempSync(join(tmpdir(), 'lodestar-managed-skills-'))
     const codex = join(root, 'codex')

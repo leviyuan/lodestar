@@ -18,6 +18,8 @@ function fixture(profile: 'default' | 'xdg' | 'override') {
     join(root, '.codex', 'skills'),
     join(root, '.claude', 'skills'),
     join(dataDir, 'managed-claude-plugin', 'skills'),
+    // Antigravity CLI user Skills.
+    join(root, '.gemini', 'config', 'skills'),
   ]
   for (const skillRoot of skillRoots) {
     mkdirSync(join(skillRoot, 'lodestar-files'), { recursive: true })

@@ -33,7 +33,7 @@ Token Source 管理账号凭据、模型目录、启动环境、默认模型、e
 | OpenRouter | `[token_source.openrouter]` 或本机 Claude settings；默认精选六个家族最新版（含 Gemini Flash、MiMo Pro），账号目录验证能力，MD 面板维护显隐 |
 | 通用中转站 | `[relay.<site_id>]`；`anthropic` 站点用于 Claude Code，`openai` 站点提供 Codex 和 DeepSeek Harness 两个来源视图 |
 | DeepSeek Harness | `[token_source.deepseek-harness]`；模型、effort 与上下文容量来自当前安装的 DSH 原生目录 |
-| Antigravity CLI | 本机找到 `agy` 命令即启用，`[token_source.agy]` 可选；登录与 API Key 由 agy 自己管理，模型与档位来自 `agy models` |
+| Antigravity CLI | 本机找到 `agy` 命令即启用，`[token_source.agy]` 可选；登录与 API Key 由 agy 自己管理，模型与档位来自 `agy models`，额度来自只读的 `agy -p /usage` |
 | DSH GLM Coding Plan | `[token_source.dsh-glm]` 或复用 `glm`；账号接口返回模型，DSH 原生适配器提供能力和推理档位 |
 
 Claude 订阅统一由 `claude-sub` 管理登录验证、模型目录和额度，在 `md` 中选择“Claude Code 订阅”。
@@ -52,7 +52,7 @@ Claude 订阅统一由 `claude-sub` 管理登录验证、模型目录和额度�
 
 各账号共享默认目录下的 `projects`、`tasks`、`file-history`、`plans`，凭据与账号设置各自独立。`claude-session-lease.ts` 按共享历史真实路径和原生 session ID 管理 daemon 内的写入互斥：新会话和分叉先分配原生 UUID，恢复沿用原 ID，分叉在原生初始化完成前还保护源会话。只有确认原生进程退出才释放写入权；纯账号/模型/额度控制查询不取得写入权，不允许提交用户任务。历史路径按实际 cwd 归一化，兼容长路径编码及原生项目目录名覆盖。
 
-`model` 按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Antigravity 在下一轮之前以 `--conversation` 换新进程后使用，Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
+`model` 按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Antigravity 经 `session/set_model` 不换进程即生效（执行中则在下一轮之前下发），Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
 
 OpenRouter 保持自己的精选模型规则。通用中转站只按站点协议读取 `/v1/models`，每个站点按其协议生成可用 Agent 来源；`openai` 站点的 Codex 与 DSH 视图共享 Key 和地址，但分别使用 Responses 与 OpenAI Completions。
 
@@ -131,29 +131,33 @@ Agent 运行依赖由 `src/agent-updates.ts` 独立安装，更新命令、自�
 
 ## Antigravity CLI 后端
 
-`AgyProcess`（`src/agy-process.ts`）以无头 stream-json 模式驱动本机安装的 Google Antigravity CLI（`agy`）。Lodestar 只调用这个命令：登录（OAuth）或 API Key 模式由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置，也不安装、不更新 agy。用户说明见[账号与模型](models.md#antigravity-cli)。
+`AgyProcess`（`src/agy-process.ts`）经官方 ACP 服务（`agy acp`，客户端在 `src/agy-acp.ts`）驱动本机安装的 Google Antigravity CLI（`agy`）。Lodestar 只调用这个命令：登录（OAuth）或 API Key 模式由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置，也不安装、不更新 agy。用户说明见[账号与模型](models.md#antigravity-cli)。
 
 | 方面 | 行为 |
 | --- | --- |
-| 启动 | `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --model <slug> [--conversation <会话 ID>]`，工作目录为会话目录，环境经 `agent-env.ts` 清洗后原样传入。不带 `-p`：它会把紧跟的参数当作提示词（实测把 `--input-format` 当成提示词后以退出码 2 结束），stream-json 输入本身就是无头模式 |
-| 模型 | `--model` 只传 `agy models` 实际列出的 slug；不单独传 `--effort`。自动放行工具与 Lodestar 运行 Claude 的方式一致；`--disable-slash-commands` 让以 `/` 开头的用户消息不被当作 CLI 命令（无头模式下 `/model` 等会结束会话） |
-| 输入 | stdin 每行一条 `{"event":"user","message":{"content":...}}`，只支持文本。附件以通道约定的 `[file: 绝对路径]` 行附在末尾。每条输入运行一轮并输出一个 `result`，必须等 result 才写下一条 |
-| 初始化 | 原生 `init` 带 `conversation_id`；它可能等第一条输入才出现，所以启动后 1 秒内没有退出即视为就绪。新会话收到第一条输入后才把这个 ID 作为会话 ID 公布（才会被保存为续接点），避免续接一个 agy 可能还没落盘的空会话。续接（`--conversation`）返回的会话 ID 与请求不一致时停止进程，不静默换会话 |
-| 正文 | `agent_response` 步骤的 `text_delta` 是增量片段，逐段写入卡片；步骤 DONE 时定稿该段（短回复只有一个带全文的 DONE）。DONE 若改带整段全文（已输出内容是它的前缀），只补多出来的部分，不重复写；整轮没有流式正文时用 `result.response` 补出正文 |
-| 工具 | 工具步骤首次出现即显示，DONE 时写入输出或 `tool_info.error`。名字像 shell 且带命令参数的工具（如 `run_command` + `CommandLine`）按 shell 命令渲染，首行 `# desc:` 作为标题；文件读/写/改且有明显路径参数时显示路径；其他工具原名原参显示。规则集中在 `AGY_TOOL_RULES`，便于按实测载荷调整 |
-| 用量 | `result.usage` 按会话累计：同一进程内单轮用量取与上一轮的差值；全新会话的第一个读数直接作为本轮用量；换进程续接后的第一轮若 `num_turns` 表明会话已有更早的轮次，就与上一进程最后一次读数比较取差值，本进程没有更早读数（续接已保存的会话）时记为 `MISS`，不把整段会话的用量算进这一轮。总量只累加每轮用量，Session 直接使用每轮用量，缺失（崩溃、打断或 result 没有 usage）时显示 `MISS` 而不是 0。实测 input 不含缓存命中（一轮里 cache_read 可以大于 input），total = input + output，output 已含 thinking；「入 / 缓 / 出」直接取 input、cache_read、output。CLI 不报告上下文容量与当前占用，footer 不显示 🧠；额度不读取 |
-| 追加消息 | 回合中途不能写入新输入：执行中发来的消息排队，本轮 result 后作为下一轮送入，原卡以「📨 转交新卡」收尾 |
-| 打断 | `stop` 向 agy 发 SIGINT（Windows 结束进程树）。实测 agy 以 `ERROR`/`interrupted` 结束本轮，约 0.75 秒后自己以退出码 1 退出，因此被打断的进程不再复用：本轮按打断结算，进程退役（不报异常），下一条消息以 `--conversation` 和当前模型启动新进程续接；输入还排在宿主一侧（旧进程正在退役）时 `stop` 丢弃它并按打断结算这一轮；10 秒内既无 result 也未退出则 SIGTERM，再不退出则 SIGKILL |
-| 换模型 | `--model` 只在启动时生效：选择新模型/档位后，下一轮之前关闭空闲旧进程的 stdin（官方：关闭 stdin 后在当前回合结束时以 0 退出），再以 `--conversation` 启动新进程；正在运行的这一轮保持原模型 |
-| 失败 | 其他退出报告为异常退出，附 stderr 末尾几行；识别到 `authentication required` 时提示在本机运行一次 agy 登录或配置 API Key 模式。stderr 只在内存中保留最后几行用于提示，不写日志 |
-| 宿主约定 | agy 没有系统提示词参数：飞书通道约定（委派时为 worker 约定）放进 `<lodestar-host-instructions>` 块，接在新会话第一条输入的用户正文之后（agy 以第一条消息作会话标题，标题应是用户的话），只放一次；主会话续接（含 `rs` 就地续接）不再放，委派续跑按本轮归属再放一次 |
-| 历史会话（`rs`） | 进程已停时经官方 ACP 服务列出：启动 `agy acp`（换行分隔 JSON-RPC 2.0，命令、清洗后的环境与会话进程相同，工作目录为会话目录），`initialize` 后逐页 `session/list`（跟随 `nextCursor`），20 秒总时限，查完关闭 stdin 并结束进程（不退出则 SIGTERM，再 SIGKILL）。实测 agy 忽略 `cwd` 参数、返回本机全部会话，所以按目录过滤：两侧都取 realpath 后比较（macOS 报 `/private/var/...`），目录已不存在的尾段原样比较；缺会话 ID、绝对 cwd 或可解析的 `updatedAt` 的行不展示，委派会话不列出。标题即第一条用户消息，以宿主约定块开头的（旧版 Lodestar 建的会话）显示为「（Lodestar 会话，开头为宿主约定）」。查询失败、超时、协议错误如实报错，不显示部分或编造的列表 |
-| 续接所选会话 | agy 不能分叉，所选会话在本群就地续接：以 `--conversation <会话 ID>` 启动，进程恢复后立即把本群续接点改为它（原生 init 可能要等第一条输入才出现，等不到 init 也要改绑，否则 daemon 重启或进程存活时的 `rs` 会回到旧会话）。结果卡为「已续接」：agy 已确认会话时为已接入，init 未到时为等首条消息确认。别的群保存的续接点、别的群存活的进程或另一个正在进行的续接已指向该会话时拒绝，本群绑定不变；本群自己原来的绑定可以续接 |
-| 主动压缩（`cm`） | 流式输入带 `--disable-slash-commands`，里面的 `/compact` 只是普通文字；实测压缩以一次性调用完成：先让空闲的交互子进程关闭 stdin 退出（同一会话不能有两个 agy 进程同时写，未按时退出则按退役流程升级），再在会话目录以相同环境运行 `agy -p /compact --conversation <id> --output-format json --model <当前 slug>`。stdout 一行 JSON，`status` 为 `SUCCESS` 且退出码 0 才算完成（实测 stderr 另有 `run ended with no output`，没有「无需压缩」信号）；其余显示原生 `error` 与 stderr 末尾（含 `AGY_ERROR` 的 `short_error`）。完成后以压缩结果的累计用量为下一轮的基线，压缩自身的用量不算进下一轮；下一条消息照常以 `--conversation` 启动新进程。还没收到过输入的新会话显示无需压缩。`stop`、`restart`、`clear`、`kill` 让压缩立即以取消结束：压缩子进程先 SIGINT，10 秒内不退出则 SIGTERM→SIGKILL，`kill` 直接停止并等它退出；它退出之前不启动新的交互进程。agy 不报告上下文占用，完成状态不显示 🧠 |
+| 启动 | `agy acp --dangerously-skip-permissions`，工作目录为会话目录，环境经 `agent-env.ts` 清洗后原样传入；自动放行工具与 Lodestar 运行 Claude 的方式一致。stdin/stdout 是换行分隔的 JSON-RPC 2.0。握手：`initialize`（不声明 fs/terminal；允许用户输入时声明 elicitation 表单能力）；续接接着 `session/resume`，新会话的 `session/new` 推迟到第一条消息之前（实测不发消息的 `session/new` 也会在 agy 里留下空会话），之后 `session/set_model`。两者都带 `cwd`、项目 MCP 与系统提示追加，结果里的账号档位（如 `Google AI Ultra`）交给额度显示。认证失败、续接读不到会话、未知模型都明确报错，附登录/地区提示 |
+| 模型 | `session/set_model` 只传 `agy models` 实际列出的 slug（档位写在 slug 里），补录模型原样传 ID |
+| 项目 MCP | 与 Claude、DSH 一样读 `<工作目录>/.mcp.json`（项目配置 `loadProjectMcp = false` 时不读），新建、续接都作为 `mcpServers` 传入：stdio 服务转成 ACP 形态（env 转为 `[{name, value}]`），工具以 `mcp_<服务>_<工具>` 出现；http/sse 只在 agy 声明支持时传入，否则与文件读不出、格式错误一样明确报错，不悄悄丢掉项目工具 |
+| 输入 | 每条输入是一次 `session/prompt`：正文加附件的 `[file: 绝对路径]` 行；正文或附件引用的图片（按文件头识别 png、jpeg、gif、webp，单张不超过 15 MB）另附 image 块，模型可直接看图。ACP 只展开它通告的命令（`/compact`、`/plan` 等），以 `/` 开头的普通消息（路径、`/model`）实测按正文处理 |
+| 初始化 | 握手完成即可接收输入并发 `init`。新会话在第一条消息时才建立并公布会话 ID（之后才会被保存为续接点）；只启动不发消息不会在 agy 里留下会话。续接的会话在 `session/resume` 成功后立即公布 |
+| 正文 | `session/update` 的 `agent_message_chunk` 是增量片段，逐段写入卡片；遇到工具、思考或本轮结束时定稿该段。思考（`agent_thought_chunk`）只更新思考进度，不写正文 |
+| 工具 | `tool_call` 出现即显示，`tool_call_update` 为 completed/failed 时写入输出（`rawOutput` 可能是 `{output}` 或纯字符串，缺失时取 `content` 文字）。名字像 shell 且带命令参数的工具（如 `run_command` + `CommandLine`）按 shell 命令渲染，首行 `# desc:` 作为标题；文件读/写/改且有明显路径参数时显示路径；其他工具原名原参显示。规则集中在 `AGY_TOOL_RULES`。`invoke_subagent`、`browser_subagent` 显示为子 Agent，并作为后台任务计数到本轮结束（ACP 让回合开到非守护的子 Agent 结束为止）；`plan` 更新显示为任务计划 |
+| 交互提问 | agy 的 `ask_question` 经 `elicitation/create` 表单发来，显示为与 Claude 相同的提问卡；回答的选项转回原生取值，自由文字写进对应的「其他」字段；拒绝回 decline，`stop`/`kill` 时未答的提问回 cancel 并收起面板；表单装不下的回答（对不上任何选项、又没有自由回答字段）不截掉一部分，而是拒绝该提问并提示原因。独立服务调用不能等人回答，不声明提问能力 |
+| 用量 | 每个 `session/prompt` 的响应带这次请求的用量；一轮的用量是该轮各请求之和（含追加），缺任一个时显示 `MISS` 而不是 0；某一项只要有一个请求没报，这一项就显示 `MISS`，不做部分求和。input 不含缓存命中，「入 / 缓 / 出」直接取 input、cache read（及 cache write）、output |
+| 上下文 | `usage_update` 报告最近一次模型调用的上下文大小与容量，footer 的 🧠 按占用除以容量直接计算（与 Claude 相同，不扣 Codex 的固定基线）；`/compact` 之后的读数是压缩这次调用的，清空后等下一轮 |
+| 额度 | 不经 ACP：来源以只读的 `agy -p /usage --output-format json` 读取按模型组的 5h/周窗口，`agy -p /credits` 读取 G1 积分，见[账号与模型](models.md#antigravity-cli) |
+| 追加消息 | 回合中发来的消息作为另一个 `session/prompt` 立即送入（steer）。实测较早的请求随即返回，剩下的工作与回复归最新的请求：较早请求返回即确认追加已被接收，Session 按此切换到新卡、顶部列出追加内容；最后一个请求返回才结束本轮。请求的返回在读到该行时就同步处理，保证追加确认先于属于新请求的输出，新回复不会落在旧卡上。agy 当场拒绝的追加只提示一次「追加消息未送达，未自动重发」，不重发 |
+| 打断 | `stop` 发 `session/cancel`：本轮以 cancelled 结束，进行中的工具标为失败，进程不退出，下一条消息直接在同一进程继续。输入还排在宿主一侧（进程启动、续接或压缩中）时 `stop` 丢弃它并按打断结算。10 秒内本轮仍没结束才停掉进程（关 stdin→SIGTERM→SIGKILL），下一条消息新起进程以 `session/resume` 续接同一会话 |
+| 换模型 | `session/set_model` 不用换进程：空闲时立即下发，执行中则在下一轮开始前下发，正在运行的这一轮保持原模型；下发失败如实报错并保留原模型 |
+| 失败 | 其他退出报告为异常退出，附 stderr 末尾几行；识别到 `authentication required` 时提示在本机运行一次 agy 登录或配置 API Key 模式，识别到地区不受支持时提示更换出口。stderr 只在内存中保留最后几行用于提示，不写日志 |
+| 宿主约定 | 飞书通道约定（委派时为 worker 约定）经 ACP 的 `_meta.antigravity.systemPrompt.append` 追加到系统提示，新建与每次续接（含 `rs` 就地续接、委派续跑）都带上，不占用第一条输入（agy 以第一条消息作会话标题，标题保持为用户的话） |
+| 历史会话（`rs`） | 进程已停时经官方 ACP 服务列出：启动 `agy acp`（换行分隔 JSON-RPC 2.0，命令、清洗后的环境与会话进程相同，工作目录为会话目录），`initialize` 后逐页 `session/list`（跟随 `nextCursor`），20 秒总时限，查完关闭 stdin 并结束进程（不退出则 SIGTERM，再 SIGKILL）。实测 agy 忽略 `cwd` 参数、返回本机全部会话，所以按目录过滤：两侧都取 realpath 后比较（macOS 报 `/private/var/...`），目录已不存在的尾段原样比较；agy 报出的目录是 URI 转义过的（WT 目录 `项目[分支]` 报成 `项目%5B分支%5D`，空格、中文同理），比较时也试解码后的路径；缺会话 ID、绝对 cwd 或可解析的 `updatedAt` 的行不展示，委派会话不列出。标题即第一条用户消息，以宿主约定块开头的（旧版 Lodestar 建的会话）显示为「（Lodestar 会话，开头为宿主约定）」。查询失败、超时、协议错误如实报错，不显示部分或编造的列表 |
+| 续接所选会话 | agy 不能分叉，所选会话在本群就地续接：以 `session/resume` 恢复，进程恢复后立即把本群续接点改为它（否则 daemon 重启或进程存活时的 `rs` 会回到旧会话）。结果卡为「已续接」：`session/resume` 成功即为已接入。别的群保存的续接点、别的群存活的进程或另一个正在进行的续接已指向该会话时拒绝，本群绑定不变；本群自己原来的绑定可以续接 |
+| 主动压缩（`cm`） | 在同一 ACP 会话里发送 `/compact`（ACP 通告的命令）：实测没有正文输出，以 end_turn 结束即算完成，没有「无需压缩」信号；其他结束原因或错误显示原生说明。还没收到过输入的新会话显示无需压缩。`stop`、`restart`、`clear`、`kill` 让压缩立即以取消结束：先发 `session/cancel`，10 秒内不结束就停掉进程，`kill` 直接停止并等它退出；进程退出之前不放行排队的输入。压缩后的上下文要等下一轮的读数，完成状态不显示 🧠 |
 
-模型目录：每次刷新在 Lodestar 数据目录下执行 `agy models`（30 秒超时），解析「slug + 显示名」两列，跳过表头和空行。末段为档位（low、medium、high、xhigh、max）的 slug 合并为一个模型，档位按 low→max 排列，默认 high（没有 high 时取最高一档，配置的 `effort` 在模型支持时优先），显示名去掉末尾的档位括注；没有档位后缀的 slug 自成一个模型，档位只有「模型默认」。补录模型只有「模型默认」，原样作为 `--model` 传入。查询失败（未登录、超时、非零退出或输出无法识别）时目录显示 `MISS` 与原因，不猜测模型。
+模型目录：每次刷新在 Lodestar 数据目录下执行 `agy models`（30 秒超时），解析「slug + 显示名」两列，跳过表头和空行。末段为档位（low、medium、high、xhigh、max）的 slug 合并为一个模型，档位按 low→max 排列，默认 high（没有 high 时取最高一档，配置的 `effort` 在模型支持时优先），显示名去掉末尾的档位括注；没有档位后缀的 slug 自成一个模型，档位只有「模型默认」。补录模型只有「模型默认」，原样作为 `session/set_model` 的模型 ID 传入。查询失败（未登录、超时、非零退出或输出无法识别）时目录显示 `MISS` 与原因，不猜测模型。
 
-当前限制：agy 本身没有分叉或回退——无头模式以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`（`not available in print mode`），ACP 的 `sessionCapabilities` 也只有 resume、close、load、list——所以 `fk`、`bk` 说明这一原因后不执行。不支持交互提问、受管 Skill 和额度显示；子 Agent 信息（`subagent_info`）暂不展示。协议细节已用 agy 1.5.19 实测核对（init 在第一条输入之后才出现、文本增量与 DONE、`run_command`/`read_file` 工具载荷、用量口径、SIGINT 后退出、`--conversation` 续接与换模型），`agy acp` 的 `session/list`、一次性 `/compact` 与上述拒绝用 1.5.20 实测；新版行为变化时以实测为准调整解析。
+当前限制：agy 本身没有分叉或回退——无头模式以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`（`not available in print mode`），ACP 的 `sessionCapabilities` 也只有 resume、close、load、list——所以 `fk`、`bk` 说明这一原因后不执行。本轮结束后 agy 自行唤醒产生的输出（如守护型后台任务结束后）没有承载它的卡片，只记诊断；后台进程数（⏳）沿用卡片自己的统计。受管 Skill 同步到 agy 读取的 `~/.gemini/config/skills`。协议细节已用 agy 1.5.20 实测核对（握手与 `_meta` 系统提示、文本增量、`run_command` 与 MCP 工具载荷、追加、`session/cancel`、`session/set_model`、图片、`usage_update`、`ask_question` 的 elicitation、`/compact`、`session/resume`、`invoke_subagent`，以及 `-p /usage`、`-p /credits`）；新版行为变化时以实测为准调整解析。
 
 ## 共享事件和委派
 

@@ -137,7 +137,7 @@ export function footerContextPercentLabel(
 /** 统一口径:入 = 新增输入(未命中缓存的部分,含缓存写入)、缓 = 缓存命中、
  *  出 = 输出;三项相加等于本轮总 token。Codex 的 input_tokens 已包含缓存命中,
  *  需要减掉;Claude/DSH 的 input_tokens 不含缓存命中,缓存写入单独加上;Antigravity
- *  的原生 input 含缓存命中,agy-process 已换算成同 Claude 的口径。 */
+ *  (ACP 的 inputTokens/cachedReadTokens/cachedWriteTokens)与 Claude 同口径。 */
 export function footerTokenDetailLine(
   usage: CodexUsage | null | undefined,
   provider: AgentProvider = 'codex',
