@@ -2,7 +2,7 @@ import { networkFetch } from './network'
 import { FeishuRecoveryWindow, FeishuRequestError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { withChatMessageOrder } from './chat-message-order'
-import { AGENT_PROVIDERS, isAgentProvider, isDshReasoningEffort } from './agent-process'
+import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort } from './agent-process'
 /**
  * Feishu (Lark) primitives: Lark client, tenant token cache, chat
  * directory, sendText/sendCard, reactions, attachment download, project
@@ -429,9 +429,10 @@ function saveSessionResumeMapChecked(): void {
   const obj: Record<string, Partial<Record<AgentProvider, ConversationRef>>> = {}
   for (const [sessionName, refs] of lastSessionRefByName) {
     const persisted: Partial<Record<AgentProvider, ConversationRef>> = {}
-    if (refs.codex) persisted.codex = { ...refs.codex }
-    if (refs.claude) persisted.claude = { ...refs.claude }
-    if (refs.dsh) persisted.dsh = { ...refs.dsh }
+    for (const provider of AGENT_PROVIDERS) {
+      const ref = refs[provider]
+      if (ref) persisted[provider] = { ...ref }
+    }
     obj[sessionName] = persisted
   }
   writeJsonStateAtomic(SESSION_RESUME_MAP_FILE, obj)
@@ -936,6 +937,8 @@ export function loadSessionModelMap(): void {
         : null
       const normalizedEffort = provider === 'dsh'
         ? isDshReasoningEffort(effort) ? effort : null
+        : provider === 'agy'
+        ? isAgyReasoningEffort(effort) ? effort : null
         : provider === 'claude'
         ? isClaudeReasoningEffort(effort) ? effort : null
         : isCodexReasoningEffort(effort) ? effort : null

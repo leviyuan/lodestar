@@ -75,7 +75,7 @@ export interface SelectionResultCardOpts {
 
 export interface ResumeSelectionResultCardOpts {
   projectName: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   selectedPreview: string
   /** 所选会话最后一条用户输入；缺失时省略。 */
   selectedLastPreview?: string | null

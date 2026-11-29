@@ -25,7 +25,7 @@ GLM Key 可在首次安装时跳过，之后用群命令添加或更换。以下
 
 ## 选择与管理模型
 
-发送 `model`（`md`），在 Claude Code、Codex、DeepSeek Harness 分组下选择账号，再选择模型。首页直接使用缓存；手动点开账号模型列表时立即发起目录查询，卡片显示刷新状态，完成后呈现目录。有多个推理档位（effort）时继续选择档位，只有一个档位时直接应用。
+发送 `model`（`md`），在 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组下选择账号，再选择模型。首页直接使用缓存；手动点开账号模型列表时立即发起目录查询，卡片显示刷新状态，完成后呈现目录。有多个推理档位（effort）时继续选择档位，只有一个档位时直接应用。
 
 Codex 订阅的模型目录和额度主动轮询均为每 2 小时；[reclaude](#reclaude) 的额度随模型目录一起读取，均为每 5 分钟；其他来源为模型目录每 5 分钟、额度每 60 秒。daemon 启动时完成首次预热。`md` 首页、`hi`、账号列表、Agent 身份目录、自动选号和回复页脚都直接读取已提交缓存。手动进入账号模型列表会额外查询，但不会占住其他交互；翻页和显隐后的列表重绘复用快照。Codex 邮箱复用后台原生账号查询的结果。
 
@@ -42,7 +42,7 @@ Codex 订阅的模型目录和额度主动轮询均为每 2 小时；[reclaude](
 
 OpenRouter 保持自己的精选和模型管理规则。通用中转站按站点协议读取 `/v1/models`，不绑定具体厂商；`anthropic` 站点提供 Claude Code，`openai` 站点同时提供 Codex 和 DeepSeek Harness。模型选择为“中转站 → 站点 → 模型 → effort”。
 
-同账号切换 Claude 或 DSH 模型从后续回复生效；Codex 的持久设置需重启会话生效。跨账号或后端切换只允许在空闲时进行。来源禁用或目录获取失败显示 `MISS`。
+同账号切换 Claude、DSH 或 Antigravity 模型从后续回复生效（Antigravity 在下一轮之前自动换新进程续接原会话）；Codex 的持久设置需重启会话生效。跨账号或后端切换只允许在空闲时进行。来源禁用或目录获取失败显示 `MISS`。
 
 模型设置超过 20 秒仍未收到后端确认时，面板显示“确认中”，最终结果回到原卡；等待期间仍可回答 Agent 提问或用 `stop` 打断任务，取消切换需发 `kill` 或 `restart`。模型和思考档位全部确认后才保存选择。若只有模型切换成功，或后端已应用但保存失败，会分别显示实际结果和错误，未确认的值显示 `MISS`；后续输入暂停，重新发送 `md` 完成选择后再继续。已有排队消息保留，设置确认后再提交。
 
@@ -52,7 +52,7 @@ OpenRouter 保持自己的精选和模型管理规则。通用中转站按站点
 
 所有群、Agent、`hi`、账号列表、页脚和自动选号共用账号级缓存，刷新周期见[选择与管理模型](#选择与管理模型)。启动首次预热及显式首次收录账号可以等待查询完成。用户任务启动或真实耗尽换号若没有可选缓存，可立即按需回读一次；已知真实重置时间到达时可再确认一次，普通等待循环不额外冷查询。Codex 订阅主动查询失败后至少等待 2 小时；运行连接的被动额度刷新使用共享的 1、2、4、5 分钟失败冷却；其他来源失败后冷却 1 分钟，连续失败依次延长为 2、4、5 分钟。上游提供更长的 `Retry-After` 时遵守其等待时间。Codex 额度查询遇到瞬态连接错误时，在同一次共享查询内最多尝试 3 次，间隔 1 秒、4 秒；真实限频、认证失败及无效响应不立即重试，最终失败后进入冷却，冷却期间返回已有错误。重新登录、删除 Codex 账号或显式使用重置卡会使对应缓存失效；使用重置卡后重新查询实际额度。
 
-回复底部显示 `agent · 模型名/effort`，其中 Agent 为 `claude`、`codex` 或 `dsh`。窗口额度如 `4.1h·7%·[6.9d·17%]`，分别表示重置倒计时与已用百分比，方括号内为周窗口；Claude 订阅或 reclaude 账号已取消 5 小时限额时省略 5h 段，只显示 `[6.9d·17%]`，不补 `MISS`。余额显示 `余额 $12.34` 或 `余额 ¥12.34`。Codex 刷新失败或进程已退出时，回复底部按原格式保留同账号上次成功的额度。没有成功缓存、登录认证失败或缓存已被重新登录、删除账号、额度重置操作清除时显示 `MISS`。Codex 的 `hi`、`codex-accounts` 额度区域在网络或限流导致刷新失败时也保留成功缓存，账号列表仍展示本次调度失败原因。
+回复底部显示 `agent · 模型名/effort`，其中 Agent 为 `claude`、`codex`、`dsh` 或 `agy`。窗口额度如 `4.1h·7%·[6.9d·17%]`，分别表示重置倒计时与已用百分比，方括号内为周窗口；Claude 订阅或 reclaude 账号已取消 5 小时限额时省略 5h 段，只显示 `[6.9d·17%]`，不补 `MISS`。余额显示 `余额 $12.34` 或 `余额 ¥12.34`。Codex 刷新失败或进程已退出时，回复底部按原格式保留同账号上次成功的额度。没有成功缓存、登录认证失败或缓存已被重新登录、删除账号、额度重置操作清除时显示 `MISS`。Codex 的 `hi`、`codex-accounts` 额度区域在网络或限流导致刷新失败时也保留成功缓存，账号列表仍展示本次调度失败原因。
 
 Codex 启动和换号优先使用最近一次成功的额度缓存；能选出账号就直接启动，不等待其他账号刷新；没有可用缓存时明确显示 MISS，后台继续刷新。其他账号未参与选号的诊断保留在日志和 `codex-accounts` 中，不主动发送“部分账号 MISS”警告。只有无法启动或继续任务时，才主动展示相应失败或等待状态。
 
@@ -220,5 +220,25 @@ agent = "dsh"
 DSH 与 Claude Code 共用 `[token_source.glm]` 中的 GLM Coding Plan Key 和平台地址，在 `md` → DeepSeek Harness → GLM Coding Plan 中选择模型。`glm-setup` 与旧命令 `dsh-glm-setup` 都会更新两边，`[token_source.dsh-glm]` 只保留 DSH 的模型、effort、可见性等设置。两边分别使用 Anthropic 与 Coding Plan OpenAI 端点，并共享同一额度缓存。账号接口模型和补录模型一起交给原生适配器，均可选择请求档位；接口项用「隐 / 显」，补录项用「删」。
 
 只有旧 Harness 配置时，会读取它的账号供两边共用；下次保存该来源配置时，凭据归并到上述共享配置节。两边旧配置的 Key 或平台不一致时明确报配置冲突，不自动挑选账号；重新执行对应 `setup` 命令可统一为指定的新配置。
+
+## Antigravity CLI
+
+Antigravity CLI（`agy`）是 Google 的命令行 Agent。Lodestar 只调用运行 Lodestar 的本机上安装的 `agy` 命令：登录（OAuth）或 API Key 模式由你在 agy 里自行配置，Lodestar 不读取、不保存、不注入 agy 的任何凭据或设置，配置里也没有凭据字段。来源 id 为 `agy`，在 `md` → Antigravity CLI 下显示为 **Antigravity**（可用 `display` 改名），回复底部写作 `agy · 模型/档位`，`hi` 的账号行写 `Antigravity`。
+
+**启用**：无需群命令。Lodestar 在 `PATH` 和官方安装器的默认目录（macOS/Linux `~/.local/bin/agy`，Windows `%LOCALAPPDATA%\agy\bin\agy.exe`）中查找 `agy`，找到即启用；装在别处时用 `[token_source.agy]` 的 `bin` 指定（路径不存在会报错），`enabled = false` 关闭该来源，配置项见[安装与配置](configuration.md#antigravity-cli-配置)。每次目录刷新都会重新查找，Lodestar 运行后才安装 agy 无需重启，约 5 分钟内自动生效。随后在本机运行一次 `agy` 完成登录，或在 agy 设置中改用 API Key 模式。
+
+**模型与档位**：模型目录来自 `agy models`，每 5 分钟及手动打开模型列表时刷新。agy 把档位写在模型 ID 里（如 `gemini-4-neon-xhigh`），面板把同一模型的各档位合并为一行，选模型后再选 low、medium、high、xhigh、max；没有档位后缀的模型只有「模型默认」，直接应用。默认档位为 high，没有 high 时取最高一档。补录模型只有「模型默认」，补录的 ID 原样传给 agy，可补录完整的 slug（如 `gemini-4-neon-xhigh`）。
+
+**使用方式**：与 Claude Code 相同：发消息即开工，回复、工具步骤和用量在卡片里流式显示，`stop` 打断本轮，`kill`、`restart`、`clear` 和 `hi` 照常使用，daemon 重启后自动恢复上一会话。Antigravity 不能在回合中途接收新输入，执行中发来的消息会排队，本轮结束后作为下一轮发送。切换模型或档位从下一轮生效。
+
+**额度**：Lodestar 不读取 Antigravity 的额度，`hi` 与单聊面板显示「无额度查询」，回复底部显示 `额度 —`。
+
+**排障**：
+
+- `md` 中显示“未配置”：本机找不到 agy 命令，或已被 `enabled = false` 关闭；点 **启** 会回复具体原因。
+- 模型目录显示 `MISS` 并提示 `authentication required`：在运行 Lodestar 的本机执行一次 `agy` 登录，或配置 API Key 模式，等待后台刷新（约 5 分钟）。
+- 使用 API Key 模式时，`GEMINI_API_KEY` 必须出现在 Lodestar 服务进程的环境里（Lodestar 原样传给 agy，但不管理它）。
+
+**当前限制**：Antigravity CLI 的无头模式没有分叉和历史会话列表，`fk`、`bk` 与 `rs` 历史列表不可用（进程已停时 `rs` 直接续接本群上一会话）；也不支持 `cm` 主动压缩、交互提问、Lodestar 受管 Skill 和额度显示。Lodestar 不安装或更新 agy，由 agy 自行管理。实现细节见[后端说明](claude-agent-backend.md#antigravity-cli-后端)。
 
 手动修改配置后需重启 daemon；群内账号启用和模型补录会自行重载相关配置。模型路由、配置优先级和后端差异见 [后端说明](claude-agent-backend.md)。

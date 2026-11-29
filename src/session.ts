@@ -44,11 +44,13 @@ import {
 import {
   CLAUDE_EFFORT,
   agentProviderLabel,
+  isAgyReasoningEffort,
   isClaudeReasoningEffort,
   type AgentProcess,
   type AgentProcessEventMap,
   type AgentProvider,
   type AgentReasoningEffort,
+  type AgyReasoningEffort,
   type ClaudeReasoningEffort,
   type ModelRefusalNotice,
 } from './agent-process'
@@ -806,6 +808,15 @@ export class Session {
     return entry.defaultEffort
   }
 
+  /** Antigravity 的档位编在目录 slug 里：持久选择优先，否则用目录给该模型的默认档位。 */
+  agyEffortForSpawn(): AgyReasoningEffort {
+    if (isAgyReasoningEffort(this.selectedEffort)) return this.selectedEffort
+    const source = this.currentTokenSource()
+    const entry = source && tokenSourceRuntimeModel(source, this.selectedModel ?? source.defaultModel)
+    if (!entry || !isAgyReasoningEffort(entry.defaultEffort)) throw new Error('Antigravity 模型档位 MISS，请通过 md 明确选择')
+    return entry.defaultEffort
+  }
+
   async listDshConversations(): Promise<ConversationSummary[]> {
     if (this.selectedProvider !== 'dsh') throw new Error('DSH history requested under a different provider')
     const source = this.currentTokenSource()
@@ -861,6 +872,8 @@ export class Session {
     let resolved: ConversationRef
     if (ref.provider === 'dsh') {
       throw new Error('DSH resume reference requires its original cwd')
+    } else if (ref.provider === 'agy') {
+      throw new Error('Antigravity resume reference requires its original cwd')
     } else if (ref.provider === 'claude') {
       const transcript = claudeTranscriptPath(this.workDir, ref.sessionId, this.claudeHistoryOptions())
       if (!existsSync(transcript)) {
@@ -993,6 +1006,11 @@ export class Session {
       const entry = this.selectedEffort ? null : source && tokenSourceRuntimeModel(source, this.selectedModel ?? source.defaultModel)
       return this.selectedEffort ?? (entry && isDshReasoningEffort(entry.defaultEffort) ? entry.defaultEffort : null)
     }
+    if (this.selectedProvider === 'agy') {
+      // 同 DSH：目录里没有该模型时显示 MISS，agyEffortForSpawn 仍拒绝启动。
+      const entry = this.selectedEffort ? null : source && tokenSourceRuntimeModel(source, this.selectedModel ?? source.defaultModel)
+      return this.selectedEffort ?? (entry && isAgyReasoningEffort(entry.defaultEffort) ? entry.defaultEffort : null)
+    }
     return this.selectedEffort
       ?? this.proc?.lastEffort
       ?? (this.selectedProvider === 'claude' ? CLAUDE_EFFORT : CODEX_EFFORT)
@@ -1066,7 +1084,7 @@ export class Session {
         if (source?.kind === 'codex-subscription' || tokenSourceId === 'codex-sub') return 'Codex·选号中'
         return 'Codex·默认'
       }
-      if (provider === 'dsh') return source ? tokenSourceUsageAccount(source).label : null
+      if (provider === 'dsh' || provider === 'agy') return source ? tokenSourceUsageAccount(source).label : null
       return null
     } catch {
       // 展示标签不能阻断启动；未知账号按未标注处理。
@@ -1214,6 +1232,7 @@ export class Session {
       model: ts ? (this.selectedModel ?? ts.defaultModel) : this.modelForSpawn(),
       effort: this.selectedProvider === 'dsh'
         ? this.dshEffortForSpawn()
+        : this.selectedProvider === 'agy' ? this.agyEffortForSpawn()
         : this.selectedProvider === 'claude' ? this.claudeEffortForSpawn() : this.effortForSpawn(),
       launch,
       developerInstructions: this.spawnDeveloperInstructions(),
@@ -1885,7 +1904,7 @@ export class Session {
       }
     }
     if (this.selectedProvider === 'codex') report?.(this.currentTokenSource()?.codexApiProvider ? '🔎 检查 Codex API 来源' : '🔎 检查 Codex 登录')
-    else report?.(this.selectedProvider === 'dsh' ? `🔎 检查 ${this.backendLabel()}` : '🔎 检查 Claude Code')
+    else report?.(this.selectedProvider === 'claude' ? '🔎 检查 Claude Code' : `🔎 检查 ${this.backendLabel()}`)
     if (this.selectedProvider === 'codex' && this.selectedTokenSourceId !== 'codex-sub'
       && !this.currentTokenSource()?.codexApiProvider
       && !feishu.isOpenAIChatGPTAuthenticated(this.codexAccountId())) {
@@ -2338,7 +2357,8 @@ export class Session {
       // both only with its first native message, which needs an input: a restored Claude process is
       // ready once initialized, before any init (the state the first ordinary message after a restore
       // is delivered in), and is identified by the saved conversation it resumes in place.
-      const initialized = this.initCount >= 1 || proc?.provider === 'claude'
+      // Antigravity CLI may emit its init only after the first prompt as well; it is treated the same way.
+      const initialized = this.initCount >= 1 || proc?.provider === 'claude' || proc?.provider === 'agy'
       const procSessionId = proc?.sessionId ?? proc?.resumedSessionId ?? null
       if (this.daemonRestoreRequired || this.status !== 'idle' || !initialized || !proc?.isAlive()
         || !this.lastSessionRef || !procSessionId || procSessionId !== this.lastSessionRef.sessionId
@@ -2674,6 +2694,8 @@ export class Session {
       const msg = this.withModelAndAccount(this.withWorktreeInstructionNotice(
         init.state === 'waiting_quota' ? '⏳ 账号额度用尽 · 等待后自动恢复原会话'
         : this.selectedProvider === 'claude' && init.state === 'ready'
+          // Antigravity 的原生 init 若还没到，续接要等第一条输入时才由 CLI 确认。
+          || this.selectedProvider === 'agy' && !proc.sessionId
           ? `✅ 已准备恢复上一会话 thread=${prevThreadLabel}`
           : `✅ 已恢复上一会话 thread=${prevThreadLabel}`,
       ), proc)
@@ -4661,7 +4683,7 @@ export class Session {
       this.applyBgStore(cards.applySubagentStep(this.bgStore(), e.thread_id, e.item_id, e.tool, e.phase, e.brief))
       this.onBackgroundTaskChanged()
     })
-    on('exit', ({ code, signal, expected }: any) => {
+    on('exit', ({ code, signal, expected, reason }: AgentProcessEventMap['exit']) => {
       if (this.stoppingProc === p || this.blockedProc === p) {
         if (this.blockedProc === p) {
           const materializationFailure = p.conversationMaterializationFailure?.()
@@ -4687,10 +4709,12 @@ export class Session {
         logError('session: cancel Agent runs after process exit failed', error)
       })
       const backend = this.backendLabel(p.provider)
+      // 后端给出的用户可见原因（如 Antigravity CLI 的 stderr 摘要与登录提示）附在退出码之后。
+      const exitReason = typeof reason === 'string' && reason.trim() ? `：${reason.trim()}` : ''
       const exitDetail = `code=${code ?? 'null'}, signal=${signal ?? 'null'}`
       const terminalSuffix = expected
         ? `🛑 ${backend} 已退出`
-        : `⚠️ ${backend} 异常退出 (${exitDetail})`
+        : `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}`
       // closeTurnCard captures-and-nulls currentTurn synchronously before its
       // first await. Start it before detaching so the in-flight main card is
       // guaranteed to reach a terminal footer instead of being abandoned in
@@ -4747,7 +4771,7 @@ export class Session {
         if (!expected) {
           await feishu.sendText(
             this.chatId,
-            `⚠️ ${backend} 异常退出 (${exitDetail})。回复任意消息将重新启动。`,
+            `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。回复任意消息将重新启动。`,
           )
         }
       }).catch(e => {
@@ -4769,11 +4793,16 @@ export class Session {
     // Claude result.usage is scoped to the just-finished SDK query; after a
     // resumed session starts with no local total baseline, this is the only
     // accurate per-turn figure we have.
-    const u = this.currentTurnUsageBaselineKnown
-      ? diffUsageTotals(snapshot ? snapshot.totalUsage : this.proc?.lastTotalUsage, this.currentTurnUsageBaseline)
-      : this.proc?.provider === 'claude' && r.usage
-        ? { ...r.usage }
-        : null
+    // Antigravity's result.usage is always this turn's own figure (AgyProcess derives it from the
+    // CLI's cumulative counter) and null when unknown: use it directly, because a difference of
+    // totals would turn a missing reading (crash, interrupt, usage-less result) into zeros, not MISS.
+    const u = this.proc?.provider === 'agy'
+      ? r.usage ? { ...r.usage } : null
+      : this.currentTurnUsageBaselineKnown
+        ? diffUsageTotals(snapshot ? snapshot.totalUsage : this.proc?.lastTotalUsage, this.currentTurnUsageBaseline)
+        : this.proc?.provider === 'claude' && r.usage
+          ? { ...r.usage }
+          : null
     this.lastTurnUsage = u
     this.currentTurnUsageBaseline = null
     this.currentTurnUsageBaselineKnown = false
@@ -4796,7 +4825,9 @@ export class Session {
    * 的输入侧占用(proc.lastContextTokens = input+cache_read+cache_creation,
    * 不含 output);Codex 路径继续用 lastUsage.total_tokens。 */
   private currentContextTokens(proc: AgentProcess | null = this.proc): number | null {
-    if (proc?.provider === 'claude' || proc?.provider === 'dsh') {
+    // Antigravity 只报告整轮累计用量，没有当前上下文占用：lastContextTokens 恒 null（MISS），
+    // 不能像 Codex 那样拿本轮 total 冒充占用。
+    if (proc?.provider === 'claude' || proc?.provider === 'dsh' || proc?.provider === 'agy') {
       return proc.lastContextTokens ?? null
     }
     const u = proc?.lastUsage as CodexUsage | null | undefined
@@ -6453,7 +6484,7 @@ export class Session {
     model: string | null,
   ): Promise<string> {
     if (selectedTokenSourceId && (!ts || !ts.enabled || ts.agent !== provider)) return '  |  额度 MISS'
-    if (ts?.agent === provider && ts.enabled && (provider === 'claude' || provider === 'dsh' || ts.codexApiProvider)) {
+    if (ts?.agent === provider && ts.enabled && (provider === 'claude' || provider === 'dsh' || provider === 'agy' || ts.codexApiProvider)) {
       const snap = await ts.readUsage()
       if (snap.state === 'ok' && snap.kind !== 'balance') {
         const fiveHour = snap.windows.find(w => w.kind === 'fiveHour')

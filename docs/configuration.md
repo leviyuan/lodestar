@@ -143,7 +143,7 @@ bin = "/abs/path/to/claude-wrapper"  # 可选的 Claude 可执行文件
 
 Claude 后端启用项目 MCP 时，缺少 `.mcp.json` 表示未配置；文件存在但无法读取、JSON 损坏或缺少有效的 `mcpServers` 对象会阻止会话启动，并显示具体错误。修正配置后再启动会话。
 
-账号配置、OpenRouter 默认模型、通用中转站和 DSH 接入见[模型与账号](models.md)。手动修改配置后需重启 daemon；群内设置自行保存。
+账号配置、OpenRouter 默认模型、通用中转站、DSH 和 Antigravity CLI 接入见[模型与账号](models.md)。手动修改配置后需重启 daemon；群内设置自行保存。
 
 ### reclaude 配置
 
@@ -163,6 +163,23 @@ Claude 后端启用项目 MCP 时，缺少 `.mcp.json` 表示未配置；文件�
 ```
 
 `hidden_models`、`shown_models`、`custom_models` 一般通过 `md` 面板的「隐 / 显」与补录维护，不必手写。
+
+### Antigravity CLI 配置
+
+[Antigravity CLI](models.md#antigravity-cli) 无需配置：本机 `PATH` 或官方安装器的默认目录（macOS/Linux `~/.local/bin/agy`，Windows `%LOCALAPPDATA%\agy\bin\agy.exe`）中有 `agy` 命令即自动启用。需要调整时添加 `[token_source.agy]`，所有键均可省略，没有凭据字段：
+
+```toml
+[token_source.agy]
+# enabled = false              # 关闭该来源；省略或 true 时按是否找到命令自动启用
+# bin = "/abs/path/to/agy"     # 命令不在 PATH 或默认目录时指定，路径须存在
+# display = "Antigravity"      # md、hi 中的显示名
+# model = "gemini-4-neon"      # 默认模型（档位后缀已合并的模型 ID），须在 agy models 目录中或已补录；省略时用目录第一个模型
+# effort = "high"              # 默认档位（low、medium、high、xhigh、max），在模型支持时生效；配置了 model 时须为该模型支持的档位
+# hidden_models = ""           # 逗号分隔：从目录中隐藏的模型
+# custom_models = ""           # 逗号分隔：补录的目录外模型，原样作为 --model 传给 agy
+```
+
+登录与凭据由 agy 自己管理，Lodestar 不读取、不写入、不注入：在运行 Lodestar 的本机执行一次 `agy` 完成登录（OAuth），或在 agy 设置中改用 API Key 模式。按 agy 文档，API Key 模式从 `GEMINI_API_KEY` 读取密钥，这个变量必须出现在 Lodestar 服务进程的环境里（例如写进 launchd / systemd 服务的环境配置）；Lodestar 清洗宿主变量后把其余环境原样传给 agy，但不管理这个变量。Lodestar 不安装、不更新 agy，自动更新开关不包含它。
 
 ## HTTP 代理
 

@@ -1,0 +1,250 @@
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { TokenSourceConfig } from './config'
+import { AGY_LOGIN_HINT, agyLaunchModel, findAgy, groupAgyModels, parseAgyModels, readAgyModels } from './agy'
+import { tokenSourceFactories, type TokenSource } from './token-source'
+import { agyRuntime } from './token-source-agy'
+import { withModelVisibility } from './token-source-visibility'
+
+const root = mkdtempSync(join(tmpdir(), 'lodestar-agy-source-'))
+afterAll(() => rmSync(root, { recursive: true, force: true }))
+
+const factory = tokenSourceFactories().find(def => def.kind === 'agy')!
+const original = { ...agyRuntime }
+afterEach(() => { Object.assign(agyRuntime, original) })
+
+/** `agy models` 的输出：官方示例的 slug + 显示名两列，外加表头、空行和省略行。 */
+const LISTING = [
+  'Available models:',
+  '',
+  'MODEL                          NAME',
+  'gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)',
+  'gemini-4-neon-high             Gemini 4 Neon (High)',
+  'gemini-4-neon-medium           Gemini 4 Neon (Medium)',
+  'gemini-4-neon-low              Gemini 4 Neon (Low)',
+  'gemini-4-carbon-high           Gemini 4 Carbon (High)',
+  'gemini-4-carbon-medium         Gemini 4 Carbon (Medium)',
+  'gemini-4-carbon-low            Gemini 4 Carbon (Low)',
+  'gemini-pro-orchestrator-neon   Gemini Pro Orchestrator Neon',
+  'gemini-3.8-flash-high          Gemini 3.8 Flash (High)',
+  'gemini-3.8-flash-medium        Gemini 3.8 Flash (Medium)',
+  'gemini-3.1-pro-high            Gemini 3.1 Pro (High)',
+  '...',
+  '',
+].join('\n')
+
+describe('findAgy', () => {
+  const exists = (...paths: string[]) => (path: string) => paths.includes(path)
+
+  test('a configured path must exist and is used as is', () => {
+    expect(findAgy('/opt/agy', { exists: exists('/opt/agy') })).toBe('/opt/agy')
+    expect(findAgy('~/bin/agy', { homeDir: '/home/u', exists: exists('/home/u/bin/agy') })).toBe('/home/u/bin/agy')
+    expect(() => findAgy('/opt/agy', { exists: exists('/usr/local/bin/agy') })).toThrow('[token_source.agy].bin 指向的文件不存在: /opt/agy')
+  })
+
+  test('searches PATH first, then the installer default ~/.local/bin', () => {
+    const lookup = { pathEnv: '/a:/b', homeDir: '/home/u', platform: 'linux' as const }
+    expect(findAgy(undefined, { ...lookup, exists: exists('/b/agy', '/home/u/.local/bin/agy') })).toBe('/b/agy')
+    expect(findAgy(undefined, { ...lookup, exists: exists('/home/u/.local/bin/agy') })).toBe('/home/u/.local/bin/agy')
+    expect(findAgy('  ', { ...lookup, exists: exists('/a/agy') })).toBe('/a/agy')
+    expect(findAgy(undefined, { ...lookup, exists: exists() })).toBeNull()
+  })
+
+  test('on Windows looks for agy.exe in PATH and %LOCALAPPDATA%\\agy\\bin', () => {
+    const windows = { platform: 'win32' as const, homeDir: 'C:\\Users\\u', localAppData: 'C:\\Users\\u\\AppData\\Local' }
+    expect(findAgy(undefined, { ...windows, pathEnv: 'C:\\x;C:\\y', exists: path => path === join('C:\\y', 'agy.exe') })).toBe(join('C:\\y', 'agy.exe'))
+    const installed = join('C:\\Users\\u\\AppData\\Local', 'agy', 'bin', 'agy.exe')
+    expect(findAgy(undefined, { ...windows, pathEnv: '', exists: path => path === installed })).toBe(installed)
+  })
+})
+
+describe('agy models catalog', () => {
+  test('parses slug lines and skips headers, blanks, markers and terminal colours', () => {
+    expect(parseAgyModels(LISTING).map(entry => entry.slug)).toEqual([
+      'gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-neon-medium', 'gemini-4-neon-low',
+      'gemini-4-carbon-high', 'gemini-4-carbon-medium', 'gemini-4-carbon-low', 'gemini-pro-orchestrator-neon',
+      'gemini-3.8-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.1-pro-high',
+    ])
+    expect(parseAgyModels(LISTING)[0]).toEqual({ slug: 'gemini-4-neon-xhigh', display: 'Gemini 4 Neon (XHigh)' })
+    expect(parseAgyModels('* \x1b[1mgemini-x-high\x1b[0m   X (High)\n- gemini-x-high  again\nnotaslug\n\n')).toEqual([
+      { slug: 'gemini-x-high', display: 'X (High)' },
+    ])
+    expect(parseAgyModels('gemini-y')).toEqual([{ slug: 'gemini-y', display: 'gemini-y' }])
+    expect(parseAgyModels('')).toEqual([])
+    expect(parseAgyModels('No models available.\n')).toEqual([])
+  })
+
+  test('groups effort suffixes into one model, keeps suffix-less slugs, and remembers every exact slug', () => {
+    const models = groupAgyModels(parseAgyModels(LISTING))
+    expect(models.map(model => model.model)).toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator-neon', 'gemini-3.8-flash', 'gemini-3.1-pro'])
+    expect(models[0]).toEqual({
+      model: 'gemini-4-neon', display: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high',
+      effortModelIds: { xhigh: 'gemini-4-neon-xhigh', high: 'gemini-4-neon-high', medium: 'gemini-4-neon-medium', low: 'gemini-4-neon-low' },
+    })
+    expect(models[2]).toEqual({ model: 'gemini-pro-orchestrator-neon', display: 'Gemini Pro Orchestrator Neon',
+      efforts: ['default'], defaultEffort: 'default', effortModelIds: { default: 'gemini-pro-orchestrator-neon' } })
+    expect(models[3]).toMatchObject({ efforts: ['medium', 'high'], defaultEffort: 'high' })
+    expect(models[4]).toMatchObject({ display: 'Gemini 3.1 Pro', efforts: ['high'], defaultEffort: 'high' })
+    // 没有 high 时取最高一档；配置的 effort 只在模型支持时生效。
+    const noHigh = groupAgyModels([{ slug: 'm-medium', display: 'M (Medium)' }, { slug: 'm-xhigh', display: 'M (XHigh)' }])
+    expect(noHigh[0]).toMatchObject({ efforts: ['medium', 'xhigh'], defaultEffort: 'xhigh' })
+    const configured = groupAgyModels(parseAgyModels(LISTING), 'low')
+    expect(configured.map(model => model.defaultEffort)).toEqual(['low', 'low', 'default', 'high', 'high'])
+  })
+
+  test('launches always use a slug the catalog listed; custom models pass their id verbatim', () => {
+    const source = { agent: 'agy', models: [...groupAgyModels(parseAgyModels(LISTING)),
+      { model: 'gemini-5-preview', display: 'gemini-5-preview', efforts: ['default'], defaultEffort: 'default', origin: 'custom' }] } as unknown as TokenSource
+    expect(agyLaunchModel(source, 'gemini-4-neon', 'xhigh')).toBe('gemini-4-neon-xhigh')
+    expect(agyLaunchModel(source, 'gemini-pro-orchestrator-neon', 'default')).toBe('gemini-pro-orchestrator-neon')
+    expect(agyLaunchModel(source, 'gemini-5-preview', 'default')).toBe('gemini-5-preview')
+    expect(agyLaunchModel(source, 'gemini-4-neon', 'max')).toBeUndefined()
+    expect(agyLaunchModel(source, 'gemini-4-neon', 'default')).toBeUndefined()
+    expect(agyLaunchModel(source, 'unknown', 'high')).toBeUndefined()
+  })
+})
+
+describe('readAgyModels', () => {
+  function fake(name: string, body: string): string {
+    const path = join(root, name)
+    writeFileSync(path, `#!/bin/sh\n${body}\n`)
+    chmodSync(path, 0o755)
+    return path
+  }
+
+  test('runs `agy models` in the given directory and parses the listing', async () => {
+    const listing = join(root, 'listing.txt')
+    writeFileSync(listing, LISTING)
+    const marker = join(root, 'models-call.txt')
+    const bin = fake('agy-ok', `printf '%s|%s' "$1" "$PWD" > '${marker}'; cat '${listing}'`)
+    const entries = await readAgyModels(bin, { PATH: process.env.PATH }, root)
+    expect(entries).toHaveLength(11)
+    expect(readFileSync(marker, 'utf8').split('|')[0]).toBe('models')
+  })
+
+  test('a failing or silent CLI is reported with its stderr and the login hint, never an invented catalog', async () => {
+    const auth = fake('agy-auth', `echo 'Error: authentication required' >&2; exit 1`)
+    const authError = String(await readAgyModels(auth, { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))
+    expect(authError).toContain('退出码 1')
+    expect(authError).toContain('authentication required')
+    expect(authError).toContain(AGY_LOGIN_HINT)
+    const empty = fake('agy-empty', `exit 0`)
+    expect(String(await readAgyModels(empty, { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('没有列出任何模型')
+    expect(String(await readAgyModels(join(root, 'missing-agy'), { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('命令不存在')
+  })
+})
+
+describe('Antigravity token source', () => {
+  const build = (cfg: TokenSourceConfig = {}): TokenSource => factory.build(cfg)
+  const installed = (entries = parseAgyModels(LISTING)) => {
+    const calls: Array<{ bin: string; env: NodeJS.ProcessEnv }> = []
+    agyRuntime.find = () => '/opt/agy'
+    agyRuntime.models = async (bin, env) => { calls.push({ bin, env }); return entries }
+    return calls
+  }
+
+  test('the test runner never probes the real machine', () => {
+    expect(original.find(undefined)).toBeNull()
+    expect(original.find('/bin/sh')).toBeNull()
+  })
+
+  test('is listed but disabled with a reason when agy is not installed', async () => {
+    agyRuntime.find = () => null
+    const source = build()
+    expect(source).toMatchObject({ id: 'agy', kind: 'agy', agent: 'agy', display: 'Antigravity', enabled: false })
+    expect(source.agyCommand).toBeUndefined()
+    expect(source.modelCatalogState).toMatchObject({ status: 'disabled' })
+    expect(source.modelCatalogState!.error).toContain('未检测到 agy 命令')
+    await source.refreshModels()
+    expect(source.enabled).toBe(false)
+    expect(await source.readUsage()).toMatchObject({ state: 'not_applicable', windows: [] })
+  })
+
+  test('`enabled = false` turns it off without looking for the command; a bad bin path is reported', () => {
+    let searched = false
+    agyRuntime.find = () => { searched = true; return '/opt/agy' }
+    const off = build({ enabled: false })
+    expect(searched).toBe(false)
+    expect(off.enabled).toBe(false)
+    expect(off.modelCatalogState!.error).toContain('已在 Lodestar 中禁用')
+    agyRuntime.find = bin => { throw new Error(`[token_source.agy].bin 指向的文件不存在: ${bin}`) }
+    const bad = build({ bin: '/nope/agy' })
+    expect(bad.enabled).toBe(false)
+    expect(bad.modelCatalogState!.error).toBe('[token_source.agy].bin 指向的文件不存在: /nope/agy')
+  })
+
+  test('loads the native catalog, passes the scrubbed environment through, and reads no quota', async () => {
+    const calls = installed()
+    const source = build()
+    expect(source.enabled).toBe(true)
+    expect(source.agyCommand).toBe('/opt/agy')
+    expect(source.modelCatalogState!.status).toBe('idle')
+    await source.refreshModels()
+    expect(source.modelCatalogState!.status).toBe('ready')
+    expect(source.models.map(model => model.model)).toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator-neon', 'gemini-3.8-flash', 'gemini-3.1-pro'])
+    expect(source.defaultModel).toBe('gemini-4-neon')
+    expect(calls[0]!.bin).toBe('/opt/agy')
+    expect(calls[0]!.env.LODESTAR_DATA_DIR).toBeUndefined()
+    // 不注入、不删除凭据：GEMINI_API_KEY 等由用户在 agy 里自行配置。
+    const base = { GEMINI_API_KEY: 'user-key', PATH: '/bin', HOME: '/home/u' }
+    const env = source.spawnEnv(base)
+    expect(env).toEqual(base)
+    expect(env).not.toBe(base)
+    expect(source.resolveSpawnModel('gemini-4-neon')).toBe('gemini-4-neon')
+    expect(await source.readUsage()).toMatchObject({ state: 'not_applicable', windows: [] })
+  })
+
+  test('the configured default model and effort are validated against the catalog', async () => {
+    installed()
+    const source = build({ model: 'gemini-4-carbon', effort: 'low' })
+    await source.refreshModels()
+    expect(source.defaultModel).toBe('gemini-4-carbon')
+    expect(source.models.find(model => model.model === 'gemini-4-carbon')!.defaultEffort).toBe('low')
+
+    installed()
+    const missing = build({ model: 'gemini-9' })
+    expect(String(await missing.refreshModels().then(() => 'resolved', error => error))).toContain('不在 agy models 目录中')
+    expect(missing.modelCatalogState).toMatchObject({ status: 'failed' })
+    expect(missing.models).toEqual([])
+
+    installed()
+    const custom = build({ model: 'gemini-9', custom_models: 'gemini-9' })
+    await custom.refreshModels()
+    expect(custom.defaultModel).toBe('gemini-9')
+
+    installed()
+    const invalid = build({ effort: 'turbo' })
+    expect(String(await invalid.refreshModels().then(() => 'resolved', error => error))).toContain('[token_source.agy].effort 无效')
+
+    installed()
+    const unsupported = build({ model: 'gemini-pro-orchestrator-neon', effort: 'high' })
+    expect(String(await unsupported.refreshModels().then(() => 'resolved', error => error))).toContain('不支持 effort: high')
+  })
+
+  test('a failed or empty `agy models` leaves the catalog failed with the reason', async () => {
+    agyRuntime.find = () => '/opt/agy'
+    agyRuntime.models = async () => { throw new Error(`agy models 查询失败（退出码 1）：authentication required。${AGY_LOGIN_HINT}`) }
+    const source = build()
+    expect(String(await source.refreshModels().then(() => 'resolved', error => error))).toContain('authentication required')
+    expect(source.modelCatalogState).toMatchObject({ status: 'failed', error: expect.stringContaining(AGY_LOGIN_HINT) })
+    expect(source.models).toEqual([])
+
+    installed([])
+    const empty = build()
+    expect(String(await empty.refreshModels().then(() => 'resolved', error => error))).toContain('没有列出任何模型')
+  })
+
+  test('custom models carry only the default effort and launch with their own id; hidden models disappear', async () => {
+    installed()
+    const cfg: TokenSourceConfig = { custom_models: 'gemini-5-preview', hidden_models: 'gemini-3.1-pro' }
+    const source = withModelVisibility(build(cfg), cfg)
+    await source.refreshModels()
+    expect(source.models.map(model => model.model)).toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-pro-orchestrator-neon', 'gemini-3.8-flash', 'gemini-5-preview'])
+    expect(source.models.at(-1)).toMatchObject({ model: 'gemini-5-preview', origin: 'custom', efforts: ['default'], defaultEffort: 'default' })
+    expect(agyLaunchModel(source, 'gemini-5-preview', 'default')).toBe('gemini-5-preview')
+    // 隐藏只影响面板，已配置的模型仍按目录启动。
+    expect(agyLaunchModel(source, 'gemini-3.1-pro', 'high')).toBe('gemini-3.1-pro-high')
+  })
+})

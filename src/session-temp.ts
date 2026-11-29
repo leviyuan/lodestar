@@ -6,6 +6,7 @@
  */
 
 import type { Session } from './session'
+import type { AgentProvider } from './agent-process'
 import * as feishu from './feishu'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { logError } from './log'
@@ -43,7 +44,7 @@ export interface TempSelectionResult {
 
 export interface ResumeSelectionPresentation {
   projectName: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   selectedPreview: string
   selectedTs: number
   sourceSessionId: string
@@ -82,7 +83,7 @@ interface TempPanelState {
   id: string
   mode: PanelMode
   requesterOpenId: string
-  provider: 'claude' | 'codex' | 'dsh'
+  provider: AgentProvider
   sourceSessionId: string | null
   workDir: string
   baseName: string
@@ -373,6 +374,10 @@ function userMessageText(message: any): string {
 // ── Picker cards ─────────────────────────────────────────────────────
 
 async function showTurnList(s: Session, mode: 'fork' | 'back', userOpenId: string): Promise<void> {
+  if (s.selectedProvider === 'agy') {
+    await feishu.sendText(s.chatId, `❌ Antigravity CLI 无头模式不支持分叉会话，${mode === 'fork' ? 'fk' : 'bk'} 不可用。需要换个方向时发送 clear 开始新会话。`)
+    return
+  }
   if (!userOpenId) {
     await feishu.sendText(s.chatId, '❌ 找不到发起人，无法创建安全选择卡。')
     return
@@ -429,6 +434,11 @@ export function showBackList(s: Session, userOpenId: string): Promise<void> {
 }
 
 export async function showResumeList(s: Session, userOpenId: string): Promise<void> {
+  if (s.selectedProvider === 'agy') {
+    // 无头模式不能列出历史会话，也不能把历史会话分叉进本群；本群上一会话由 rs 直接续接（session-commands）。
+    await feishu.sendText(s.chatId, '❌ Antigravity CLI 无头模式不支持列出历史会话，rs 历史列表不可用；本群也没有可续接的上一会话。发送 hi 开始新会话。')
+    return
+  }
   if (!userOpenId) {
     await feishu.sendText(s.chatId, '❌ 找不到发起人，无法创建安全选择卡。')
     return

@@ -76,6 +76,8 @@ describe('main conversation card rendering', () => {
     expect(footerModelLabel('dsh', 'glm-5.3', 'high')).toBe('dsh · glm-5.3/high')
     expect(footerModelLabel('claude', 'xiaomi/mimo-v2.5-pro', 'default')).toBe('claude · xiaomi/mimo-v2.5-pro/default')
     expect(footerModelLabel('dsh', null, null)).toBe('dsh · MISS/MISS')
+    expect(footerModelLabel('agy', 'gemini-4-neon', 'xhigh')).toBe('agy · gemini-4-neon/xhigh')
+    expect(footerModelLabel('agy', 'gemini-pro-orchestrator-neon', 'default')).toBe('agy · gemini-pro-orchestrator-neon/default')
   })
 
   test('MD gives agent groups distinct headers and containers while preserving source actions', () => {
@@ -84,14 +86,26 @@ describe('main conversation card rendering', () => {
       { provider: 'claude', sourceId: 'openrouter', display: 'OpenRouter', enabled: true, modelCount: 9 },
       { provider: 'codex', sourceId: 'codex-sub', display: 'Codex 订阅', enabled: true, modelCount: 3 },
       { provider: 'claude', sourceId: 'glm', display: 'GLM Coding Plan', enabled: true, modelCount: 10 },
+      { provider: 'agy', sourceId: 'agy', display: 'Antigravity', enabled: true, modelCount: 5 },
     ] }) as any
     const elements = card.body.elements[0].elements
     const groups = elements.filter((e: any) => e.tag === 'collapsible_panel')
-    expect(groups.map((e: any) => e.header.title.content)).toEqual(['**Agent · Claude Code**', '**Agent · Codex**', '**Agent · DeepSeek Harness**'])
+    expect(groups.map((e: any) => e.header.title.content)).toEqual(['**Agent · Claude Code**', '**Agent · Codex**', '**Agent · DeepSeek Harness**', '**Agent · Antigravity CLI**'])
     expect(groups.every((e: any) => e.expanded && e.header.background_color === 'blue-50' && e.border.color === 'blue-100')).toBe(true)
-    expect(groups.map((e: any) => e.element_id)).toEqual(['model_agent_claude', 'model_agent_codex', 'model_agent_dsh'])
+    expect(groups.map((e: any) => e.element_id)).toEqual(['model_agent_claude', 'model_agent_codex', 'model_agent_dsh', 'model_agent_agy'])
     expect(groups.flatMap((g: any) => g.elements).map((e: any) => e.columns[1].elements[0].behaviors[0].value.source_id))
-      .toEqual(['openrouter', 'glm', 'codex-sub', 'dsh-glm'])
+      .toEqual(['openrouter', 'glm', 'codex-sub', 'dsh-glm', 'agy'])
+    expect(groups.at(-1).elements[0].columns[1].elements[0].behaviors[0].value.provider).toBe('agy')
+  })
+
+  test('a missing agy command shows the Antigravity row as unconfigured with the enable button', () => {
+    const card = providerSelectionCard({ sessionName: 'test', panelId: 'p', providers: [
+      { provider: 'agy', sourceId: 'agy', display: 'Antigravity', enabled: false, modelCount: 0 },
+    ] }) as any
+    const [group] = card.body.elements[0].elements.filter((e: any) => e.tag === 'collapsible_panel')
+    expect(group.header.title.content).toBe('**Agent · Antigravity CLI**')
+    expect(group.elements[0].columns[0].elements[0].content).toBe('⚙️ **Antigravity** · 未配置')
+    expect(group.elements[0].columns[1].elements[0].behaviors[0].value).toEqual({ kind: 'token_source_enable', source_id: 'agy' })
   })
   test('starts with a stable footer status element and no disposable ticker', () => {
     const card = mainConversationCard({

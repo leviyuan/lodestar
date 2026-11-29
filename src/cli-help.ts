@@ -39,7 +39,7 @@ const EXIT_CODES = [
 
 export function topLevelHelp(): string {
   return [
-    'lodestar — 在飞书 / Lark 里驱动 Codex、Claude Code 与 DeepSeek Harness',
+    'lodestar — 在飞书 / Lark 里驱动 Codex、Claude Code、DeepSeek Harness 与 Antigravity CLI',
     '',
     '用法:',
     '  lodestar [start]                      前台运行 daemon（无配置且为终端时进入向导）',

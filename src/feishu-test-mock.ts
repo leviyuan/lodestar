@@ -146,12 +146,12 @@ export function setUpdateCardHandler(handler: ((messageId: string, card: object)
   updateCardHandler = handler
 }
 export const modelSelections = new Map<string, {
-  provider: 'codex' | 'claude' | 'dsh'
+  provider: 'codex' | 'claude' | 'dsh' | 'agy'
   model: string | null
   effort: string | null
   tokenSourceId?: string | null
 }>()
-export const resumeRefs = new Map<string, { provider: 'codex' | 'claude' | 'dsh'; sessionId: string; cwd: string | null }>()
+export const resumeRefs = new Map<string, { provider: 'codex' | 'claude' | 'dsh' | 'agy'; sessionId: string; cwd: string | null }>()
 export const preferredChatForSession = new Map<string, string>()
 /** `bl` 列表读取的临时会话租约替身。 */
 export const tempSessionLeases: Array<{ sessionName: string; chatId: string; createdAt: number }> = []

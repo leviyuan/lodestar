@@ -136,6 +136,38 @@ describe('session turn checkpoint persistence', () => {
     expect(data.saved.project.dsh.sessionId).toBe('dsh-second')
   })
 
+  test('preserves Antigravity resume refs and slug-encoded efforts across reload', () => {
+    const result = runFreshState(`
+      loadSessionResumeMap()
+      loadSessionModelMap()
+      bindSessionResumeChecked('project', { provider: 'agy', sessionId: 'agy-second', cwd: '/tmp/project' })
+      loadSessionResumeMap()
+      __out({ resume: getSessionResumeRef('project', 'agy'), codex: getSessionResumeRef('project', 'codex'),
+        model: getSessionModelSelection('project'), other: getSessionModelSelection('other'),
+        saved: __read('session-resume-map.json') })
+    `, {
+      'session-resume-map.json': { project: {
+        agy: { provider: 'agy', sessionId: 'agy-first', cwd: '/tmp/project' },
+        codex: { provider: 'codex', sessionId: 'codex-original', cwd: '/tmp/project' },
+      } },
+      'session-model-map.json': {
+        project: { provider: 'agy', model: 'gemini-pro-orchestrator-neon', effort: 'default', tokenSourceId: 'agy' },
+        other: { provider: 'agy', model: 'gemini-4-neon', effort: 'off', tokenSourceId: 'agy' },
+      },
+    })
+    expect(result.exitCode, result.stderr).toBe(0)
+    const data = extract(result)
+    expect(data.resume).toEqual({ provider: 'agy', sessionId: 'agy-second', cwd: '/tmp/project' })
+    expect(data.codex.sessionId).toBe('codex-original')
+    expect(data.model).toEqual({ provider: 'agy', model: 'gemini-pro-orchestrator-neon', effort: 'default', tokenSourceId: 'agy' })
+    // 不是 Antigravity 档位的 effort 不沿用。
+    expect(data.other).toMatchObject({ provider: 'agy', model: 'gemini-4-neon', effort: null })
+    expect(data.saved.project).toEqual({
+      codex: { provider: 'codex', sessionId: 'codex-original', cwd: '/tmp/project' },
+      agy: { provider: 'agy', sessionId: 'agy-second', cwd: '/tmp/project' },
+    })
+  })
+
   test('rejects invalid DSH fork anchors before touching a backend', () => {
     const source = { provider: 'dsh' as const, sessionId: 'native', cwd: '/tmp/project' }
     expect(() => validateConversationLaunch({ kind: 'fork', source,

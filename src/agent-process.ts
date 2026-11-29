@@ -21,7 +21,7 @@ import type {
   BgTaskSettledEvent,
 } from './claude-agent-process'
 
-export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh'] as const
+export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh', 'agy'] as const
 export type AgentProvider = typeof AGENT_PROVIDERS[number]
 export function isAgentProvider(value: unknown): value is AgentProvider {
   return typeof value === 'string' && (AGENT_PROVIDERS as readonly string[]).includes(value)
@@ -32,7 +32,14 @@ export function isDshReasoningEffort(value: unknown): value is DshReasoningEffor
 }
 /** default 表示模型没有 effort 选择器，SDK 不发送 effort 参数。 */
 export type ClaudeReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default'
-export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort
+/** Antigravity CLI 把档位编进模型 slug（`gemini-4-neon-xhigh`）；default 表示 slug 没有档位后缀。 */
+export type AgyReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'default'
+/** 原生档位从低到高；目录按这个顺序列出。 */
+export const AGY_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export function isAgyReasoningEffort(value: unknown): value is AgyReasoningEffort {
+  return value === 'default' || typeof value === 'string' && (AGY_REASONING_EFFORTS as readonly string[]).includes(value)
+}
+export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort | AgyReasoningEffort
 
 /** Claude 原生安全分类器拦截（stop_reason "refusal"）。`fallback`：原生已把这一轮
  * 改由 `fallbackModel` 重答；`scope: 'session'` 时整个原生会话从此停在降级模型，
@@ -74,7 +81,7 @@ export function providerFromModel(model: string | null | undefined): AgentProvid
 }
 
 export function agentProviderLabel(provider: AgentProvider): string {
-  return { claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek Harness' }[provider]
+  return { claude: 'Claude', codex: 'Codex', dsh: 'DeepSeek Harness', agy: 'Antigravity' }[provider]
 }
 
 /** 主动 compact 时上下文不足、后端未触发压缩。这不是错误 —— 是"无需压缩"的正常
@@ -241,5 +248,6 @@ export type AgentProcessEventMap = {
    *  tool_use/tool_result 的 parentToolUseId 路径,不发此事件)。 */
   subagent_step: { thread_id: string; item_id: string; tool: string; phase: 'started' | 'completed'; brief: string }
   result: any
-  exit: { code: number | null; signal: string | null; expected: boolean }
+  /** `reason` 是给用户看的退出原因（如 Antigravity CLI 的 stderr 摘要与登录提示），只用于展示，不写日志。 */
+  exit: { code: number | null; signal: string | null; expected: boolean; reason?: string }
 }

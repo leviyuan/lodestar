@@ -103,7 +103,7 @@ const ERROR_CODES = new Set([
 ])
 const NUMERIC_FIELDS = new Set(['code', 'status', 'attempt', 'retryInMs', 'durationMs', 'timeoutMs', 'bytes'])
 const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
-  provider: new Set(['codex', 'claude', 'dsh']),
+  provider: new Set(['codex', 'claude', 'dsh', 'agy']),
   method: new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
   reason: new Set([...ERROR_CODES, 'cancelled', 'timeout', 'authentication', 'permission', 'rate_limit',
     'capacity', 'network', 'not_found', 'conflict', 'invalid_data', 'unavailable', 'server_error', 'unknown',

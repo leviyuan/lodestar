@@ -7,8 +7,10 @@ export function modelList(value: string | undefined): string[] {
   return [...new Set((value ?? '').split(',').map(model => model.trim()).filter(Boolean))]
 }
 
-/** 手动模型使用 Agent 的请求档位；目录不是允许用户调用模型的白名单。 */
+/** 手动模型使用 Agent 的请求档位；目录不是允许用户调用模型的白名单。
+ * Antigravity CLI 的档位编在模型 slug 里，补录项只有 default：补录的 ID 原样作为 `--model` 传入。 */
 export function customModelEfforts(source: TokenSource, cfg: TokenSourceConfig): { efforts: AgentReasoningEffort[]; defaultEffort: AgentReasoningEffort } {
+  if (source.agent === 'agy') return { efforts: ['default'], defaultEffort: 'default' }
   const efforts: AgentReasoningEffort[] = source.agent === 'claude' ? CLAUDE_REASONING_EFFORTS.filter(effort => effort !== 'default')
     : source.agent === 'codex' ? [...CODEX_REASONING_EFFORTS] : ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
   const requested = cfg.effort?.trim() as AgentReasoningEffort | undefined

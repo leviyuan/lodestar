@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [账号与模型](models.md) · [安装与配置](configuration.md)
 
-Lodestar 通过 `AgentProcess` 接口连接 Codex app-server、Claude Agent SDK 和 DeepSeek Harness。`Session` 负责群会话、消息排队和卡片；具体进程类负责协议转换。主会话和委派 Agent 共用 `agent-launch.ts` 的启动入口。
+Lodestar 通过 `AgentProcess` 接口连接 Codex app-server、Claude Agent SDK、DeepSeek Harness 和 Antigravity CLI。`Session` 负责群会话、消息排队和卡片；具体进程类负责协议转换。主会话和委派 Agent 共用 `agent-launch.ts` 的启动入口。
 
 ## 进程与会话
 
@@ -33,6 +33,7 @@ Token Source 管理账号凭据、模型目录、启动环境、默认模型、e
 | OpenRouter | `[token_source.openrouter]` 或本机 Claude settings；默认精选六个家族最新版（含 Gemini Flash、MiMo Pro），账号目录验证能力，MD 面板维护显隐 |
 | 通用中转站 | `[relay.<site_id>]`；`anthropic` 站点用于 Claude Code，`openai` 站点提供 Codex 和 DeepSeek Harness 两个来源视图 |
 | DeepSeek Harness | `[token_source.deepseek-harness]`；模型、effort 与上下文容量来自当前安装的 DSH 原生目录 |
+| Antigravity CLI | 本机找到 `agy` 命令即启用，`[token_source.agy]` 可选；登录与 API Key 由 agy 自己管理，模型与档位来自 `agy models` |
 | DSH GLM Coding Plan | `[token_source.dsh-glm]` 或复用 `glm`；账号接口返回模型，DSH 原生适配器提供能力和推理档位 |
 
 Claude 订阅统一由 `claude-sub` 管理登录验证、模型目录和额度，在 `md` 中选择“Claude Code 订阅”。
@@ -51,7 +52,7 @@ Claude 订阅统一由 `claude-sub` 管理登录验证、模型目录和额度�
 
 各账号共享默认目录下的 `projects`、`tasks`、`file-history`、`plans`，凭据与账号设置各自独立。`claude-session-lease.ts` 按共享历史真实路径和原生 session ID 管理 daemon 内的写入互斥：新会话和分叉先分配原生 UUID，恢复沿用原 ID，分叉在原生初始化完成前还保护源会话。只有确认原生进程退出才释放写入权；纯账号/模型/额度控制查询不取得写入权，不允许提交用户任务。历史路径按实际 cwd 归一化，兼容长路径编码及原生项目目录名覆盖。
 
-`model` 按 Claude Code、Codex、DeepSeek Harness 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
+`model` 按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Antigravity 在下一轮之前以 `--conversation` 换新进程后使用，Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
 
 OpenRouter 保持自己的精选模型规则。通用中转站只按站点协议读取 `/v1/models`，每个站点按其协议生成可用 Agent 来源；`openai` 站点的 Codex 与 DSH 视图共享 Key 和地址，但分别使用 Responses 与 OpenAI Completions。
 
@@ -128,6 +129,29 @@ Agent 运行依赖由 `src/agent-updates.ts` 独立安装，更新命令、自�
 
 接口依据：[GLM Coding Plan 快速开始](https://docs.bigmodel.cn/cn/coding-plan/quick-start)、[DSH 模型供应商配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)。
 
+## Antigravity CLI 后端
+
+`AgyProcess`（`src/agy-process.ts`）以无头 stream-json 模式驱动本机安装的 Google Antigravity CLI（`agy`）。Lodestar 只调用这个命令：登录（OAuth）或 API Key 模式由用户在 agy 里自行配置，Lodestar 不读取、不写入、不注入其凭据或设置，也不安装、不更新 agy。用户说明见[账号与模型](models.md#antigravity-cli)。
+
+| 方面 | 行为 |
+| --- | --- |
+| 启动 | `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --model <slug> [--conversation <会话 ID>]`，工作目录为会话目录，环境经 `agent-env.ts` 清洗后原样传入。不带 `-p`：它会把紧跟的参数当作提示词（实测把 `--input-format` 当成提示词后以退出码 2 结束），stream-json 输入本身就是无头模式 |
+| 模型 | `--model` 只传 `agy models` 实际列出的 slug；不单独传 `--effort`。自动放行工具与 Lodestar 运行 Claude 的方式一致；`--disable-slash-commands` 让以 `/` 开头的用户消息不被当作 CLI 命令（无头模式下 `/model` 等会结束会话） |
+| 输入 | stdin 每行一条 `{"event":"user","message":{"content":...}}`，只支持文本。附件以通道约定的 `[file: 绝对路径]` 行附在末尾。每条输入运行一轮并输出一个 `result`，必须等 result 才写下一条 |
+| 初始化 | 原生 `init` 带 `conversation_id`；它可能等第一条输入才出现，所以启动后 1 秒内没有退出即视为就绪。新会话收到第一条输入后才把这个 ID 作为会话 ID 公布（才会被保存为续接点），避免续接一个 agy 可能还没落盘的空会话。续接（`--conversation`）返回的会话 ID 与请求不一致时停止进程，不静默换会话 |
+| 正文 | `agent_response` 步骤的 `text_delta` 是增量片段，逐段写入卡片；步骤 DONE 时定稿该段（短回复只有一个带全文的 DONE）。DONE 若改带整段全文（已输出内容是它的前缀），只补多出来的部分，不重复写；整轮没有流式正文时用 `result.response` 补出正文 |
+| 工具 | 工具步骤首次出现即显示，DONE 时写入输出或 `tool_info.error`。名字像 shell 且带命令参数的工具（如 `run_command` + `CommandLine`）按 shell 命令渲染，首行 `# desc:` 作为标题；文件读/写/改且有明显路径参数时显示路径；其他工具原名原参显示。规则集中在 `AGY_TOOL_RULES`，便于按实测载荷调整 |
+| 用量 | `result.usage` 按会话累计：同一进程内单轮用量取与上一轮的差值；全新会话的第一个读数直接作为本轮用量；换进程续接后的第一轮若 `num_turns` 表明会话已有更早的轮次，就与上一进程最后一次读数比较取差值，本进程没有更早读数（续接已保存的会话）时记为 `MISS`，不把整段会话的用量算进这一轮。总量只累加每轮用量，Session 直接使用每轮用量，缺失（崩溃、打断或 result 没有 usage）时显示 `MISS` 而不是 0。实测 input 不含缓存命中（一轮里 cache_read 可以大于 input），total = input + output，output 已含 thinking；「入 / 缓 / 出」直接取 input、cache_read、output。CLI 不报告上下文容量与当前占用，footer 不显示 🧠；额度不读取 |
+| 追加消息 | 回合中途不能写入新输入：执行中发来的消息排队，本轮 result 后作为下一轮送入，原卡以「📨 转交新卡」收尾 |
+| 打断 | `stop` 向 agy 发 SIGINT（Windows 结束进程树）。实测 agy 以 `ERROR`/`interrupted` 结束本轮，约 0.75 秒后自己以退出码 1 退出，因此被打断的进程不再复用：本轮按打断结算，进程退役（不报异常），下一条消息以 `--conversation` 和当前模型启动新进程续接；输入还排在宿主一侧（旧进程正在退役）时 `stop` 丢弃它并按打断结算这一轮；10 秒内既无 result 也未退出则 SIGTERM，再不退出则 SIGKILL |
+| 换模型 | `--model` 只在启动时生效：选择新模型/档位后，下一轮之前关闭空闲旧进程的 stdin（官方：关闭 stdin 后在当前回合结束时以 0 退出），再以 `--conversation` 启动新进程；正在运行的这一轮保持原模型 |
+| 失败 | 其他退出报告为异常退出，附 stderr 末尾几行；识别到 `authentication required` 时提示在本机运行一次 agy 登录或配置 API Key 模式。stderr 只在内存中保留最后几行用于提示，不写日志 |
+| 宿主约定 | agy 没有系统提示词参数：飞书通道约定（委派时为 worker 约定）放进新会话第一条输入开头的 `<lodestar-host-instructions>` 块，只放一次；主会话续接不再放，委派续跑按本轮归属再放一次 |
+
+模型目录：每次刷新在 Lodestar 数据目录下执行 `agy models`（30 秒超时），解析「slug + 显示名」两列，跳过表头和空行。末段为档位（low、medium、high、xhigh、max）的 slug 合并为一个模型，档位按 low→max 排列，默认 high（没有 high 时取最高一档，配置的 `effort` 在模型支持时优先），显示名去掉末尾的档位括注；没有档位后缀的 slug 自成一个模型，档位只有「模型默认」。补录模型只有「模型默认」，原样作为 `--model` 传入。查询失败（未登录、超时、非零退出或输出无法识别）时目录显示 `MISS` 与原因，不猜测模型。
+
+当前限制：无头模式没有分叉、历史会话列表和主动压缩，`fk`、`bk`、`rs` 历史列表与 `cm` 明确提示不支持；进程已停时 `rs` 直接续接本群上一会话。不支持交互提问、受管 Skill 和额度显示；子 Agent 信息（`subagent_info`）暂不展示。协议细节已用 agy 1.5.19 实测核对（init 在第一条输入之后才出现、文本增量与 DONE、`run_command`/`read_file` 工具载荷、用量口径、SIGINT 后退出、`--conversation` 续接与换模型）；新版行为变化时以实测为准调整解析。
+
 ## 共享事件和委派
 
 各进程类将原生文本、工具、结果、用量、压缩和后台任务转换成 `AgentProcess` 事件。共享事件由 Session 和卡片消费，保留各后端在初始化、上下文和后台任务上的差异。
@@ -140,7 +164,7 @@ Agent 运行依赖由 `src/agent-updates.ts` 独立安装，更新命令、自�
 
 ## 源码与验证
 
-- 启动与协议：`src/agent-launch.ts`、`src/agent-process.ts`、`src/codex-process.ts`、`src/claude-agent-process.ts`、`src/dsh-process.ts`、`src/dsh-runtime.ts`、`src/dsh-bridge.ts`。
+- 启动与协议：`src/agent-launch.ts`、`src/agent-process.ts`、`src/codex-process.ts`、`src/claude-agent-process.ts`、`src/dsh-process.ts`、`src/dsh-runtime.ts`、`src/dsh-bridge.ts`、`src/agy-process.ts`、`src/agy.ts`。
 - 路由与配置：`src/token-source*.ts`、`src/session-model.ts`、`src/config.ts`、`src/claude-models.ts`。
 - 会话分支：`src/conversation.ts`、`src/session-temp.ts`、`src/temp-session-runtime.ts`、`src/feishu.ts`。
 - 委派：`src/agent-service.ts`、`src/agent-runner.ts`、`src/agent-session-registry.ts`。

@@ -128,6 +128,52 @@ test('the shared Claude launch passes the selected OpenRouter slug to its role e
   }
 })
 
+test('Antigravity launches pass the exact catalog slug, never fork, and give delegated resumes their instructions', () => {
+  const previous = listTokenSources()
+  resetTokenSourceRegistry()
+  const source: TokenSource = {
+    id: 'agy', kind: 'agy', agent: 'agy', display: 'Antigravity', enabled: true, agyCommand: '/opt/agy',
+    models: [
+      { model: 'gemini-4-neon', display: 'Gemini 4 Neon', efforts: ['high', 'xhigh', 'max'], defaultEffort: 'high',
+        effortModelIds: { high: 'gemini-4-neon-high', xhigh: 'gemini-4-neon-xhigh' } },
+      { model: 'gemini-5-preview', display: 'gemini-5-preview', efforts: ['default'], defaultEffort: 'default', origin: 'custom' },
+    ],
+    defaultModel: 'gemini-4-neon', modelCatalogState: { status: 'ready', updatedAt: 1 },
+    refreshModels: async () => {}, spawnEnv: env => ({ ...env }), resolveSpawnModel: model => model,
+    readUsage: async () => ({ state: 'not_applicable', windows: [] }),
+  }
+  registerTokenSource(source)
+  try {
+    const base = { provider: 'agy' as const, workDir: '/tmp', tokenSourceId: 'agy' }
+    const created = createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'xhigh', developerInstructions: '约定' })
+    const proc = created.process as any
+    expect(proc.provider).toBe('agy')
+    expect(proc.tokenSourceId).toBe('agy')
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    expect(proc.lastEffort).toBe('xhigh')
+    expect(proc.opts.command).toBe('/opt/agy')
+    expect(proc.opts.modelSlug).toBe('gemini-4-neon-xhigh')
+    expect(proc.opts.resolveModelSlug('gemini-5-preview', 'default')).toBe('gemini-5-preview')
+    expect(proc.opts.instructionsOnResume).toBe(false)
+    expect(proc.isAlive()).toBe(true)
+    // 档位在目录里但没有原生 slug：不拼接，直接报错。
+    expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'max' })).toThrow('Antigravity 模型目录中没有 gemini-4-neon/max')
+    expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'low' })).toThrow('model effort unavailable')
+    const ref = { provider: 'agy' as const, sessionId: 'conv-1', cwd: '/tmp' }
+    expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'fork', source: ref } }))
+      .toThrow('Antigravity CLI 无头模式不支持分叉会话')
+    const worker = createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'resume', source: ref },
+      hostEnv: { LODESTAR_AGENT_ROLE: 'worker' } }).process as any
+    expect(worker.resumedSessionId).toBe('conv-1')
+    expect(worker.opts.instructionsOnResume).toBe(true)
+    source.enabled = false
+    expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high' })).toThrow('token source disabled: agy')
+  } finally {
+    resetTokenSourceRegistry()
+    for (const item of previous) registerTokenSource(item)
+  }
+})
+
 test('a source launcher reaches the Claude process together with the default setting sources', () => {
   const previous = listTokenSources()
   resetTokenSourceRegistry()

@@ -168,7 +168,7 @@ class FakeAgentProc extends EventEmitter {
   materializationBarrier: Promise<void> | null = null
 
   constructor(
-    readonly provider: 'codex' | 'claude' | 'dsh',
+    readonly provider: 'codex' | 'claude' | 'dsh' | 'agy',
     public sessionId: string | null = null,
     readonly tokenSourceId: string | null = null,
   ) {
@@ -10233,5 +10233,267 @@ describe('Claude safety refusal notices', () => {
       setUpdateCardHandler(null)
       session.dispose()
     }
+  })
+})
+
+describe('Session with Antigravity CLI', () => {
+  const agyRoot = mkdtempSync(join(tmpdir(), 'lodestar-session-agy-'))
+  afterAll(() => rmSync(agyRoot, { recursive: true, force: true }))
+
+  test('drives a real AgyProcess end to end: cold start, streamed reply, next turn on the same CLI, stop, then continue in a new CLI via --conversation', async () => {
+    const { AgyProcess } = await import('./agy-process')
+    const { fakeAgyCase, writeFakeAgy } = await import('./agy-test-fake')
+    const command = writeFakeAgy(agyRoot)
+    const text = (index: number, state: string, delta: string) => ({ event: 'step_update',
+      step_update: { conversation_id: 'conv-e2e', step_index: index, step_type: 'agent_response', state, text_delta: delta } })
+    // 实测 agy 打断后会自己退出，被打断的进程不再复用：第二个进程以 --conversation 续接。
+    const fake = fakeAgyCase(agyRoot, 'e2e', { spawns: [{ conversationId: 'conv-e2e', turns: [
+      { events: [text(1, 'ACTIVE', '正在'), text(1, 'DONE', '检查。')] },
+      { events: [
+        { event: 'step_update', step_update: { conversation_id: 'conv-e2e', step_index: 1, step_type: 'tool', state: 'DONE', tool_name: 'run_command',
+          tool_info: { name: 'run_command', parameters: { CommandLine: '# desc: 列出文件\nls' }, output: 'a.txt\n' } } },
+        text(2, 'DONE', '目录里有 a.txt。'),
+      ] },
+      { waitForSigint: 'result' },
+    ] }, { turns: [{ events: [text(1, 'DONE', '继续完成。')] }] }] })
+    const source = {
+      id: 'agy', kind: 'agy', agent: 'agy' as const, display: 'Antigravity', enabled: true, agyCommand: command,
+      models: [{ model: 'gemini-4-neon', display: 'Gemini 4 Neon', efforts: ['xhigh'], defaultEffort: 'xhigh',
+        effortModelIds: { xhigh: 'gemini-4-neon-xhigh' } }],
+      defaultModel: 'gemini-4-neon', modelCatalogState: { status: 'ready' as const, updatedAt: 1 },
+      spawnEnv: (env: Record<string, string | undefined>) => ({ ...env }), resolveSpawnModel: (model: string) => model,
+      refreshModels: async () => {}, readUsage: async () => ({ state: 'not_applicable' as const, windows: [] }),
+    }
+    const session = new Session('agy-e2e', 'chat_id') as any
+    Object.defineProperty(session, 'workDir', { value: fake.dir })
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = 'agy'
+    session.selectedModel = 'gemini-4-neon'
+    session.selectedEffort = 'xhigh'
+    session.currentTokenSource = () => source
+    session.spawnAgent = () => new AgyProcess({
+      workDir: fake.dir, tokenSourceId: 'agy', command, model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
+      resolveModelSlug: () => 'gemini-4-neon-xhigh', developerInstructions: session.spawnDeveloperInstructions(),
+      hostEnv: fake.env, timing: { startupGraceMs: 300, interruptGraceMs: 2_000, stopGraceMs: 500 },
+    })
+    const cardWrites = () => JSON.stringify(calls)
+    const prompts = () => fake.log().filter(entry => entry.type === 'stdin').map(entry => entry.message.message.content as string)
+    const idle = () => session.status === 'idle' && session.currentTurn === null && session.turnCloseInflight.size === 0
+    try {
+      await session.onUserMessage('看看项目', [], 'ou_user', 'om_agy_1')
+      await waitUntil(() => idle() && prompts().length === 1, 10_000)
+      expect(session.proc.provider).toBe('agy')
+      expect(session.proc.sessionId).toBe('conv-e2e')
+      expect(boundResumes).toContainEqual([session.sessionName, 'conv-e2e', 'agy'])
+      expect(prompts()[0]).toContain('<lodestar-host-instructions>')
+      expect(prompts()[0]).toContain('看看项目')
+      expect(cardWrites()).toContain('正在检查。')
+      expect(cardWrites()).toContain('agy · gemini-4-neon/xhigh')
+
+      await session.onUserMessage('列一下文件', [], 'ou_user', 'om_agy_2')
+      await waitUntil(() => idle() && prompts().length === 2, 10_000)
+      expect(prompts()[1]).toBe('列一下文件')
+      expect(cardWrites()).toContain('列出文件')
+      expect(cardWrites()).toContain('目录里有 a.txt。')
+
+      await session.onUserMessage('跑个很久的任务', [], 'ou_user', 'om_agy_3')
+      await waitUntil(() => prompts().length === 3 && session.currentTurn !== null, 10_000)
+      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      await waitUntil(() => fake.log().some(entry => entry.type === 'sigint'), 10_000)
+      await waitUntil(() => idle() && session.userInterrupted === false, 10_000)
+      expect(cardWrites()).toContain('🛑 打断')
+
+      await session.onUserMessage('继续', [], 'ou_user', 'om_agy_4')
+      await waitUntil(() => idle() && prompts().length === 4, 10_000)
+      expect(cardWrites()).toContain('继续完成。')
+      const spawns = fake.log().filter(entry => entry.type === 'spawn')
+      expect(spawns).toHaveLength(2)
+      expect(spawns[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-e2e'])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('after hi, a CLI whose init only follows the first prompt still gets its turn card from the first message', async () => {
+    const { AgyProcess } = await import('./agy-process')
+    const { fakeAgyCase, writeFakeAgy } = await import('./agy-test-fake')
+    const command = writeFakeAgy(agyRoot)
+    const fake = fakeAgyCase(agyRoot, 'late-init', { initAtStart: false, conversationId: 'conv-late', turns: [
+      { events: [{ delayMs: 50 }, { event: 'step_update', step_update: { conversation_id: 'conv-late', step_index: 1,
+        step_type: 'agent_response', state: 'DONE', text_delta: '你好，已就绪。' } }] },
+    ] })
+    const session = new Session('agy-late-init', 'chat_id') as any
+    Object.defineProperty(session, 'workDir', { value: fake.dir })
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = 'agy'
+    session.selectedModel = 'gemini-4-neon'
+    session.selectedEffort = 'xhigh'
+    session.spawnAgent = () => new AgyProcess({
+      workDir: fake.dir, tokenSourceId: 'agy', command, model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
+      resolveModelSlug: () => 'gemini-4-neon-xhigh', hostEnv: fake.env, timing: { startupGraceMs: 200 },
+    })
+    try {
+      expect(await session.start({ announce: false })).toBe(true)
+      expect(session.initCount).toBe(0)
+      expect(session.proc.sessionId).toBeNull()
+      await session.onUserMessage('你好', [], 'ou_user', 'om_agy_late')
+      await waitUntil(() => session.status === 'idle' && session.currentTurn === null && session.turnCloseInflight.size === 0
+        && JSON.stringify(calls).includes('你好，已就绪。'), 10_000)
+      expect(sentCards).toHaveLength(1)
+      expect(JSON.stringify(sentCards[0])).toContain('你好')
+      expect(session.proc.sessionId).toBe('conv-late')
+      expect(session.pendingUserMessageCount).toBe(0)
+      expect(boundResumes).toContainEqual([session.sessionName, 'conv-late', 'agy'])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  function agySession(name: string) {
+    const session = new Session(name, 'chat_id') as any
+    const proc = new FakeAgentProc('agy', 'conv-agy', 'agy') as any
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = 'agy'
+    session.selectedModel = 'gemini-4-neon'
+    session.selectedEffort = 'xhigh'
+    return { session, proc }
+  }
+
+  test('a message sent while a turn runs is queued (no mid-turn steering) and becomes the next turn after the result, exactly once', async () => {
+    const { session, proc } = agySession('agy-queued-input')
+    session.proc = proc
+    session.wireProc(proc)
+    session.initCount = 1
+    session.turnCounter = 1
+    session.status = 'working'
+    const turn = { ...turnState('card_agy_queued'), provider: 'agy', model: 'gemini-4-neon', effort: 'xhigh' }
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    try {
+      expect(proc.steerUserText).toBeUndefined()
+      await session.onUserMessage('补充：顺便跑一下测试', [], 'ou_user', 'om_agy_followup')
+      expect(proc.sentTexts).toEqual([])
+      expect(session.pendingMidTurnMsgs.map((msg: any) => msg.text)).toEqual(['补充：顺便跑一下测试'])
+      proc.emit('result', { subtype: 'success', is_error: false })
+      await waitUntil(() => proc.sentTexts.length === 1)
+      expect(proc.sentTexts).toEqual(['补充：顺便跑一下测试'])
+      expect(session.currentTurn).not.toBe(turn)
+      expect(session.pendingMidTurnMsgs).toEqual([])
+      const footer = calls.find(call => call.method === 'PUT' && call.path === `/cards/${turn.cardId}/elements/footer`)
+      expect(JSON.stringify(footer?.body)).toContain('📨 转交新卡')
+      proc.emit('result', { subtype: 'success', is_error: false })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(proc.sentTexts).toHaveLength(1)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('restart continuation reaches a restored conversation whose native init only comes with the first prompt', async () => {
+    const session = new Session('daemon-continue-agy', 'chat_id') as any
+    const ref = { provider: 'agy' as const, sessionId: 'saved-agy-conversation', cwd: session.workDir }
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = null
+    session.lastSessionRef = ref
+    session.lastSessionId = ref.sessionId
+    const proc = new FakeAgentProc('agy', null)
+    proc.resumedSessionId = ref.sessionId
+    let spawned = 0
+    session.spawnAgent = (source: unknown) => {
+      expect(source).toEqual(ref)
+      spawned++
+      return proc
+    }
+    try {
+      expect(await session.restoreAfterDaemonRestart()).toBe(true)
+      expect(session.status).toBe('idle')
+      expect(session.initCount).toBe(0)
+      await session.continueAfterDaemonRestart()
+      expect(proc.sentTexts).toHaveLength(1)
+      expect(proc.sentTexts[0]).toContain('[宿主重启自动续接]')
+      await expect(session.continueAfterDaemonRestart()).rejects.toThrow('未发送自动续接请求')
+      proc.sessionId = ref.sessionId
+      proc.emit('init', { session_id: ref.sessionId })
+      await waitUntil(() => session.currentTurn !== null)
+      expect(spawned).toBe(1)
+      expect(session.lastSessionId).toBe(ref.sessionId)
+      expect(boundResumes).toContainEqual([session.sessionName, ref.sessionId, 'agy'])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('an unexpected exit tells the group the reason the CLI gave', async () => {
+    const { session, proc } = agySession('agy-exit-reason')
+    session.proc = proc
+    session.wireProc(proc)
+    session.status = 'idle'
+    const reason = 'Antigravity CLI 已退出（退出码 1）：authentication required。请在运行 Lodestar 的本机执行一次 agy 完成登录'
+    proc.alive = false
+    proc.emit('exit', { code: 1, signal: null, expected: false, reason })
+    await waitUntil(() => sentTexts.some(text => text.includes('authentication required')))
+    expect(sentTexts.find(text => text.includes('authentication required')))
+      .toBe(`⚠️ Antigravity 异常退出 (code=1, signal=null)：${reason}。回复任意消息将重新启动。`)
+    expect(session.status).toBe('stopped')
+    session.dispose()
+  })
+
+  test('fk, bk and the rs history list explain that headless mode cannot fork or list conversations', async () => {
+    const { session } = agySession('agy-no-fork')
+    try {
+      await session.showForkList('ou_user')
+      await session.showBackList('ou_user')
+      await session.showResumeList('ou_user')
+      expect(sentTexts).toEqual([
+        expect.stringContaining('不支持分叉会话，fk 不可用'),
+        expect.stringContaining('不支持分叉会话，bk 不可用'),
+        expect.stringContaining('不支持列出历史会话'),
+      ])
+      expect(sentCards).toEqual([])
+    } finally { session.dispose() }
+  })
+
+  test('rs on a stopped Antigravity group resumes its own last conversation instead of listing history', async () => {
+    const { session } = agySession('agy-rs-stopped')
+    const resumes: boolean[] = []
+    session.lastSessionRef = { provider: 'agy', sessionId: 'conv-last', cwd: session.workDir }
+    session.lastSessionId = 'conv-last'
+    session.restart = async (resume: boolean) => { resumes.push(resume); return true }
+    session.showResumeList = async () => { throw new Error('must not list history') }
+    try {
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      expect(resumes).toEqual([true])
+      // 没有上一会话时只说明不支持，不启动任何东西。
+      session.lastSessionRef = null
+      session.lastSessionId = null
+      let listed = 0
+      session.showResumeList = async () => { listed++ }
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      expect(listed).toBe(1)
+      expect(resumes).toEqual([true])
+    } finally { session.dispose() }
+  })
+
+  test('effort, account label and footer quota follow the Antigravity source', async () => {
+    const source = {
+      id: 'agy', kind: 'agy', agent: 'agy' as const, display: 'Antigravity', enabled: true, agyCommand: '/opt/agy',
+      models: [{ model: 'gemini-4-neon', display: 'Gemini 4 Neon', efforts: ['low', 'high', 'xhigh'], defaultEffort: 'high',
+        effortModelIds: { low: 'gemini-4-neon-low', high: 'gemini-4-neon-high', xhigh: 'gemini-4-neon-xhigh' } }],
+      defaultModel: 'gemini-4-neon', modelCatalogState: { status: 'ready' as const, updatedAt: 1 },
+      spawnEnv: (env: Record<string, string | undefined>) => ({ ...env }), resolveSpawnModel: (model: string) => model,
+      refreshModels: async () => {}, readUsage: async () => ({ state: 'not_applicable' as const, windows: [] }),
+    }
+    const session = new Session('agy-labels', 'chat_id') as any
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = 'agy'
+    session.selectedModel = 'gemini-4-neon'
+    session.selectedEffort = null
+    session.currentTokenSource = () => source
+    try {
+      expect(session.agyEffortForSpawn()).toBe('high')
+      expect(session.currentEffortLabel()).toBe('high')
+      session.selectedEffort = 'xhigh'
+      expect(session.agyEffortForSpawn()).toBe('xhigh')
+      expect(session.accountAssignmentLabel(null)).toBe('Antigravity')
+      expect(session.backendLabel()).toBe('Antigravity')
+      expect(session.withModel('🚀 启动 Antigravity')).toBe('🚀 启动 Antigravity · agy · gemini-4-neon/xhigh')
+      expect(await session.footerUsageSuffix('agy', null, 'agy', source, null, 'gemini-4-neon')).toBe('  |  额度 —')
+      session.selectedModel = 'gone'
+      session.selectedEffort = null
+      expect(session.currentEffortLabel()).toBeNull()
+      expect(() => session.agyEffortForSpawn()).toThrow('Antigravity 模型档位 MISS')
+    } finally { session.dispose() }
   })
 })

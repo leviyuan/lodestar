@@ -505,6 +505,11 @@ interface ProviderSelectionCardOpts {
   title?: string
 }
 
+/** md 首页与模型列表的 Agent 分组标题；底层 Agent id 不变。 */
+const AGENT_GROUP_TITLES: Record<AgentProvider, string> = {
+  claude: 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness', agy: 'Antigravity CLI',
+}
+
 /** 第1级 model 面板:选账号(codex订阅/glm)。点 enabled 账号 → 第2级(该账号模型)。 */
 export function providerSelectionCard(opts: ProviderSelectionCardOpts): object {
   return modelCard(opts.sessionName, {
@@ -517,14 +522,14 @@ export function providerSelectionCard(opts: ProviderSelectionCardOpts): object {
         tag: 'markdown',
         content: `当前: ${inlineCode(opts.currentDisplay ?? '未选择')}\n选账号进入模型选择。`,
       },
-      ...(['claude', 'codex', 'dsh'] as const).flatMap(agent => {
+      ...(['claude', 'codex', 'dsh', 'agy'] as const).flatMap(agent => {
         const providers = opts.providers.filter(p => (p.provider ?? 'codex') === agent)
         return providers.length ? [{
           tag: 'collapsible_panel',
           element_id: ELEMENTS.modelAgentGroup(agent),
           expanded: true,
           header: {
-            title: { tag: 'markdown', content: `**Agent · ${{ claude: 'Claude Code', codex: 'Codex', dsh: 'DeepSeek Harness' }[agent]}**` },
+            title: { tag: 'markdown', content: `**Agent · ${AGENT_GROUP_TITLES[agent]}**` },
             background_color: 'blue-50',
           },
           border: { color: 'blue-100', corner_radius: '8px' },
@@ -880,6 +885,7 @@ function modelChoiceElements(models: ModelChoice[], panelId: string, mode?: 'sel
     { title: 'Codex', models: models.filter(m => (m.provider ?? 'codex') === 'codex') },
     { title: 'Claude Code 后端', models: models.filter(m => m.provider === 'claude') },
     { title: 'DeepSeek Harness', models: models.filter(m => m.provider === 'dsh') },
+    { title: AGENT_GROUP_TITLES.agy, models: models.filter(m => m.provider === 'agy') },
   ].filter(group => group.models.length > 0)
   const flat = (ms: ModelChoice[]) => ms.flatMap((model, index) => [
     ...(index ? [{ tag: 'hr' }] : []),

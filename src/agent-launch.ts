@@ -4,15 +4,17 @@ import type {
   AgentProvider,
   AgentReasoningEffort,
 } from './agent-process'
-import { isClaudeReasoningEffort, isDshReasoningEffort } from './agent-process'
+import { isAgyReasoningEffort, isClaudeReasoningEffort, isDshReasoningEffort } from './agent-process'
 import { DshProcess } from './dsh-process'
+import { AgyProcess, AGY_FORK_UNSUPPORTED } from './agy-process'
+import { agyLaunchModel } from './agy'
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { ClaudeAgentProcess, assertClaudeCodeAvailable } from './claude-agent-process'
 import { claudeTranscriptPath } from './claude-transcript'
 import { CodexProcess, isCodexReasoningEffort } from './codex-process'
 import type { ConversationLaunch } from './conversation'
-import { getTokenSourceForAccount, listTokenSources, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
+import { getTokenSource, getTokenSourceForAccount, listTokenSources, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
 import { bindProcessCodexAccount, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { CodexAccountProcess } from './codex-account-process'
 import { bindProcessClaudeAccount, claudeAccounts, DEFAULT_CLAUDE_ACCOUNT } from './claude-accounts'
@@ -153,6 +155,33 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
     if (!source || !model || !isDshReasoningEffort(opts.effort)) throw new Error('DSH requires a configured source, model and valid effort')
     return { process: new DshProcess({ ...opts, model, effort: opts.effort,
       tokenSourceId: source.id, transformEnv }), sourceRevision }
+  }
+
+  if (opts.provider === 'agy') {
+    if (opts.launch?.kind === 'fork') throw new Error(AGY_FORK_UNSUPPORTED)
+    if (!source || !model || !isAgyReasoningEffort(opts.effort)) throw new Error('Antigravity CLI 需要已启用的来源、模型和有效档位')
+    if (!source.agyCommand) throw new Error(source.modelCatalogState?.error ?? '未检测到 agy 命令')
+    const sourceId = source.id
+    // 换模型时按当时的目录解析 slug：来源实例可能已经因配置或刷新而重建。
+    const resolveModelSlug = (candidate: string, effort: AgentReasoningEffort) =>
+      agyLaunchModel(getTokenSource(sourceId) ?? source, candidate, effort)
+    const modelSlug = resolveModelSlug(model, opts.effort)
+    if (!modelSlug) throw new Error(`Antigravity 模型目录中没有 ${model}/${opts.effort}`)
+    return { process: new AgyProcess({
+      workDir: opts.workDir,
+      tokenSourceId: sourceId,
+      command: source.agyCommand,
+      model,
+      effort: opts.effort,
+      modelSlug,
+      resolveModelSlug,
+      launch: opts.launch,
+      developerInstructions: opts.developerInstructions,
+      // 委派续跑同样以本轮归属的约定为准（AGENTS.md：新建和续跑都追加），主会话续接不重复注入。
+      instructionsOnResume: opts.hostEnv?.LODESTAR_AGENT_ROLE === 'worker',
+      hostEnv: opts.hostEnv,
+      transformEnv,
+    }), sourceRevision }
   }
 
   if (opts.provider === 'claude') {

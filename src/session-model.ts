@@ -1,4 +1,4 @@
-import { isAgentProvider, isDshReasoningEffort, ModelSettingsUpdateError, type AgentProcess } from './agent-process'
+import { isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort, ModelSettingsUpdateError, type AgentProcess } from './agent-process'
 import { randomUUID } from 'node:crypto'
 
 import { Session } from './session'
@@ -676,6 +676,8 @@ export async function onModelEffortSelect(
     : panel?.models.find(m => m.model === model)?.provider ?? providerFromModel(model)
   if (provider === 'dsh') {
     if (!isDshReasoningEffort(effortValue)) return { ok: false, message: 'DSH reasoning effort 无效' }
+  } else if (provider === 'agy') {
+    if (!isAgyReasoningEffort(effortValue)) return { ok: false, message: 'Antigravity effort 无效' }
   } else if (provider === 'claude') {
     if (!isClaudeReasoningEffort(effortValue)) return { ok: false, message: 'Claude reasoning effort 无效' }
   } else if (!isCodexReasoningEffort(effortValue)) {

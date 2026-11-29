@@ -25,6 +25,9 @@ export interface TokenSourceModel {
   /** 账号或业务规则明确拒绝的模型；目录外的手动补录不因此禁用。 */
   unavailableReason?: string
   origin?: 'upstream' | 'custom'
+  /** CLI 把档位编进模型 ID 的后端（Antigravity CLI）：每个档位对应原生目录实际列出的模型 ID，
+   * 启动时原样传给 `--model`，不按规则拼接。 */
+  effortModelIds?: Partial<Record<AgentReasoningEffort, string>>
 }
 
 export interface TokenSourceModelCatalogState {
@@ -157,6 +160,8 @@ export interface TokenSource {
   claudeHistoryDir?: string
   /** Custom Responses provider; subscription account selection/usage do not apply. */
   codexApiProvider?: CodexApiProvider
+  /** Antigravity CLI 来源找到的 `agy` 可执行文件；主会话与委派都经它启动，登录与凭据归 agy 自己管理。 */
+  agyCommand?: string
   /** 在 Claude SDK 接收用户输入前确认实际认证来源。 */
   validateClaudeAccount?(account: AccountInfo): void
   /** 同一真实计费账号的 Agent / 模型 Key 只占 hi 中一行。 */
