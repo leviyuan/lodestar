@@ -3,6 +3,8 @@
  *
  * 控制面只持有 provider-neutral ConversationLaunch。Claude/Codex 的具体
  * fork 参数由 Session.spawnAgent 翻译；选择卡只携带 panel/choice opaque id。
+ * Antigravity CLI 本身不能分叉：rs 选中的历史会话在本群就地续接（resume），
+ * 已被别的群使用的会话拒绝续接。
  */
 
 import type { Session } from './session'
@@ -27,6 +29,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { diagnosticIdLabel, messageOf } from './session-util'
 import { newGroupFields, type NewGroupFields } from './session-group-owner'
 import { claudeSessionAccount } from './claude-session-accounts'
+import { AGY_FORK_UNSUPPORTED } from './agy-process'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const PANEL_TTL_MS = 30 * 60 * 1000
@@ -54,6 +57,8 @@ export interface ResumeSelectionPresentation {
   previousSessionId: string | null
   newSessionId: string | null
   bindingState: 'changed' | 'prepared' | 'unchanged' | 'unknown'
+  /** 就地续接所选会话（Antigravity CLI 不能分叉），而不是从它创建独立分支。 */
+  inPlace?: boolean
 }
 
 type PanelMode = 'fork' | 'back' | 'resume'
@@ -68,7 +73,8 @@ interface ForkChoice {
 
 interface ResumeChoice {
   kind: 'resume'
-  launch: Extract<ConversationLaunch, { kind: 'fork' }>
+  /** fork：从所选历史创建独立分支；resume：本群就地续接所选会话（Antigravity CLI）。 */
+  launch: Extract<ConversationLaunch, { kind: 'fork' | 'resume' }>
   sourcePreview: string
   sourceLastPreview?: string
   sourceTs: number
@@ -96,6 +102,11 @@ interface TempPanelState {
 
 const panelsBySession = new WeakMap<Session, Map<string, TempPanelState>>()
 const reservedTempChatNames = new Set<string>()
+/** 正在就地续接的 Antigravity 会话 → 发起的会话名：两个群同时点选同一会话时，后到的在检查时就能看到。 */
+const claimedAgyConversations = new Map<string, string>()
+
+/** rs 就地续接成功的回执（agy 没有分叉）。 */
+export const AGY_IN_PLACE_RESUMED = '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）'
 
 /** 临时群基名：剥掉 `*` 后缀，保留 worktree 的 `[分支]`。
  * 这样 WT 里发起的 btw/fk 落在该 worktree 目录，重启后也能由群名复原。 */
@@ -375,7 +386,7 @@ function userMessageText(message: any): string {
 
 async function showTurnList(s: Session, mode: 'fork' | 'back', userOpenId: string): Promise<void> {
   if (s.selectedProvider === 'agy') {
-    await feishu.sendText(s.chatId, `❌ Antigravity CLI 无头模式不支持分叉会话，${mode === 'fork' ? 'fk' : 'bk'} 不可用。需要换个方向时发送 clear 开始新会话。`)
+    await feishu.sendText(s.chatId, `❌ ${mode === 'fork' ? 'fk' : 'bk'} 不可用：${AGY_FORK_UNSUPPORTED}。需要换个方向时发送 clear 开始新会话。`)
     return
   }
   if (!userOpenId) {
@@ -434,20 +445,19 @@ export function showBackList(s: Session, userOpenId: string): Promise<void> {
 }
 
 export async function showResumeList(s: Session, userOpenId: string): Promise<void> {
-  if (s.selectedProvider === 'agy') {
-    // 无头模式不能列出历史会话，也不能把历史会话分叉进本群；本群上一会话由 rs 直接续接（session-commands）。
-    await feishu.sendText(s.chatId, '❌ Antigravity CLI 无头模式不支持列出历史会话，rs 历史列表不可用；本群也没有可续接的上一会话。发送 hi 开始新会话。')
-    return
-  }
   if (!userOpenId) {
     await feishu.sendText(s.chatId, '❌ 找不到发起人，无法创建安全选择卡。')
     return
   }
+  // Antigravity CLI 不能分叉（见 AGY_FORK_UNSUPPORTED）：所选会话在本群就地续接。
+  const inPlace = s.selectedProvider === 'agy'
   let history: ConversationSummary[]
   try {
     history = s.selectedProvider === 'codex'
       ? await s.listCodexConversations()
-      : s.selectedProvider === 'dsh' ? await s.listDshConversations() : listClaudeSessions(s.workDir, s.claudeHistoryOptions())
+      : s.selectedProvider === 'dsh' ? await s.listDshConversations()
+      : s.selectedProvider === 'agy' ? await s.listAgyConversations()
+      : listClaudeSessions(s.workDir, s.claudeHistoryOptions())
   } catch (error) {
     await feishu.sendTextRaw(s.chatId, `❌ 历史会话读取失败: ${error instanceof Error ? error.message : error}`)
     return
@@ -456,9 +466,10 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
   const entries = recentHistory(history).map(summary => {
     const choiceId = randomUUID()
     const sourceAccountId = summary.provider === 'claude' ? claudeSessionAccount(summary.sessionId) : null
+    const source = { provider: summary.provider, sessionId: summary.sessionId, cwd: summary.cwd }
     choices.set(choiceId, {
       kind: 'resume',
-      launch: { kind: 'fork', source: { provider: summary.provider, sessionId: summary.sessionId, cwd: summary.cwd } },
+      launch: inPlace ? { kind: 'resume', source } : { kind: 'fork', source },
       sourcePreview: summary.preview,
       ...(summary.lastPreview ? { sourceLastPreview: summary.lastPreview } : {}),
       sourceTs: summary.ts,
@@ -474,7 +485,7 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
     }
   })
   const panel = createPanel(s, 'resume', userOpenId, choices)
-  const card = cards.resumeListCard({ projectName: baseSessionName(s), panelId: panel.id, entries })
+  const card = cards.resumeListCard({ projectName: baseSessionName(s), panelId: panel.id, entries, ...(inPlace ? { inPlace } : {}) })
   let messageId: string | null
   let failure: unknown
   try { messageId = await feishu.sendCard(s.chatId, card, error => { failure = error }) } catch (error) {
@@ -856,6 +867,51 @@ export async function onBackSelect(s: Session, panelId: string, choiceId: string
   }
 }
 
+type ResumeFinish = (
+  ok: boolean,
+  message: string,
+  bindingState: ResumeSelectionPresentation['bindingState'],
+  newSessionId?: string | null,
+) => TempSelectionResult
+
+/**
+ * Antigravity CLI 的 rs：agy 不能分叉，所选会话在本群就地续接（`--conversation`）。已被别的群使用
+ * （保存的续接点或存活的进程）的会话拒绝续接，本群绑定不变：两个群续接同一会话会同时写入它。
+ */
+async function resumeInPlace(
+  s: Session,
+  launch: Extract<ConversationLaunch, { kind: 'resume' }>,
+  finish: ResumeFinish,
+): Promise<TempSelectionResult> {
+  const sourceId = launch.source.sessionId
+  const claimedBy = claimedAgyConversations.get(sourceId)
+  const holder = claimedBy && claimedBy !== s.sessionName ? claimedBy : s.agyConversationHolder(sourceId)
+  if (holder) {
+    return finish(false,
+      `该会话已在群「${holder}」中使用；Antigravity CLI 不能分叉，两个群续接同一会话会同时写入它。请到该群继续，或另选会话、发送 hi 开始新会话`,
+      'unchanged')
+  }
+  claimedAgyConversations.set(sourceId, s.sessionName)
+  try {
+    if (!await s.rollbackTo(launch, { anchors: [], base: launch, pendingLaunch: null })) {
+      return finish(false, '续接失败；原会话绑定未改，请检查日志后重试', 'unchanged')
+    }
+  } catch (error) {
+    return finish(false, `续接失败: ${messageOf(error)}`, 'unknown')
+  } finally {
+    if (claimedAgyConversations.get(sourceId) === s.sessionName) claimedAgyConversations.delete(sourceId)
+  }
+  const proc = s.proc
+  // 以进程确实恢复在所选会话上为准；原生 init 可能等第一条输入才出现，在那之前用 resumedSessionId 识别。
+  if (!proc?.isAlive() || proc.provider !== 'agy' || (proc.sessionId ?? proc.resumedSessionId) !== sourceId
+    || s.lastSessionId !== sourceId) {
+    return finish(false, '续接进程没有确认所选会话；为避免误判，本次不标记为续接成功', 'unknown', proc?.sessionId ?? null)
+  }
+  return proc.sessionId === sourceId
+    ? finish(true, AGY_IN_PLACE_RESUMED, 'changed', sourceId)
+    : finish(true, `${AGY_IN_PLACE_RESUMED}；发送下一条消息时由 Antigravity CLI 确认`, 'prepared')
+}
+
 export async function onResumeSelect(s: Session, panelId: string, choiceId: string, userOpenId: string): Promise<TempSelectionResult> {
   const claimed = claimPanelChoice(s, 'resume', panelId, choiceId, userOpenId)
   if ('error' in claimed) return { ok: false, message: claimed.error, replaceCard: false }
@@ -867,6 +923,7 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
   const sourceId = choice.launch.source.sessionId
   const sourceProvider = choice.launch.source.provider
   const previousSessionId = s.lastSessionId
+  const inPlace = choice.launch.kind === 'resume'
   const presentation = (
     newSessionId: string | null,
     bindingState: ResumeSelectionPresentation['bindingState'],
@@ -881,6 +938,7 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
     previousSessionId,
     newSessionId,
     bindingState,
+    ...(inPlace ? { inPlace } : {}),
   })
   const finish = (
     ok: boolean,
@@ -894,6 +952,7 @@ export async function onResumeSelect(s: Session, panelId: string, choiceId: stri
   })
   try {
     if (s.isRunning()) return finish(false, '当前群已经启动了新进程；为避免误杀，请先停止后重新发送 rs', 'unchanged')
+    if (choice.launch.kind === 'resume') return await resumeInPlace(s, choice.launch, finish)
     if (choice.sourceStatus === 'active') {
       return finish(false, '所选 Codex 会话仍在运行；请先在原位置停止后再创建完整分支', 'unchanged')
     }

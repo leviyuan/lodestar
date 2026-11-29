@@ -1101,3 +1101,76 @@ describe('session-temp rs Claude account', () => {
     }
   })
 })
+
+describe('session-temp Antigravity rs（就地续接）', () => {
+  function agyHarness(name: string) {
+    const h = makeHarness(name)
+    h.session.selectedProvider = 'agy'
+    h.session.lastSessionId = null
+    h.state.routing = { provider: 'agy', tokenSourceId: 'agy', model: 'gemini-4-neon', effort: 'xhigh' }
+    h.session.listAgyConversations = async () => h.state.history.slice()
+    h.session.agyConversationHolder = () => null
+    return h
+  }
+  const row = (sessionId: string, preview: string): ConversationSummary =>
+    ({ provider: 'agy', sessionId, cwd: '/workspace/project', preview, ts: Date.now() })
+  const restoredOn = (resumedSessionId: string) => ({ provider: 'agy', isAlive: () => true, sessionId: null, resumedSessionId })
+
+  test('两个群同时点选同一个 agy 会话：后到的在先到的续接期间就被拒绝', async () => {
+    const first = agyHarness('agy-first')
+    const second = agyHarness('agy-second')
+    first.state.history = [row('conv-shared', 'shared-input')]
+    second.state.history = [row('conv-shared', 'shared-input')]
+    let release!: () => void
+    first.session.rollbackTo = async (launch: ConversationLaunch, branchState: any) => {
+      first.rollbackCalls.push(launch)
+      first.rollbackStates.push(branchState)
+      await new Promise<void>(resolve => { release = resolve })
+      first.session.lastSessionId = 'conv-shared'
+      first.session.proc = restoredOn('conv-shared')
+      return true
+    }
+    await showResumeList(first.session, 'ou_owner')
+    const firstPick = pickerValue(sentCards.at(-1), 'shared-input')
+    await showResumeList(second.session, 'ou_owner')
+    const secondPick = pickerValue(sentCards.at(-1), 'shared-input')
+
+    const pending = onResumeSelect(first.session, firstPick.panelId, firstPick.choiceId, 'ou_owner')
+    while (first.rollbackCalls.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+    const refused = await onResumeSelect(second.session, secondPick.panelId, secondPick.choiceId, 'ou_owner')
+    expect(refused.ok).toBe(false)
+    expect(refused.message).toContain('该会话已在群「agy-first」中使用')
+    expect(refused.resumePresentation).toMatchObject({ bindingState: 'unchanged', inPlace: true })
+    expect(second.rollbackCalls).toEqual([])
+
+    release()
+    const accepted = await pending
+    expect(accepted).toMatchObject({ ok: true, resumePresentation: { provider: 'agy', bindingState: 'prepared', inPlace: true } })
+    // 不能分叉：选中的会话原样就地续接，基线就是它本身，不保留旧锚点。
+    expect(first.rollbackCalls).toEqual([{ kind: 'resume', source: { provider: 'agy', sessionId: 'conv-shared', cwd: '/workspace/project' } }])
+    expect(first.rollbackStates[0]).toEqual({ anchors: [], base: first.rollbackCalls[0], pendingLaunch: null })
+  })
+
+  test('进程没有恢复在所选会话上时不算续接成功；列会话失败如实报错', async () => {
+    const h = agyHarness('agy-unconfirmed')
+    h.state.history = [row('conv-picked', 'picked-input')]
+    h.session.rollbackTo = async (launch: ConversationLaunch) => {
+      h.rollbackCalls.push(launch)
+      h.session.lastSessionId = 'conv-picked'
+      h.session.proc = restoredOn('conv-other')
+      return true
+    }
+    await showResumeList(h.session, 'ou_owner')
+    const pick = pickerValue(sentCards.at(-1), 'picked-input')
+    const result = await onResumeSelect(h.session, pick.panelId, pick.choiceId, 'ou_owner')
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('没有确认所选会话')
+    expect(result.resumePresentation?.bindingState).toBe('unknown')
+
+    h.session.listAgyConversations = async () => { throw new Error('agy acp 会话列表查询超时（20s）') }
+    const cardsBefore = sentCards.length
+    await showResumeList(h.session, 'ou_owner')
+    expect(sentCards).toHaveLength(cardsBefore)
+    expect(sentRawTexts.at(-1)).toBe('❌ 历史会话读取失败: agy acp 会话列表查询超时（20s）')
+  })
+})

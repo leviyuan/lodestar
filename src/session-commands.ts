@@ -351,11 +351,9 @@ export async function runCommand(
       }
       return true
     case 'restart':
-      // 进程已停:双后端都列同 cwd 历史并从所选会话创建独立 fork。
-      // 进程存活:保持原有 restart(true) 语义，打断并恢复当前绑定。
-      // Antigravity CLI 无头模式既不能列历史也不能分叉：进程已停时直接续接本群上一会话（只属于本群，
-      // 就地续接不会让两个群写同一会话），没有上一会话时说明不支持。
-      if (!s.isRunning() && !(s.currentProvider() === 'agy' && s.lastSessionId)) {
+      // 进程已停:列同 cwd 历史；所选会话通常创建独立 fork，Antigravity CLI 不能分叉，改为本群就地续接。
+      // 进程存活:所有后端都保持原有 restart(true) 语义，打断并恢复当前绑定。
+      if (!s.isRunning()) {
         await s.showResumeList(userOpenId)
         return true
       }

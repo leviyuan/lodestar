@@ -472,6 +472,15 @@ export function getSessionResumeRef(
   return ref ? { ...ref } : null
 }
 
+/** Session names whose saved resume binding for `provider` is this native conversation. */
+export function sessionNamesBoundToConversation(provider: AgentProvider, sessionId: string): string[] {
+  const names: string[] = []
+  for (const [sessionName, refs] of lastSessionRefByName) {
+    if (refs[provider]?.sessionId === sessionId) names.push(sessionName)
+  }
+  return names
+}
+
 /** Remove one provider's resume id, or every provider id when omitted. */
 export function clearSessionResumeChecked(sessionName: string, provider?: AgentProvider): void {
   const previous = lastSessionRefByName.get(sessionName)

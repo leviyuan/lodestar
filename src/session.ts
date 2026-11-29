@@ -1,6 +1,8 @@
 import { isAgentSession } from './agent-session-registry'
 import { queryDshRuntime } from './dsh-runtime'
 import { isDshReasoningEffort } from './agent-process'
+import { scrubAgentHostEnv } from './agent-env'
+import { listAgyConversations } from './agy'
 /**
  * Session — 1 Feishu chat ↔ 1 Codex app-server process ↔ 1 streaming card.
  *
@@ -824,6 +826,35 @@ export class Session {
     const rows: ConversationSummary[] = await queryDshRuntime({ cwd: this.workDir,
       env: source.spawnEnv(process.env), profile: { loadProjectMcp: false } }, 'session/list', { cwd: this.workDir })
     return rows.filter(row => !isAgentSession('dsh', row.sessionId))
+  }
+
+  /** 同目录的 Antigravity 会话：经官方 `agy acp` 列出，命令与清洗后的环境与 AgyProcess 相同；委派会话不列出。 */
+  async listAgyConversations(): Promise<ConversationSummary[]> {
+    if (this.selectedProvider !== 'agy') throw new Error('Antigravity history requested under a different provider')
+    const source = this.currentTokenSource()
+    if (!source?.enabled || source.agent !== 'agy' || !source.agyCommand) {
+      throw new Error(source?.modelCatalogState?.error ?? 'Antigravity CLI 来源不可用（未检测到 agy 命令）')
+    }
+    const rows = await listAgyConversations(source.agyCommand, source.spawnEnv(scrubAgentHostEnv({ ...process.env })), this.workDir)
+    return rows.filter(row => !isAgentSession('agy', row.sessionId))
+  }
+
+  /**
+   * 已在别的群使用这个 Antigravity 会话的群名：另一个会话名保存的续接点，或别的群里存活的进程。
+   * agy 不能分叉，rs 只能就地续接，两个群续接同一会话会同时写它。本群自己的绑定不算。
+   */
+  agyConversationHolder(sessionId: string): string | null {
+    const bound = feishu.sessionNamesBoundToConversation('agy', sessionId).find(name => name !== this.sessionName)
+    if (bound) return bound
+    for (const other of Session.all) {
+      if (other === this || other.sessionName === this.sessionName) continue
+      const proc = other.proc
+      if (proc?.provider === 'agy' && proc.isAlive() && (proc.sessionId === sessionId || proc.resumedSessionId === sessionId)) {
+        return other.sessionName
+      }
+      if (other.lastSessionRef?.provider === 'agy' && other.lastSessionRef.sessionId === sessionId) return other.sessionName
+    }
+    return null
   }
 
   /** Query Codex history without attaching the catalog process to this Session. */
@@ -2899,9 +2930,12 @@ export class Session {
           restore()
           return false
         }
-        if (nextBranchState) {
+        // 就地续接（Antigravity 的 rs：agy 不能分叉）：本群从此写所选会话。它的原生 init 可能要等第一条输入
+        // 才出现，进程恢复后就改绑续接点，否则 daemon 重启或进程存活时的 rs 会回到旧会话。
+        const inPlace = launch.kind === 'resume' ? launch.source : null
+        if (nextBranchState || inPlace) {
           try {
-            if (!pendingPrecommitted) {
+            if (nextBranchState && !pendingPrecommitted) {
               feishu.replaceTurnAnchors(
                 this.sessionName,
                 nextBranchState.anchors,
@@ -2909,7 +2943,12 @@ export class Session {
                 nextBranchState.pendingLaunch,
               )
             }
-            this.pendingConversationMaterialization = nextBranchState.pendingLaunch
+            if (nextBranchState) this.pendingConversationMaterialization = nextBranchState.pendingLaunch
+            if (inPlace) {
+              feishu.bindSessionResumeChecked(this.sessionName, inPlace)
+              this.lastSessionRef = { ...inPlace }
+              this.lastSessionId = inPlace.sessionId
+            }
           } catch (commitError) {
             let stopError: unknown = null
             const candidate = this.proc

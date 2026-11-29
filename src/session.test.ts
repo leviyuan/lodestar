@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { closeSync, ftruncateSync, mkdtempSync, openSync, rmSync } from 'node:fs'
+import { closeSync, ftruncateSync, mkdtempSync, openSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { channelInstructions } from './instructions'
@@ -10285,8 +10285,8 @@ describe('Session with Antigravity CLI', () => {
       expect(session.proc.provider).toBe('agy')
       expect(session.proc.sessionId).toBe('conv-e2e')
       expect(boundResumes).toContainEqual([session.sessionName, 'conv-e2e', 'agy'])
-      expect(prompts()[0]).toContain('<lodestar-host-instructions>')
-      expect(prompts()[0]).toContain('看看项目')
+      // agy 以第一条消息作会话标题：用户的话在前，宿主约定块接在后面。
+      expect(prompts()[0]!.startsWith('看看项目\n\n<lodestar-host-instructions>\n')).toBe(true)
       expect(cardWrites()).toContain('正在检查。')
       expect(cardWrites()).toContain('agy · gemini-4-neon/xhigh')
 
@@ -10430,40 +10430,237 @@ describe('Session with Antigravity CLI', () => {
     session.dispose()
   })
 
-  test('fk, bk and the rs history list explain that headless mode cannot fork or list conversations', async () => {
+  test('fk and bk explain that agy itself cannot fork or rewind', async () => {
     const { session } = agySession('agy-no-fork')
     try {
-      await session.showForkList('ou_user')
-      await session.showBackList('ou_user')
-      await session.showResumeList('ou_user')
-      expect(sentTexts).toEqual([
-        expect.stringContaining('不支持分叉会话，fk 不可用'),
-        expect.stringContaining('不支持分叉会话，bk 不可用'),
-        expect.stringContaining('不支持列出历史会话'),
-      ])
+      expect(await session.runCommand('fk', 'ou_user')).toBe(true)
+      expect(await session.runCommand('bk', 'ou_user')).toBe(true)
+      expect(sentTexts).toHaveLength(2)
+      expect(sentTexts[0]).toStartWith('❌ fk 不可用：')
+      expect(sentTexts[1]).toStartWith('❌ bk 不可用：')
+      for (const text of sentTexts) {
+        expect(text).toContain('Antigravity CLI 本身不支持分叉或回退会话')
+        expect(text).toContain('无头模式拒绝 /fork、/rewind')
+        expect(text).toContain('ACP 也没有 fork 能力')
+      }
       expect(sentCards).toEqual([])
     } finally { session.dispose() }
   })
 
-  test('rs on a stopped Antigravity group resumes its own last conversation instead of listing history', async () => {
-    const { session } = agySession('agy-rs-stopped')
+  /** 场景要引用自己的目录（fakeAgyCase 会创建它）。agy 报告的会话目录是真实路径。 */
+  async function realAgySession(name: string, spec: (dir: string, realDir: string) => object) {
+    const { AgyProcess } = await import('./agy-process')
+    const { fakeAgyCase, writeFakeAgy } = await import('./agy-test-fake')
+    const command = writeFakeAgy(agyRoot)
+    const fake = fakeAgyCase(agyRoot, name, spec(join(agyRoot, name), join(realpathSync(agyRoot), name)))
+    const source = {
+      id: 'agy', kind: 'agy', agent: 'agy' as const, display: 'Antigravity', enabled: true, agyCommand: command,
+      models: [{ model: 'gemini-4-neon', display: 'Gemini 4 Neon', efforts: ['xhigh'], defaultEffort: 'xhigh',
+        effortModelIds: { xhigh: 'gemini-4-neon-xhigh' } }],
+      defaultModel: 'gemini-4-neon', modelCatalogState: { status: 'ready' as const, updatedAt: 1 },
+      // 列会话用的环境与 AgyProcess 同源：来源的 spawnEnv 带上假 agy 的场景。
+      spawnEnv: (env: Record<string, string | undefined>) => ({ ...env, ...fake.env }), resolveSpawnModel: (model: string) => model,
+      refreshModels: async () => {}, readUsage: async () => ({ state: 'not_applicable' as const, windows: [] }),
+    }
+    const session = new Session(name, 'chat_id') as any
+    Object.defineProperty(session, 'workDir', { value: fake.dir })
+    session.selectedProvider = 'agy'
+    session.selectedTokenSourceId = 'agy'
+    session.selectedModel = 'gemini-4-neon'
+    session.selectedEffort = 'xhigh'
+    session.currentTokenSource = () => source
+    session.spawnAgent = (resumeRef?: any, explicitLaunch?: any) => new AgyProcess({
+      workDir: fake.dir, tokenSourceId: 'agy', command, model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
+      resolveModelSlug: () => 'gemini-4-neon-xhigh', developerInstructions: session.spawnDeveloperInstructions(),
+      launch: explicitLaunch ?? (resumeRef ? { kind: 'resume', source: resumeRef } : { kind: 'fresh' }),
+      hostEnv: fake.env, timing: { startupGraceMs: 200, interruptGraceMs: 1_000, stopGraceMs: 300, closeAfterExitMs: 200 },
+    })
+    const prompts = () => fake.log().filter(entry => entry.type === 'stdin').map(entry => entry.message.message.content as string)
+    const spawns = () => fake.log().filter(entry => entry.type === 'spawn')
+    const idle = () => session.status === 'idle' && session.currentTurn === null && session.turnCloseInflight.size === 0
+    return { session, fake, prompts, spawns, idle }
+  }
+
+  const agyText = (conversation: string, index: number, delta: string) => ({ event: 'step_update',
+    step_update: { conversation_id: conversation, step_index: index, step_type: 'agent_response', state: 'DONE', text_delta: delta } })
+
+  /** rs 选择卡上某一行的 panel/choice（回调只带这两个不透明 id）。 */
+  function resumePick(card: any, preview: string): { panelId: string; choiceId: string } {
+    for (const element of card?.body?.elements ?? []) {
+      if (element?.tag !== 'column_set') continue
+      if (!String(element.columns?.[0]?.elements?.[0]?.content ?? '').includes(preview)) continue
+      const value = element.columns?.[1]?.elements?.[0]?.behaviors?.[0]?.value
+      return { panelId: value.panel_id, choiceId: value.choice_id }
+    }
+    throw new Error(`picker row not found: ${preview}`)
+  }
+
+  test('rs on a stopped group lists the same-directory agy conversations; picking one resumes it in place and the next message runs in it', async () => {
+    const { session, fake, prompts, spawns, idle } = await realAgySession('agy-rs-pick', (dir, realDir) => ({
+      acp: { sessions: [
+        { sessionId: 'conv-old', cwd: realDir, title: '修复登录流程', updatedAt: '2026-11-29T07:40:00Z' },
+        { sessionId: 'conv-host', cwd: dir, title: '<lodestar-host-instructions>\n以下内容来自宿主 Lodestar…', updatedAt: '2026-11-29T07:30:00Z' },
+        { sessionId: 'conv-elsewhere', cwd: '/lodestar-other-project', title: '别的项目', updatedAt: '2026-11-29T07:50:00Z' },
+      ] },
+      // 实测 agy 的 init 要等第一条输入之后才出现。
+      initAtStart: false,
+      turns: [{ events: [agyText('conv-old', 1, '接着上次的工作继续。')] }],
+    }))
+    session.lastSessionRef = { provider: 'agy', sessionId: 'conv-mine', cwd: fake.dir }
+    session.lastSessionId = 'conv-mine'
+    try {
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      expect(spawns()).toEqual([])
+      expect(sentCards).toHaveLength(1)
+      const picker = JSON.stringify(sentCards[0])
+      expect(picker).toContain('rs 续接会话')
+      expect(picker).toContain('就地续接')
+      expect(picker).toContain('修复登录流程')
+      expect(picker).toContain('（Lodestar 会话，开头为宿主约定）')
+      expect(picker).not.toContain('lodestar-host-instructions')
+      expect(picker).not.toContain('别的项目')
+      expect(picker).not.toContain('创建独立对话分支')
+
+      const pick = resumePick(sentCards[0], '修复登录流程')
+      const result = await session.onResumeSelect(pick.panelId, pick.choiceId, 'ou_user')
+      expect(result.ok).toBe(true)
+      expect(result.message).toContain('已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）')
+      expect(result.resumePresentation).toMatchObject({
+        provider: 'agy', sourceSessionId: 'conv-old', previousSessionId: 'conv-mine', newSessionId: null,
+        bindingState: 'prepared', inPlace: true, selectedPreview: '修复登录流程',
+      })
+      // 就地续接：同一个会话 ID，进程以 --conversation 启动，本群的续接点立即改绑。
+      expect(spawns()).toHaveLength(1)
+      expect(spawns()[0]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-old'])
+      expect(session.proc.resumedSessionId).toBe('conv-old')
+      expect(session.lastSessionId).toBe('conv-old')
+      expect(boundResumes).toContainEqual([session.sessionName, 'conv-old', 'agy'])
+      expect(session.agyConversationHolder('conv-old')).toBeNull()
+
+      await session.onUserMessage('接着做', [], 'ou_user', 'om_agy_rs')
+      await waitUntil(() => idle() && prompts().length === 1, 10_000)
+      // 续接的会话不再重复宿主约定，消息就写进所选会话。
+      expect(prompts()).toEqual(['接着做'])
+      expect(session.proc.sessionId).toBe('conv-old')
+      expect(JSON.stringify(calls)).toContain('接着上次的工作继续。')
+      expect(spawns()).toHaveLength(1)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('rs refuses a conversation another group is bound to or running, leaving this group unchanged; its own binding is fine', async () => {
+    const { session, fake, spawns } = await realAgySession('agy-rs-guard', dir => ({
+      acp: { sessions: [
+        { sessionId: 'conv-bound', cwd: dir, title: '另一个群保存的会话', updatedAt: '2026-11-29T07:40:00Z' },
+        { sessionId: 'conv-live', cwd: dir, title: '另一个群正在跑的会话', updatedAt: '2026-11-29T07:41:00Z' },
+        { sessionId: 'conv-mine', cwd: dir, title: '本群自己的会话', updatedAt: '2026-11-29T07:42:00Z' },
+      ] },
+      turns: [{}],
+    }))
+    resumeRefs.set('agy-other-group:agy', { provider: 'agy', sessionId: 'conv-bound', cwd: fake.dir })
+    resumeRefs.set('agy-rs-guard:agy', { provider: 'agy', sessionId: 'conv-mine', cwd: fake.dir })
+    session.lastSessionRef = { provider: 'agy', sessionId: 'conv-mine', cwd: fake.dir }
+    session.lastSessionId = 'conv-mine'
+    const peer = new Session('agy-live-peer', 'chat_peer') as any
+    const peerProc = new FakeAgentProc('agy', null, 'agy') as any
+    peerProc.resumedSessionId = 'conv-live'
+    peer.proc = peerProc
+    try {
+      for (const [preview, holder] of [['另一个群保存的会话', 'agy-other-group'], ['另一个群正在跑的会话', 'agy-live-peer']] as const) {
+        expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+        const pick = resumePick(sentCards.at(-1), preview)
+        const result = await session.onResumeSelect(pick.panelId, pick.choiceId, 'ou_user')
+        expect(result.ok).toBe(false)
+        expect(result.message).toContain(`该会话已在群「${holder}」中使用`)
+        expect(result.message).toContain('不能分叉')
+        expect(result.resumePresentation).toMatchObject({ bindingState: 'unchanged', inPlace: true, previousSessionId: 'conv-mine' })
+      }
+      expect(spawns()).toEqual([])
+      expect(session.isRunning()).toBe(false)
+      expect(session.lastSessionId).toBe('conv-mine')
+      expect(boundResumes).toEqual([])
+
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      const own = resumePick(sentCards.at(-1), '本群自己的会话')
+      const result = await session.onResumeSelect(own.panelId, own.choiceId, 'ou_user')
+      expect(result.ok).toBe(true)
+      expect(spawns().map(entry => entry.argv!.slice(-2))).toEqual([['--conversation', 'conv-mine']])
+    } finally {
+      peer.dispose()
+      await session.stop('测试收尾', { announce: false })
+    }
+  })
+
+  test('rs while the Antigravity process runs keeps the restart semantics', async () => {
+    const { session, proc } = agySession('agy-rs-running')
+    session.proc = proc
     const resumes: boolean[] = []
-    session.lastSessionRef = { provider: 'agy', sessionId: 'conv-last', cwd: session.workDir }
-    session.lastSessionId = 'conv-last'
     session.restart = async (resume: boolean) => { resumes.push(resume); return true }
-    session.showResumeList = async () => { throw new Error('must not list history') }
+    session.showResumeList = async () => { throw new Error('must not list history while running') }
     try {
       expect(await session.runCommand('rs', 'ou_user')).toBe(true)
       expect(resumes).toEqual([true])
-      // 没有上一会话时只说明不支持，不启动任何东西。
-      session.lastSessionRef = null
-      session.lastSessionId = null
-      let listed = 0
-      session.showResumeList = async () => { listed++ }
-      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
-      expect(listed).toBe(1)
-      expect(resumes).toEqual([true])
     } finally { session.dispose() }
+  })
+
+  const statusFooters = () => calls
+    .filter(call => call.method === 'PUT' && call.path.endsWith('/elements/footer'))
+    .map(call => JSON.parse(call.body.element).content as string)
+
+  test('cm compacts the conversation with the one-shot CLI and reports it like the other backends; the next message resumes it', async () => {
+    const { session, fake, prompts, spawns, idle } = await realAgySession('agy-cm', () => ({
+      spawns: [
+        { conversationId: 'conv-cm', turns: [{ events: [agyText('conv-cm', 1, '第一轮完成。')] }] },
+        { turns: [{ events: [agyText('conv-cm', 1, '第二轮完成。')] }] },
+      ],
+      compact: {},
+    }))
+    try {
+      // 还没收到过消息的新会话：没有可压缩的内容。
+      expect(await session.start({ announce: false })).toBe(true)
+      expect(await session.runCommand('cm', 'ou_user')).toBe(true)
+      expect(statusFooters().some(content => content.includes('ⓘ Antigravity 会话还没有对话内容，无需压缩'))).toBe(true)
+      expect(fake.log().some(entry => entry.type === 'compact')).toBe(false)
+
+      await session.onUserMessage('先做一轮', [], 'ou_user', 'om_agy_cm_1')
+      await waitUntil(() => idle() && prompts().length === 1, 10_000)
+      expect(await session.runCommand('cm', 'ou_user')).toBe(true)
+      const done = statusFooters().find(content => content.includes('✅ 上下文已压缩'))
+      expect(done).toBeDefined()
+      // agy 不报告上下文占用：与回复 footer 一样不显示 🧠。
+      expect(done).not.toContain('🧠')
+      expect(session.manualContextCompactionPending).toBe(false)
+      const compacts = fake.log().filter(entry => entry.type === 'compact')
+      expect(compacts).toHaveLength(1)
+      expect(compacts[0]!.argv!.slice(0, 4)).toEqual(['-p', '/compact', '--conversation', 'conv-cm'])
+
+      await session.onUserMessage('再做一轮', [], 'ou_user', 'om_agy_cm_2')
+      await waitUntil(() => idle() && prompts().length === 2, 10_000)
+      expect(JSON.stringify(calls)).toContain('第二轮完成。')
+      expect(spawns()).toHaveLength(2)
+      expect(spawns()[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-cm'])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('a stop during cm cancels the Antigravity compaction and stops its CLI', async () => {
+    const { session, fake, prompts, idle } = await realAgySession('agy-cm-stop', () => ({
+      spawns: [{ conversationId: 'conv-stop', turns: [{}] }],
+      compact: { hang: true },
+    }))
+    try {
+      await session.onUserMessage('先做一轮', [], 'ou_user', 'om_agy_cm_stop')
+      await waitUntil(() => idle() && prompts().length === 1, 10_000)
+      const command = session.runCommand('cm', 'ou_user')
+      await waitUntil(() => fake.log().some(entry => entry.type === 'compact'), 10_000)
+      expect(session.manualContextCompactionPending).toBe(true)
+      expect(cancelCompactionOnArrival(session, 'text', JSON.stringify({ text: 'stop' }))).toBe(true)
+      await expect(command).resolves.toBe(true)
+      expect(statusFooters().some(content => content.includes('🛑 上下文压缩已取消'))).toBe(true)
+      expect(statusFooters().some(content => content.includes('上下文压缩失败'))).toBe(false)
+      await waitUntil(() => fake.log().some(entry => entry.type === 'compact-sigint'), 5_000)
+      const { pid } = fake.log().find(entry => entry.type === 'compact')!
+      await waitUntil(() => { try { process.kill(pid!, 0); return false } catch { return true } }, 5_000)
+      expect(session.isRunning()).toBe(true)
+    } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
   test('effort, account label and footer quota follow the Antigravity source', async () => {

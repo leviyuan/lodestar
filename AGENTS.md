@@ -76,7 +76,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - Agent 执行任务中的调用必须绑定会话，不得通过 `--project`、清除环境或借用项目凭据脱离会话；独立服务/软件调用必须显式 `--project`。项目调用默认不建卡（结果只回调用方），需要群内可见时由调用方显式请求：CLI `--card`、HTTP `display: "card"`；会话委派始终使用自己的卡片，`display: "silent"` 对会话调用报错。对话 ID（`chat_id`）标识调用绑定对象；原生 `session_id` 是后端会话唯一 ID，与对话 ID 不同，`run_id` 仅标识一次调用。恢复限同一项目、同一对话 ID，允许会话/项目两种绑定之间续跑；未知归属、跨项目和跨对话 ID 均报错。会话委派与项目调用均不设置本地并发或任务数量上限，上游限制与启动失败按实际错误报告。
 - `managed-skills.ts` 同源生成 Codex/Claude standalone Skill 和 Claude 本地插件。GLM/DeepSeek 通过插件加载 Skill，不为此重新引入 user settings 和凭据。
 - 同 provider/source 调用 `setModelSettings`；Claude 后续 turn 生效，Codex 持久设置在重启后生效，Antigravity 在下一轮之前以 `--conversation` 换新进程生效。跨 provider/source 只在空闲时换进程，resume id 按 provider 隔离。
-- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。Antigravity CLI 无头模式没有分叉、历史列表、主动压缩、回合中追加输入和交互提问，相应命令明确提示不支持。共享接口须表达后端差异。
+- 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。Antigravity CLI 本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）、回合中追加输入和交互提问：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 以一次性 `agy -p /compact` 完成。共享接口须表达后端差异。
 - Claude 原生安全分类器拦截（SDK `model_refusal_fallback` / `model_refusal_no_fallback`）必须在群里另发独立提醒卡，写明原模型、降级模型与类别，不能当未知事件丢弃；会话级降级后 footer 显示实际在答的模型，`md` 重选原模型必须真正切回。实现约束见 `src/AGENTS.md`。
 - `cardkit.ts` 独占生产卡的队列、sequence、TTL 重开、元素计数和写入失败状态。正文按完整 block 插入静态元素，footer 用 replace；模板和 Session 不直调 Card Kit HTTP。
 - 飞书群解散事件 `im.chat.disbanded_v1` 必须注册（处理在 `chat-disband.ts`，daemon 只接线）：收到后停止该群的 Session（`announce: false`）、`dispose`、从 registry 删除并刷新 alive marker；群名绑定确实指向该群时才 `clearSessionConversationState(sessionName, chatId)`（它按群名无条件清理，所以 stop 结束后才挑名字、每个名字清理前再核对一次，stop 期间同名群改走的绑定不清），否则只清该群自己的活跃时间、租约和群名缓存（`forgetChatState`），同名的另一个群不受影响；项目目录和云空间文件不删除。应用需在开放平台订阅该事件。
@@ -84,7 +84,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 - `worktree.ts` 管理 `work/*` 分支和同级 `<project>[name]` 工作区。
 - 文件交付（`[[send: /abs/path]]`）：
   - 按每个文件的实际大小自动选择交付方式：不超过 30 MB（30 × 1024 × 1024 字节）走聊天附件，超过则上传云空间，同轮可混合。没有 `files` 命令或工作目录开关。不按轮次或进程固定交付模式，不追加提示词或重启进程。
-  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；各后端及两种交付方式共用同一份中文原文（Antigravity CLI 没有系统提示词参数，前置在新会话的第一条输入里）。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
+  - 主 Agent 使用统一的飞书通道插件提示词，仅保留附件读取、文件交付标记、shell 摘要和无需额外处理飞书事务四项约定；各后端及两种交付方式共用同一份中文原文（Antigravity CLI 没有系统提示词参数，放在新会话的第一条输入里、接在用户正文之后）。大小分流由交付层执行，不注入提示词；文件交付不提供独立 Skill。
   - `group-file-delivery.ts` 按项目主群 chat_id 持久绑定唯一云空间目录，首次交付大文件时创建，目录名与主群实时群名一致，跨轮次和重启复用；WT 群与 BTW/FK 临时群一律进主群目录，临时群自己不建目录，解析不到主群时明确报错。不同主群之间不能混用目录，失效绑定不得自动重建空目录。忽略旧 v1/v2 的群和工作目录开关，保留已有文件夹绑定、管理者及远端文件。
   - 云空间卡只列本轮云空间文件，管理按钮打开本群全部历史云空间交付文件的原生飞书目录；交付发起人获 full_access、群获 view，不转移所有权或开放公网分享。超过 20 MB 分片上传，限额由上游判断，失败不自动切换通道。
   - 原附件/图片通道保留，旧聊天附件不删除、不自动迁移。记录由 `paths.ts` 定义，远端文件不自动清理，模板不读取文件。

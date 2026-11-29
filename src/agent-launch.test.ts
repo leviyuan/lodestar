@@ -161,7 +161,7 @@ test('Antigravity launches pass the exact catalog slug, never fork, and give del
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'low' })).toThrow('model effort unavailable')
     const ref = { provider: 'agy' as const, sessionId: 'conv-1', cwd: '/tmp' }
     expect(() => createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'fork', source: ref } }))
-      .toThrow('Antigravity CLI 无头模式不支持分叉会话')
+      .toThrow('Antigravity CLI 本身不支持分叉或回退会话：无头模式拒绝 /fork、/rewind，ACP 也没有 fork 能力')
     const worker = createAgentProcess({ ...base, model: 'gemini-4-neon', effort: 'high', launch: { kind: 'resume', source: ref },
       hostEnv: { LODESTAR_AGENT_ROLE: 'worker' } }).process as any
     expect(worker.resumedSessionId).toBe('conv-1')

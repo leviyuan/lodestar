@@ -15,7 +15,7 @@ Lodestar 通过 `AgentProcess` 接口连接 Codex app-server、Claude Agent SDK�
 | 主动压缩 | `thread/compact/start` | 向 streaming input 发送 `/compact`，等待 `compact_boundary` | 原生 compaction 服务与事件 |
 | 后台任务 | app-server collab 子 Agent 事件 | SDK `task_*` 事件 | 原生子 Agent 与工具事件 |
 
-会话引用包含 provider、原生 session id 和 cwd。各后端分别保存恢复记录，切换后端不会共用同一段上下文。Claude fork 在首条输入前持久保存启动意图，获得新 session id 后才清除；历史会话通过原生 fork 接入新群，避免两个群写同一个会话。
+会话引用包含 provider、原生 session id 和 cwd。各后端分别保存恢复记录，切换后端不会共用同一段上下文。Claude fork 在首条输入前持久保存启动意图，获得新 session id 后才清除；历史会话通过原生 fork 接入新群，避免两个群写同一个会话。Antigravity CLI 本身不能分叉，`rs` 选中的历史会话在本群就地续接，已被别的群使用的会话拒绝续接（见下文 Antigravity CLI 后端）。
 
 主动压缩没有固定完成时限，以完成事件为准，进程退出或报错时失败。Claude 只有原生 `compact_boundary` 算压缩成功，普通 `result` 事件不能代替完成通知；其他原生结果都会结束等待：`Not enough messages to compact` 或 `No messages to compact` 视为无需压缩，原生返回的取消、跳过或失败文本按失败显示，等待期间的错误 `result` 和进程退出立即失败。压缩期间收到的 `stop`、`kill`、`restart`、`clear` 会先中断压缩，用户可见行为见[群内命令](usage.md#群内命令)。
 
@@ -146,11 +146,14 @@ Agent 运行依赖由 `src/agent-updates.ts` 独立安装，更新命令、自�
 | 打断 | `stop` 向 agy 发 SIGINT（Windows 结束进程树）。实测 agy 以 `ERROR`/`interrupted` 结束本轮，约 0.75 秒后自己以退出码 1 退出，因此被打断的进程不再复用：本轮按打断结算，进程退役（不报异常），下一条消息以 `--conversation` 和当前模型启动新进程续接；输入还排在宿主一侧（旧进程正在退役）时 `stop` 丢弃它并按打断结算这一轮；10 秒内既无 result 也未退出则 SIGTERM，再不退出则 SIGKILL |
 | 换模型 | `--model` 只在启动时生效：选择新模型/档位后，下一轮之前关闭空闲旧进程的 stdin（官方：关闭 stdin 后在当前回合结束时以 0 退出），再以 `--conversation` 启动新进程；正在运行的这一轮保持原模型 |
 | 失败 | 其他退出报告为异常退出，附 stderr 末尾几行；识别到 `authentication required` 时提示在本机运行一次 agy 登录或配置 API Key 模式。stderr 只在内存中保留最后几行用于提示，不写日志 |
-| 宿主约定 | agy 没有系统提示词参数：飞书通道约定（委派时为 worker 约定）放进新会话第一条输入开头的 `<lodestar-host-instructions>` 块，只放一次；主会话续接不再放，委派续跑按本轮归属再放一次 |
+| 宿主约定 | agy 没有系统提示词参数：飞书通道约定（委派时为 worker 约定）放进 `<lodestar-host-instructions>` 块，接在新会话第一条输入的用户正文之后（agy 以第一条消息作会话标题，标题应是用户的话），只放一次；主会话续接（含 `rs` 就地续接）不再放，委派续跑按本轮归属再放一次 |
+| 历史会话（`rs`） | 进程已停时经官方 ACP 服务列出：启动 `agy acp`（换行分隔 JSON-RPC 2.0，命令、清洗后的环境与会话进程相同，工作目录为会话目录），`initialize` 后逐页 `session/list`（跟随 `nextCursor`），20 秒总时限，查完关闭 stdin 并结束进程（不退出则 SIGTERM，再 SIGKILL）。实测 agy 忽略 `cwd` 参数、返回本机全部会话，所以按目录过滤：两侧都取 realpath 后比较（macOS 报 `/private/var/...`），目录已不存在的尾段原样比较；缺会话 ID、绝对 cwd 或可解析的 `updatedAt` 的行不展示，委派会话不列出。标题即第一条用户消息，以宿主约定块开头的（旧版 Lodestar 建的会话）显示为「（Lodestar 会话，开头为宿主约定）」。查询失败、超时、协议错误如实报错，不显示部分或编造的列表 |
+| 续接所选会话 | agy 不能分叉，所选会话在本群就地续接：以 `--conversation <会话 ID>` 启动，进程恢复后立即把本群续接点改为它（原生 init 可能要等第一条输入才出现，等不到 init 也要改绑，否则 daemon 重启或进程存活时的 `rs` 会回到旧会话）。结果卡为「已续接」：agy 已确认会话时为已接入，init 未到时为等首条消息确认。别的群保存的续接点、别的群存活的进程或另一个正在进行的续接已指向该会话时拒绝，本群绑定不变；本群自己原来的绑定可以续接 |
+| 主动压缩（`cm`） | 流式输入带 `--disable-slash-commands`，里面的 `/compact` 只是普通文字；实测压缩以一次性调用完成：先让空闲的交互子进程关闭 stdin 退出（同一会话不能有两个 agy 进程同时写，未按时退出则按退役流程升级），再在会话目录以相同环境运行 `agy -p /compact --conversation <id> --output-format json --model <当前 slug>`。stdout 一行 JSON，`status` 为 `SUCCESS` 且退出码 0 才算完成（实测 stderr 另有 `run ended with no output`，没有「无需压缩」信号）；其余显示原生 `error` 与 stderr 末尾（含 `AGY_ERROR` 的 `short_error`）。完成后以压缩结果的累计用量为下一轮的基线，压缩自身的用量不算进下一轮；下一条消息照常以 `--conversation` 启动新进程。还没收到过输入的新会话显示无需压缩。`stop`、`restart`、`clear`、`kill` 让压缩立即以取消结束：压缩子进程先 SIGINT，10 秒内不退出则 SIGTERM→SIGKILL，`kill` 直接停止并等它退出；它退出之前不启动新的交互进程。agy 不报告上下文占用，完成状态不显示 🧠 |
 
 模型目录：每次刷新在 Lodestar 数据目录下执行 `agy models`（30 秒超时），解析「slug + 显示名」两列，跳过表头和空行。末段为档位（low、medium、high、xhigh、max）的 slug 合并为一个模型，档位按 low→max 排列，默认 high（没有 high 时取最高一档，配置的 `effort` 在模型支持时优先），显示名去掉末尾的档位括注；没有档位后缀的 slug 自成一个模型，档位只有「模型默认」。补录模型只有「模型默认」，原样作为 `--model` 传入。查询失败（未登录、超时、非零退出或输出无法识别）时目录显示 `MISS` 与原因，不猜测模型。
 
-当前限制：无头模式没有分叉、历史会话列表和主动压缩，`fk`、`bk`、`rs` 历史列表与 `cm` 明确提示不支持；进程已停时 `rs` 直接续接本群上一会话。不支持交互提问、受管 Skill 和额度显示；子 Agent 信息（`subagent_info`）暂不展示。协议细节已用 agy 1.5.19 实测核对（init 在第一条输入之后才出现、文本增量与 DONE、`run_command`/`read_file` 工具载荷、用量口径、SIGINT 后退出、`--conversation` 续接与换模型）；新版行为变化时以实测为准调整解析。
+当前限制：agy 本身没有分叉或回退——无头模式以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`（`not available in print mode`），ACP 的 `sessionCapabilities` 也只有 resume、close、load、list——所以 `fk`、`bk` 说明这一原因后不执行。不支持交互提问、受管 Skill 和额度显示；子 Agent 信息（`subagent_info`）暂不展示。协议细节已用 agy 1.5.19 实测核对（init 在第一条输入之后才出现、文本增量与 DONE、`run_command`/`read_file` 工具载荷、用量口径、SIGINT 后退出、`--conversation` 续接与换模型），`agy acp` 的 `session/list`、一次性 `/compact` 与上述拒绝用 1.5.20 实测；新版行为变化时以实测为准调整解析。
 
 ## 共享事件和委派
 

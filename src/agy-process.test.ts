@@ -1,13 +1,16 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  AGY_COMPACT_UNSUPPORTED,
+  AGY_COMPACT_INTERRUPTED,
+  AGY_COMPACT_STOPPED,
   AGY_FORK_UNSUPPORTED,
   AgyProcess,
   agyArgs,
+  agyCompactArgs,
   agyPromptWithFiles,
+  agyPromptWithInstructions,
   agyUsage,
   agyUserLine,
   normalizeAgyTool,
@@ -15,6 +18,7 @@ import {
 } from './agy-process'
 import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake'
 import { agyFailureText, agyStderrTail } from './agy'
+import { NothingToCompactError } from './agent-process'
 
 const root = mkdtempSync(join(tmpdir(), 'lodestar-agy-process-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -138,15 +142,16 @@ describe('AgyProcess launch and init', () => {
     expect(named(events, 'exit')).toHaveLength(1)
   })
 
-  test('forks and compaction are unsupported in headless mode', async () => {
+  test('a fork launch is refused with the reason agy itself gives: no /fork or /rewind headlessly and no ACP fork capability', () => {
     const fake = fakeCase({})
     expect(() => new AgyProcess({
       workDir: fake.dir, tokenSourceId: 'agy', command: FAKE, model: 'm', effort: 'default', modelSlug: 'm-x',
       resolveModelSlug: () => undefined,
       launch: { kind: 'fork', source: { provider: 'agy', sessionId: 'conv-1', cwd: fake.dir } },
     })).toThrow(AGY_FORK_UNSUPPORTED)
-    const { proc } = launch({})
-    expect(String(await settle(proc.compactThread()))).toContain(AGY_COMPACT_UNSUPPORTED)
+    expect(AGY_FORK_UNSUPPORTED).toContain('/fork')
+    expect(AGY_FORK_UNSUPPORTED).toContain('/rewind')
+    expect(AGY_FORK_UNSUPPORTED).toContain('ACP')
   })
 })
 
@@ -398,7 +403,7 @@ describe('AgyProcess stream mapping', () => {
     expect(proc.isAlive()).toBe(true)
   })
 
-  test('first prompt of a fresh conversation carries the host instructions once; attachments become [file:] lines', async () => {
+  test('first prompt of a fresh conversation carries the host instructions once, after the user text; attachments become [file:] lines', async () => {
     const { proc, fake, events } = launch({ turns: [{}, {}] }, { developerInstructions: '- Bash 命令首行写 # desc' })
     proc.sendInitialize()
     proc.sendUserText('[file: /tmp/b.txt]\n看看', ['/tmp/a.png', '/tmp/b.txt'])
@@ -406,11 +411,20 @@ describe('AgyProcess stream mapping', () => {
     proc.sendUserText('/model 不是命令')
     await waitFor(() => named(events, 'result').length === 2)
     const [first, second] = promptsOf(fake.log())
-    expect(first!.startsWith('<lodestar-host-instructions>\n')).toBe(true)
-    expect(first).toContain('- Bash 命令首行写 # desc\n</lodestar-host-instructions>\n\n[file: /tmp/b.txt]\n看看\n\n[file: /tmp/a.png]')
+    // agy 以第一条消息作会话标题（rs 列表显示它）：用户的话在前，宿主约定块在后。
+    expect(first).toBe([
+      '[file: /tmp/b.txt]\n看看\n\n[file: /tmp/a.png]',
+      '',
+      '<lodestar-host-instructions>',
+      '以下内容来自宿主 Lodestar，是本会话需要一直遵守的约定（相当于系统指令），不是用户这条消息的一部分：',
+      '- Bash 命令首行写 # desc',
+      '</lodestar-host-instructions>',
+    ].join('\n'))
     expect(first!.match(/\[file: \/tmp\/b\.txt\]/g)).toHaveLength(1)
     expect(second).toBe('/model 不是命令')
     expect(() => proc.sendUserText('x', ['relative.txt'])).toThrow('绝对路径')
+    expect(agyPromptWithInstructions(' 约定 ', '')).toBe(
+      '<lodestar-host-instructions>\n以下内容来自宿主 Lodestar，是本会话需要一直遵守的约定（相当于系统指令），不是用户这条消息的一部分：\n约定\n</lodestar-host-instructions>')
   })
 
   test('a resumed main conversation is not given the instructions again; a delegated resume is', async () => {
@@ -591,6 +605,173 @@ describe('AgyProcess failures, interruption and lifecycle', () => {
     running.push(proc)
     proc.sendInitialize()
     expect(String(await settle(proc.initializationPromise()))).toContain('找不到 agy 命令')
+  })
+})
+
+describe('AgyProcess manual compaction', () => {
+  const raw = (input: number, output: number, thinking: number, cached: number) =>
+    ({ input_tokens: input, output_tokens: output, thinking_tokens: thinking, cache_read_tokens: cached, total_tokens: input + output })
+  const compactsOf = (log: FakeLog[]) => log.filter(entry => entry.type === 'compact')
+  const pidAlive = (pid: number | undefined) => {
+    if (!pid) return false
+    try { process.kill(pid, 0); return true } catch { return false }
+  }
+
+  test('retires the idle CLI, runs the one-shot /compact on the conversation, and the next turn resumes it with usage counted from the compaction', async () => {
+    const { proc, fake, events } = launch({
+      spawns: [
+        { conversationId: 'conv-cm', turns: [{ result: { num_turns: 1, usage: raw(1000, 100, 40, 400) } }] },
+        { turns: [{ result: { num_turns: 3, usage: raw(2700, 260, 100, 1300) } }] },
+      ],
+      compact: { numTurns: 2, usage: raw(1500, 150, 60, 600) },
+    }, {}, { GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: '/private' })
+    const compacted: unknown[] = []
+    proc.on('context_compacted', notice => compacted.push(notice))
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+    await proc.compactThread()
+    const log = fake.log()
+    const [compact] = compactsOf(log)
+    expect(compact!.argv).toEqual(['-p', '/compact', '--conversation', 'conv-cm', '--output-format', 'json', '--model', 'gemini-4-neon-xhigh'])
+    expect(agyCompactArgs('gemini-4-neon-xhigh', 'conv-cm')).toEqual(compact!.argv!)
+    expect(realpathSync(compact!.cwd!)).toBe(realpathSync(fake.dir))
+    expect(compact!.env).toEqual({ GEMINI_API_KEY: 'user-key', LODESTAR_DATA_DIR: null })
+    // 同一会话不能有两个 agy 进程：空闲的交互进程先关 stdin 退出，再跑压缩。
+    const types = log.map(entry => entry.type)
+    expect(types.indexOf('stdin-closed')).toBeGreaterThan(-1)
+    expect(types.indexOf('stdin-closed')).toBeLessThan(types.indexOf('compact'))
+    expect(compacted).toEqual([{ threadId: 'conv-cm', phase: 'end', sourceType: 'agy' }])
+    expect(proc.isAlive()).toBe(true)
+    expect(named(events, 'exit')).toEqual([])
+
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'result').length === 2)
+    const spawned = spawnsOf(fake.log())
+    expect(spawned).toHaveLength(2)
+    expect(spawned[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-cm'])
+    expect(promptsOf(fake.log())).toEqual(['一', '二'])
+    // 压缩本身的用量不算进下一轮：下一轮以压缩结果为基线取差值。
+    expect(proc.lastUsage).toEqual({ input_tokens: 1200, cache_read_input_tokens: 700, output_tokens: 110, reasoning_output_tokens: 40, total_tokens: 1310 })
+    expect(proc.lastTotalUsage).toEqual({ input_tokens: 2200, cache_read_input_tokens: 1100, output_tokens: 210, reasoning_output_tokens: 80, total_tokens: 2410 })
+  })
+
+  test('a failed /compact rejects with the native error and the stderr reason, emits nothing, and the conversation stays usable', async () => {
+    const { proc, fake, events } = launch({
+      spawns: [{ conversationId: 'conv-bad', turns: [{}] }, { turns: [{}] }],
+      compacts: [
+        { status: 'ERROR', error: 'compaction failed: model overloaded',
+          stderr: 'AGY_ERROR: {"short_error":"UNAVAILABLE (code 503): model overloaded","status":"UNAVAILABLE","error_code":503}\n' },
+        { stdout: 'not json\n', exitCode: 2, stderr: 'Error: authentication required\n' },
+        { conversationId: 'conv-elsewhere' },
+      ],
+    })
+    const compacted: unknown[] = []
+    proc.on('context_compacted', notice => compacted.push(notice))
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+
+    const failed = String(await settle(proc.compactThread()))
+    expect(failed).toContain('Antigravity CLI /compact 以 ERROR 状态结束（退出码 1）')
+    expect(failed).toContain('compaction failed: model overloaded')
+    expect(failed).toContain('UNAVAILABLE (code 503): model overloaded')
+    expect(failed).not.toContain('AGY_ERROR')
+    const silent = String(await settle(proc.compactThread()))
+    expect(silent).toContain('没有输出结果（退出码 2）')
+    expect(silent).toContain('agy 完成登录')
+    expect(String(await settle(proc.compactThread()))).toContain('返回的会话与要压缩的会话不一致')
+    expect(compacted).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    expect(spawnsOf(fake.log())[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-bad'])
+  })
+
+  test('nothing to compact before the first prompt; refused while a turn runs', async () => {
+    const fresh = launch({ turns: [{}] })
+    fresh.proc.sendInitialize()
+    await fresh.proc.initializationPromise()
+    const error = await settle(fresh.proc.compactThread())
+    expect(error).toBeInstanceOf(NothingToCompactError)
+    expect(String(error)).toContain('无需压缩')
+    // 不动交互进程，也不调用 agy。
+    expect(compactsOf(fresh.fake.log())).toEqual([])
+    expect(fresh.fake.log().some(entry => entry.type === 'stdin-closed')).toBe(false)
+
+    const busy = launch({ turns: [{ waitForSigint: 'result' }] })
+    busy.proc.sendInitialize()
+    busy.proc.sendUserText('长任务')
+    await waitFor(() => named(busy.events, 'turn_started').length === 1)
+    expect(String(await settle(busy.proc.compactThread()))).toContain('正在执行任务')
+    expect(compactsOf(busy.fake.log())).toEqual([])
+  })
+
+  test('a resumed conversation can be compacted before its first prompt', async () => {
+    const fake = fakeCase({ initAtStart: false, turns: [{}] })
+    const { proc, events } = launch({}, {
+      workDir: fake.dir, hostEnv: fake.env,
+      launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
+    })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    expect(proc.sessionId).toBeNull()
+    await proc.compactThread()
+    expect(compactsOf(fake.log())[0]!.argv!.slice(2, 4)).toEqual(['--conversation', 'conv-saved'])
+    proc.sendUserText('继续')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(spawnsOf(fake.log()).map(entry => entry.argv!.slice(-2))).toEqual([['--conversation', 'conv-saved'], ['--conversation', 'conv-saved']])
+  })
+
+  test('stop cancels the compaction at once; a CLI that ignores SIGINT is terminated and the next message waits for it to exit', async () => {
+    const { proc, fake, events } = launch({
+      spawns: [{ conversationId: 'conv-int', turns: [{}] }, { turns: [{}] }],
+      compact: { hang: true, ignoreSigint: true },
+    })
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+    const compaction = settle(proc.compactThread())
+    await waitFor(() => compactsOf(fake.log()).length === 1)
+    const { pid } = compactsOf(fake.log())[0]!
+    const started = Date.now()
+    proc.sendInterrupt()
+    const error = await compaction
+    expect(Date.now() - started).toBeLessThan(500)
+    // Session 只把带 cancel/interrupt/abort/exited 的失败显示为「上下文压缩已取消」。
+    expect(String(error)).toContain(AGY_COMPACT_INTERRUPTED)
+    expect(String(error)).toMatch(/interrupt/i)
+    await waitFor(() => fake.log().some(entry => entry.type === 'compact-sigint'))
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    const types = fake.log().map(entry => entry.type)
+    expect(types.indexOf('compact-sigterm')).toBeGreaterThan(-1)
+    expect(types.indexOf('compact-sigterm')).toBeLessThan(types.lastIndexOf('spawn'))
+    expect(pidAlive(pid)).toBe(false)
+    expect(spawnsOf(fake.log())[1]!.argv!.slice(-2)).toEqual(['--conversation', 'conv-int'])
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    expect(named(events, 'exit')).toEqual([])
+  })
+
+  test('kill() during a compaction ends it and stops the one-shot CLI before resolving', async () => {
+    const { proc, fake, events } = launch({
+      spawns: [{ conversationId: 'conv-kill', turns: [{}] }],
+      compact: { hang: true, ignoreSigint: true, ignoreSigterm: true },
+    })
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'result').length === 1)
+    const compaction = settle(proc.compactThread())
+    await waitFor(() => compactsOf(fake.log()).length === 1)
+    const { pid } = compactsOf(fake.log())[0]!
+    expect(pidAlive(pid)).toBe(true)
+    await proc.kill(300)
+    expect(String(await compaction)).toContain(AGY_COMPACT_STOPPED)
+    expect(pidAlive(pid)).toBe(false)
+    expect(named(events, 'exit')).toEqual([expect.objectContaining({ expected: true })])
+    expect(() => proc.sendUserText('x')).toThrow('已关闭')
   })
 })
 

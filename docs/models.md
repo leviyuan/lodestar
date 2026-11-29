@@ -229,7 +229,7 @@ Antigravity CLI（`agy`）是 Google 的命令行 Agent。Lodestar 只调用运�
 
 **模型与档位**：模型目录来自 `agy models`，每 5 分钟及手动打开模型列表时刷新。agy 把档位写在模型 ID 里（如 `gemini-4-neon-xhigh`），面板把同一模型的各档位合并为一行，选模型后再选 low、medium、high、xhigh、max；没有档位后缀的模型只有「模型默认」，直接应用。默认档位为 high，没有 high 时取最高一档。补录模型只有「模型默认」，补录的 ID 原样传给 agy，可补录完整的 slug（如 `gemini-4-neon-xhigh`）。
 
-**使用方式**：与 Claude Code 相同：发消息即开工，回复、工具步骤和用量在卡片里流式显示，`stop` 打断本轮，`kill`、`restart`、`clear` 和 `hi` 照常使用，daemon 重启后自动恢复上一会话。Antigravity 不能在回合中途接收新输入，执行中发来的消息会排队，本轮结束后作为下一轮发送。切换模型或档位从下一轮生效。
+**使用方式**：与 Claude Code 相同：发消息即开工，回复、工具步骤和用量在卡片里流式显示，`stop` 打断本轮，`kill`、`restart`、`clear`、`cm` 和 `hi` 照常使用，daemon 重启后自动恢复上一会话。Antigravity 不能在回合中途接收新输入，执行中发来的消息会排队，本轮结束后作为下一轮发送。切换模型或档位从下一轮生效。进程已停时 `rs` 列出同目录的 Antigravity 历史会话，选中的会话在本群就地续接（agy 不能分叉，本群直接接着写这个会话）；已在别的群使用的会话不能续接。
 
 **额度**：Lodestar 不读取 Antigravity 的额度，`hi` 与单聊面板显示「无额度查询」，回复底部显示 `额度 —`。
 
@@ -239,6 +239,6 @@ Antigravity CLI（`agy`）是 Google 的命令行 Agent。Lodestar 只调用运�
 - 模型目录显示 `MISS` 并提示 `authentication required`：在运行 Lodestar 的本机执行一次 `agy` 登录，或配置 API Key 模式，等待后台刷新（约 5 分钟）。
 - 使用 API Key 模式时，`GEMINI_API_KEY` 必须出现在 Lodestar 服务进程的环境里（Lodestar 原样传给 agy，但不管理它）。
 
-**当前限制**：Antigravity CLI 的无头模式没有分叉和历史会话列表，`fk`、`bk` 与 `rs` 历史列表不可用（进程已停时 `rs` 直接续接本群上一会话）；也不支持 `cm` 主动压缩、交互提问、Lodestar 受管 Skill 和额度显示。Lodestar 不安装或更新 agy，由 agy 自行管理。实现细节见[后端说明](claude-agent-backend.md#antigravity-cli-后端)。
+**当前限制**：Antigravity CLI 本身不能分叉或回退会话（无头模式拒绝 `/fork`、`/rewind`，官方 ACP 服务也没有 fork 能力），所以 `fk`、`bk` 不可用，`rs` 只能就地续接而不能另建分支；也不支持交互提问、Lodestar 受管 Skill 和额度显示。Lodestar 不安装或更新 agy，由 agy 自行管理。实现细节见[后端说明](claude-agent-backend.md#antigravity-cli-后端)。
 
 手动修改配置后需重启 daemon；群内账号启用和模型补录会自行重载相关配置。模型路由、配置优先级和后端差异见 [后端说明](claude-agent-backend.md)。

@@ -275,6 +275,9 @@ mock.module('./feishu', () => ({
     clearedResumes.push([sessionName, provider])
     if (provider) resumeRefs.delete(`${sessionName}:${provider}`)
   },
+  sessionNamesBoundToConversation: (provider: string, sessionId: string) => [...resumeRefs]
+    .filter(([key, ref]) => key.endsWith(`:${provider}`) && ref.provider === provider && ref.sessionId === sessionId)
+    .map(([key]) => key.slice(0, key.length - provider.length - 1)),
   bindSessionModel: () => {},
   bindSessionModelChecked: () => {},
   isOpenAIChatGPTAuthenticated: () => true,

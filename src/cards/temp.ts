@@ -52,6 +52,8 @@ export interface ResumeListCardOpts {
   /** 调用方登记的短期选择面板 id；回调必须同时校验 panel 和 choice。 */
   panelId: string
   entries: ResumeListEntry[]
+  /** 本群就地续接所选会话（Antigravity CLI 不能分叉），而不是创建独立分支。 */
+  inPlace?: boolean
 }
 
 export interface WriteLogEntry {
@@ -86,6 +88,8 @@ export interface ResumeSelectionResultCardOpts {
   previousSessionId: string | null
   newSessionId: string | null
   bindingState: 'changed' | 'prepared' | 'unchanged' | 'unknown'
+  /** 就地续接所选会话（Antigravity CLI 不能分叉）：changed 为 agy 已确认，prepared 为等首条消息确认。 */
+  inPlace?: boolean
   message: string
   ok: boolean
 }
@@ -152,11 +156,16 @@ export function turnListCard(opts: TurnListCardOpts): object {
 export function resumeListCard(opts: ResumeListCardOpts): object {
   const elements: object[] = []
   if (!opts.entries.length) {
-    elements.push({ tag: 'markdown', content: `_项目「${opts.projectName}」没有可创建分支的历史会话。_` })
+    elements.push({
+      tag: 'markdown',
+      content: `_项目「${opts.projectName}」没有${opts.inPlace ? '可续接' : '可创建分支'}的历史会话。_`,
+    })
   } else {
     elements.push({
       tag: 'markdown',
-      content: '💡 选择一个历史会话，在**当前群**创建独立对话分支；源会话不动。\n新分支共享当前 cwd 和磁盘文件；只分叉对话历史，不复制或回滚文件。',
+      content: opts.inPlace
+        ? '💡 选择一个历史会话，在**当前群**就地续接：Antigravity CLI 不支持分叉，本群直接接着写这个会话，不另建分支；已在其他群使用的会话不能续接。\n续接共享当前 cwd 和磁盘文件，不复制或回滚文件。'
+        : '💡 选择一个历史会话，在**当前群**创建独立对话分支；源会话不动。\n新分支共享当前 cwd 和磁盘文件；只分叉对话历史，不复制或回滚文件。',
     })
     for (const e of opts.entries) {
       elements.push({
@@ -181,7 +190,7 @@ export function resumeListCard(opts: ResumeListCardOpts): object {
             weight: 1,
             elements: [{
               tag: 'button',
-              text: { tag: 'plain_text', content: '分支' },
+              text: { tag: 'plain_text', content: opts.inPlace ? '续接' : '分支' },
               type: 'primary',
               behaviors: [{
                 type: 'callback',
@@ -201,7 +210,7 @@ export function resumeListCard(opts: ResumeListCardOpts): object {
     schema: '2.0',
     config: { update_multi: true },
     header: {
-      title: { tag: 'plain_text', content: `🔁 rs 独立分支 · ${opts.projectName}` },
+      title: { tag: 'plain_text', content: `🔁 rs ${opts.inPlace ? '续接会话' : '独立分支'} · ${opts.projectName}` },
       template: 'purple',
     },
     body: { elements },
@@ -270,6 +279,7 @@ export function selectionResultCard(opts: SelectionResultCardOpts): object {
  * trusted selection snapshot visible after the buttons are consumed, so the
  * user can verify which backend/history produced the current branch. */
 export function resumeSelectionResultCard(opts: ResumeSelectionResultCardOpts): object {
+  if (opts.inPlace) return resumeInPlaceResultCard(opts)
   const provider = agentProviderLabel(opts.provider)
   const stateLabel = opts.bindingState === 'changed'
     ? '已接入'
@@ -348,6 +358,62 @@ export function resumeSelectionResultCard(opts: ResumeSelectionResultCardOpts): 
           ].join('\n'),
         },
         { tag: 'markdown', content: outcome },
+      ],
+    },
+  }
+}
+
+/** rs 就地续接（Antigravity CLI 不能分叉）的终态卡：本群改写所选会话，不另建分支。 */
+function resumeInPlaceResultCard(opts: ResumeSelectionResultCardOpts): object {
+  const state = {
+    changed: { title: '已续接', template: 'green', headline: '✅ 已在当前群就地续接所选会话' },
+    prepared: { title: '已续接', template: 'purple', headline: '⏳ 已在当前群就地续接所选会话，等待 Antigravity CLI 确认' },
+    unchanged: { title: '未切换', template: 'red', headline: '❌ 续接失败' },
+    unknown: { title: '状态待确认', template: 'orange', headline: '⚠️ 续接结果需要确认' },
+  }[opts.bindingState]
+  const outcome = opts.bindingState === 'changed'
+    ? [
+        '**当前群**',
+        `续接会话 ${inlineCode(compactSessionId(opts.newSessionId ?? opts.sourceSessionId))}`,
+        '',
+        'Antigravity CLI 不支持分叉：本群直接接着写这个会话，不另建分支；与当前群共享 cwd 和磁盘文件。',
+      ]
+    : opts.bindingState === 'prepared'
+      ? [
+          '**当前群**',
+          '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）；发送下一条消息时由 Antigravity CLI 确认。',
+          '',
+          '与当前群共享 cwd 和磁盘文件。',
+        ]
+      : opts.bindingState === 'unchanged'
+        ? [escapeMarkdown(opts.message), '', `本群原绑定 ${inlineCode(compactSessionId(opts.previousSessionId))}；所选会话未修改。`]
+        : [
+            escapeMarkdown(opts.message),
+            '',
+            `进程报告的会话 ${inlineCode(compactSessionId(opts.newSessionId))}；当前绑定无法确认。`,
+            '请发送 hi 或 rs 检查当前状态，不要把本卡视为成功回执。',
+          ]
+  return {
+    schema: '2.0',
+    config: { update_multi: true },
+    header: {
+      title: { tag: 'plain_text', content: `🔁 rs ${state.title} · ${opts.projectName}` },
+      template: state.template,
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: state.headline },
+        {
+          tag: 'markdown',
+          content: [
+            `**所选会话 · ${agentProviderLabel(opts.provider)}**`,
+            `**${fmtTime(opts.selectedTs)}**`,
+            `🚩 ${inlineCode(opts.selectedPreview.slice(0, 80) || '(无摘要)')}`,
+            ...(opts.selectedLastPreview ? [`🏁 ${inlineCode(opts.selectedLastPreview.slice(0, 80))}`] : []),
+            `会话 ${inlineCode(compactSessionId(opts.sourceSessionId))}`,
+          ].join('\n'),
+        },
+        { tag: 'markdown', content: outcome.join('\n') },
       ],
     },
   }

@@ -4,6 +4,13 @@
  * 场景字段见脚本：`spawns`（按启动次序）、`turns`（按输入次序）、`initAtStart`、`exitAtStart`、
  * `stderr`、`startupResult`、`ignoreSigterm`、`omitConversationId`、`stdinCloseExitDelayMs`；回合字段 `events`、`result`、
  * `waitForSigint`、`exitAfterInterruptMs`、`exitAfter`、`stderr`。
+ *
+ * `agy acp`（换行分隔 JSON-RPC）：场景 `acp` 的 `sessions`（单页）或 `pages`（按游标分页）、`repeatCursor`、
+ * `initializeError`、`listError`、`listResult`（原样作为 result）、`hang`（不回 session/list）、`noise`（先发非 JSON 行、
+ * 通知和一个服务端请求）、`exitAtStart`、`stderr`、`ignoreStdinClose`、`ignoreSigterm`。
+ * `agy -p /compact --conversation <id> --output-format json`：场景 `compact`（或按调用次序的 `compacts`）的
+ * `status`（默认 SUCCESS）、`error`、`usage`、`numTurns`、`conversationId`、`exitCode`、`stdout`（原样输出）、
+ * `stderr`、`delayMs`、`hang`、`ignoreSigint`、`ignoreSigterm`。
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -21,17 +28,87 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const exitAfterFlush = code => process.stderr.write('', () => process.stdout.write('', () => process.exit(code)))
 const usage = n => ({ input_tokens: 1000 * n, output_tokens: 100 * n, thinking_tokens: 40 * n, cache_read_tokens: 400 * n, total_tokens: 1100 * n })
 
+const readLog = () => fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+const flag = name => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined }
+
 if (argv[0] === 'models') {
   const models = scenario.models ?? {}
   log({ type: 'models', argv, cwd: process.cwd() })
   if (models.stderr) process.stderr.write(models.stderr)
   process.stdout.write(models.stdout ?? '', () => exitAfterFlush(models.exitCode ?? 0))
+} else if (argv[0] === 'acp') {
+  const acp = scenario.acp ?? {}
+  log({ type: 'acp', argv, cwd: process.cwd(), pid: process.pid })
+  if (acp.stderr) process.stderr.write(acp.stderr)
+  if (acp.exitAtStart !== undefined) {
+    setTimeout(() => exitAfterFlush(acp.exitAtStart), 10)
+  } else {
+    if (acp.ignoreSigterm) process.on('SIGTERM', () => log({ type: 'acp-sigterm-ignored' }))
+    const pages = acp.pages ?? [acp.sessions ?? []]
+    const rl = readline.createInterface({ input: process.stdin })
+    rl.on('line', line => {
+      let message
+      try { message = JSON.parse(line) } catch { return }
+      log({ type: 'acp-message', message })
+      const reply = body => write({ jsonrpc: '2.0', id: message.id, ...body })
+      if (message.method === 'initialize') {
+        if (acp.noise) {
+          write('agy acp: not a json line')
+          write({ jsonrpc: '2.0', method: 'session/update', params: { note: 'notification' } })
+          write({ jsonrpc: '2.0', id: 'srv-1', method: 'fs/read_text_file', params: { path: '/tmp/x' } })
+        }
+        if (acp.initializeError) return reply({ error: acp.initializeError })
+        return reply({ result: { protocolVersion: 1, agentCapabilities: { loadSession: true,
+          sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, additionalDirectories: {} } },
+          authMethods: [], _meta: { antigravity: { systemPrompt: { append: true } } } } })
+      }
+      if (message.method === 'session/list') {
+        if (acp.hang) return
+        if (acp.listError) return reply({ error: acp.listError })
+        if (acp.listResult !== undefined) return reply({ result: acp.listResult })
+        const cursor = message.params && message.params.cursor
+        const at = cursor === undefined ? 0 : Number(String(cursor).replace('cursor-', ''))
+        const next = at + 1 < pages.length ? 'cursor-' + (acp.repeatCursor ? 1 : at + 1) : undefined
+        return reply({ result: { sessions: pages[at] ?? [], ...(next ? { nextCursor: next } : {}) } })
+      }
+      if (message.method && message.id !== undefined) reply({ error: { code: -32601, message: 'Method not found' } })
+    })
+    rl.on('close', () => {
+      log({ type: 'acp-stdin-closed' })
+      if (!acp.ignoreStdinClose) exitAfterFlush(0)
+    })
+    // 不肯退出的 ACP 服务：stdin 关闭后仍然留着。
+    if (acp.ignoreStdinClose) setInterval(() => {}, 1000)
+  }
+} else if (argv[0] === '-p') {
+  const index = readLog().filter(entry => entry.type === 'compact').length
+  const specs = scenario.compacts ?? [scenario.compact ?? {}]
+  const spec = specs[Math.min(index, specs.length - 1)] ?? {}
+  const conversation = flag('--conversation')
+  log({ type: 'compact', index, argv, cwd: process.cwd(), pid: process.pid, env: {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null, LODESTAR_DATA_DIR: process.env.LODESTAR_DATA_DIR ?? null } })
+  process.on('SIGINT', () => { log({ type: 'compact-sigint', index }); if (!spec.ignoreSigint) exitAfterFlush(130) })
+  process.on('SIGTERM', () => { log({ type: 'compact-sigterm', index }); if (!spec.ignoreSigterm) exitAfterFlush(143) })
+  const run = async () => {
+    if (spec.hang) { setInterval(() => {}, 1000); return }
+    if (spec.delayMs) await sleep(spec.delayMs)
+    if (spec.stderr) process.stderr.write(spec.stderr)
+    if (spec.stdout !== undefined) {
+      process.stdout.write(spec.stdout, () => exitAfterFlush(spec.exitCode ?? 0))
+      return
+    }
+    const status = spec.status ?? 'SUCCESS'
+    // 实测 1.5.20：成功的 /compact 没有正文，stderr 提示 run ended with no output。
+    if (status === 'SUCCESS') process.stderr.write('warning: run ended with no output and no recorded error\n')
+    write({ conversation_id: spec.conversationId ?? conversation, status, response: '', duration_seconds: 2.5,
+      num_turns: spec.numTurns ?? 3, usage: spec.usage ?? usage(3), ...(spec.error !== undefined ? { error: spec.error } : {}) })
+    exitAfterFlush(spec.exitCode ?? (status === 'SUCCESS' ? 0 : 1))
+  }
+  run()
 } else {
-  const entries = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
-  const index = entries.filter(entry => entry.type === 'spawn').length
+  const index = readLog().filter(entry => entry.type === 'spawn').length
   const spawns = scenario.spawns ?? [scenario]
   const spec = spawns[Math.min(index, spawns.length - 1)]
-  const flag = name => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined }
   const conversation = flag('--conversation') ?? spec.conversationId ?? 'conv-' + (index + 1)
   log({ type: 'spawn', index, argv, cwd: process.cwd(), env: {
     GEMINI_API_KEY: process.env.GEMINI_API_KEY ?? null,
@@ -110,6 +187,8 @@ export interface FakeAgyLogEntry {
   argv?: string[]
   message?: any
   env?: Record<string, string | null>
+  cwd?: string
+  pid?: number
 }
 
 /** 在 dir 下写出可执行的假 agy，返回路径。 */

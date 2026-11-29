@@ -198,9 +198,12 @@ export async function runCompactCommand(s: Session): Promise<void> {
     await proc.compactThread()
     s.setStatusCard(statusCard, s.withModel('⏳ 等待压缩完成事件'))
     const notice = await watch.promise
-    const contextSnapshot = await usageWatch.waitFor(notice, CONTEXT_USAGE_AFTER_COMPACT_WAIT_MS)
+    // Antigravity CLI 不报告上下文容量与当前占用（回复 footer 同样不显示 🧠），没有可等的用量快照。
+    const contextLabel = proc.provider === 'agy'
+      ? ''
+      : compactContextWindowLabel(await usageWatch.waitFor(notice, CONTEXT_USAGE_AFTER_COMPACT_WAIT_MS))
     const doneThread = notice.threadId ? ` thread=${diagnosticIdLabel(notice.threadId)}` : ''
-    await finishStatus(s.withModel(`✅ 上下文已压缩${doneThread}${compactContextWindowLabel(contextSnapshot)}`))
+    await finishStatus(s.withModel(`✅ 上下文已压缩${doneThread}${contextLabel}`))
   } catch (e) {
     watch.cancel()
     if (e instanceof NothingToCompactError) {

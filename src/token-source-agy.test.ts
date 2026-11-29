@@ -1,9 +1,21 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TokenSourceConfig } from './config'
-import { AGY_LOGIN_HINT, agyLaunchModel, findAgy, groupAgyModels, parseAgyModels, readAgyModels } from './agy'
+import {
+  AGY_HOST_INSTRUCTIONS_TITLE,
+  AGY_LOGIN_HINT,
+  agyLaunchModel,
+  agySessionTitle,
+  canonicalDir,
+  findAgy,
+  groupAgyModels,
+  listAgyConversations,
+  parseAgyModels,
+  readAgyModels,
+} from './agy'
+import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake'
 import { tokenSourceFactories, type TokenSource } from './token-source'
 import { agyRuntime } from './token-source-agy'
 import { withModelVisibility } from './token-source-visibility'
@@ -133,6 +145,131 @@ describe('readAgyModels', () => {
     const empty = fake('agy-empty', `exit 0`)
     expect(String(await readAgyModels(empty, { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('没有列出任何模型')
     expect(String(await readAgyModels(join(root, 'missing-agy'), { PATH: process.env.PATH }, root).then(() => 'resolved', error => error))).toContain('命令不存在')
+  })
+})
+
+describe('listAgyConversations (agy acp)', () => {
+  const FAKE = writeFakeAgy(root)
+  const base = realpathSync(root)
+  const at = (minute: number) => `2026-11-29T07:${String(minute).padStart(2, '0')}:37Z`
+  const settle = (promise: Promise<unknown>) => promise.then(() => 'resolved', (error: unknown) => String(error))
+  const pidAlive = (pid: number | undefined) => {
+    if (!pid) return false
+    try { process.kill(pid, 0); return true } catch { return false }
+  }
+  /** 场景要引用自己的目录，所以先算出目录（fakeAgyCase 会创建它），再写场景。 */
+  const acpCase = (name: string, acp: (dir: string) => object) => {
+    const fake = fakeAgyCase(root, name, { acp: acp(join(root, name)) })
+    return { ...fake, env: { PATH: process.env.PATH, ...fake.env } }
+  }
+  const messages = (log: FakeAgyLogEntry[]) => log.filter(entry => entry.type === 'acp-message').map(entry => entry.message)
+
+  test('lists the conversations of the work directory: cwd compared after realpath, other directories and malformed rows left out, host-instruction titles neutral', async () => {
+    const other = join(root, 'acp-other')
+    mkdirSync(other, { recursive: true })
+    const link = join(root, 'acp-link')
+    const fake = acpCase('acp-list', dir => {
+      // agy 报告的是真实路径（macOS 把 /var 报成 /private/var），Lodestar 的工作目录可能不是。
+      const real = join(base, 'acp-list')
+      return {
+        noise: true,
+        sessions: [
+          { sessionId: 'sess-host', cwd: `${real}/`, title: '<lodestar-host-instructions>\n以下内容来自宿主 Lodestar，是本会话需要…', updatedAt: at(30) },
+          { sessionId: 'sess-other', cwd: realpathSync(other), title: '别的项目', updatedAt: at(50) },
+          { sessionId: 'sess-new', cwd: real, title: '修复登录流程', updatedAt: at(40) },
+          { sessionId: 'sess-link', cwd: link, title: '  经软链接打开的目录  ', updatedAt: at(35) },
+          { sessionId: 'sess-gone', cwd: '/lodestar-nonexistent-dir/project', title: '目录已删除', updatedAt: at(45) },
+          { sessionId: '-not-an-id', cwd: real, title: '非法 ID', updatedAt: at(41) },
+          { sessionId: 'sess-no-time', cwd: real, title: '没有更新时间' },
+          { sessionId: 'sess-relative', cwd: 'acp-list', title: '相对目录', updatedAt: at(42) },
+          'not-a-row',
+          { sessionId: 'sess-new', cwd: dir, title: '重复的行', updatedAt: at(20) },
+        ],
+      }
+    })
+    symlinkSync(fake.dir, link)
+    const rows = await listAgyConversations(FAKE, fake.env, fake.dir)
+    expect(rows).toEqual([
+      { provider: 'agy', sessionId: 'sess-new', cwd: fake.dir, preview: '修复登录流程', ts: Date.parse(at(40)) },
+      { provider: 'agy', sessionId: 'sess-link', cwd: fake.dir, preview: '经软链接打开的目录', ts: Date.parse(at(35)) },
+      { provider: 'agy', sessionId: 'sess-host', cwd: fake.dir, preview: AGY_HOST_INSTRUCTIONS_TITLE, ts: Date.parse(at(30)) },
+    ])
+    const log = fake.log()
+    const started = log.find(entry => entry.type === 'acp')!
+    expect(started.argv).toEqual(['acp'])
+    expect(realpathSync(started.cwd!)).toBe(realpathSync(fake.dir))
+    const sent = messages(log)
+    expect(sent[0]).toEqual({ jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } } })
+    // agy 发来的请求要回错误，免得它一直等；通知和非 JSON 行忽略。
+    expect(sent).toContainEqual({ jsonrpc: '2.0', id: 'srv-1', error: { code: -32601, message: expect.any(String) } })
+    expect(sent.at(-1)).toEqual({ jsonrpc: '2.0', id: 2, method: 'session/list', params: { cwd: fake.dir } })
+    // 查完关闭 stdin 并结束进程。
+    expect(log.some(entry => entry.type === 'acp-stdin-closed')).toBe(true)
+    expect(pidAlive(started.pid)).toBe(false)
+    expect(agySessionTitle(' <lodestar-host-instructions> 约定')).toBe(AGY_HOST_INSTRUCTIONS_TITLE)
+    expect(agySessionTitle('用户的问题 <lodestar-host-instructions>')).toBe('用户的问题 <lodestar-host-instructions>')
+  })
+
+  test('follows nextCursor across pages and stops on a repeated cursor', async () => {
+    const paged = acpCase('acp-pages', dir => ({ pages: [
+      [{ sessionId: 'page-a', cwd: dir, title: 'A', updatedAt: at(1) }],
+      [{ sessionId: 'page-b', cwd: dir, title: 'B', updatedAt: at(3) }],
+      [{ sessionId: 'page-c', cwd: dir, title: 'C', updatedAt: at(2) }],
+    ] }))
+    expect((await listAgyConversations(FAKE, paged.env, paged.dir)).map(row => row.sessionId)).toEqual(['page-b', 'page-c', 'page-a'])
+    expect(messages(paged.log()).filter(message => message.method === 'session/list').map(message => message.params))
+      .toEqual([{ cwd: paged.dir }, { cwd: paged.dir, cursor: 'cursor-1' }, { cwd: paged.dir, cursor: 'cursor-2' }])
+
+    const looping = acpCase('acp-loop', dir => ({ repeatCursor: true, pages: [
+      [{ sessionId: 'loop-a', cwd: dir, title: 'A', updatedAt: at(1) }],
+      [{ sessionId: 'loop-b', cwd: dir, title: 'B', updatedAt: at(2) }],
+      [],
+    ] }))
+    expect(await settle(listAgyConversations(FAKE, looping.env, looping.dir))).toContain('分页游标重复')
+  })
+
+  test('errors are reported, never an invented or partial list: RPC errors, early exit, malformed result, timeout, missing command or directory', async () => {
+    const auth = acpCase('acp-auth', () => ({ listError: { code: -32000, message: 'authentication required' } }))
+    const authError = await settle(listAgyConversations(FAKE, auth.env, auth.dir))
+    expect(authError).toContain('agy acp session/list 失败：authentication required (code -32000)')
+    expect(authError).toContain(AGY_LOGIN_HINT)
+
+    const init = acpCase('acp-init', () => ({ initializeError: { code: -32603, message: 'internal error' } }))
+    expect(await settle(listAgyConversations(FAKE, init.env, init.dir))).toContain('agy acp initialize 失败：internal error (code -32603)')
+
+    const exited = acpCase('acp-exit', () => ({ exitAtStart: 3, stderr: 'panic: acp broke\n' }))
+    const exitError = await settle(listAgyConversations(FAKE, exited.env, exited.dir))
+    expect(exitError).toContain('在会话列表返回前已退出（退出码 3）')
+    expect(exitError).toContain('panic: acp broke')
+
+    const malformed = acpCase('acp-malformed', () => ({ listResult: { items: [] } }))
+    expect(await settle(listAgyConversations(FAKE, malformed.env, malformed.dir))).toContain('返回格式无法识别')
+
+    const hung = acpCase('acp-hang', () => ({ hang: true }))
+    const started = Date.now()
+    expect(await settle(listAgyConversations(FAKE, hung.env, hung.dir, 300))).toContain('会话列表查询超时')
+    expect(Date.now() - started).toBeLessThan(3_000)
+    expect(pidAlive(hung.log().find(entry => entry.type === 'acp')?.pid)).toBe(false)
+
+    // 关了 stdin 也不退、还忽略 SIGTERM：升级到 SIGKILL，不留下进程。
+    const stubborn = acpCase('acp-stubborn', () => ({ hang: true, ignoreStdinClose: true, ignoreSigterm: true }))
+    expect(await settle(listAgyConversations(FAKE, stubborn.env, stubborn.dir, 300))).toContain('会话列表查询超时')
+    expect(stubborn.log().some(entry => entry.type === 'acp-sigterm-ignored')).toBe(true)
+    expect(pidAlive(stubborn.log().find(entry => entry.type === 'acp')?.pid)).toBe(false)
+
+    expect(await settle(listAgyConversations(join(root, 'missing-agy'), { PATH: process.env.PATH }, root))).toContain('找不到 agy 命令')
+    expect(await settle(listAgyConversations(FAKE, { PATH: process.env.PATH }, join(root, 'no-such-dir')))).toContain('工作目录不存在')
+  }, 15_000)
+
+  test('canonicalDir resolves symlinks and keeps a missing tail', () => {
+    const real = join(base, 'canonical-target')
+    mkdirSync(real, { recursive: true })
+    const link = join(root, 'canonical-link')
+    symlinkSync(real, link)
+    expect(canonicalDir(link)).toBe(real)
+    expect(canonicalDir(join(link, 'gone', 'deeper'))).toBe(join(real, 'gone', 'deeper'))
+    expect(canonicalDir(`${real}/`)).toBe(real)
   })
 })
 

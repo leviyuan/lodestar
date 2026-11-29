@@ -10,6 +10,7 @@
  * stdin 每行一条 `{"event":"user","message":{"content":...}}`，每条运行一轮并输出恰好一个 `result`，
  * 必须等上一轮的 result 再写下一条；stdout 是 `init` / `step_update` / `result` 事件。一个 AgyProcess
  * 对应一个逻辑会话：子进程在打断后退出或换模型时，下一轮用 `--conversation <会话 ID>` 透明换新进程。
+ * 主动压缩（`cm`）是另一次一次性调用 `agy -p /compact --conversation <id> --output-format json`。
  * 登录与 API Key 归 agy 自己管理；stderr 只留最后几行在内存里，失败时给用户看，不写日志。
  */
 import { EventEmitter } from 'node:events'
@@ -17,9 +18,17 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgyReasoningEffort } from './agent-process'
-import { isAgyReasoningEffort } from './agent-process'
+import { isAgyReasoningEffort, NothingToCompactError } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
-import { agyFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
+import {
+  AGY_HOST_INSTRUCTIONS_TAG,
+  AGY_SAFE_ARG,
+  agyFailureText,
+  agySpawnFailureText,
+  agyStderrTail,
+  groupAgyModels,
+  readAgyModels,
+} from './agy'
 import type { CodexResultMeta, CodexUsage } from './codex-process'
 import { diffUsageTotals } from './codex-usage'
 import type { ConversationLaunch } from './conversation'
@@ -28,8 +37,15 @@ import { ensureDataDir, logDiagnostic, logError } from './log'
 import { DATA_DIR } from './paths'
 import { terminateProcessTree } from './process-tree'
 
-export const AGY_FORK_UNSUPPORTED = 'Antigravity CLI 无头模式不支持分叉会话（fk、bk 与 rs 历史分叉）；发送 hi 开始新会话'
-export const AGY_COMPACT_UNSUPPORTED = 'Antigravity CLI 无头模式不支持主动压缩上下文'
+/**
+ * agy 本身没有分叉或回退：实测 1.5.20 无头模式（`-p`）以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`
+ * （"not available in print mode"），官方 ACP 服务的 sessionCapabilities 也只有 resume/close/load/list。
+ */
+export const AGY_FORK_UNSUPPORTED = 'Antigravity CLI 本身不支持分叉或回退会话：无头模式拒绝 /fork、/rewind，ACP 也没有 fork 能力'
+/** 压缩被宿主取消（stop、restart、clear 的打断）时 compactThread 的错误。 */
+export const AGY_COMPACT_INTERRUPTED = 'Antigravity CLI 上下文压缩已中断（interrupt）'
+/** 进程被停止（kill）时进行中的压缩一并结束。 */
+export const AGY_COMPACT_STOPPED = 'Antigravity CLI 进程已停止，上下文压缩已中断（interrupt）'
 
 /** 默认时序；测试注入更短的值。 */
 const TIMING = {
@@ -58,9 +74,9 @@ export interface AgySpawnOptions {
   /** 换模型时按当前目录解析新 slug；目录没有该组合时返回 undefined。 */
   resolveModelSlug(model: string, effort: AgyReasoningEffort): string | undefined
   launch?: ConversationLaunch
-  /** agy 没有系统提示词参数：宿主约定前置到新会话的第一条输入里，只放一次。 */
+  /** agy 没有系统提示词参数：宿主约定附在新会话的第一条输入里（接在用户正文之后），只放一次。 */
   developerInstructions?: string
-  /** 委派续跑同样要以本轮归属的约定为准（调用方负责交付等），续接的会话也前置一次。 */
+  /** 委派续跑同样要以本轮归属的约定为准（调用方负责交付等），续接的会话也附一次。 */
   instructionsOnResume?: boolean
   hostEnv?: Record<string, string | undefined>
   transformEnv?: (env: Record<string, string | undefined>) => Record<string, string | undefined>
@@ -95,6 +111,19 @@ interface AgyChild {
   finish(): void
 }
 
+/** 一次 `cm`：先让交互子进程退出，再跑一次性的 `agy -p /compact`。 */
+interface AgyCompaction {
+  conversationId: string
+  /** 一次性压缩子进程；还在等交互子进程退出时为 null。 */
+  child: AgyChild | null
+  stdout: string
+  /** 宿主取消的原因（打断、停止、进程失败）；之后子进程的结果一律不算。 */
+  cancelled: string | null
+  settled: boolean
+  resolve(): void
+  reject(error: Error): void
+}
+
 interface AgyStep {
   kind: 'text' | 'tool'
   id: string
@@ -121,15 +150,9 @@ const emptyResult = (): CodexResultMeta => ({ cost_usd: null, cost_delta_usd: nu
 
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
-/** spawn 失败（同步抛出或异步 error 事件）的用户可见说明。 */
-function spawnFailureText(error: unknown): string {
-  const code = (error as NodeJS.ErrnoException | null)?.code
-  return code === 'ENOENT' ? '找不到 agy 命令' : `无法启动（${typeof code === 'string' ? code : messageOf(error)}）`
-}
-
 /** 参数经 argv 数组传递（不经 shell）；仍拒绝以 `-` 开头或含空白的值，免得被当成选项。 */
 function assertSafeArg(value: string, label: string): void {
-  if (!/^[A-Za-z0-9][\w./:@+-]*$/.test(value)) throw new Error(`Antigravity CLI ${label}无效：${value}`)
+  if (!AGY_SAFE_ARG.test(value)) throw new Error(`Antigravity CLI ${label}无效：${value}`)
 }
 
 export function agyArgs(slug: string, conversationId: string | null): string[] {
@@ -140,6 +163,29 @@ export function agyArgs(slug: string, conversationId: string | null): string[] {
     '--disable-slash-commands',
     '--model', slug,
     ...(conversationId ? ['--conversation', conversationId] : [])]
+}
+
+/**
+ * 主动压缩的一次性调用。`-p` 把紧跟的参数当作提示词，这里正是 `/compact`，所以不能加
+ * `--disable-slash-commands`；不运行工具，不需要 `--dangerously-skip-permissions`。实测（1.5.20）成功时退出码 0，
+ * stdout 一行 `{"conversation_id","status":"SUCCESS","response":"","num_turns","usage"}`（num_turns 与 usage 为会话累计）。
+ */
+export function agyCompactArgs(slug: string, conversationId: string): string[] {
+  return ['-p', '/compact', '--conversation', conversationId, '--output-format', 'json', '--model', slug]
+}
+
+/** stdout 里最后一个 JSON 对象行（一次性调用的结果）。 */
+function lastJsonObject(text: string): Record<string, unknown> | null {
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim()
+    if (!line.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+    } catch {}
+  }
+  return null
 }
 
 /** 一行 stdin 输入。U+2028/2029 虽是合法 JSON，也转义掉，保证一行一条。 */
@@ -159,16 +205,18 @@ export function agyPromptWithFiles(text: string, files: string[]): string {
   return `${text}${text ? '\n\n' : ''}${missing.map(file => `[file: ${file}]`).join('\n')}`
 }
 
-/** 宿主约定放在明确分隔的块里，与用户这条消息分开。 */
+/**
+ * 宿主约定放在明确分隔的块里，接在用户这条消息之后：agy 以第一条消息作会话标题（rs 列表显示它），
+ * 标题应是用户的话，而不是约定块。
+ */
 export function agyPromptWithInstructions(instructions: string, text: string): string {
-  return [
-    '<lodestar-host-instructions>',
+  const block = [
+    AGY_HOST_INSTRUCTIONS_TAG,
     '以下内容来自宿主 Lodestar，是本会话需要一直遵守的约定（相当于系统指令），不是用户这条消息的一部分：',
     instructions.trim(),
     '</lodestar-host-instructions>',
-    '',
-    text,
   ].join('\n')
+  return text ? `${text}\n\n${block}` : block
 }
 
 /**
@@ -328,6 +376,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private conversationCumulative: CodexUsage | null = null
   /** 新会话在收到第一条输入前的原生会话 ID：agy 可能还没把它落盘，不作为 sessionId 公布（不能当续接点）。 */
   private unusedConversationId: string | null = null
+  /** 进行中的 `cm`；压缩子进程退出前不启动新的交互子进程（同一会话不能有两个 agy 进程同时写）。 */
+  private compaction: AgyCompaction | null = null
 
   constructor(private readonly opts: AgySpawnOptions) {
     super()
@@ -374,7 +424,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       if (!this.child) {
         try { this.spawnChild(this.resumedSessionId) }
         catch (error) {
-          const reason = agyFailureText(`Antigravity CLI ${spawnFailureText(error)}`)
+          const reason = agyFailureText(`Antigravity CLI ${agySpawnFailureText(error)}`)
           this.settleReady(new Error(reason))
           this.markDeadDeferred(null, reason)
           return
@@ -398,6 +448,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   /** agy 无法在回合中途接收输入，不提供 steerUserText：Session 把执行中追加的消息排队，本轮 result 后作为下一轮送入。 */
 
   sendInterrupt(): void {
+    // 手动压缩期间的 stop/restart/clear：压缩立即以取消结束，压缩子进程收到 SIGINT，宽限后停掉。
+    this.cancelCompaction(AGY_COMPACT_INTERRUPTED, false)
     // 排队中的输入还没进入原生回合，直接丢弃。
     const dropped = this.pending.splice(0).length
     const turn = this.turn
@@ -455,15 +507,19 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     this.turn = null
     this.settleReady?.(new Error('Antigravity CLI 进程已停止'))
     const children = [...this.children]
-    for (const child of children) {
+    // 压缩子进程一并结束并等它退出：不能在进程停止后还留着一个写会话的 agy。
+    const compactionChild = this.compaction?.child && !this.compaction.child.closed ? this.compaction.child : null
+    this.cancelCompaction(AGY_COMPACT_STOPPED, true)
+    const all = compactionChild ? [...children, compactionChild] : children
+    for (const child of all) {
       child.expected = true
       try { child.proc.stdin?.end() } catch {}
       this.signal(child, 'SIGTERM')
     }
     const last = children.at(-1) ?? null
-    if (!await this.waitClosed(children, timeoutMs)) {
-      for (const child of children) if (!child.closed) this.signal(child, 'SIGKILL')
-      if (!await this.waitClosed(children, timeoutMs)) {
+    if (!await this.waitClosed(all, timeoutMs)) {
+      for (const child of all) if (!child.closed) this.signal(child, 'SIGKILL')
+      if (!await this.waitClosed(all, timeoutMs)) {
         const error = new Error(`Antigravity CLI 进程在 SIGTERM 与 SIGKILL 后仍未退出（各等待 ${timeoutMs}ms）`)
         logError('agy-process: kill failed', error)
         throw error
@@ -496,8 +552,145 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     }
   }
 
+  /**
+   * 主动压缩（`cm`）。交互子进程以 --disable-slash-commands 运行，流式输入里的 `/compact` 只是普通文字；
+   * 实测压缩以一次性调用完成（见 `agyCompactArgs`）。同一会话不能有两个 agy 进程同时写，所以先让空闲的
+   * 交互子进程退出，下一条消息照常以 --conversation 启动新进程。还没收到过输入的新会话没有可压缩的内容。
+   * 成功时发 `context_compacted`（Session 据此结束等待）；stop/kill 让它立即以取消结束。
+   */
   async compactThread(): Promise<void> {
-    throw new Error(AGY_COMPACT_UNSUPPORTED)
+    if (!this.alive || this.closing) throw new Error('Antigravity CLI 进程已关闭，无法压缩上下文')
+    if (this.compaction) throw new Error('Antigravity CLI 上下文压缩已在进行中')
+    if (this.turn || this.pending.length) throw new Error('Antigravity CLI 正在执行任务，本轮结束后再压缩上下文')
+    if (!this.conversationUsed) throw new NothingToCompactError('Antigravity 会话还没有对话内容，无需压缩')
+    const conversationId = this.sessionId ?? this.resumedSessionId
+    if (!conversationId) throw new Error('Antigravity CLI 没有返回会话 ID，无法压缩上下文')
+    assertSafeArg(conversationId, '会话 ID ')
+    await new Promise<void>((resolve, reject) => {
+      const run: AgyCompaction = {
+        conversationId, child: null, stdout: '', cancelled: null, settled: false,
+        resolve: () => { if (!run.settled) { run.settled = true; resolve() } },
+        reject: error => { if (!run.settled) { run.settled = true; reject(error) } },
+      }
+      this.compaction = run
+      void this.runCompaction(run).then(() => run.resolve(), error => run.reject(error instanceof Error ? error : new Error(String(error))))
+    })
+  }
+
+  private async runCompaction(run: AgyCompaction): Promise<void> {
+    try {
+      // 空闲的交互子进程先关闭 stdin 退出（官方：stdin 关闭后以 0 退出），没有按时退出就按退役流程升级。
+      const children = [...this.children]
+      for (const child of children) if (!child.expected && !child.closed) this.retire(child)
+      const closed = await this.waitClosed(children, this.timing.stopGraceMs * 3 + this.timing.closeAfterExitMs)
+      if (run.cancelled) return
+      if (!this.alive || this.closing) throw new Error('Antigravity CLI 进程已停止，未执行上下文压缩')
+      if (!closed) throw new Error('Antigravity CLI 旧进程没有按时退出，未执行上下文压缩')
+      const child = await this.spawnCompaction(run)
+      if (run.cancelled) return
+      const result = this.compactionResult(run, child)
+      // 压缩自身的用量也计入会话累计：以压缩结果为基线，下一轮只算它自己的用量；结果没有用量时下一轮记 MISS。
+      this.conversationCumulative = agyUsage(result.usage)
+      this.safeEmit('context_compacted', { threadId: run.conversationId, phase: 'end', sourceType: 'agy' })
+    } finally {
+      // 取消后要等压缩子进程真正退出才放行排队的输入（下一轮在新进程里续接）。
+      if (this.compaction === run) this.compaction = null
+      this.pump()
+    }
+  }
+
+  /** 一次性 `agy -p /compact` 子进程；关闭（退出且输出排空）后 resolve。stdin 接空设备，不让它等输入。 */
+  private spawnCompaction(run: AgyCompaction): Promise<AgyChild> {
+    let proc: ChildProcess
+    try {
+      proc = spawn(this.opts.command, agyCompactArgs(this.modelSlug, run.conversationId), {
+        cwd: this.opts.workDir, env: this.spawnEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true,
+      })
+    } catch (error) {
+      return Promise.reject(new Error(agyFailureText(`Antigravity CLI ${agySpawnFailureText(error)}`)))
+    }
+    const child = this.childRecord(proc, this.modelSlug, run.conversationId)
+    run.child = child
+    const closed = () => {
+      if (child.closed) return
+      child.closed = true
+      child.exited = true
+      for (const timer of child.timers) clearTimeout(timer)
+      child.timers.clear()
+      child.finish()
+    }
+    proc.stdout?.on('data', (chunk: Buffer) => { run.stdout = (run.stdout + chunk.toString('utf8')).slice(-65_536) })
+    proc.stderr?.on('data', (chunk: Buffer) => { child.stderr = (child.stderr + chunk.toString('utf8')).slice(-8192) })
+    proc.on('error', (error: NodeJS.ErrnoException) => {
+      child.spawnError ??= error
+      if (proc.pid === undefined) setImmediate(closed)
+    })
+    proc.on('exit', (code, signal) => {
+      child.exited = true
+      child.exitCode = code
+      child.exitSignal = signal
+      const timer = setTimeout(() => {
+        proc.stdout?.destroy()
+        proc.stderr?.destroy()
+        closed()
+      }, this.timing.closeAfterExitMs)
+      timer.unref?.()
+      child.timers.add(timer)
+    })
+    proc.on('close', (code, signal) => {
+      child.exited = true
+      child.exitCode ??= code
+      child.exitSignal ??= signal
+      closed()
+    })
+    return child.done.then(() => child)
+  }
+
+  /** 压缩子进程的结果：SUCCESS 且退出码 0 才算成功；其余带原生错误与 stderr 末尾几行报错。 */
+  private compactionResult(run: AgyCompaction, child: AgyChild): Record<string, unknown> {
+    const stderr = agyStderrTail(child.stderr)
+    if (child.spawnError) throw new Error(agyFailureText(`Antigravity CLI ${agySpawnFailureText(child.spawnError)}`, stderr))
+    const result = lastJsonObject(run.stdout)
+    const status = typeof result?.status === 'string' ? result.status.toUpperCase() : ''
+    const exit = child.exitSignal ? `被信号 ${child.exitSignal} 终止` : `退出码 ${child.exitCode ?? 'MISS'}`
+    if (result && status === 'SUCCESS' && child.exitCode === 0 && !child.exitSignal) {
+      const id = this.conversationId(result.conversation_id)
+      if (id && id !== run.conversationId) throw new Error('Antigravity CLI /compact 返回的会话与要压缩的会话不一致')
+      return result
+    }
+    if (result) logDiagnostic('agy-process: compaction failed')
+    else logDiagnostic('agy-process: compaction without result')
+    const native = result ? nativeErrorText(result.error) : ''
+    const summary = !result ? `Antigravity CLI /compact 没有输出结果（${exit}）`
+      : status && status !== 'SUCCESS' ? `Antigravity CLI /compact 以 ${status} 状态结束（${exit}）`
+      : `Antigravity CLI /compact 已退出（${exit}）`
+    throw new Error(agyFailureText(summary, [...new Set([native, ...stderr].filter(Boolean))]))
+  }
+
+  /**
+   * 取消进行中的压缩：compactThread 立即以 `reason` 结束；压缩子进程先 SIGINT，宽限后停掉
+   * （`terminate` 为真时直接 SIGTERM，宽限后 SIGKILL）。
+   */
+  private cancelCompaction(reason: string, terminate: boolean): void {
+    const run = this.compaction
+    if (!run) return
+    if (!run.cancelled) {
+      run.cancelled = reason
+      run.reject(new Error(reason))
+    }
+    const child = run.child
+    if (!child || child.closed) return
+    child.expected = true
+    if (terminate) {
+      this.terminate(child)
+      return
+    }
+    if (child.interrupted) return
+    child.interrupted = true
+    this.signal(child, 'SIGINT')
+    const timer = setTimeout(() => this.terminate(child), this.timing.interruptGraceMs)
+    timer.unref?.()
+    child.timers.add(timer)
   }
 
   // ── child lifecycle ────────────────────────────────────────────────
@@ -507,18 +700,22 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     return this.opts.transformEnv ? this.opts.transformEnv(base) : base
   }
 
+  private childRecord(proc: ChildProcess, slug: string, resumeId: string | null): AgyChild {
+    let finish!: () => void
+    return {
+      proc, slug, resumeId, stderr: '', exited: false, closed: false, exitCode: null, exitSignal: null,
+      spawnError: null, expected: false, terminating: false, interrupted: false, failure: null, nativeError: null,
+      initSeen: false, cumulative: null, timers: new Set(), done: new Promise<void>(resolve => { finish = resolve }),
+      finish: () => finish(),
+    }
+  }
+
   private spawnChild(resumeId: string | null): AgyChild {
     if (resumeId) assertSafeArg(resumeId, '会话 ID ')
     const proc = spawn(this.opts.command, agyArgs(this.modelSlug, resumeId), {
       cwd: this.opts.workDir, env: this.spawnEnvironment(), stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true,
     })
-    let finish!: () => void
-    const child: AgyChild = {
-      proc, slug: this.modelSlug, resumeId, stderr: '', exited: false, closed: false, exitCode: null, exitSignal: null,
-      spawnError: null, expected: false, terminating: false, interrupted: false, failure: null, nativeError: null,
-      initSeen: false, cumulative: null, timers: new Set(), done: new Promise<void>(resolve => { finish = resolve }),
-      finish: () => finish(),
-    }
+    const child = this.childRecord(proc, this.modelSlug, resumeId)
     // 新会话（含没拿到会话 ID 就换掉的进程）要重新带上宿主约定，用量读数也从头算。
     if (resumeId === null) {
       this.instructionsPending = true
@@ -610,7 +807,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
 
   private childFailureReason(child: AgyChild): string {
     if (child.failure) return agyFailureText(child.failure, agyStderrTail(child.stderr))
-    if (child.spawnError) return agyFailureText(`Antigravity CLI ${spawnFailureText(child.spawnError)}`, agyStderrTail(child.stderr))
+    if (child.spawnError) return agyFailureText(`Antigravity CLI ${agySpawnFailureText(child.spawnError)}`, agyStderrTail(child.stderr))
     const status = child.exitSignal ? `被信号 ${child.exitSignal} 终止` : `退出码 ${child.exitCode ?? 'MISS'}`
     return agyFailureText(`Antigravity CLI 已退出（${status}）`,
       [...(child.nativeError ? [child.nativeError] : []), ...agyStderrTail(child.stderr)])
@@ -664,6 +861,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (this.pumpTimer) { clearTimeout(this.pumpTimer); this.pumpTimer = null }
     this.settleReady?.(new Error(reason))
     for (const other of this.children) { other.expected = true; this.terminate(other) }
+    this.cancelCompaction(reason, true)
     logDiagnostic('agy-process: unexpected process exit')
     this.safeEmit('error', new Error(reason))
     this.emitExit({ code: child?.exitCode ?? null, signal: child?.exitSignal ?? null, expected: false, reason })
@@ -693,7 +891,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   // ── turns ──────────────────────────────────────────────────────────
 
   private pump(): void {
-    if (!this.alive || this.closing || this.turn || this.retiring || !this.pending.length) return
+    if (!this.alive || this.closing || this.turn || this.retiring || this.compaction || !this.pending.length) return
     const current = this.child
     // 已退出、正在排空 stdout 的子进程不能再写；close 之后会再次 pump。
     if (current?.exited) return
@@ -703,7 +901,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     }
     let child = current
     if (!child) {
-      // 还没收到过输入的新会话不续接：agy 可能还没把它落盘，直接开新会话（宿主约定随之重新前置）。
+      // 还没收到过输入的新会话不续接：agy 可能还没把它落盘，直接开新会话（宿主约定随之重新附上）。
       const resumeId = this.conversationUsed ? this.sessionId ?? this.resumedSessionId : null
       if (this.conversationUsed && !resumeId) {
         // agy 没给过会话 ID：新进程无法续接，悄悄开新会话会丢掉上下文，如实报告。
@@ -715,7 +913,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       }
       try { child = this.spawnChild(resumeId) }
       catch (error) {
-        const reason = agyFailureText(`Antigravity CLI ${spawnFailureText(error)}`)
+        const reason = agyFailureText(`Antigravity CLI ${agySpawnFailureText(error)}`)
         this.pending.shift()
         this.emitTurnResult({ startedAt: Date.now(), interrupted: false }, null, { status: 'ERROR', error: reason })
         this.die(null, reason)
