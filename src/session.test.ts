@@ -10283,8 +10283,8 @@ describe('Session with Antigravity CLI', () => {
       rawOutput: { output }, content: [{ type: 'content', content: { type: 'text', text: output } }] })
   const textOf = (blocks: any[]) => blocks.filter(block => block.type === 'text').map(block => block.text).join('')
 
-  /** 场景要引用自己的目录（fakeAgyCase 会创建它）。agy 报告的会话目录是真实路径。 */
-  async function realAgySession(name: string, spec: (dir: string, realDir: string) => object) {
+  /** 场景要引用自己的目录（fakeAgyCase 会创建它）。agy 报告的会话目录是真实路径。`timing` 覆盖 AgyProcess 的时序。 */
+  async function realAgySession(name: string, spec: (dir: string, realDir: string) => object, timing: Record<string, number> = {}) {
     const { AgyProcess } = await import('./agy-process')
     const { fakeAgyCase, writeFakeAgy } = await import('./agy-test-fake')
     const command = writeFakeAgy(agyRoot)
@@ -10309,7 +10309,7 @@ describe('Session with Antigravity CLI', () => {
       workDir: fake.dir, tokenSourceId: 'agy', command, model: 'gemini-4-neon', effort: 'xhigh', modelSlug: 'gemini-4-neon-xhigh',
       resolveModelSlug: () => 'gemini-4-neon-xhigh', developerInstructions: session.spawnDeveloperInstructions(),
       launch: explicitLaunch ?? (resumeRef ? { kind: 'resume', source: resumeRef } : { kind: 'fresh' }),
-      hostEnv: fake.env, timing: { interruptGraceMs: 1_500, stopGraceMs: 300, closeAfterExitMs: 200 },
+      hostEnv: fake.env, timing: { interruptGraceMs: 1_500, stopGraceMs: 300, closeAfterExitMs: 200, ...timing },
     })
     const prompts = () => fake.log().filter(entry => entry.type === 'acp-prompt').map(entry => textOf(entry.prompt!))
     // 会话进程（带 --dangerously-skip-permissions）；rs 列会话另起的 `agy acp` 不算。
@@ -10727,5 +10727,140 @@ describe('Session with Antigravity CLI', () => {
       expect(session.currentEffortLabel()).toBeNull()
       expect(() => session.agyEffortForSpawn()).toThrow('Antigravity 模型档位 MISS')
     } finally { session.dispose() }
+  })
+
+  /** 一张卡的元素插入（POST），按写入顺序；每项是插入的元素 JSON。 */
+  const insertedInto = (cardId: string) => calls
+    .filter(call => call.method === 'POST' && call.path === `/cards/${cardId}/elements`)
+    .map(call => String(call.body?.elements ?? ''))
+
+  test('an Antigravity wake-up opens its own 🔁 card and keeps the text and tools that arrive while that card is still opening, in order', async () => {
+    const { session, proc } = agySession('agy-wakeup-card')
+    session.proc = proc
+    session.lastUserOpenId = 'ou_user'
+    session.wireProc(proc)
+    session.status = 'idle'
+    try {
+      // AgyProcess 同步发出这些事件（同一次读取里的唤醒输出）：卡片还在开，sendCard 与 id_convert 都还没回来。
+      proc.emit('scheduled_turn_input', { text: '后台命令结束：x', promptId: 'agy:2', trigger: 'bg_task_resume' })
+      proc.emit('turn_started', { turn_id: 'agy:2', thread_id: 'conv-agy' })
+      proc.emit('assistant_text', { uuid: 'agy:2:text1', text: 'WAKE-TEXT-ONE', parentToolUseId: null })
+      proc.emit('assistant_block_stop', { index: 'agy:2:text1', parentToolUseId: null })
+      proc.emit('tool_use', { id: 'call_log', name: 'Bash', input: { command: '# desc: 查看日志\ncat out.log' }, parentToolUseId: null })
+      proc.emit('tool_result', { tool_use_id: 'call_log', content: 'WAKE-TOOL-OUTPUT', is_error: false, parentToolUseId: null })
+      proc.emit('assistant_text', { uuid: 'agy:2:text2', text: 'WAKE-TEXT-TWO', parentToolUseId: null })
+      expect(session.currentTurn).toBeNull()
+      expect(session.openingTurn).toBe(true)
+      expect(session.lastTurnUserPreview).toBe('🔁 后台命令结束：x')
+
+      await waitUntil(() => session.currentTurn !== null)
+      const cardId = session.currentTurn.cardId
+      expect(session.currentTurn.trigger).toBe('bg_task_resume')
+      expect(sentCards).toHaveLength(1)
+      expect(JSON.stringify(sentCards[0])).toContain('🔁 后台任务完成，Antigravity 继续处理结果')
+      // 唤醒静默结束：最后一段收尾，然后是这一轮的 result。
+      proc.emit('assistant_block_stop', { index: 'agy:2:text2', parentToolUseId: null })
+      proc.lastResult = { cost_usd: null, cost_delta_usd: null, duration_ms: 300, num_turns: 1, usage: null, subtype: 'success', is_error: false }
+      proc.emit('result', { subtype: 'success', is_error: false, duration_ms: 300, usage: null, checkpoint: null })
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      await cardkit.flush(cardId)
+
+      // 开卡窗口里到达的正文、工具面板、正文按原顺序落在这张卡上，一个也没丢。
+      const inserted = insertedInto(cardId)
+      const first = inserted.findIndex(elements => elements.includes('WAKE-TEXT-ONE'))
+      const panel = inserted.findIndex(elements => elements.includes('"element_id":"tool_0"'))
+      const second = inserted.findIndex(elements => elements.includes('WAKE-TEXT-TWO'))
+      expect(first).toBeGreaterThanOrEqual(0)
+      expect(first).toBeLessThan(panel)
+      expect(panel).toBeLessThan(second)
+      // 工具结果写进同一张卡的那个工具面板。
+      expect(calls.some(call => call.method === 'PUT' && call.path === `/cards/${cardId}/elements/tool_0`
+        && JSON.stringify(call.body).includes('WAKE-TOOL-OUTPUT'))).toBe(true)
+      // 没有走无卡的纯文本兜底；这一轮正常收尾。
+      expect(sentTexts.some(text => text.includes('后台轮输出'))).toBe(false)
+      expect(session.status).toBe('idle')
+    } finally { session.dispose() }
+  })
+
+  test('a real Antigravity resident command: its card closes with the command moved to the background, and agy waking up when it ends gets its own 🔁 card with its text and tool in order', async () => {
+    const server = { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Dev server' }
+    const check = { CommandLine: '# desc: 查看日志\ncat server.log' }
+    const { session, prompts, idle } = await realAgySession('agy-wakeup', () => ({ acp: { prompts: [{
+      events: [acpTool('call_dev', 'run_command', server), acpText('开发服务器已在后台启动。')],
+      after: [{ delayMs: 300 }, acpToolDone('call_dev', 'run_command', server, 'Command exited with code 0.\n\nCommand output:\nbye\r\n'),
+        { delayMs: 100 }, acpText('WAKE-TEXT-ONE'), acpTool('call_check', 'run_command', check),
+        acpToolDone('call_check', 'run_command', check, 'WAKE-TOOL-OUTPUT\n'), acpText('WAKE-TEXT-TWO')],
+    }] } }), { detachGraceMs: 40, autonomousQuietMs: 300 })
+    try {
+      await session.onUserMessage('启动开发服务器', [], 'ou_user', 'om_agy_wake')
+      await waitUntil(() => session.currentTurn?.trigger === 'bg_task_resume', 10_000)
+      const wakeCard = session.currentTurn.cardId
+      await waitUntil(() => idle() && JSON.stringify(calls).includes('WAKE-TEXT-TWO'), 10_000)
+      // 唤醒不往 agy 发 prompt。
+      expect(prompts()).toEqual(['启动开发服务器'])
+      // 第一张卡：命令以「已转入后台常驻运行」收尾，不是失败。
+      expect(calls.some(call => call.method === 'PUT' && !call.path.startsWith(`/cards/${wakeCard}/`)
+        && JSON.stringify(call.body).includes('已转入后台常驻运行'))).toBe(true)
+      expect(sentCards.filter(card => JSON.stringify(card).includes('🔁 后台任务完成，Antigravity 继续处理结果'))).toHaveLength(1)
+      const inserted = insertedInto(wakeCard)
+      const first = inserted.findIndex(elements => elements.includes('WAKE-TEXT-ONE'))
+      const panel = inserted.findIndex(elements => elements.includes('"element_id":"tool_0"'))
+      const second = inserted.findIndex(elements => elements.includes('WAKE-TEXT-TWO'))
+      expect(first).toBeGreaterThanOrEqual(0)
+      expect(first).toBeLessThan(panel)
+      expect(panel).toBeLessThan(second)
+      expect(calls.some(call => call.method === 'PUT' && call.path === `/cards/${wakeCard}/elements/tool_0`
+        && JSON.stringify(call.body).includes('WAKE-TOOL-OUTPUT'))).toBe(true)
+      expect(sentTexts.some(text => text.includes('后台轮输出'))).toBe(false)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('a message sent while an Antigravity wake-up card is open joins that wake-up: the reply lands on a 📥 追加 card and nothing closes early or is dropped', async () => {
+    // 实测 agy 收到新 prompt 后先写完正在进行的这次唤醒（WAKE-TAIL），再回答（REPLY 稍后才到）。
+    const { session, prompts, idle } = await realAgySession('agy-wake-steer', () => ({ acp: { prompts: [
+      { events: [acpText('好的。')], after: [{ delayMs: 300 }, acpText('WAKE-ONE'), { delayMs: 600 }, acpText('WAKE-TAIL')] },
+      { events: [{ delayMs: 900 }, acpText('REPLY-TO-USER')] },
+    ] } }), { detachGraceMs: 40, autonomousQuietMs: 3_000 })
+    try {
+      await session.onUserMessage('开始', [], 'ou_user', 'om_agy_ws_1')
+      await waitUntil(() => idle() && prompts().length === 1, 10_000)
+      await waitUntil(() => session.currentTurn?.trigger === 'bg_task_resume' && JSON.stringify(calls).includes('WAKE-ONE'), 10_000)
+      await session.onUserMessage('新消息', [], 'ou_user', 'om_agy_ws_2')
+      await waitUntil(() => idle() && JSON.stringify(calls).includes('REPLY-TO-USER'), 10_000)
+      // 并入唤醒：没有等 3 秒的静默期另开一轮，agy 只收到这两条输入；唤醒的尾巴与回复都上了卡，回复在后。
+      expect(prompts()).toEqual(['开始', '新消息'])
+      const written = JSON.stringify(calls) + JSON.stringify(sentCards)
+      expect(written).toContain('📥 追加')
+      expect(written).toContain('WAKE-TAIL')
+      expect(written.indexOf('WAKE-TAIL')).toBeLessThan(written.indexOf('REPLY-TO-USER'))
+      // 没有因为唤醒的尾巴再开第二张唤醒卡。
+      expect(sentCards.filter(card => JSON.stringify(card).includes('🔁 后台任务完成，Antigravity 继续处理结果'))).toHaveLength(1)
+      expect(sentRawTexts.some(text => text.includes('缺少原生处理位置确认'))).toBe(false)
+      expect(session.pendingMidTurnMsgs).toEqual([])
+      expect(session.pendingUserMessageCount).toBe(0)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('the Antigravity-only open-window buffer leaves Claude and DSH scheduled wake-ups as they were: ⏰ card, nothing held back while it opens', async () => {
+    for (const provider of ['claude', 'dsh'] as const) {
+      const session = new Session(`scheduled-${provider}`, 'chat_id') as any
+      const proc = new FakeAgentProc(provider, `${provider}-session`)
+      session.proc = proc
+      session.selectedProvider = provider
+      session.lastUserOpenId = 'ou_user'
+      session.wireProc(proc)
+      try {
+        proc.emit('scheduled_turn_input', { text: 'cron tick', promptId: 'p1' })
+        expect(session.openingTurn).toBe(true)
+        expect(session.openingTurnOwner.bufferedEvents).toBeUndefined()
+        expect(session.lastTurnUserPreview).toBe('⏰ cron tick')
+        await waitUntil(() => session.currentTurn !== null)
+        expect(session.currentTurn.trigger).toBe('scheduled_wakeup')
+        expect(JSON.stringify(sentCards.at(-1))).toContain('⏰ 定时任务触发')
+      } finally {
+        if (session.currentTurn) await session.closeTurnCard('测试收尾')
+        session.dispose()
+      }
+    }
   })
 })

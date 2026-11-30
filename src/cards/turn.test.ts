@@ -706,6 +706,60 @@ describe('plan and goal rendering', () => {
     expect(el.elements[0].content).toContain('--')
   })
 
+  test('Antigravity skipped and failed steps get icons and trail the existing stats', () => {
+    const el = planElement([
+      { step: '读取协议', status: 'completed' },
+      { step: '接入通知', status: 'inProgress' },
+      { step: '补测试', status: 'pending' },
+      { step: '迁移旧接口', status: 'skipped' },
+      { step: '跑 smoke', status: 'failed' },
+    ], null, '', 'plan_update_1') as any
+    expect(el.header.title.content).toBe('📋 计划更新 · 5 项 · 1 进行中 · 1 完成 · 1 待办 · 1 跳过 · 1 失败')
+    expect(el.elements[0].content).toContain('- ⏭️ 迁移旧接口')
+    expect(el.elements[0].content).toContain('- ❌ 跑 smoke')
+
+    const live = planLiveElement([
+      { step: '读取协议', status: 'completed' },
+      { step: '迁移旧接口', status: 'skipped' },
+      { step: '跑 smoke', status: 'failed' },
+      { step: '重跑 smoke', status: 'failed' },
+    ], null, 'plan_live') as any
+    expect(live.header.title.content).toBe('📋 当前计划 · 4 项 · 1 完成 · 1 跳过 · 2 失败')
+    expect(live.elements[0].content).toBe([
+      '**📋 当前计划**',
+      '',
+      '- ✅ 读取协议',
+      '- ⏭️ 迁移旧接口',
+      '- ❌ 跑 smoke',
+      '- ❌ 重跑 smoke',
+    ].join('\n'))
+  })
+
+  test('plans with only the Codex/DSH statuses render exactly as before', () => {
+    const plan = [
+      { step: '读取 app-server 协议', status: 'completed' },
+      { step: '接入 plan 通知', status: 'inProgress' },
+      { step: '补测试', status: 'pending' },
+    ]
+    const el = planElement(plan, '按当前协议渲染。', '', 'plan_update_0') as any
+    expect(el.header.title.content).toBe('📋 计划更新 · 3 项 · 1 进行中 · 1 完成 · 1 待办')
+    expect(el.elements[0].content).toBe([
+      '**📋 当前计划**',
+      '',
+      '按当前协议渲染。',
+      '',
+      '- ✅ 读取 app-server 协议',
+      '- 🔄 接入 plan 通知',
+      '- ☐ 补测试',
+    ].join('\n'))
+    expect((planLiveElement(plan, null, 'plan_live') as any).header.title.content)
+      .toBe('📋 当前计划 · 3 项 · 1 进行中 · 1 完成 · 1 待办')
+    // 认不出的状态仍是中点，不计入任何统计。
+    const unknown = planLiveElement([{ step: '其他', status: 'cancelled' }], null, 'plan_live') as any
+    expect(unknown.header.title.content).toBe('📋 当前计划 · 1 项')
+    expect(unknown.elements[0].content).toContain('- · 其他')
+  })
+
   test('renders thread goal status and budget', () => {
     const el = goalElement({
       objective: '完成 Lodestar plan 展示迁移',

@@ -13,6 +13,8 @@ import {
   agyImageMimeType,
   agyPromptWithFiles,
   agyQuestionsFromSchema,
+  agyScheduleDescription,
+  agyStepsPlan,
   agyUsage,
   normalizeAgyTool,
   readAgyProjectMcpServers,
@@ -43,7 +45,7 @@ afterEach(async () => {
 
 const EVENTS = ['init', 'turn_started', 'assistant_text', 'assistant_block_stop', 'tool_use', 'tool_result', 'token_usage', 'result',
   'exit', 'error', 'user_input_consumed', 'input_batch_end', 'turn_input_error', 'can_use_tool', 'bg_task_started', 'bg_task_settled',
-  'thinking_progress', 'turn_plan_updated', 'context_compacted']
+  'bg_task_updated', 'thinking_progress', 'turn_plan_updated', 'context_compacted', 'scheduled_turn_input']
 
 function start(fake: ReturnType<typeof fakeCase>, opts: Partial<AgySpawnOptions> = {}, extraEnv: Record<string, string> = {}) {
   const proc = new AgyProcess({
@@ -90,6 +92,26 @@ const usageUpdate = (used: number) => ({ sessionUpdate: 'usage_update', used, si
 /** 假 agy 第 n 个 prompt 的默认用量（ACP 字段），换算后的统一口径。 */
 const turnUsage = (n: number) => ({ input_tokens: 1000 * n, cache_read_input_tokens: 400 * n, cache_creation_input_tokens: 0,
   output_tokens: 100 * n, reasoning_output_tokens: 40 * n, total_tokens: 1500 * n })
+/** run_command 结束时的 rawOutput（实测 1.5.20 的形态）。 */
+const exited = (code: number, output: string) =>
+  ({ rawOutput: { output: `Command exited with code ${code}.\n\nCommand output:\n${output}\r\n`, exit_code: code } })
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+const lastIndexOf = (events: Recorded, name: string) => events.map(([event]) => event).lastIndexOf(name)
+
+/** 后台命令、定时任务与回合外唤醒：转入后台的余量与唤醒的静默期用短值。 */
+const BG_TIMING = { ...TIMING, detachGraceMs: 40, autonomousQuietMs: 250 }
+const launchBg = (acp: object, timing: NonNullable<AgySpawnOptions['timing']> = {}) =>
+  launch(acp, { timing: { ...BG_TIMING, ...timing } })
+
+/** update_steps 的一份完整清单（每次调用都带全部步骤）与它对应的计划面板：没有标题的步骤不显示。 */
+const STEPS_INPUT = { steps: [
+  { title: 'A', status: 'in_progress' }, { title: 'B', status: 'pending' }, { title: 'C', status: 'skipped' },
+  { title: 'D', status: 'failed' }, { title: 'E', status: 'done' }, { title: '  ', status: 'pending' },
+] }
+const STEPS_PLAN = [
+  { step: 'A', status: 'inProgress' }, { step: 'B', status: 'pending' }, { step: 'C', status: 'skipped' },
+  { step: 'D', status: 'failed' }, { step: 'E', status: 'completed' },
+]
 
 describe('AgyProcess launch and handshake', () => {
   test('starts agy acp with auto-approval in a scrubbed environment; the handshake only initializes, and the first message opens the session with the host instructions and the exact slug', async () => {
@@ -669,6 +691,516 @@ describe('AgyProcess turns', () => {
   })
 })
 
+describe('AgyProcess step lists, background commands, schedules and wake-ups', () => {
+  test('a fresh process tracks no background commands', async () => {
+    const { proc } = launch({})
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    expect(await proc.backgroundProcessCount()).toBe(0)
+  })
+
+  test('update_steps becomes one plan update between text blocks and never a tool; a failed call is a failed tool; one without steps emits nothing', async () => {
+    const { proc, events } = launch({ prompts: [
+      { events: [text('先列计划。'), tool('call_steps', 'update_steps', STEPS_INPUT),
+        toolUpdate('call_steps', 'update_steps', STEPS_INPUT, 'completed'), text('开始执行。')] },
+      { events: [tool('call_bad', 'update_steps', STEPS_INPUT),
+        toolUpdate('call_bad', 'update_steps', STEPS_INPUT, 'failed', { rawOutput: 'bad steps' })] },
+      { events: [text('甲'), tool('call_empty', 'update_steps', {}), toolUpdate('call_empty', 'update_steps', {}, 'completed'), text('乙')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('列计划')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'turn_plan_updated')).toEqual([{ threadId: 'sess-1', turnId: 'agy:1', explanation: null, plan: STEPS_PLAN }])
+    expect(named(events, 'tool_use')).toEqual([])
+    expect(named(events, 'tool_result')).toEqual([])
+    // 计划是本轮的一个新条目：之前的正文段先收尾，之后的正文另起一段。
+    const stopBefore = order(events, ([name, payload]) => name === 'assistant_block_stop' && payload.index === 'agy:1:text1')
+    const plan = order(events, ([name]) => name === 'turn_plan_updated')
+    expect(stopBefore).toBeGreaterThanOrEqual(0)
+    expect(stopBefore).toBeLessThan(plan)
+    expect(plan).toBeLessThan(order(events, ([name, payload]) => name === 'assistant_text' && payload.text === '开始执行。'))
+    expect(named(events, 'assistant_text').map(entry => [entry.text, entry.uuid]))
+      .toEqual([['先列计划。', 'agy:1:text1'], ['开始执行。', 'agy:1:text2']])
+
+    proc.sendUserText('再列一次')
+    await waitFor(() => named(events, 'result').length === 2)
+    // agy 拒绝的调用没有更新它自己的清单：不出计划，如实显示为一条失败的工具。
+    expect(named(events, 'turn_plan_updated')).toHaveLength(1)
+    expect(named(events, 'tool_use')).toEqual([{ id: 'call_bad', name: 'update_steps', input: STEPS_INPUT, parentToolUseId: null }])
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_bad', content: 'bad steps', is_error: true, parentToolUseId: null }])
+    expect(order(events, ([name]) => name === 'tool_use')).toBeLessThan(order(events, ([name]) => name === 'tool_result'))
+
+    proc.sendUserText('第三次')
+    await waitFor(() => named(events, 'result').length === 3)
+    // 完成了却没有步骤数组：没有计划、没有工具行，正文也不因它分段。
+    expect(named(events, 'turn_plan_updated')).toHaveLength(1)
+    expect(named(events, 'tool_use')).toHaveLength(1)
+    expect(named(events, 'tool_result')).toHaveLength(1)
+    expect(named(events, 'assistant_text').filter(entry => entry.uuid.startsWith('agy:3:')))
+      .toEqual([{ uuid: 'agy:3:text1', text: '甲', parentToolUseId: null }, { uuid: 'agy:3:text1', text: '乙', parentToolUseId: null }])
+    expect(named(events, 'result').map(result => result.is_error)).toEqual([false, false, false])
+  })
+
+  test('a run_command still running past WaitMsBeforeAsync becomes a background task; agy reporting its end settles the task with the output', async () => {
+    const sleepFive = { CommandLine: 'sleep 5', WaitMsBeforeAsync: 500, toolSummary: 'Sleep five' }
+    const { proc, events } = launchBg({ prompts: [{ events: [
+      tool('call_bg', 'run_command', sleepFive), { delayMs: 1_000 },
+      toolUpdate('call_bg', 'run_command', sleepFive, 'completed', exited(0, 'X')), text('睡醒了。'),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('后台睡五秒')
+    await waitFor(() => named(events, 'bg_task_updated').length === 1)
+    // 非常驻的后台命令让 prompt 开到它结束为止；工具行已经以「转入后台」收尾。
+    expect(named(events, 'result')).toEqual([])
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_bg', parentToolUseId: null, is_error: false,
+      content: expect.stringContaining('已转入后台运行') }])
+    expect(named(events, 'bg_task_started')).toEqual([{ task_id: 'call_bg', tool_use_id: 'call_bg', task_type: 'local_bash', description: 'Sleep five' }])
+    expect(named(events, 'bg_task_updated')).toEqual([{ task_id: 'call_bg', patch: { is_backgrounded: true } }])
+    const closed = order(events, ([name]) => name === 'tool_result')
+    const started = order(events, ([name]) => name === 'bg_task_started')
+    expect(closed).toBeLessThan(started)
+    expect(started).toBeLessThan(order(events, ([name]) => name === 'bg_task_updated'))
+    expect(await proc.backgroundProcessCount()).toBe(1)
+
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_bg', tool_use_id: 'call_bg', status: 'completed',
+      summary: expect.stringContaining('Command output:\nX') }])
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    // 命令的结束只结算任务行，工具行不会有第二个结果。
+    expect(named(events, 'tool_result')).toHaveLength(1)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false })
+    expect(named(events, 'scheduled_turn_input')).toEqual([])
+  })
+
+  test('background endings: a non-zero exit fails, a kill without output is stopped; a quick command and one without a valid wait stay ordinary tools', async () => {
+    const cmd = (summary: string) => ({ CommandLine: `run ${summary}`, WaitMsBeforeAsync: 500, toolSummary: summary })
+    const noWait = { CommandLine: 'make' }
+    const badWait = { CommandLine: 'make test', WaitMsBeforeAsync: 'soon' }
+    const { proc, events } = launchBg({ prompts: [{ events: [
+      tool('call_fail', 'run_command', cmd('fails')), tool('call_kill', 'run_command', cmd('killed')),
+      { delayMs: 1_000 },
+      toolUpdate('call_fail', 'run_command', cmd('fails'), 'completed', exited(2, 'boom')),
+      // 实测被终止（manage_task kill、打断）的命令：failed 且没有输出。
+      toolUpdate('call_kill', 'run_command', cmd('killed'), 'failed', { rawOutput: { output: '' } }),
+      tool('call_quick', 'run_command', cmd('quick')), { delayMs: 100 },
+      toolUpdate('call_quick', 'run_command', cmd('quick'), 'completed', exited(0, 'ok')),
+      // 没有 WaitMsBeforeAsync，或者它无效（按上限 10 秒）：这么短的时间里不转入后台。
+      tool('call_nowait', 'run_command', noWait), tool('call_badwait', 'run_command', badWait), { delayMs: 900 },
+      toolUpdate('call_nowait', 'run_command', noWait, 'completed', exited(0, 'built')),
+      toolUpdate('call_badwait', 'run_command', badWait, 'completed', exited(0, 'tested')),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('跑几个命令')
+    await waitFor(() => named(events, 'bg_task_updated').length === 2)
+    expect(await proc.backgroundProcessCount()).toBe(2)
+    await waitFor(() => named(events, 'result').length === 1, 8_000)
+    expect(named(events, 'bg_task_started').map(task => task.task_id)).toEqual(['call_fail', 'call_kill'])
+    expect(named(events, 'bg_task_settled')).toEqual([
+      { task_id: 'call_fail', tool_use_id: 'call_fail', status: 'failed', summary: expect.stringContaining('boom') },
+      { task_id: 'call_kill', tool_use_id: 'call_kill', status: 'stopped', summary: '已终止' },
+    ])
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    const resultsOf = (id: string) => named(events, 'tool_result').filter(result => result.tool_use_id === id)
+    for (const id of ['call_fail', 'call_kill']) {
+      expect(resultsOf(id)).toEqual([{ tool_use_id: id, parentToolUseId: null, is_error: false, content: expect.stringContaining('已转入后台运行') }])
+    }
+    for (const [id, output] of [['call_quick', 'ok'], ['call_nowait', 'built'], ['call_badwait', 'tested']] as const) {
+      expect(resultsOf(id)).toEqual([{ tool_use_id: id, content: expect.stringContaining(output), is_error: false, parentToolUseId: null }])
+    }
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false })
+  })
+
+  test('a daemon command still running when its prompt ends becomes a resident task; its end settles it without a wake-up; agy output afterwards gets its own turn ending after the quiet period', async () => {
+    const server = { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Dev server' }
+    const { proc, fake, events } = launchBg({ prompts: [{
+      events: [tool('call_d', 'run_command', server), text('服务已在后台启动。')],
+      after: [{ delayMs: 300 }, toolUpdate('call_d', 'run_command', server, 'completed', exited(0, 'server stopped')),
+        { delayMs: 400 }, text('WOKE')],
+    }] })
+    const times: Record<string, number> = {}
+    proc.on('assistant_text', (payload: any) => { if (payload.text === 'WOKE') times.woke = Date.now() })
+    proc.on('result', () => { times[`result${named(events, 'result').length}`] = Date.now() })
+    proc.sendInitialize()
+    proc.sendUserText('启动开发服务器')
+    await waitFor(() => named(events, 'result').length === 1)
+    // prompt 结束时（转入后台的计时还没到）命令仍在跑：常驻后台任务，不是失败，也不是「本轮结束时工具仍未完成」。
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_d', parentToolUseId: null, is_error: false,
+      content: expect.stringContaining('已转入后台常驻运行') }])
+    expect(named(events, 'bg_task_started')).toEqual([{ task_id: 'call_d', tool_use_id: 'call_d', task_type: 'local_bash', description: 'Dev server' }])
+    expect(named(events, 'bg_task_updated')).toEqual([{ task_id: 'call_d', patch: { is_backgrounded: true } }])
+    expect(order(events, ([name]) => name === 'bg_task_updated')).toBeLessThan(order(events, ([name]) => name === 'result'))
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false, usage: turnUsage(1) })
+    expect(await proc.backgroundProcessCount()).toBe(1)
+
+    await waitFor(() => named(events, 'bg_task_settled').length === 1)
+    expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_d', tool_use_id: 'call_d', status: 'completed',
+      summary: expect.stringContaining('server stopped') }])
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    // 只是命令结束、agy 还没有输出：不开唤醒轮。
+    await sleep(100)
+    expect(named(events, 'scheduled_turn_input')).toEqual([])
+    expect(named(events, 'turn_started')).toHaveLength(1)
+
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'scheduled_turn_input')).toEqual([{ text: '后台命令结束：Dev server', promptId: 'agy:2', trigger: 'bg_task_resume' }])
+    expect(named(events, 'turn_started')[1]).toEqual({ turn_id: 'agy:2', thread_id: 'sess-1' })
+    const wake = order(events, ([name]) => name === 'scheduled_turn_input')
+    const started = order(events, ([name, payload]) => name === 'turn_started' && payload.turn_id === 'agy:2')
+    expect(wake).toBeLessThan(started)
+    expect(started).toBeLessThan(order(events, ([name, payload]) => name === 'assistant_text' && payload.text === 'WOKE'))
+    expect(named(events, 'assistant_text').at(-1)).toEqual({ uuid: 'agy:2:text1', text: 'WOKE', parentToolUseId: null })
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+    // 唤醒没有结束信号：静默 autonomousQuietMs 之后才结束；它也不往 agy 发 prompt。
+    expect(times.result2! - times.woke!).toBeGreaterThanOrEqual(BG_TIMING.autonomousQuietMs - 20)
+    expect(promptsOf(fake.log())).toHaveLength(1)
+  })
+
+  test('an interrupted prompt does not move its unfinished command to the background', async () => {
+    const server = { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Dev server' }
+    const { proc, events } = launchBg({ prompts: [{ events: [tool('call_i', 'run_command', server), { waitForCancel: true }] }] })
+    proc.sendInitialize()
+    proc.sendUserText('启动后马上停')
+    await waitFor(() => named(events, 'tool_use').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted', is_error: true })
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_i', content: '已中断', is_error: true, parentToolUseId: null }])
+    // 转入后台的计时随本轮一起取消。
+    await sleep(700)
+    expect(named(events, 'bg_task_started')).toEqual([])
+    expect(named(events, 'bg_task_updated')).toEqual([])
+    expect(named(events, 'tool_result')).toHaveLength(1)
+    expect(await proc.backgroundProcessCount()).toBe(0)
+  })
+
+  test('schedule: registered once agy keeps it pending, its firing inside the prompt adds nothing; an immediate failure is a failed tool', async () => {
+    const once = { DurationSeconds: 15, Prompt: 'X' }
+    const bad = { CronExpression: 'not a cron', Prompt: 'Y' }
+    const { proc, events } = launchBg({ prompts: [{ events: [
+      tool('call_s', 'schedule', once), { delayMs: 300 }, toolUpdate('call_s', 'schedule', once, 'completed', { rawOutput: 'Timer fired' }),
+      tool('call_bad', 'schedule', bad), toolUpdate('call_bad', 'schedule', bad, 'failed', { rawOutput: 'invalid cron expression' }),
+      text('好的。'),
+    ] }] })
+    proc.sendInitialize()
+    proc.sendUserText('15 秒后提醒我')
+    await waitFor(() => named(events, 'tool_result').length === 1)
+    expect(named(events, 'tool_use')[0]).toEqual({ id: 'call_s', name: 'AgySchedule', input: once, parentToolUseId: null })
+    const [registered] = named(events, 'tool_result')
+    expect(registered).toMatchObject({ tool_use_id: 'call_s', is_error: false, parentToolUseId: null })
+    expect(registered.content).toStartWith('已登记：15 秒后')
+    expect(named(events, 'result')).toEqual([])
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'tool_result')).toEqual([registered,
+      { tool_use_id: 'call_bad', content: 'invalid cron expression', is_error: true, parentToolUseId: null }])
+    expect(named(events, 'bg_task_started')).toEqual([])
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false })
+  })
+
+  test('a resident cron left registered: agy output outside any prompt opens a scheduled wake-up carrying the schedule prompt', async () => {
+    const cron = { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: '检查构建状态' }
+    const { proc, events } = launchBg({ prompts: [{
+      events: [tool('call_cron', 'schedule', cron), { delayMs: 150 }, text('已设定。')],
+      after: [{ delayMs: 300 }, text('构建正常。')],
+    }] })
+    proc.sendInitialize()
+    proc.sendUserText('每五分钟检查构建')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_cron', parentToolUseId: null, is_error: false,
+      content: expect.stringContaining('已登记：cron */5 * * * *') }])
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'scheduled_turn_input')).toEqual([{ text: '检查构建状态', promptId: 'agy:2', trigger: 'scheduled_wakeup' }])
+    expect(named(events, 'assistant_text').at(-1)).toEqual({ uuid: 'agy:2:text1', text: '构建正常。', parentToolUseId: null })
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+  })
+
+  test('a background command that ended inside a prompt does not relabel a later wake-up: a resident cron firing afterwards is still a scheduled wake-up', async () => {
+    const sleepOne = { CommandLine: 'sleep 1', WaitMsBeforeAsync: 500, toolSummary: 'Sleep one' }
+    const cron = { CronExpression: '* * * * *', IsDaemon: true, Prompt: '检查构建状态' }
+    const { proc, events } = launchBg({ prompts: [{
+      events: [tool('call_bg', 'run_command', sleepOne), { delayMs: 700 },
+        toolUpdate('call_bg', 'run_command', sleepOne, 'completed', exited(0, 'done')),
+        tool('call_cron', 'schedule', cron), { delayMs: 100 }, text('都安排好了。')],
+      after: [{ delayMs: 300 }, text('构建正常。')],
+    }] })
+    proc.sendInitialize()
+    proc.sendUserText('睡一秒再设个定时')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    // 命令在本轮里结束、也在本轮里处理完了：它不是之后这次唤醒的来由。
+    expect(named(events, 'bg_task_settled')).toEqual([expect.objectContaining({ task_id: 'call_bg', status: 'completed' })])
+    expect(named(events, 'scheduled_turn_input')).toEqual([{ text: '检查构建状态', promptId: 'agy:2', trigger: 'scheduled_wakeup' }])
+  })
+
+  test('a resident one-shot schedule that fires after its prompt ended labels the wake-up with its prompt', async () => {
+    const reminder = { DurationSeconds: 60, IsDaemon: true, Prompt: '提醒喝水' }
+    const { proc, events } = launchBg({ prompts: [{
+      events: [tool('call_once', 'schedule', reminder), text('一分钟后提醒。')],
+      after: [{ delayMs: 200 }, toolUpdate('call_once', 'schedule', reminder, 'completed', { rawOutput: 'Timer fired' }),
+        { delayMs: 100 }, text('该喝水了。')],
+    }] })
+    proc.sendInitialize()
+    proc.sendUserText('一分钟后提醒我喝水')
+    await waitFor(() => named(events, 'result').length === 1)
+    // 本轮在登记计时到点之前就结束了：结束时登记。
+    expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_once', parentToolUseId: null, is_error: false,
+      content: expect.stringContaining('已登记：60 秒后') }])
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'tool_result')).toHaveLength(1)
+    expect(named(events, 'scheduled_turn_input')).toEqual([{ text: '提醒喝水', promptId: 'agy:2', trigger: 'scheduled_wakeup' }])
+  })
+
+  test('output agy pushes after a prompt does not hold up the next prompt and is not lost: arriving between prompts it becomes its own wake-up', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('一')], after: [{ delayMs: 800 }, text('迟到的输出')] },
+      { events: [text('二')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('第一条')
+    await waitFor(() => named(events, 'result').length === 1)
+    const sent = Date.now()
+    proc.sendUserText('第二条')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(Date.now() - sent).toBeLessThan(600)
+    expect(fake.log().some(entry => entry.type === 'acp-after-done')).toBe(false)
+    expect(named(events, 'scheduled_turn_input')).toEqual([])
+    await waitFor(() => named(events, 'result').length === 3, 3_000)
+    expect(named(events, 'scheduled_turn_input')).toEqual([{ text: 'Antigravity CLI 自行唤醒，继续处理后台工作', promptId: 'agy:3', trigger: 'bg_task_resume' }])
+    expect(named(events, 'assistant_text').at(-1)).toEqual({ uuid: 'agy:3:text1', text: '迟到的输出', parentToolUseId: null })
+    expect(named(events, 'result')[2]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+  })
+
+  test('outside a prompt, thoughts alone and late updates of tools from a finished prompt open no wake-up', async () => {
+    const read = { Path: '/w/a.txt' }
+    const ask = { questions: [{ question: '继续吗？', options: ['是', '否'], is_multi_select: false }] }
+    const { proc, fake, events } = launchBg({ prompts: [{
+      events: [tool('call_r', 'read_file', read), toolUpdate('call_r', 'read_file', read, 'completed', ran('a')),
+        tool('call_q', 'ask_question', ask), text('读完了。')],
+      after: [{ delayMs: 100 }, thought('要不要再看看'), thought('不用了'),
+        toolUpdate('call_r', 'read_file', read, 'completed', ran('a')), toolUpdate('call_q', 'ask_question', ask, 'completed')],
+    }] })
+    proc.sendInitialize()
+    proc.sendUserText('读文件')
+    await waitFor(() => named(events, 'result').length === 1)
+    const seen = events.length
+    await waitFor(() => fake.log().some(entry => entry.type === 'acp-after-done'))
+    await sleep(BG_TIMING.autonomousQuietMs + 100)
+    expect(named(events, 'scheduled_turn_input')).toEqual([])
+    expect(events.slice(seen)).toEqual([])
+  })
+
+  test('a message steered during a wake-up joins it: the prompt goes out at once, consumption is reported, and the wake-up ends when that prompt returns', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('好的。')], after: [{ delayMs: 100 }, text('后台有新情况。')] },
+      { events: [text('收到新消息。')] },
+    ] }, { autonomousQuietMs: 3_000 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').some(entry => entry.text === '后台有新情况。'))
+    expect(named(events, 'scheduled_turn_input')).toHaveLength(1)
+    const asked = Date.now()
+    expect(await proc.steerUserText('新消息', [], 'input-wake')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    // 以并入的 prompt 返回为结束，不等 3 秒的静默期；唤醒没有再单独结算一次。
+    expect(Date.now() - asked).toBeLessThan(1_500)
+    expect(named(events, 'result')).toHaveLength(2)
+    expect(named(events, 'user_input_consumed')).toEqual([{ inputId: 'input-wake' }])
+    expect(promptsOf(fake.log()).map(textOf)).toEqual(['开始', '新消息'])
+    const consumed = order(events, ([name]) => name === 'user_input_consumed')
+    const batchEnd = order(events, ([name]) => name === 'input_batch_end')
+    const reply = order(events, ([name, payload]) => name === 'assistant_text' && payload.text === '收到新消息。')
+    expect(consumed).toBeGreaterThan(order(events, ([name, payload]) => name === 'assistant_text' && payload.text === '后台有新情况。'))
+    expect(batchEnd).toBeGreaterThan(consumed)
+    expect(reply).toBeGreaterThan(batchEnd)
+    expect(reply).toBeLessThan(lastIndexOf(events, 'result'))
+    // 唤醒里有一段没有用量：整轮为 MISS，不拿这个 prompt 的用量充数。
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+    expect(named(events, 'turn_started').map(started => started.turn_id)).toEqual(['agy:1', 'agy:2'])
+    expect(named(events, 'scheduled_turn_input')).toHaveLength(1)
+  })
+
+  test('a steer agy rejects during a wake-up is reported as not delivered and the wake-up carries on, ending after its quiet period as a success', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('好的。')], after: [{ delayMs: 100 }, text('后台有新情况。')] },
+      { reject: { code: -32602, message: 'Invalid prompt' } },
+    ] }, { autonomousQuietMs: 400 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').some(entry => entry.text === '后台有新情况。'))
+    expect(await proc.steerUserText('坏消息', [], 'input-bad')).toBe(true)
+    await waitFor(() => named(events, 'turn_input_error').length === 1)
+    expect(named(events, 'turn_input_error')[0]).toMatchObject({ inputId: 'input-bad' })
+    expect(named(events, 'user_input_consumed')).toEqual([])
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+    expect(promptsOf(fake.log()).map(textOf)).toEqual(['开始', '坏消息'])
+  })
+
+  test('a new message sent during a wake-up (Session already opened its card) joins the wake-up as its prompt instead of ending it early', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('好的。')], after: [{ delayMs: 100 }, text('后台有新情况。')] },
+      { events: [text('回答新消息。')] },
+    ] }, { autonomousQuietMs: 3_000 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').some(entry => entry.text === '后台有新情况。'))
+    const sent = Date.now()
+    proc.sendUserText('新消息')
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    expect(Date.now() - sent).toBeLessThan(1_500)
+    expect(promptsOf(fake.log()).map(textOf)).toEqual(['开始', '新消息'])
+    // 再发一次 turn_started：Session 据此认领为这条消息开好的卡。
+    expect(named(events, 'turn_started').map(started => started.turn_id)).toEqual(['agy:1', 'agy:2', 'agy:2'])
+    expect(named(events, 'scheduled_turn_input')).toHaveLength(1)
+    // 回复在这一轮唯一的 result 之前：不会有唤醒的 result 抢先把用户这一轮的卡收尾。
+    const reply = order(events, ([name, payload]) => name === 'assistant_text' && payload.text === '回答新消息。')
+    expect(reply).toBeGreaterThan(-1)
+    expect(reply).toBeLessThan(lastIndexOf(events, 'result'))
+    expect(named(events, 'result')).toHaveLength(2)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false, usage: null })
+    await sleep(BG_TIMING.autonomousQuietMs + 100)
+    expect(named(events, 'result')).toHaveLength(2)
+  })
+
+  test('a subagent started in a pure wake-up is settled as inferred when a later wake-up with no other known cause ends', async () => {
+    const args = { Role: '唤醒助手', Prompt: '查点东西', TypeName: 'self' }
+    const { proc, events } = launchBg({ prompts: [
+      { events: [text('好的。')],
+        after: [{ delayMs: 100 }, text('派一个子 Agent。'), tool('call_w', 'invoke_subagent', args),
+          toolUpdate('call_w', 'invoke_subagent', args, 'completed'), { delayMs: 700 }, text('子 Agent 回报了。')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    // 第一次唤醒（agy:2）结束时它自己启动的子 Agent 不结算。
+    await waitFor(() => named(events, 'result').length === 2, 3_000)
+    expect(named(events, 'bg_task_settled')).toEqual([])
+    // 之后一次说不出别的来由的唤醒（agy:3）结束：按推断结算，并写明是推断。
+    await waitFor(() => named(events, 'result').length === 3, 3_000)
+    expect(named(events, 'scheduled_turn_input').map(input => input.promptId)).toEqual(['agy:2', 'agy:3'])
+    const settled = named(events, 'bg_task_settled')
+    expect(settled).toEqual([{ task_id: 'call_w', tool_use_id: 'call_w', status: 'completed', summary: expect.stringContaining('按已结束结算') }])
+  })
+
+  test('agy exiting by itself after a stop settles the background commands it was running', async () => {
+    const daemon = { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Dev server' }
+    const { proc, events } = launchBg({ prompts: [
+      { events: [tool('call_d', 'run_command', daemon), text('服务起来了。')] },
+      { events: [{ waitForCancel: true }], onCancel: 'exit' },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('起服务')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(await proc.backgroundProcessCount()).toBe(1)
+    proc.sendUserText('再干点别的')
+    await waitFor(() => named(events, 'turn_started').length === 2)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2, 3_000)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'interrupted' })
+    await waitFor(() => named(events, 'bg_task_settled').length === 1, 3_000)
+    expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_d', tool_use_id: 'call_d', status: 'stopped', summary: 'Antigravity CLI 进程已退出' }])
+    expect(await proc.backgroundProcessCount()).toBe(0)
+    expect(proc.isAlive()).toBe(true)
+  })
+
+  test('after a stopped wake-up, a background command that ends on its own opens a fresh wake-up instead of retiring agy', async () => {
+    const daemon = { CommandLine: 'sleep 1; echo ok', WaitMsBeforeAsync: 500, IsDaemon: true, toolSummary: 'Short daemon' }
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [tool('call_d', 'run_command', daemon), text('已在后台。')],
+        after: [{ delayMs: 100 }, text('先醒一下。'), { delayMs: 300 },
+          toolUpdate('call_d', 'run_command', daemon, 'completed', exited(0, 'ok')), text('命令结束了。')] },
+    ] }, { autonomousQuietMs: 3_000 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'scheduled_turn_input').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'interrupted' })
+    await waitFor(() => named(events, 'scheduled_turn_input').length === 2, 2_500)
+    expect(named(events, 'scheduled_turn_input')[1]).toEqual({ text: '后台命令结束：Short daemon', promptId: 'agy:3', trigger: 'bg_task_resume' })
+    expect(fake.log().some(entry => entry.type === 'acp-stdin-closed')).toBe(false)
+    expect(named(events, 'bg_task_settled')).toEqual([expect.objectContaining({ task_id: 'call_d', status: 'completed' })])
+  })
+
+  test('stop during a wake-up sends session/cancel and settles the wake-up as interrupted; the process stays for the next message', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('好的。')], after: [{ delayMs: 100 }, text('后台有新情况。')] },
+      { events: [text('继续。')] },
+    ] }, { autonomousQuietMs: 3_000 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'scheduled_turn_input').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'interrupted', is_error: true })
+    await waitFor(() => fake.log().some(entry => entry.type === 'acp-cancel'))
+    expect(requestsOf(fake.log(), 'session/cancel').map(message => message.params)).toEqual([{ sessionId: 'sess-1' }])
+    proc.sendUserText('继续')
+    await waitFor(() => named(events, 'result').length === 3)
+    expect(named(events, 'result')[2]).toMatchObject({ subtype: 'success', is_error: false })
+    expect(spawnsOf(fake.log())).toHaveLength(1)
+    expect(named(events, 'exit')).toEqual([])
+  })
+
+  test('wake-up output that keeps coming right after a stop retires that agy instead of opening another wake-up; the next message resumes the session in a new process', async () => {
+    const { proc, fake, events } = launchBg({ prompts: [
+      { events: [text('好的。')], after: [{ delayMs: 100 }, text('后台有新情况。'), { delayMs: 500 }, text('还在继续输出。')] },
+      { events: [text('续上了。')] },
+    ] }, { autonomousQuietMs: 3_000 })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'scheduled_turn_input').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2, 2_500)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'interrupted', is_error: true })
+    // 宽限内 agy 还在输出（没理会 session/cancel）：停掉这个进程（先关 stdin），不当作新的唤醒。
+    await waitFor(() => fake.log().some(entry => entry.type === 'acp-stdin-closed' && entry.index === 0), 3_000)
+    expect(named(events, 'scheduled_turn_input')).toHaveLength(1)
+    expect(named(events, 'assistant_text').map(entry => entry.text)).not.toContain('还在继续输出。')
+    expect(named(events, 'result')).toHaveLength(2)
+    expect(named(events, 'exit')).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+    proc.sendUserText('下一条')
+    await waitFor(() => named(events, 'result').length === 3, 8_000)
+    expect(named(events, 'result')[2]).toMatchObject({ subtype: 'success', is_error: false })
+    const log = fake.log()
+    expect(spawnsOf(log)).toHaveLength(2)
+    expect(requestsOf(log, 'session/resume').map(message => message.params.sessionId)).toEqual(['sess-1'])
+  }, 15_000)
+
+  test('a subagent started in a prompt settles when that prompt ends; one started during a wake-up stays open until the next prompt ends', async () => {
+    const args = (role: string) => ({ Role: role, Prompt: `${role}的任务`, TypeName: 'self' })
+    const { proc, events } = launchBg({ prompts: [
+      { events: [tool('call_a', 'invoke_subagent', args('前台')), toolUpdate('call_a', 'invoke_subagent', args('前台'), 'completed'),
+        text('子 Agent 报告完毕。')],
+      after: [{ delayMs: 100 }, text('后台再派一个。'), tool('call_w', 'invoke_subagent', args('唤醒')),
+        toolUpdate('call_w', 'invoke_subagent', args('唤醒'), 'completed')] },
+      { events: [text('汇总完毕。')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('派子 Agent')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_a', tool_use_id: 'call_a', status: 'completed', summary: '' }])
+    expect(order(events, ([name]) => name === 'bg_task_settled')).toBeLessThan(order(events, ([name]) => name === 'result'))
+
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'scheduled_turn_input')).toEqual([expect.objectContaining({ promptId: 'agy:2', trigger: 'bg_task_resume' })])
+    expect(named(events, 'bg_task_started').map(task => task.task_id)).toEqual(['call_a', 'call_w'])
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success', is_error: false })
+    // 回合外唤醒没有「子 Agent 已结束」的保证：唤醒结束时不结算它。
+    expect(named(events, 'bg_task_settled').map(task => task.task_id)).toEqual(['call_a'])
+
+    proc.sendUserText('汇总一下')
+    await waitFor(() => named(events, 'result').length === 3)
+    expect(named(events, 'bg_task_settled')).toEqual([
+      { task_id: 'call_a', tool_use_id: 'call_a', status: 'completed', summary: '' },
+      { task_id: 'call_w', tool_use_id: 'call_w', status: 'completed', summary: '' },
+    ])
+    const settled = order(events, ([name, payload]) => name === 'bg_task_settled' && payload.task_id === 'call_w')
+    expect(settled).toBeGreaterThan(order(events, ([name, payload]) => name === 'turn_started' && payload.turn_id === 'agy:3'))
+    expect(settled).toBeLessThan(lastIndexOf(events, 'result'))
+  })
+})
+
 describe('AgyProcess questions (ask_question → elicitation)', () => {
   const schema = {
     type: 'object',
@@ -1024,6 +1556,46 @@ describe('agy protocol helpers', () => {
     expect(normalizeAgyTool('multi_replace_file_content', { TargetFile: '/d.ts' }).name).toBe('Edit')
     expect(normalizeAgyTool('grep_search', { Query: 'x' })).toEqual({ name: 'grep_search', input: { Query: 'x' } })
     expect(normalizeAgyTool('list_dir', undefined)).toEqual({ name: 'list_dir', input: {} })
+  })
+
+  test('agy-specific tools get their own renderers with the native input unchanged; search, plan hand-off, artifacts and 1.5.20 file tools are normalized', () => {
+    const own: Array<[string, string, Record<string, unknown>]> = [
+      ['schedule', 'AgySchedule', { DurationSeconds: 15, Prompt: 'X' }],
+      ['manage_task', 'AgyManageTask', { Action: 'kill', TaskId: 'task-1' }],
+      ['manage_subagents', 'AgyManageSubagents', { Action: 'list' }],
+      ['send_message', 'AgySendMessage', { Recipient: 'worker', Message: '继续' }],
+      ['define_subagent', 'AgyDefineSubagent', { Name: 'reviewer', Instructions: '审查改动' }],
+      ['run_workflow', 'AgyRunWorkflow', { Script: 'print(1)' }],
+      ['enter_plan_mode', 'AgyEnterPlanMode', { reason: '需要重新规划' }],
+    ]
+    for (const [name, rendered, input] of own) {
+      const before = structuredClone(input)
+      expect(normalizeAgyTool(name, input)).toEqual({ name: rendered, input: before })
+      expect(input).toEqual(before)
+    }
+    expect(normalizeAgyTool('search_web', { query: 'bun test', domain: 'bun.sh' }))
+      .toEqual({ name: 'WebSearch', input: { query: 'bun test', domain: 'bun.sh' } })
+    expect(normalizeAgyTool('exit_plan_mode', { plan: '1. 改代码' })).toEqual({ name: 'ExitPlanMode', input: { plan: '1. 改代码' } })
+    // 带 ArtifactMetadata 的写文件是给用户看的产物。
+    expect(normalizeAgyTool('write_file', { Path: '/brain/plan.md', Content: '# 计划',
+      ArtifactMetadata: { Summary: 'S', UserFacing: true, RequestFeedback: true } }))
+      .toEqual({ name: 'AgyArtifact', input: { file_path: '/brain/plan.md', content: '# 计划', summary: 'S', userFacing: true, requestFeedback: true } })
+    expect(normalizeAgyTool('write_file', { Path: '/w/a.txt', Content: 'hi' }))
+      .toEqual({ name: 'Write', input: { Path: '/w/a.txt', Content: 'hi', file_path: '/w/a.txt', content: 'hi' } })
+    expect(normalizeAgyTool('edit_file', { Path: '/w/a.txt', Target: 'a', Replacement: 'b' }))
+      .toEqual({ name: 'Edit', input: { Path: '/w/a.txt', Target: 'a', Replacement: 'b', file_path: '/w/a.txt', old_string: 'a', new_string: 'b' } })
+  })
+
+  test('update_steps lists become plan steps; schedules read as a short description', () => {
+    expect(agyStepsPlan(STEPS_INPUT)).toEqual(STEPS_PLAN)
+    expect(agyStepsPlan({})).toBeNull()
+    expect(agyStepsPlan(undefined)).toBeNull()
+    expect(agyScheduleDescription({ DurationSeconds: 15 })).toBe('15 秒后')
+    expect(agyScheduleDescription({ DurationSeconds: 300 })).toBe('5 分钟后')
+    expect(agyScheduleDescription({ DurationSeconds: 7200 })).toBe('2 小时后')
+    expect(agyScheduleDescription({ CronExpression: '* * * * *', MaxIterations: 1, IsDaemon: true })).toBe('cron * * * * *（最多 1 次，常驻）')
+    expect(agyScheduleDescription({ CronExpression: '0 9 * * 1' })).toBe('cron 0 9 * * 1')
+    expect(agyScheduleDescription({})).toBe('定时任务')
   })
 
   test('attachments are appended once as [file:] lines; images are recognised by their bytes', () => {

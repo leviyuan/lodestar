@@ -17,7 +17,10 @@
  *   `{stderr}`、`{exit: 退出码}`）、`stopReason`（默认 end_turn）、`usage`（默认按序号生成，null 表示不带）、`error`
  *   （以 JSON-RPC error 结束）、`onCancel`（`ignore` 不理会取消、`exit` 收到取消就退出）、`cancelEvents`（取消时先发的更新）、
  *   `steer: false`（新 prompt 到达时不结束本 prompt）、`reject`（到达即以该 JSON-RPC error 拒绝，不影响进行中的 prompt）、
- *   `steerBurst`（作为追加到达时，把上一个 prompt 的响应和这些更新放进同一次 stdout 写入）；
+ *   `steerBurst`（作为追加到达时，把上一个 prompt 的响应和这些更新放进同一次 stdout 写入）、`after`（这个 prompt 的响应
+ *   已发出、它自己的 events 也发完（或被取消）之后，在任何 prompt 之外依次发出的内容：普通更新、`{delayMs}`、`{stderr}`；模拟常驻任务
+ *   结束或定时触发后 agy 自行唤醒。另起一条独立的序列：不阻塞之后的 prompt，没有新 prompt 也照常发完，不理会 session/cancel；
+ *   开始与发完分别记 `acp-after-start`、`acp-after-done`）；
  * - 压缩（文字为 `/compact` 的 prompt，不占 prompts 序号）：`compact` 的 `events`、`stopReason`、`error`、`waitForCancel`、`onCancel`。
  * 新 prompt 在上一个 prompt 还没结束时到达即为追加：上一个 prompt 立即以 end_turn 结束，其余事件照常发出，
  * 之后执行新 prompt 的脚本并由它结束——与实测 agy 1.5.20 一致。
@@ -98,6 +101,22 @@ if (argv[0] === 'models') {
     }
     const waitCancel = () => cancelRequested ? Promise.resolve() : new Promise(resolve => { cancelWaiter = resolve })
 
+    // after：响应发出之后、在任何 prompt 之外的输出（agy 自行唤醒）。独立运行，drain 不等它。
+    const startAfter = prompt => {
+      const events = prompt.script.after
+      if (!Array.isArray(events) || !events.length || prompt.afterStarted) return
+      prompt.afterStarted = true
+      void (async () => {
+        log({ type: 'acp-after-start', index: prompt.index })
+        for (const event of events) {
+          if (event.delayMs) { await sleep(event.delayMs); continue }
+          if (event.stderr) { process.stderr.write(event.stderr); continue }
+          update(event)
+        }
+        log({ type: 'acp-after-done', index: prompt.index })
+      })()
+    }
+
     // 'done' | 'cancelled' | 'stopped'（退出或挂起，不再处理后续脚本）
     const runEvents = async (events, script) => {
       for (const event of events ?? []) {
@@ -138,6 +157,7 @@ if (argv[0] === 'models') {
           for (const victim of victims) respondPrompt(victim, { result: { stopReason: 'cancelled', ...(victim.usage ? { usage: victim.usage } : {}) } })
           current = null
           cancelRequested = false
+          startAfter(prompt)
           continue
         }
         // 脚本做完：仍是最新的 prompt 才由它结束；之后有追加的 prompt 时它早已结束，由追加的 prompt 接着做。
@@ -145,6 +165,7 @@ if (argv[0] === 'models') {
           finishPrompt(prompt)
           if (prompt.script.exitAfter !== undefined) { exitAfterFlush(prompt.script.exitAfter); draining = false; return }
         }
+        if (prompt.done) startAfter(prompt)
       }
       draining = false
     }

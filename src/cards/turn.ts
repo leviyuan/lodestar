@@ -19,7 +19,8 @@ export function footerModelLabel(provider: AgentProvider, model?: string | null,
 
 export interface TurnPlanStep {
   step: string
-  status: 'pending' | 'inProgress' | 'completed' | string
+  /** Codex / DSH 只发前三种；`skipped`、`failed` 来自 Antigravity 的步骤清单。 */
+  status: 'pending' | 'inProgress' | 'completed' | 'skipped' | 'failed' | string
 }
 
 export interface ThreadGoal {
@@ -51,6 +52,8 @@ function planStatusIcon(s: string): string {
     case 'pending':     return '☐'
     case 'inProgress':  return '🔄'
     case 'completed':   return '✅'
+    case 'skipped':     return '⏭️'
+    case 'failed':      return '❌'
     default:            return '·'
   }
 }
@@ -83,10 +86,14 @@ function planStats(plan: TurnPlanStep[]): string {
   const completed = plan.filter(item => item.status === 'completed').length
   const inProgress = plan.filter(item => item.status === 'inProgress').length
   const pending = plan.filter(item => item.status === 'pending').length
+  const skipped = plan.filter(item => item.status === 'skipped').length
+  const failed = plan.filter(item => item.status === 'failed').length
   const parts = [`${plan.length} 项`]
   if (inProgress) parts.push(`${inProgress} 进行中`)
   if (completed) parts.push(`${completed} 完成`)
   if (pending) parts.push(`${pending} 待办`)
+  if (skipped) parts.push(`${skipped} 跳过`)
+  if (failed) parts.push(`${failed} 失败`)
   return parts.join(' · ')
 }
 

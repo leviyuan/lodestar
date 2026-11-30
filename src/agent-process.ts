@@ -226,9 +226,10 @@ export type AgentProcessEventMap = {
   rate_limits_updated: any
   thread_goal_updated: ThreadGoal
   thread_goal_cleared: any
-  /** A backend dequeued autonomous work (Claude Cron or a DSH continuation). Unlike a daemon user
-   * write, this has no pending input claim, so Session must open its own card. */
-  scheduled_turn_input: { text: string; promptId: string | null }
+  /** A backend dequeued autonomous work (Claude Cron, a DSH continuation, or Antigravity CLI waking up on its own
+   * after a daemon task ended or a cron fired). Unlike a daemon user write, this has no pending input claim, so
+   * Session must open its own card. `trigger` picks the card banner (default: a scheduled wake-up). */
+  scheduled_turn_input: { text: string; promptId: string | null; trigger?: 'scheduled_wakeup' | 'bg_task_resume' }
   /** parentToolUseId 非空 = 子 agent 的正文块。它必须与子 agent 工具事件
    *  一样保留归属，Session 不得把它追加到主 Agent 对话卡。 */
   assistant_text: { uuid?: string; text: string; parentToolUseId: string | null }

@@ -100,6 +100,8 @@ export function displayToolName(name: string): string {
   if (isTodoTool(name)) return '更新待办'
   if (isExitPlanModeTool(name)) return '确认计划'
   if (name === 'Task') return '子任务'
+  const agy = agyToolView(name)
+  if (agy) return agy.label
   return isBashTool(name) ? 'Bash' : name
 }
 
@@ -122,7 +124,9 @@ export function summarizeToolInput(name: string, input: any): string {
   if (isFileMultiEditTool(name)) return truncate(summarizeMultiEditInput(input), 80)
   if (isPathSearchTool(name)) return truncate(summarizePathSearchInput(name, input), 80)
   if (isTodoTool(name)) return truncate(summarizeTodoInput(input), 80)
-  if (isExitPlanModeTool(name)) return truncate(firstStringField(input) || '提交计划', 80)
+  if (isExitPlanModeTool(name)) return truncate(exitPlanText(input) || '提交计划', 80)
+  const agy = agyToolView(name)
+  if (agy) return agy.summarize(input)
   switch (name) {
     case 'Skill':      return truncate(String(input.skill ?? ''), 80)
   }
@@ -211,6 +215,13 @@ function firstStringField(value: unknown): string {
     if (typeof v === 'string' && v.length > 0) return v
   }
   return ''
+}
+
+/** ExitPlanMode 的计划正文：Claude 与 Antigravity 都放在 `plan`，优先取它，
+ *  不受参数顺序影响；没有时退回首个字符串参数。 */
+function exitPlanText(input: any): string {
+  const plan = input?.plan
+  return typeof plan === 'string' && plan.length > 0 ? plan : firstStringField(input)
 }
 
 function renderBashBody(input: any, output: string | null, resolvedNote?: string): string {
@@ -877,6 +888,310 @@ function renderAgentBody(input: any, output: string | null, resolvedNote?: strin
   return lines.length > 0 ? lines.join('\n') : jsonBlock(input ?? {}, 2000)
 }
 
+// ── Antigravity CLI（agy）专有工具 ──────────────────────────────────────────
+// agy 适配器把这些原生工具归一成下列规范名，input 原样保留 agy 自己的参数
+// （字段名沿用 agy 的 PascalCase）。每项给出中文名、单行摘要与正文。
+
+interface AgyToolView {
+  label: string
+  summarize: (input: any) => string
+  body: (input: any, output: string | null, resolvedNote?: string) => string
+}
+
+const AGY_TOOL_VIEWS = new Map<string, AgyToolView>([
+  ['AgySchedule', { label: '定时任务', summarize: summarizeAgySchedule, body: renderAgyScheduleBody }],
+  ['AgyManageTask', { label: '后台任务', summarize: summarizeAgyManageTask, body: renderAgyManageTaskBody }],
+  ['AgyManageSubagents', { label: '子 Agent 管理', summarize: summarizeAgyManageSubagents, body: renderAgyManageSubagentsBody }],
+  ['AgySendMessage', { label: '发消息给 Agent', summarize: summarizeAgySendMessage, body: renderAgySendMessageBody }],
+  ['AgyDefineSubagent', { label: '定义子 Agent', summarize: summarizeAgyDefineSubagent, body: renderAgyDefineSubagentBody }],
+  ['AgyRunWorkflow', { label: '工作流', summarize: summarizeAgyRunWorkflow, body: renderAgyRunWorkflowBody }],
+  ['AgyEnterPlanMode', { label: '交回规划', summarize: summarizeAgyEnterPlanMode, body: renderAgyEnterPlanModeBody }],
+  ['AgyArtifact', { label: '产物', summarize: summarizeAgyArtifact, body: renderAgyArtifactBody }],
+])
+
+const AGY_SUMMARY_CHARS = 80
+const AGY_ARTIFACT_VISIBLE_CHARS = 3000
+const AGY_SUBAGENT_IDS_VISIBLE = 20
+
+function agyToolView(name: string): AgyToolView | undefined {
+  return AGY_TOOL_VIEWS.get(name)
+}
+
+/** 第一个非空字符串参数，去掉首尾空白。 */
+function agyText(input: any, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = input?.[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
+/** 数字参数；数字字符串同样接受（JSON 化的 int64 会变成字符串）。 */
+function agyNumber(value: unknown): number | null {
+  const n = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN
+  return Number.isFinite(n) ? n : null
+}
+
+function agyFlag(value: unknown): boolean {
+  return value === true || value === 'true'
+}
+
+/** 合并空白折成一行，超过上限截断加省略号，不切开代理对。 */
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  return flat.length > max ? `${sliceWholeCharacters(flat, max).trimEnd()}…` : flat
+}
+
+/** 面板标题摘要：非空片段以「 · 」相连，整行不超过 80 字。 */
+function agySummary(...parts: string[]): string {
+  return oneLine(parts.filter(Boolean).join(' · '), AGY_SUMMARY_CHARS)
+}
+
+function pushSection(lines: string[], title: string, content: string): void {
+  if (lines.length > 0) lines.push('')
+  lines.push(title, content)
+}
+
+/** 参数行之后接处理说明与结果。认不出任何参数时退回原始 JSON，不留空白面板；
+ *  agy 工具成功时常常没有返回内容，空结果不单列。 */
+function agyBody(inputLines: string[], input: any, output: string | null, resolvedNote?: string): string {
+  const lines = inputLines.length > 0 ? [...inputLines] : [jsonBlock(input ?? {}, 2000)]
+  if (resolvedNote) lines.push('', resolvedNote)
+  if (output != null && output.trim()) appendResult(lines, output)
+  return lines.join('\n')
+}
+
+/** 定时时长：不足 120 秒按整秒，不足 120 分钟按分钟，其余按小时，最多一位小数
+ *  （与 agy 适配器给后台任务写的说明同一写法）。 */
+function agyDelayLabel(seconds: number): string {
+  const s = Math.round(seconds)
+  if (s < 120) return `${s} 秒`
+  if (s < 7200) return `${Math.round(s / 6) / 10} 分钟`
+  return `${Math.round(s / 360) / 10} 小时`
+}
+
+function agyScheduleDelay(input: any): number | null {
+  const seconds = agyNumber(input?.DurationSeconds)
+  return seconds != null && seconds >= 0 ? seconds : null
+}
+
+function agyScheduleMaxRuns(input: any): number | null {
+  const max = agyNumber(input?.MaxIterations)
+  return max != null && max > 0 ? max : null
+}
+
+function summarizeAgySchedule(input: any): string {
+  const prompt = agyText(input, 'Prompt')
+  const cron = agyText(input, 'CronExpression')
+  if (cron) {
+    const maxRuns = agyScheduleMaxRuns(input)
+    return agySummary(
+      `cron \`${cron}\``,
+      maxRuns != null ? `最多 ${maxRuns} 次` : '',
+      agyFlag(input?.IsDaemon) ? '常驻' : '',
+      prompt,
+    )
+  }
+  const delay = agyScheduleDelay(input)
+  return agySummary(delay != null ? `${agyDelayLabel(delay)}后` : '', prompt)
+}
+
+function renderAgyScheduleBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const cron = agyText(input, 'CronExpression')
+  const delay = agyScheduleDelay(input)
+  if (cron) {
+    lines.push('**类型**: 周期任务', `**cron 表达式**: ${inlineCode(cron)}`)
+  } else if (delay != null) {
+    const exact = Math.round(delay) >= 120 ? `（${delay} 秒）` : ''
+    lines.push('**类型**: 一次性定时', `**时间**: ${agyDelayLabel(delay)}后${exact}`)
+  }
+  const maxRuns = agyScheduleMaxRuns(input)
+  if (maxRuns != null) lines.push(`**最多次数**: ${maxRuns} 次`)
+  const condition = agyText(input, 'TimerCondition')
+  if (condition && condition.toLowerCase() !== 'never') {
+    const shown = /^[\w.:-]+$/.test(condition) ? inlineCode(condition) : oneLine(condition, 300)
+    lines.push(`**提前结束条件**: ${shown}`)
+  }
+  if (agyFlag(input?.IsDaemon)) lines.push('**常驻**: 是')
+  if (agyFlag(input?.ExactTiming)) lines.push('**精确时间**: 是')
+  const prompt = agyText(input, 'Prompt')
+  if (prompt) pushSection(lines, '**提醒内容**', proseHead(prompt, 2000))
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function agyTaskActionLabel(action: string): string | null {
+  switch (action.toLowerCase()) {
+    case 'list': return '查看列表'
+    case 'status': return '查看状态'
+    case 'kill': return '终止'
+    case 'send_input': return '发送输入'
+    default: return null
+  }
+}
+
+/** 后台任务 ID 形如 `<会话 UUID>/task-2`，标题只写最后一段。 */
+function agyShortTaskId(id: string): string {
+  return id.slice(id.lastIndexOf('/') + 1) || id
+}
+
+function summarizeAgyManageTask(input: any): string {
+  const action = agyText(input, 'Action')
+  const taskId = action.toLowerCase() === 'list' ? '' : agyShortTaskId(agyText(input, 'TaskId'))
+  return agySummary([agyTaskActionLabel(action) ?? action, taskId].filter(Boolean).join(' '))
+}
+
+function renderAgyManageTaskBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const action = agyText(input, 'Action')
+  if (action) lines.push(`**操作**: ${agyTaskActionLabel(action) ?? inlineCode(action)}`)
+  const taskId = agyText(input, 'TaskId')
+  if (taskId) lines.push(`**任务**: ${inlineCode(taskId)}`)
+  const text = typeof input?.Input === 'string' ? input.Input : ''
+  if (text) pushSection(lines, '**输入**', outputPreviewBlock(text, 1200))
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function agyConversationIds(input: any): string[] {
+  const ids = input?.ConversationIds
+  return Array.isArray(ids)
+    ? ids.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+    : []
+}
+
+function agySubagentActionLabel(action: string, count: number): string | null {
+  switch (action.toLowerCase()) {
+    case 'list': return '查看列表'
+    case 'kill': return count > 0 ? `终止 ${count} 个` : '终止'
+    case 'kill_all': return '全部终止'
+    default: return null
+  }
+}
+
+function summarizeAgyManageSubagents(input: any): string {
+  const action = agyText(input, 'Action')
+  return agySummary(agySubagentActionLabel(action, agyConversationIds(input).length) ?? action)
+}
+
+function renderAgyManageSubagentsBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const action = agyText(input, 'Action')
+  const ids = agyConversationIds(input)
+  if (action) lines.push(`**操作**: ${agySubagentActionLabel(action, ids.length) ?? inlineCode(action)}`)
+  if (ids.length > 0) {
+    const shown = ids.slice(0, AGY_SUBAGENT_IDS_VISIBLE).map(id => `- ${inlineCode(id)}`)
+    if (ids.length > AGY_SUBAGENT_IDS_VISIBLE) shown.push(`- 还有 ${ids.length - AGY_SUBAGENT_IDS_VISIBLE} 个未显示`)
+    pushSection(lines, '**子 Agent**', shown.join('\n'))
+  }
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function summarizeAgySendMessage(input: any): string {
+  return agySummary(agyText(input, 'Message'))
+}
+
+function renderAgySendMessageBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const recipient = agyText(input, 'Recipient')
+  if (recipient) lines.push(`**收件 Agent**: ${inlineCode(recipient)}`)
+  const message = agyText(input, 'Message')
+  if (message) pushSection(lines, '**消息**', proseHead(message, 2000))
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function summarizeAgyDefineSubagent(input: any): string {
+  return agySummary(agyText(input, 'Name'), agyText(input, 'Description'))
+}
+
+function renderAgyDefineSubagentBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const name = agyText(input, 'Name')
+  if (name) lines.push(`**名称**: ${inlineCode(name)}`)
+  const description = agyText(input, 'Description')
+  if (description) lines.push(`**说明**: ${oneLine(description, 500)}`)
+  const extras = [
+    agyFlag(input?.EnableWriteTools) ? '写文件与命令' : '',
+    agyFlag(input?.EnableSubagentTools) ? '子 Agent' : '',
+    agyFlag(input?.EnableMCPTools) ? 'MCP' : '',
+  ].filter(Boolean)
+  lines.push(`**权限**: ${extras.length > 0 ? extras.join('、') : '只读'}`)
+  const systemPrompt = agyText(input, 'SystemPrompt')
+  if (systemPrompt) pushSection(lines, '**系统提示**', proseHead(systemPrompt, 1500))
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function summarizeAgyRunWorkflow(input: any): string {
+  return agySummary(agyText(input, 'Description') || agyText(input, 'ScriptPath') || 'Python 脚本')
+}
+
+function agyWorkflowArgsBlock(args: unknown): string {
+  if (typeof args === 'string') return args.trim() ? fenceBlock(sliceWholeCharacters(args, 2000)) : ''
+  if (args && typeof args === 'object' && Object.keys(args).length > 0) return jsonBlock(args, 2000)
+  return ''
+}
+
+function renderAgyRunWorkflowBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const description = agyText(input, 'Description')
+  if (description) lines.push(`**说明**: ${oneLine(description, 500)}`)
+  const scriptPath = agyText(input, 'ScriptPath')
+  if (scriptPath) lines.push(`**脚本路径**: ${inlineCode(scriptPath)}`)
+  const cwd = agyText(input, 'Cwd')
+  if (cwd) lines.push(`**工作目录**: ${inlineCode(cwd)}`)
+  const args = agyWorkflowArgsBlock(input?.Args)
+  if (args) pushSection(lines, '**参数**', args)
+  const script = typeof input?.Script === 'string' ? input.Script.trimEnd() : ''
+  if (script.trim()) pushSection(lines, '**脚本**', outputPreviewBlock(script, 1500, 'python'))
+  return agyBody(lines, input, output, resolvedNote)
+}
+
+function summarizeAgyEnterPlanMode(input: any): string {
+  return agySummary(agyText(input, 'reason', 'Reason'))
+}
+
+function renderAgyEnterPlanModeBody(input: any, output: string | null, resolvedNote?: string): string {
+  const reason = agyText(input, 'reason', 'Reason')
+  return agyBody(reason ? ['**原因**', proseHead(reason, 2000)] : [], input, output, resolvedNote)
+}
+
+/** 路径最后一段；`/` 与 `\`（Windows 路径）都算分隔符。 */
+function agyBaseName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? path
+}
+
+function summarizeAgyArtifact(input: any): string {
+  const path = agyText(input, 'file_path')
+  const name = agySummary(path ? agyBaseName(path) : agyText(input, 'summary'))
+  // 面板默认折叠：等你确认的产物在标题上就注明，不用展开才看到。
+  return agyFlag(input?.requestFeedback) ? `${name}${name ? ' · ' : ''}需要确认` : name
+}
+
+function renderAgyArtifactBody(input: any, output: string | null, resolvedNote?: string): string {
+  const lines: string[] = []
+  const path = agyText(input, 'file_path')
+  if (path) lines.push(`**路径**: ${inlineCode(path)}${agyFlag(input?.append) ? ' · 追加写入' : ''}`)
+  const summary = agyText(input, 'summary')
+  if (summary) lines.push(`**摘要**: ${oneLine(summary, 500)}`)
+  // 产物是给人看的 Markdown 文档（实施计划、走查记录、任务清单），按 Markdown 渲染，
+  // 不放进代码块。截断处或原文自己没关上的代码围栏一律补齐，免得后面的确认提示
+  // 和结果被吞进代码块。
+  const content = typeof input?.content === 'string' ? input.content.trimEnd() : ''
+  if (content.trim()) {
+    const cut = content.length > AGY_ARTIFACT_VISIBLE_CHARS
+    if (lines.length > 0) lines.push('')
+    lines.push(closeOpenMarkdownFence(cut ? sliceWholeCharacters(content, AGY_ARTIFACT_VISIBLE_CHARS) : content))
+    if (cut) lines.push('', `_已截断，仅显示前 ${AGY_ARTIFACT_VISIBLE_CHARS} 字符。_`)
+  }
+  if (agyFlag(input?.requestFeedback)) {
+    if (lines.length > 0) lines.push('')
+    lines.push('**需要确认**：Antigravity 等你确认后再执行，直接回复即可。')
+  }
+  return agyBody(lines, input, output, resolvedNote)
+}
+
 /** Element to insert for each tool call. Expandable for big results.
  *
  * Header is a one-line summary: status + name + summarized input.
@@ -902,6 +1217,7 @@ export function toolCallElement(
     ? `${status} 🔧 ${toolName}: ${summary}`
     : `${status} 🔧 ${toolName}`
   const noteBlock = resolvedNote ? `\n\n${resolvedNote}` : ''
+  const agy = agyToolView(name)
   const body = isBashCommandTool(name)
     ? renderBashBody(input, output, resolvedNote)
     : isShellSessionTool(name)
@@ -931,12 +1247,14 @@ export function toolCallElement(
                             : isTodoTool(name)
                               ? renderTodoBody(input, output, resolvedNote)
                               : isExitPlanModeTool(name)
-                                ? renderAgentBody({ prompt: firstStringField(input) || '提交计划' }, output, resolvedNote)
+                                ? renderAgentBody({ prompt: exitPlanText(input) || '提交计划' }, output, resolvedNote)
                                 : isAgentTool(name)
                                   ? renderAgentBody(input, output, resolvedNote)
-                                  : fenceBlock(JSON.stringify(input ?? {}, null, 2).slice(0, 2000))
-                                    + noteBlock
-                                    + (output != null ? '\n---\n**output:**\n' + fenceBlock(output.slice(0, 3000)) : '')
+                                  : agy
+                                    ? agy.body(input, output, resolvedNote)
+                                    : fenceBlock(JSON.stringify(input ?? {}, null, 2).slice(0, 2000))
+                                      + noteBlock
+                                      + (output != null ? '\n---\n**output:**\n' + fenceBlock(output.slice(0, 3000)) : '')
   return {
     tag: 'collapsible_panel',
     element_id: ELEMENTS.tool(i),
@@ -1043,6 +1361,7 @@ export function toolCallPermissionElement(
   const headerText = summary
     ? `🔐 等审批 · ${toolName}: ${summary}`
     : `🔐 等审批 · ${toolName}`
+  const agy = agyToolView(name)
   const inputBlock = isBashCommandTool(name)
     ? renderBashBody(input, null)
     : isShellSessionTool(name)
@@ -1070,10 +1389,14 @@ export function toolCallPermissionElement(
                           : isTodoTool(name)
                             ? renderTodoBody(input, null)
                             : isExitPlanModeTool(name)
-                              ? renderAgentBody({ prompt: firstStringField(input) || '提交计划' }, null)
+                              ? renderAgentBody({ prompt: exitPlanText(input) || '提交计划' }, null)
                               : isAgentTool(name)
                                 ? renderAgentBody(input, null)
-                                : fenceBlock(JSON.stringify(input ?? {}, null, 2).slice(0, 2000))
+                                // agy 正文可能含 Markdown 原文（产物文档、提醒内容），外链图片
+                                // 会让整张审批卡发送失败，所以同 toolCallElement 一样先净化。
+                                : agy
+                                  ? sanitizeMarkdownForCardKit(agy.body(input, null))
+                                  : fenceBlock(JSON.stringify(input ?? {}, null, 2).slice(0, 2000))
   return {
     tag: 'collapsible_panel',
     element_id: ELEMENTS.tool(i),

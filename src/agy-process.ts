@@ -9,7 +9,11 @@
  *   - 回合中再发一个 prompt 就是追加（steer）：较早的 prompt 立即以 end_turn 返回，剩下的工作与回复属于最新的 prompt；
  *   - `session/cancel` 只结束本轮（stopReason cancelled），进程不退出；`session/set_model` 不用换进程；
  *   - `usage_update` 报告上下文占用与容量；`_meta.antigravity.systemPrompt.append` 追加系统提示；
- *   - `ask_question` 工具经 `elicitation/create` 向客户端要回答；`/compact` 作为 prompt 发送即压缩上下文。
+ *   - `ask_question` 工具经 `elicitation/create` 向客户端要回答；`/compact` 作为 prompt 发送即压缩上下文；
+ *   - 工具都是 `tool_call`（`name` + `rawInput`）再 `tool_call_update`；`update_steps` 每次带完整步骤清单（转成计划面板）；
+ *   - `run_command` 超过 WaitMsBeforeAsync 仍未结束就转入后台（ACP 不另发事件，工具保持 in_progress 直到命令结束），
+ *     `schedule` 立即返回、工具保持 in_progress 直到触发；非常驻的后台命令、定时器与子 Agent 让 prompt 开到它们结束为止，
+ *     常驻（IsDaemon）的让 prompt 先结束，之后命令结束或定时触发时 agy 自行唤醒，在没有 prompt 的情况下推送输出。
  * 只有打断后 agy 没按时结束本轮时才停掉子进程，下一条消息启动新进程以 session/resume 续接同一会话。
  * 登录与 API Key 归 agy 自己管理；stderr 只留最后几行在内存里，失败时给用户看，不写日志。
  */
@@ -24,7 +28,7 @@ import { scrubAgentHostEnv } from './agent-env'
 import { AGY_SAFE_ARG, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
 import { AgyAcpClosedError, AgyAcpConnection, AgyAcpRpcError, AgyAcpTimeoutError, type AcpId } from './agy-acp'
 import { rememberAgyTier } from './agy-usage'
-import type { CodexResultMeta, CodexUsage } from './codex-process'
+import type { CodexResultMeta, CodexUsage, TurnPlanStep } from './codex-process'
 import type { ProjectProfile } from './config'
 import type { ConversationLaunch } from './conversation'
 import { validateConversationLaunch } from './conversation'
@@ -55,6 +59,13 @@ const TIMING = {
   handshakeTimeoutMs: 120_000,
   /** 空闲时切换模型（session/set_model）的时限。 */
   controlTimeoutMs: 30_000,
+  /**
+   * 判定转入后台的余量：`run_command` 在 WaitMsBeforeAsync 之后、`schedule` 在登记之后还在运行，再多等这么久仍未结束
+   * 即视为已在后台（agy 不为此另发事件）；当场失败的调用（参数无效等）在这之前就会返回。
+   */
+  detachGraceMs: 1_500,
+  /** 回合外的自行唤醒（没有 prompt，也就没有结束信号）：这么久没有新输出、也没有在等的提问与前台工具即视为本轮结束。 */
+  autonomousQuietMs: 8_000,
 }
 
 export interface AgySpawnOptions {
@@ -113,13 +124,38 @@ interface AgyPrompt {
 
 interface AgyTool {
   id: string
+  /** 原生工具名。 */
+  name: string
   /** ask_question：由提问面板呈现，不另显示工具。 */
   hidden: boolean
   /** invoke_subagent / browser_subagent：显示为子 Agent。 */
   agent: boolean
+  /** update_steps：不显示为工具，完成时转成计划面板。 */
+  steps: boolean
   emitted: boolean
   withInput: boolean
   closed: boolean
+  /** 最近一次带参数的原生输入。 */
+  input: Record<string, unknown> | undefined
+  /** 可能转入后台的工具（`run_command`、`schedule`）：到点仍未结束就把工具行收尾、改由后台任务/定时登记跟踪。 */
+  detach: AgyDetach | null
+}
+
+interface AgyDetach {
+  kind: 'command' | 'schedule'
+  timer: ReturnType<typeof setTimeout> | null
+  /** 任务卡与唤醒卡上的说明（命令的 toolSummary 或首行；定时任务的时间与提醒）。 */
+  description: string
+  daemon: boolean
+  /** schedule 的提醒内容（Prompt）。 */
+  prompt: string | null
+}
+
+/** 回合外唤醒卡的来由：刚结束的后台命令、刚触发的定时任务。 */
+interface AgyWakeHint {
+  at: number
+  trigger: 'bg_task_resume' | 'scheduled_wakeup'
+  text: string
 }
 
 interface AgyTurn {
@@ -128,10 +164,19 @@ interface AgyTurn {
   startedAt: number
   /** 原生 session/prompt 已经发出（之前还在等进程或读附件）。 */
   native: boolean
+  /** 回合外的自行唤醒：没有 prompt，以一段时间没有新输出为结束（见 TIMING.autonomousQuietMs）。 */
+  autonomous: boolean
+  /** 正在并入这次唤醒的用户输入数（读附件中）：期间不按静默期结束。 */
+  absorbing: number
+  /** 并入唤醒、还没确认消费的追加：之后到达的第一条正文、思考、工具或计划之前确认。 */
+  absorbedSteer: AgyPrompt | null
+  /** 说不出别的来由（不是刚结束的后台命令或触发的定时任务）的唤醒：多半是之前唤醒里启动的子 Agent 回报了，结束时按推断结算它们。 */
+  inferSubagentsDone: boolean
   prompts: AgyPrompt[]
   interrupted: boolean
   settled: boolean
   cancelTimer: ReturnType<typeof setTimeout> | null
+  quietTimer: ReturnType<typeof setTimeout> | null
   textBlock: string | null
   blockSeq: number
   thinking: boolean
@@ -140,7 +185,6 @@ interface AgyTurn {
   batchEndPending: boolean
   itemSeq: number
   tools: Map<string, AgyTool>
-  subagents: Map<string, { settled: boolean }>
 }
 
 interface AgyQuestion {
@@ -299,9 +343,12 @@ function sumUsage(a: CodexUsage | null, b: CodexUsage | null): CodexUsage | null
 }
 
 /**
- * agy 的工具名与参数随版本变化。只把明显的 shell 与文件读/写/改映射到卡片已有的渲染器（shell 首行
- * `# desc:` 标题、文件路径），其余工具原名原参显示。依据实测载荷：`run_command` + `CommandLine`（附 `toolSummary`
- * 一句说明，没有 `# desc:` 时作标题）、`view_file` + `AbsolutePath`、`write_to_file`/`replace_file_content` + `TargetFile`。
+ * agy 的工具名与参数随版本变化。明显的 shell 与文件读/写/改映射到卡片已有的渲染器（shell 首行 `# desc:` 标题、文件路径），
+ * agy 自有的工具按 AGY_NAMED_TOOLS 映射到专用渲染，search_web、exit_plan_mode、带 ArtifactMetadata 的写文件见
+ * normalizeAgyTool，其余工具原名原参显示。依据实测载荷（1.5.20）：`run_command` + `CommandLine`（附 `toolSummary`
+ * 一句说明，没有 `# desc:` 时作标题；另有 WaitMsBeforeAsync、IsDaemon）、`read_file`/`write_file`/`edit_file` + `Path`
+ * （write 带 Content，edit 带 Target/Replacement），旧版的 `view_file` + `AbsolutePath`、`write_to_file`/`replace_file_content`
+ * + `TargetFile`。
  */
 export const AGY_TOOL_RULES = {
   shellName: /command|shell|terminal|bash|exec/i,
@@ -320,6 +367,78 @@ export const AGY_TOOL_RULES = {
 /** 显示为子 Agent 的原生工具：它们只是启动子 Agent，子 Agent 在后台跑，ACP 让本轮一直开着直到它结束。 */
 const AGY_SUBAGENT_TOOLS = new Set(['invoke_subagent', 'browser_subagent'])
 
+/** 步骤清单工具（agy 1.5.16 起）：每次调用带完整清单 `{steps: [{title, status}]}`，最多 12 项，替换上一份。 */
+const AGY_STEPS_TOOL = 'update_steps'
+
+/** 纯唤醒里启动的子 Agent 按推断结算时的说明（ACP 不报子 Agent 何时结束）。 */
+const AGY_SUBAGENT_INFERRED_DONE = 'Antigravity 不报子 Agent 何时结束：它启动之后主 Agent 又被唤醒（子 Agent 结束时会唤醒主 Agent），按已结束结算'
+
+/** update_steps 的步骤状态（pending、in_progress、done、skipped、failed）→ 共享计划面板的状态。 */
+const AGY_STEP_STATUS: Record<string, string> = {
+  pending: 'pending', in_progress: 'inProgress', done: 'completed', skipped: 'skipped', failed: 'failed',
+}
+
+/**
+ * agy 自有、卡片里没有同类的工具 → 卡片的专用渲染名（加 Agy 前缀，不与其他后端的原名相撞），参数原样传。依据 1.5.20 主 Agent
+ * 实际声明的工具：schedule（一次性定时 DurationSeconds 或 cron CronExpression，Prompt 为提醒内容）、manage_task（后台任务
+ * list/status/kill/send_input）、manage_subagents（list/kill/kill_all）、send_message（给子 Agent 或同伴发消息，不是给用户）、
+ * define_subagent、run_workflow（Python 编排脚本）、enter_plan_mode（执行模型交回规划模型，参数 reason）。
+ */
+const AGY_NAMED_TOOLS: Record<string, string> = {
+  schedule: 'AgySchedule',
+  manage_task: 'AgyManageTask',
+  manage_subagents: 'AgyManageSubagents',
+  send_message: 'AgySendMessage',
+  define_subagent: 'AgyDefineSubagent',
+  run_workflow: 'AgyRunWorkflow',
+  enter_plan_mode: 'AgyEnterPlanMode',
+}
+
+/** update_steps 的参数 → 计划面板的步骤；不是清单（缺 steps 数组）时为 null。没有标题的步骤不显示；认不出的状态原样保留。 */
+export function agyStepsPlan(input: Record<string, unknown> | undefined): TurnPlanStep[] | null {
+  if (!input || !Array.isArray(input.steps)) return null
+  return input.steps.map(asRecord).filter((step): step is Record<string, unknown> => !!step)
+    .map(step => {
+      const status = typeof step.status === 'string' ? step.status.trim() : ''
+      return { step: typeof step.title === 'string' ? step.title.trim() : '', status: AGY_STEP_STATUS[status] ?? status }
+    })
+    .filter(step => step.step)
+}
+
+/** run_command 的 WaitMsBeforeAsync（声明为 500–10000）：之后还没结束的命令转入后台；缺失或无效时按上限。 */
+function agyCommandWaitMs(input: Record<string, unknown>): number {
+  const value = input.WaitMsBeforeAsync
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 10_000
+  return Math.min(10_000, Math.max(500, value))
+}
+
+function agyCommandDescription(input: Record<string, unknown>): string {
+  const summary = pickString(input, AGY_TOOL_RULES.summaryKeys)?.trim()
+  if (summary) return summary
+  const command = pickString(input, AGY_TOOL_RULES.commandKeys) ?? ''
+  const first = command.split(/\r?\n/).map(line => line.trim()).find(line => line && !line.startsWith('#')) ?? ''
+  return (first.length > 60 ? `${first.slice(0, 60)}…` : first) || '后台命令'
+}
+
+/** 定时任务的一句话说明：`15 秒后`、`cron * * * * *（最多 1 次，常驻）`。 */
+export function agyScheduleDescription(input: Record<string, unknown>): string {
+  const seconds = input.DurationSeconds
+  if (typeof seconds === 'number' && Number.isFinite(seconds)) {
+    const s = Math.max(0, Math.round(seconds))
+    const when = s >= 7200 ? `${Math.round(s / 360) / 10} 小时` : s >= 120 ? `${Math.round(s / 6) / 10} 分钟` : `${s} 秒`
+    return `${when}后${input.IsDaemon === true ? '（常驻）' : ''}`
+  }
+  const cron = typeof input.CronExpression === 'string' ? input.CronExpression.trim() : ''
+  if (cron) {
+    const notes = [
+      ...(typeof input.MaxIterations === 'number' ? [`最多 ${input.MaxIterations} 次`] : []),
+      ...(input.IsDaemon === true ? ['常驻'] : []),
+    ]
+    return `cron ${cron}${notes.length ? `（${notes.join('，')}）` : ''}`
+  }
+  return '定时任务'
+}
+
 function pickString(input: Record<string, unknown>, keys: string[]): string | undefined {
   for (const key of keys) {
     const value = input[key]
@@ -330,7 +449,29 @@ function pickString(input: Record<string, unknown>, keys: string[]): string | un
 
 export function normalizeAgyTool(name: string, params: Record<string, unknown> | undefined): { name: string; input: Record<string, unknown> } {
   const input = params ?? {}
+  const named = AGY_NAMED_TOOLS[name]
+  if (named) return { name: named, input }
+  // search_web：`{query, domain}`，ACP 不回搜索结果（结果只给模型）。
+  if (name === 'search_web') return { name: 'WebSearch', input }
+  // exit_plan_mode（规划模型把计划交给执行模型）：与 Claude 的 ExitPlanMode 同样显示计划。
+  if (name === 'exit_plan_mode') return { name: 'ExitPlanMode', input }
   if (!params) return { name, input }
+  // 带 ArtifactMetadata 的 write_file 是给用户看的产物（实施计划、走查、任务清单等，存在 agy 的 brain 目录里，群里打不开）：
+  // 正文按 Markdown 展开，RequestFeedback 表示 agy 等你确认后才执行。
+  const artifact = asRecord(input.ArtifactMetadata)
+  const artifactPath = pickString(input, AGY_TOOL_RULES.pathKeys)
+  if (artifact && artifactPath !== undefined && /write|create|save/i.test(name)) {
+    const content = pickString(input, AGY_TOOL_RULES.contentKeys)
+    const summary = typeof artifact.Summary === 'string' && artifact.Summary.trim() ? artifact.Summary.trim() : undefined
+    return { name: 'AgyArtifact', input: {
+      file_path: artifactPath,
+      ...(content !== undefined ? { content } : {}),
+      ...(summary ? { summary } : {}),
+      userFacing: artifact.UserFacing === true,
+      requestFeedback: artifact.RequestFeedback === true,
+      ...(input.Append === true ? { append: true } : {}),
+    } }
+  }
   const command = pickString(input, AGY_TOOL_RULES.commandKeys)
   if (command !== undefined && AGY_TOOL_RULES.shellName.test(name)) {
     const cwd = pickString(input, AGY_TOOL_RULES.cwdKeys)
@@ -342,7 +483,10 @@ export function normalizeAgyTool(name: string, params: Record<string, unknown> |
     const rule = AGY_TOOL_RULES.file.find(candidate => candidate.pattern.test(name))
     if (rule) {
       const content = rule.name === 'Write' ? pickString(input, AGY_TOOL_RULES.contentKeys) : undefined
-      return { name: rule.name, input: { ...input, file_path: path, ...(content !== undefined ? { content } : {}) } }
+      // edit_file：`Target` 换成 `Replacement`（Target 出现多次时全部替换），对应卡片的「查找 / 替换为」。
+      const edit = rule.name === 'Edit' && typeof input.Target === 'string'
+        ? { old_string: input.Target, ...(typeof input.Replacement === 'string' ? { new_string: input.Replacement } : {}) } : {}
+      return { name: rule.name, input: { ...input, file_path: path, ...(content !== undefined ? { content } : {}), ...edit } }
     }
   }
   return { name, input }
@@ -587,6 +731,24 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private compaction: AgyCompaction | null = null
   /** 项目 .mcp.json 只读一次：新建、续接和打断后换进程续接都传同一份。 */
   private mcpServers: AgyMcpServer[] | null = null
+  /**
+   * 已转入后台的命令（toolCallId → 说明）。它的结束（completed/failed）可能在本轮、之后的回合或回合之外到达，
+   * 届时结算任务卡上的后台任务行；也是 `backgroundProcessCount` 的来源。
+   */
+  private readonly backgroundCommands = new Map<string, { description: string }>()
+  /** 仍在登记中的定时任务（已提前收尾工具行的 schedule）：回合外的唤醒据此判断是不是定时触发。 */
+  private readonly activeSchedules = new Map<string, { description: string; prompt: string | null }>()
+  /** 已提前收尾工具行（转入后台、定时登记）或已经结算过的工具：同一 toolCallId 迟到的更新不再开新行，也不触发唤醒卡。 */
+  private readonly detachedTools = new Map<string, 'command' | 'schedule' | 'done'>()
+  /**
+   * 子 Agent（invoke_subagent）：有 prompt 的回合开到非守护的后台工作结束为止，所以这类回合结束时把还没结算的全部结算；
+   * 回合外唤醒里启动的留到下一个有 prompt 的回合结束（或进程被换掉）。
+   */
+  private readonly subagents = new Map<string, { settled: boolean; wakeSeq: number | null }>()
+  /** 最近结束的后台命令或触发的定时任务：紧接着的回合外输出据此说明唤醒来由。 */
+  private wakeHint: AgyWakeHint | null = null
+  /** 回合外唤醒被打断（stop）的时刻：宽限内 agy 还在输出，说明它没理会 session/cancel，停掉进程。 */
+  private autonomousStoppedAt = 0
 
   constructor(private readonly opts: AgySpawnOptions) {
     super()
@@ -657,12 +819,15 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   /**
    * 回合中追加：再发一个 session/prompt。实测较早的 prompt 随即以 end_turn 返回，之后的工作与最终回复属于最新的
    * prompt；较早的 prompt 返回即视为追加已进入本轮（user_input_consumed）。没有进行中的原生回合时返回 false，
-   * Session 把消息留到下一轮。
+   * Session 把消息留到下一轮。回合外唤醒期间的追加并入这次唤醒（见 absorbIntoWake）。
    */
   async steerUserText(text: string, files: string[] = [], inputId: string = randomUUID()): Promise<boolean> {
     if (!this.alive || this.closing) throw new Error('Antigravity CLI 进程已关闭')
     if (files.some(file => !isAbsolute(file))) throw new Error('Antigravity CLI 附件必须使用绝对路径')
     const turn = this.turn
+    if (turn && this.canAbsorb(turn) && turn.absorbing === 0 && !turn.prompts.some(prompt => !prompt.resolved)) {
+      return this.absorbIntoWake(turn, { text, files }, 'steer', inputId)
+    }
     if (!turn || !this.canSteer(turn)) return false
     const content = await agyPromptContent(text, files)
     if (this.turn !== turn || !this.canSteer(turn)) return false
@@ -674,6 +839,48 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private canSteer(turn: AgyTurn): boolean {
     return turn.native && !turn.settled && !turn.interrupted && !!turn.child && turn.child === this.child
       && !turn.child.conn.closed && turn.prompts.some(prompt => !prompt.resolved)
+  }
+
+  /** 回合外唤醒还在进行、没被打断：新输入可以并入它。 */
+  private canAbsorb(turn: AgyTurn): boolean {
+    return turn.autonomous && !turn.settled && !turn.interrupted && !!turn.child && turn.child === this.child
+      && !turn.child.conn.closed
+  }
+
+  /**
+   * 回合外唤醒期间来的用户输入并入这次唤醒，不再单独结束它：发出 prompt 后，这一轮改以该 prompt 返回为结束（实测 agy
+   * 先写完正在进行的这次唤醒，再处理新 prompt，最后以 end_turn 返回）。否则唤醒的 result 会把用户这一轮的卡片提前收尾，
+   * 唤醒剩下的输出又另起一轮、真正的回复落不到卡上。
+   *   - `steer`（Session 正开着唤醒卡、把消息作为追加交来）：没有更早的 prompt 会因它返回，发出即确认进入本轮
+   *     （user_input_consumed），Session 据此换到新卡，之后的输出（唤醒的尾巴与回复）都在新卡里；
+   *   - `turn`（Session 已为这条消息开好卡、经 sendUserText 交来）：补发 `turn_started` 认领那张卡。
+   */
+  private async absorbIntoWake(turn: AgyTurn, input: { text: string; files: string[] }, kind: AgyPrompt['kind'],
+    inputId: string | null): Promise<boolean> {
+    turn.absorbing++
+    let content: object[]
+    try { content = await agyPromptContent(input.text, input.files) }
+    finally { turn.absorbing-- }
+    if (this.turn !== turn || !this.canAbsorb(turn)) {
+      // 读附件期间这次唤醒已经结束：追加交回 Session 留到下一轮，排队的输入照常作为新一轮发出。
+      if (kind === 'turn') {
+        this.pending.unshift(input)
+        this.pump()
+      }
+      return false
+    }
+    if (turn.quietTimer) clearTimeout(turn.quietTimer)
+    turn.quietTimer = null
+    const prompt = this.sendPrompt(turn, turn.child!, content, kind, inputId)
+    if (kind === 'steer') {
+      // 没有更早的 prompt 会因它返回：发出后的第一条新输出即为消费位置（agy 当场拒绝会在任何输出之前返回；
+      // 接受了却没有输出的，由 finishTurn 在它返回后补确认）。
+      turn.absorbedSteer = prompt
+    } else {
+      // 模型不在这里切换：执行中记下的换模型照常留到下一轮开始前下发。
+      this.safeEmit('turn_started', { turn_id: `agy:${turn.seq}`, thread_id: this.sessionId })
+    }
+    return true
   }
 
   sendInterrupt(): void {
@@ -701,6 +908,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (turn.native) this.cancelNative(turn)
     turn.cancelTimer = setTimeout(() => this.escalateInterrupt(turn), this.timing.interruptGraceMs)
     turn.cancelTimer.unref?.()
+    // 回合外唤醒没有 prompt 会以 cancelled 返回：短暂静默即按打断结算；宽限内 agy 仍在输出就停掉进程（escalateInterrupt）。
+    if (turn.autonomous) this.armQuiet(turn)
   }
 
   hasPendingNativeTurn(): boolean { return this.turn !== null }
@@ -751,7 +960,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const turn = this.turn
     if (turn) {
       turn.settled = true
-      if (turn.cancelTimer) clearTimeout(turn.cancelTimer)
+      this.clearTurnTimers(turn)
       this.turn = null
     }
     this.cancelAsks(null)
@@ -776,6 +985,11 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     }
     const last = children.at(-1)
     this.emitExit({ code: last?.conn.exitCode ?? null, signal: last?.conn.exitSignal ?? null, expected: true })
+  }
+
+  /** 已转入后台、还没结束的命令数（hi、bl 与单聊面板的 ⏳）：来自本进程跟踪的 run_command，不估算。 */
+  async backgroundProcessCount(): Promise<number> {
+    return this.backgroundCommands.size
   }
 
   async listModels(): Promise<AgentModel[]> {
@@ -1041,7 +1255,11 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   /** 让子进程退役（打断或压缩取消后 agy 没有按时结束）：关闭 stdin、SIGTERM、SIGKILL；退不掉才算进程失败。 */
   private retireChild(child: AgyChild): void {
     child.expected = true
-    if (this.child === child) this.child = null
+    if (this.child === child) {
+      this.child = null
+      // 后台命令、定时任务与子 Agent 都随这个 agy 进程一起结束（下一条消息新起的进程续接会话，但不接手它们）。
+      this.settleDetachedWork('stopped', 'Antigravity CLI 进程已停止')
+    }
     const step = Math.min(1_000, this.timing.stopGraceMs)
     void child.conn.stop({ stdinMs: step, termMs: this.timing.stopGraceMs, killMs: this.timing.stopGraceMs }).then(closed => {
       if (!closed && this.alive && !this.closing) this.die(child, 'Antigravity CLI 旧进程在 SIGTERM 与 SIGKILL 后仍未退出')
@@ -1050,10 +1268,14 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
 
   private onChildClosed(child: AgyChild): void {
     this.children.delete(child)
-    if (this.child === child) this.child = null
+    const wasCurrent = this.child === child
+    if (wasCurrent) this.child = null
     // 握手中退出：经启动（或续接）失败报告。
     if (child.state === 'starting') return
     if (!this.alive || this.closing) return
+    // 当前进程自己退出（打断后自行退出、崩溃）：它的后台命令、定时任务与子 Agent 随之结束，任务卡与 ⏳ 不能停在运行中。
+    // 宿主让它退役的在 retireChild 里已经结算过；kill（closing）由 Session 统一收尾。
+    if (wasCurrent) this.settleDetachedWork('stopped', 'Antigravity CLI 进程已退出')
     const compaction = this.compaction?.child === child ? this.compaction : null
     if (child.expected) {
       // 宿主让它退出（打断或压缩取消超时）：放行排队的输入，下一条消息启动新进程续接。
@@ -1132,7 +1354,15 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   // ── turns ──────────────────────────────────────────────────────────
 
   private pump(): void {
-    if (!this.alive || this.closing || this.turn || this.compaction || !this.pending.length) return
+    if (!this.alive || this.closing || this.compaction || !this.pending.length) return
+    const current = this.turn
+    if (current) {
+      // 回合外唤醒期间排队的新输入（Session 已为它开好卡）：并入这次唤醒，以它的 prompt 返回为结束。
+      if (this.canAbsorb(current) && current.absorbing === 0 && !current.prompts.some(prompt => !prompt.resolved)) {
+        void this.absorbIntoWake(current, this.pending.shift()!, 'turn', null)
+      }
+      return
+    }
     if (!this.ready) {
       this.sendInitialize()
       return
@@ -1140,13 +1370,83 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     // 握手完成后 initialize 会再 pump 一次。
     if (!this.initialized) return
     const input = this.pending.shift()!
-    const turn: AgyTurn = {
-      seq: ++this.turnSeq, child: null, startedAt: Date.now(), native: false, prompts: [], interrupted: false, settled: false,
-      cancelTimer: null, textBlock: null, blockSeq: 0, thinking: false, thoughtChars: 0, batchEndPending: false, itemSeq: 0,
-      tools: new Map(), subagents: new Map(),
-    }
+    const turn = this.newTurn(null, false)
     this.turn = turn
     void this.startTurn(turn, input)
+  }
+
+  private newTurn(child: AgyChild | null, autonomous: boolean): AgyTurn {
+    return {
+      seq: ++this.turnSeq, child, startedAt: Date.now(), native: autonomous, autonomous, absorbing: 0, absorbedSteer: null,
+      inferSubagentsDone: false,
+      prompts: [], interrupted: false,
+      settled: false, cancelTimer: null, quietTimer: null, textBlock: null, blockSeq: 0, thinking: false, thoughtChars: 0,
+      batchEndPending: false, itemSeq: 0, tools: new Map(),
+    }
+  }
+
+  /**
+   * 回合外的输出（常驻命令结束、cron 触发、回合外启动的子 Agent 回报后 agy 自行唤醒；实测此时没有 prompt，输出照常经
+   * session/update 推来，也没有结束信号）：另开一轮承载它。先发 `scheduled_turn_input`（Session 据此开唤醒卡），再发
+   * `turn_started`；一段时间没有新输出即结束（见 onAutonomousQuiet）。
+   */
+  private startAutonomousTurn(child: AgyChild): AgyTurn {
+    const turn = this.newTurn(child, true)
+    this.turn = turn
+    this.lastResult = emptyResult()
+    this.lastUsage = null
+    const hint = this.wakeHint && Date.now() - this.wakeHint.at <= 120_000 ? this.wakeHint : null
+    this.wakeHint = null
+    turn.inferSubagentsDone = !hint
+    const schedule = [...this.activeSchedules.values()].at(-1)
+    const trigger = hint?.trigger ?? (schedule ? 'scheduled_wakeup' : 'bg_task_resume')
+    const text = hint?.text ?? (schedule ? (schedule.prompt ?? schedule.description) : 'Antigravity CLI 自行唤醒，继续处理后台工作')
+    this.safeEmit('scheduled_turn_input', { text, promptId: `agy:${turn.seq}`, trigger })
+    this.safeEmit('turn_started', { turn_id: `agy:${turn.seq}`, thread_id: this.sessionId })
+    return turn
+  }
+
+  /**
+   * 回合外唤醒的结束判定：每次有新输出就重新计时；打断后只等一小会儿。并入了用户输入（有 prompt）的唤醒改以 prompt
+   * 返回为结束，不再计时。
+   */
+  private armQuiet(turn: AgyTurn): void {
+    if (!turn.autonomous || turn.settled || turn.prompts.length) return
+    if (turn.quietTimer) clearTimeout(turn.quietTimer)
+    const quiet = this.timing.autonomousQuietMs
+    const ms = turn.interrupted ? Math.min(quiet, this.timing.detachGraceMs) : quiet
+    turn.quietTimer = setTimeout(() => this.onAutonomousQuiet(turn), ms)
+    turn.quietTimer.unref?.()
+  }
+
+  private onAutonomousQuiet(turn: AgyTurn): void {
+    turn.quietTimer = null
+    if (turn.settled || this.turn !== turn || turn.prompts.length) return
+    // 正在把用户输入并入这次唤醒（读附件中）：等它发出，之后以那个 prompt 为准。
+    if (turn.absorbing > 0) {
+      this.armQuiet(turn)
+      return
+    }
+    if (!turn.interrupted) {
+      // 等人回答的提问、还在前台执行的工具：这一轮还没完。
+      const asking = [...this.asks.values()].some(ask => ask.turn === turn)
+      const running = [...turn.tools.values()].some(tool => tool.emitted && !tool.closed && !tool.hidden)
+      if (asking || running) {
+        this.armQuiet(turn)
+        return
+      }
+    } else {
+      this.autonomousStoppedAt = Date.now()
+    }
+    this.finishTurn(turn)
+  }
+
+  private clearTurnTimers(turn: AgyTurn): void {
+    if (turn.cancelTimer) clearTimeout(turn.cancelTimer)
+    turn.cancelTimer = null
+    if (turn.quietTimer) clearTimeout(turn.quietTimer)
+    turn.quietTimer = null
+    for (const tool of turn.tools.values()) this.clearDetach(tool)
   }
 
   private async startTurn(turn: AgyTurn, input: { text: string; files: string[] }): Promise<void> {
@@ -1277,13 +1577,14 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     }
   }
 
-  private sendPrompt(turn: AgyTurn, child: AgyChild, content: object[], kind: AgyPrompt['kind'], inputId: string | null): void {
+  private sendPrompt(turn: AgyTurn, child: AgyChild, content: object[], kind: AgyPrompt['kind'], inputId: string | null): AgyPrompt {
     const prompt: AgyPrompt = { seq: ++this.promptSeq, kind, inputId, resolved: false, consumed: kind === 'turn',
       usage: null, stopReason: null, error: null }
     turn.prompts.push(prompt)
     // 响应按线上顺序同步处理：较早 prompt 的响应（追加确认）必须先于同一批输出里属于新 prompt 的正文与工具。
     child.conn.call('session/prompt', { sessionId: child.sessionId, prompt: content },
       (error, result) => this.onPromptDone(turn, prompt, error ? null : asRecord(result), error))
+    return prompt
   }
 
   private onPromptDone(turn: AgyTurn, prompt: AgyPrompt, result: Record<string, unknown> | null, error: unknown): void {
@@ -1308,6 +1609,13 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       const next = turn.prompts.find(other => other.seq > prompt.seq && other.kind === 'steer' && !other.consumed && !other.resolved)
       if (next) this.consumeSteer(turn, next)
       if (turn.interrupted) this.cancelNative(turn)
+      return
+    }
+    if (turn.autonomous && !turn.interrupted && turn.prompts.every(other => other.kind === 'steer' && other.error && !other.consumed)) {
+      // 并入唤醒的追加被 agy 当场拒绝（已经报过未送达）：这次唤醒照旧，仍按静默期结束，不当作出错。
+      turn.prompts.length = 0
+      turn.absorbedSteer = null
+      this.armQuiet(turn)
       return
     }
     this.finishTurn(turn)
@@ -1351,6 +1659,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (this.turn === turn) this.turn = null
     if (turn.cancelTimer) clearTimeout(turn.cancelTimer)
     turn.cancelTimer = null
+    if (turn.quietTimer) clearTimeout(turn.quietTimer)
+    turn.quietTimer = null
     this.closeText(turn)
     turn.thinking = false
     // 已经被 agy 处理过的追加（它自己的 prompt 已返回）补上消费确认，免得 Session 报「缺少原生处理位置确认」。
@@ -1361,22 +1671,35 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const accepted = turn.prompts.filter(prompt => !(prompt.kind === 'steer' && prompt.error && !prompt.consumed))
     const last = accepted.at(-1) ?? turn.prompts.at(-1)
     const interrupted = !failure && (turn.interrupted || last?.stopReason === 'cancelled')
-    const ok = !failure && !interrupted && !!last && !last.error && last.stopReason === 'end_turn'
+    // 回合外唤醒没有 prompt（也就没有结束原因）：没出错、没被打断即为完成；并入了用户输入的唤醒按那个 prompt 的结果。
+    const ok = !failure && !interrupted && (last ? !last.error && last.stopReason === 'end_turn' : turn.autonomous)
     for (const tool of turn.tools.values()) {
-      if (!tool.emitted || tool.closed || tool.hidden) continue
-      tool.closed = true
-      this.safeEmit('tool_result', { tool_use_id: tool.id, content: interrupted ? '已中断' : '本轮结束时工具仍未完成',
-        is_error: true, parentToolUseId: null })
+      if (tool.emitted && !tool.closed && !tool.hidden) {
+        // prompt 正常结束时还在运行的命令或定时任务已经在后台（常驻命令、cron）：转为后台任务或定时登记，不是失败。
+        if (tool.detach && !failure && !interrupted) {
+          this.detachTool(tool)
+          continue
+        }
+        this.clearDetach(tool)
+        tool.closed = true
+        this.safeEmit('tool_result', { tool_use_id: tool.id, content: interrupted ? '已中断' : '本轮结束时工具仍未完成',
+          is_error: true, parentToolUseId: null })
+      }
+      // 本轮的工具（含提问、步骤清单）迟到的更新不再开新行，也不在回合外开唤醒卡。
+      const state = this.detachedTools.get(tool.id)
+      if (state !== 'command' && state !== 'schedule') this.rememberTool(tool.id, 'done')
     }
-    // ACP 让回合开到非守护的子 Agent 结束为止：本轮结束时它们已经结束。
-    for (const [taskId, subagent] of turn.subagents) {
-      if (subagent.settled) continue
-      subagent.settled = true
-      this.safeEmit('bg_task_settled', { task_id: taskId, tool_use_id: taskId, status: interrupted ? 'stopped' : ok ? 'completed' : 'failed', summary: '' })
-    }
+    // ACP 让有 prompt 的回合开到非守护的后台工作（含子 Agent）结束为止：这类回合（含并入了用户输入的唤醒）结束时，
+    // 还没结算的子 Agent（含之前回合外唤醒里启动的）都已结束。纯唤醒自己没有这个保证：它启动的子 Agent 留着，等之后
+    // 一次说不出别的来由的唤醒（子 Agent 结束会唤醒主 Agent）结束时按推断结算，并在摘要里写明是推断。
+    if (!turn.autonomous || turn.prompts.length) this.settleSubagents(interrupted ? 'stopped' : ok ? 'completed' : 'failed')
+    else if (turn.inferSubagentsDone) this.settleSubagents('completed', turn.seq, AGY_SUBAGENT_INFERRED_DONE)
+    // 本轮期间结束的后台命令、触发的定时任务已在本轮里处理：不能拿来说明之后另一次唤醒的来由。
+    this.wakeHint = null
     this.cancelAsks(turn)
     // 每个 prompt 都有用量才是完整的一轮；缺任何一个（崩溃、打断前就失败的请求）都显示 MISS，不能把缺失算成 0。
-    const usage = accepted.length && accepted.every(prompt => prompt.usage)
+    // 回合外唤醒没有 prompt 响应，ACP 不报它的用量：唤醒（含并入了用户输入的）整轮为 MISS，不拿部分 prompt 充数。
+    const usage = !turn.autonomous && accepted.length && accepted.every(prompt => prompt.usage)
       ? sumTurnUsage(accepted.map(prompt => prompt.usage!)) : null
     this.lastUsage = usage
     if (usage) this.lastTotalUsage = sumUsage(this.lastTotalUsage, usage)
@@ -1428,24 +1751,202 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const kind = update.sessionUpdate as string
     if (kind === 'usage_update') {
       this.onUsageUpdate(update)
+      // 一次模型调用结束：回合外唤醒还在活动，重新计时。
+      if (this.turn?.autonomous) this.armQuiet(this.turn)
       return
     }
     if (kind === 'available_commands_update' || kind === 'config_option_update' || kind === 'current_mode_update'
       || kind === 'session_info_update' || kind === 'user_message_chunk') return
-    const turn = this.turn
-    if (!turn || turn.child !== child || turn.settled || !turn.native) {
-      // 回合之外的输出（例如后台守护任务结束后 agy 自行唤醒）：没有承载它的卡片。
-      logDiagnostic('agy-process: output outside a turn')
+    if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk' && kind !== 'tool_call'
+      && kind !== 'tool_call_update' && kind !== 'plan') {
+      logDiagnostic('agy-process: unknown session update')
       return
     }
-    switch (kind) {
-      case 'agent_message_chunk': this.onMessageChunk(turn, update); return
-      case 'agent_thought_chunk': this.onThoughtChunk(turn, update); return
-      case 'tool_call': this.onToolCall(turn, update); return
-      case 'tool_call_update': this.onToolCall(turn, update); return
-      case 'plan': this.onPlan(turn, update); return
-      default: logDiagnostic('agy-process: unknown session update')
+    // 已转入后台的命令、已登记的定时任务：它们的结束与本轮无关（可能在之后的回合或回合之外到达）。
+    if ((kind === 'tool_call' || kind === 'tool_call_update') && this.onDetachedToolUpdate(update)) return
+    let turn = this.turn && !this.turn.settled ? this.turn : null
+    if (turn && turn.child !== null && turn.child !== child) {
+      logDiagnostic('agy-process: output from a replaced process')
+      return
     }
+    if (!turn) {
+      if (!this.isWakeOutput(kind, update)) return
+      if (this.compaction || !this.alive || this.closing) {
+        // 压缩期间的输出属于 /compact；进程正在停止。
+        logDiagnostic('agy-process: output outside a turn')
+        return
+      }
+      if (Date.now() - this.autonomousStoppedAt < this.timing.interruptGraceMs) {
+        // 刚被 stop 的唤醒没有理会 session/cancel 还在继续：停掉进程，下一条消息起新进程续接会话。
+        logDiagnostic('agy-process: output continued after stop')
+        this.autonomousStoppedAt = 0
+        this.retireChild(child)
+        return
+      }
+      turn = this.startAutonomousTurn(child)
+    }
+    // 并入唤醒的追加：它发出后的第一条新输出就是消费位置，先确认（Session 据此换卡），这条输出写进新卡。
+    const absorbed = turn.absorbedSteer
+    if (absorbed) {
+      turn.absorbedSteer = null
+      if (!absorbed.error) this.consumeSteer(turn, absorbed)
+    }
+    // 用户消息的回合还在等进程、附件或建会话（prompt 还没发出）时到来的唤醒输出，也显示在这一轮的卡片里。
+    switch (kind) {
+      case 'agent_message_chunk': this.onMessageChunk(turn, update); break
+      case 'agent_thought_chunk': this.onThoughtChunk(turn, update); break
+      case 'tool_call': this.onToolCall(turn, update); break
+      case 'tool_call_update': this.onToolCall(turn, update); break
+      case 'plan': this.onPlan(turn, update); break
+    }
+    if (turn.autonomous) this.armQuiet(turn)
+  }
+
+  /**
+   * 回合之外到达、值得开一张唤醒卡的输出：有内容的正文、新工具、计划。只有思考（之后可能什么也不做）不开卡，
+   * 等第一条看得见的输出；迟到的旧工具更新也不算。
+   */
+  private isWakeOutput(kind: string, update: Record<string, unknown>): boolean {
+    if (kind === 'agent_thought_chunk') return false
+    if (kind === 'agent_message_chunk') return !!this.chunkText(update)
+    if (kind === 'plan') return Array.isArray(update.entries) && update.entries.length > 0
+    const id = typeof update.toolCallId === 'string' ? update.toolCallId.trim() : ''
+    if (!id || this.detachedTools.has(id)) {
+      logDiagnostic('agy-process: late tool update outside a turn')
+      return false
+    }
+    return true
+  }
+
+  /** 记下已经收尾（或转入后台、登记定时）的工具；只保留最近的已结束记录，进行中的不丢。 */
+  private rememberTool(id: string, state: 'command' | 'schedule' | 'done'): void {
+    this.detachedTools.delete(id)
+    this.detachedTools.set(id, state)
+    if (this.detachedTools.size <= 1024) return
+    for (const [key, value] of this.detachedTools) {
+      if (this.detachedTools.size <= 768) break
+      if (value === 'done') this.detachedTools.delete(key)
+    }
+  }
+
+  /**
+   * 已提前收尾的工具的更新。后台命令结束（completed/failed）时结算它的后台任务行：失败且没有输出的是被终止（manage_task
+   * kill、打断），按停止结算；完成但退出码非零的按失败结算。定时任务结束（一次性定时触发、cron 次数用完、被取消）只记下唤醒来由。
+   */
+  private onDetachedToolUpdate(update: Record<string, unknown>): boolean {
+    const id = typeof update.toolCallId === 'string' ? update.toolCallId.trim() : ''
+    const state = id ? this.detachedTools.get(id) : undefined
+    if (!state) return false
+    const status = typeof update.status === 'string' ? update.status : ''
+    if (state === 'done' || (status !== 'completed' && status !== 'failed')) return true
+    this.rememberTool(id, 'done')
+    // 只有回合之外的结束才会紧接着一次自行唤醒；回合里的由这一轮自己处理（finishTurn 也会清掉来由）。
+    const outside = !this.turn || this.turn.settled
+    if (state === 'command') {
+      const entry = this.backgroundCommands.get(id)
+      this.backgroundCommands.delete(id)
+      const output = agyToolOutput(update)
+      const exitCode = asRecord(update.rawOutput)?.exit_code
+      const result: 'completed' | 'failed' | 'stopped' = status === 'failed'
+        ? (output.trim() ? 'failed' : 'stopped')
+        : typeof exitCode === 'number' && exitCode !== 0 ? 'failed' : 'completed'
+      this.safeEmit('bg_task_settled', { task_id: id, tool_use_id: id, status: result,
+        summary: output.trim() ? output : result === 'stopped' ? '已终止' : '' })
+      if (entry && result !== 'stopped' && outside) {
+        this.wakeHint = { at: Date.now(), trigger: 'bg_task_resume', text: `后台命令结束：${entry.description}` }
+        // 命令自己结束带来的唤醒是新的一次，不是刚被 stop 的唤醒没理会取消。
+        this.autonomousStoppedAt = 0
+      }
+      return true
+    }
+    const schedule = this.activeSchedules.get(id)
+    this.activeSchedules.delete(id)
+    if (status === 'failed') {
+      // 登记后才失败（多半是被 manage_task 取消）：登记那一刻的说明仍然属实，只记诊断。
+      logDiagnostic('agy-process: registered schedule ended without firing')
+    } else if (schedule && outside) {
+      this.wakeHint = { at: Date.now(), trigger: 'scheduled_wakeup', text: schedule.prompt ?? `定时任务触发：${schedule.description}` }
+      this.autonomousStoppedAt = 0
+    }
+    return true
+  }
+
+  /** run_command 与 schedule：工具出现后开始计时，到点仍在运行就转入后台（见 detachTool）。 */
+  private armDetach(tool: AgyTool): void {
+    const input = tool.input ?? {}
+    let delay: number
+    if (tool.name === 'schedule') {
+      const prompt = typeof input.Prompt === 'string' && input.Prompt.trim() ? input.Prompt.trim() : null
+      tool.detach = { kind: 'schedule', timer: null, description: agyScheduleDescription(input),
+        daemon: input.IsDaemon === true, prompt }
+      delay = this.timing.detachGraceMs
+    } else if (AGY_TOOL_RULES.shellName.test(tool.name) && pickString(input, AGY_TOOL_RULES.commandKeys) !== undefined
+      && input.WaitMsBeforeAsync !== undefined) {
+      tool.detach = { kind: 'command', timer: null, description: agyCommandDescription(input), daemon: input.IsDaemon === true, prompt: null }
+      delay = agyCommandWaitMs(input) + this.timing.detachGraceMs
+    } else {
+      return
+    }
+    const detach = tool.detach
+    detach.timer = setTimeout(() => {
+      detach.timer = null
+      this.detachTool(tool)
+    }, delay)
+    detach.timer.unref?.()
+  }
+
+  private clearDetach(tool: AgyTool): void {
+    if (tool.detach?.timer) clearTimeout(tool.detach.timer)
+    if (tool.detach) tool.detach.timer = null
+  }
+
+  /**
+   * 到点仍在运行：工具行以「已转入后台」收尾（模型这时也已拿到「转入后台」的结果，它之后的工作不再等这个工具），
+   * 命令改由任务卡的后台任务行跟踪（⏳），定时任务记为已登记。之后它的结束经 onDetachedToolUpdate 结算。
+   */
+  private detachTool(tool: AgyTool): void {
+    const detach = tool.detach
+    if (!detach || tool.closed) return
+    this.clearDetach(tool)
+    tool.closed = true
+    if (detach.kind === 'command') {
+      this.rememberTool(tool.id, 'command')
+      this.backgroundCommands.set(tool.id, { description: detach.description })
+      this.safeEmit('tool_result', { tool_use_id: tool.id, parentToolUseId: null, is_error: false,
+        content: detach.daemon ? '已转入后台常驻运行，结束后在任务卡结算' : '已转入后台运行，结束后在任务卡结算' })
+      this.safeEmit('bg_task_started', { task_id: tool.id, tool_use_id: tool.id, task_type: 'local_bash', description: detach.description })
+      this.safeEmit('bg_task_updated', { task_id: tool.id, patch: { is_backgrounded: true } })
+      return
+    }
+    this.rememberTool(tool.id, 'schedule')
+    this.activeSchedules.set(tool.id, { description: detach.description, prompt: detach.prompt })
+    this.safeEmit('tool_result', { tool_use_id: tool.id, parentToolUseId: null, is_error: false,
+      content: `已登记：${detach.description}，到时 Antigravity 会自行继续` })
+  }
+
+  /**
+   * 结算还没结束的子 Agent（ACP 不报子 Agent 何时结束，只能按包含它的回合判断）。给了 `beforeWakeSeq` 时只结算在
+   * 更早的纯唤醒里启动的（见 finishTurn 的推断结算）。
+   */
+  private settleSubagents(status: 'completed' | 'failed' | 'stopped', beforeWakeSeq?: number, summary = ''): void {
+    for (const [taskId, subagent] of this.subagents) {
+      if (beforeWakeSeq !== undefined && (subagent.wakeSeq === null || subagent.wakeSeq >= beforeWakeSeq)) continue
+      if (!subagent.settled) this.safeEmit('bg_task_settled', { task_id: taskId, tool_use_id: taskId, status, summary })
+      this.subagents.delete(taskId)
+    }
+  }
+
+  /** agy 进程被换掉：它的后台命令、定时任务与子 Agent 随之结束。 */
+  private settleDetachedWork(status: 'stopped', summary: string): void {
+    for (const id of this.backgroundCommands.keys()) {
+      this.rememberTool(id, 'done')
+      this.safeEmit('bg_task_settled', { task_id: id, tool_use_id: id, status, summary })
+    }
+    this.backgroundCommands.clear()
+    for (const id of this.activeSchedules.keys()) this.rememberTool(id, 'done')
+    this.activeSchedules.clear()
+    this.settleSubagents(status)
+    this.wakeHint = null
   }
 
   private onUsageUpdate(update: Record<string, unknown>): void {
@@ -1504,11 +2005,17 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const status = typeof update.status === 'string' ? update.status : ''
     let tool = turn.tools.get(id)
     if (!tool) {
-      tool = { id, hidden: name === 'ask_question', agent: AGY_SUBAGENT_TOOLS.has(name), emitted: false, withInput: false, closed: false }
+      tool = { id, name, hidden: name === 'ask_question', agent: AGY_SUBAGENT_TOOLS.has(name), steps: name === AGY_STEPS_TOOL,
+        emitted: false, withInput: false, closed: false, input: undefined, detach: null }
       turn.tools.set(id, tool)
     }
+    if (input) tool.input = input
     // 提问由 elicitation 面板呈现。
     if (tool.hidden) return
+    if (tool.steps) {
+      this.onStepsTool(turn, tool, status, update)
+      return
+    }
     if (!tool.emitted) {
       tool.emitted = true
       tool.withInput = input !== undefined
@@ -1518,21 +2025,25 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       if (tool.agent) {
         const agent = agySubagentInput(name, input, update.title)
         this.safeEmit('tool_use', { id, name: 'Agent', input: agent, parentToolUseId: null })
-        turn.subagents.set(id, { settled: false })
+        // 纯唤醒（没有 prompt）里启动的记下唤醒序号：ACP 不会让哪个 prompt 等它结束（见 finishTurn）。
+        this.subagents.set(id, { settled: false, wakeSeq: turn.autonomous && !turn.prompts.length ? turn.seq : null })
         this.safeEmit('bg_task_started', { task_id: id, tool_use_id: id, task_type: 'agent', description: agent.description,
           ...(agent.prompt ? { prompt: agent.prompt } : {}), ...(agent.subagent_type ? { subagent_type: agent.subagent_type } : {}) })
       } else {
         const normalized = normalizeAgyTool(name, input)
         this.safeEmit('tool_use', { id, name: normalized.name, input: normalized.input, parentToolUseId: null })
+        if (status !== 'completed' && status !== 'failed') this.armDetach(tool)
       }
     }
     if (tool.closed || (status !== 'completed' && status !== 'failed')) return
     tool.closed = true
+    this.clearDetach(tool)
+    this.rememberTool(id, 'done')
     const failed = status === 'failed'
     const output = agyToolOutput(update)
     // 子 Agent 的启动失败由 Session 结算为失败；成功的启动回执不是子 Agent 的结果。
     if (tool.agent && failed) {
-      const subagent = turn.subagents.get(id)
+      const subagent = this.subagents.get(id)
       if (subagent) subagent.settled = true
     }
     this.safeEmit('tool_result', {
@@ -1544,6 +2055,32 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     })
   }
 
+  /**
+   * update_steps：完成时把整份清单发成计划更新（Session 的「📋 当前计划」实时面板与过程快照，与 Codex update_plan、
+   * DSH todo 同一条路），不显示为工具。agy 拒绝的调用（参数无效等）没有更新它自己的清单：如实显示为一条失败的工具。
+   */
+  private onStepsTool(turn: AgyTurn, tool: AgyTool, status: string, update: Record<string, unknown>): void {
+    if (tool.closed || (status !== 'completed' && status !== 'failed')) return
+    tool.closed = true
+    this.rememberTool(tool.id, 'done')
+    if (status === 'completed') {
+      const plan = agyStepsPlan(tool.input)
+      if (!plan?.length) {
+        logDiagnostic('agy-process: update_steps without steps')
+        return
+      }
+      this.emitPlan(turn, plan)
+      return
+    }
+    this.closeText(turn)
+    turn.thinking = false
+    this.markBatchEnd(turn)
+    this.safeEmit('tool_use', { id: tool.id, name: tool.name, input: tool.input ?? {}, parentToolUseId: null })
+    this.safeEmit('tool_result', { tool_use_id: tool.id, content: agyToolOutput(update) || (turn.interrupted ? '已中断' : '工具执行失败'),
+      is_error: true, parentToolUseId: null })
+  }
+
+  /** ACP 标准的 plan 更新（agy 目前不发，步骤清单走 update_steps）：同样转成计划面板。 */
   private onPlan(turn: AgyTurn, update: Record<string, unknown>): void {
     if (!Array.isArray(update.entries)) return
     const plan = update.entries.map(asRecord).filter((entry): entry is Record<string, unknown> => !!entry)
@@ -1553,6 +2090,13 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       }))
       .filter(step => step.step)
     if (!plan.length) return
+    this.emitPlan(turn, plan)
+  }
+
+  /** 计划更新也是本轮的一个新条目：之前的正文段收尾，之后的正文另起一段（计划快照插在两段之间）。 */
+  private emitPlan(turn: AgyTurn, plan: TurnPlanStep[]): void {
+    this.closeText(turn)
+    turn.thinking = false
     this.markBatchEnd(turn)
     this.safeEmit('turn_plan_updated', { threadId: this.sessionId ?? undefined, turnId: `agy:${turn.seq}`, explanation: null, plan })
   }

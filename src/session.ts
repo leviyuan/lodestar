@@ -204,6 +204,11 @@ const MID_TURN_HANDOFF_SUFFIX = '📨 转交新卡'
  * Still give synchronous/early startup failures a chance to surface before
  * presenting the session as ready. */
 const CLAUDE_STARTUP_GRACE_MS = 250
+/** Turn content that an Antigravity wake-up card buffers while it is still opening (see TurnOpenOwner.bufferedEvents). */
+const OPEN_WINDOW_BUFFERED_EVENTS: ReadonlySet<string> = new Set([
+  'assistant_text', 'assistant_block_stop', 'tool_use', 'tool_result', 'can_use_tool',
+  'turn_plan_updated', 'thinking_progress', 'input_batch_end',
+])
 
 /** A mid-turn batch handed to `steerUserText`, kept until native consumption or turn end. */
 interface SubmittedSteering {
@@ -231,6 +236,10 @@ interface TurnOpenOwner {
   backendTurnStarted: boolean
   /** 卡片还没落地时用户发了 stop：开卡方落地后以「🛑 打断」收尾，不再提交输入或继续这一轮。 */
   userStopped: boolean
+  /** Antigravity 的开卡窗口（唤醒卡，以及用户消息的卡——agy 可能在本轮输入发出前先自行唤醒）：这期间到达的正文、
+   * 工具、提问与计划事件按序攒在这里，卡片落地后回放；开卡失败或没落地时同样回放（唤醒卡的正文进孤儿缓冲、由
+   * result 纯文本兜底），进程被替换时丢弃。其他后端为 undefined，不攒。 */
+  bufferedEvents?: Array<() => void>
   /** Resolves exactly once when this owner is released or invalidated. Same-
    * process follow-up opens await it instead of replacing openingTurnOwner. */
   done: Promise<void>
@@ -1684,6 +1693,9 @@ export class Session {
       done,
       resolveDone,
     }
+    // Antigravity 会在没有 prompt 的情况下自行唤醒：任何开卡窗口里都可能先到它的输出（此时本轮输入还没发出），
+    // 先按序攒着，卡片落地后回放（见 wireProc 的 dispatch 与 replayOpenWindowEvents）。
+    if (proc?.provider === 'agy') owner.bufferedEvents = []
     this.openingTurnOwner = owner
     this.openingTurn = true
     return owner
@@ -1717,6 +1729,8 @@ export class Session {
     if (this.openingTurnOwner !== owner) return
     this.openingTurnOwner = null
     this.openingTurn = false
+    // 开卡没落地、也没在失败路径回放的 Antigravity 唤醒事件：照常交给处理器（有卡进卡，没卡的正文按既有规则兜底或丢弃）。
+    this.replayOpenWindowEvents(owner)
     owner.resolveDone()
     this.steerPendingInputs()
     // 开卡时停掉了欠账的计时；这一轮没开成（或开卡期间已收尾）时由这里重新计时，否则欠下的推送
@@ -1726,6 +1740,8 @@ export class Session {
 
   private invalidateTurnOpen(): void {
     const owner = this.openingTurnOwner
+    // 进程已被替换：攒下的是旧进程的事件，丢弃。
+    if (owner) owner.bufferedEvents = undefined
     this.openingTurnOwner = null
     this.openingTurn = false
     owner?.resolveDone()
@@ -4151,6 +4167,7 @@ export class Session {
     epoch: number,
     text: string,
     _promptId: string | null,
+    trigger: 'scheduled_wakeup' | 'bg_task_resume' = 'scheduled_wakeup',
   ): void {
     if (this.proc !== p || this.procEpoch !== epoch || !p.isAlive()) return
     // If another visible owner already exists, the SDK has folded this prompt
@@ -4170,31 +4187,39 @@ export class Session {
       logError('session: scheduled turn-open ownership conflict', error)
       return
     }
+    // Antigravity 以第一条输出开卡，后续输出紧跟着到：开卡窗口内的事件由 beginTurnOpen 设好的缓冲先攒着。
     const preview = text.replace(/\s+/g, ' ').trim()
-    this.lastTurnUserPreview = `⏰ ${preview.slice(0, 78)}`
+    this.lastTurnUserPreview = `${trigger === 'bg_task_resume' ? '🔁' : '⏰'} ${preview.slice(0, 78)}`
 
     void (async () => {
       try {
         // A backend-started turn has no sender of its own. It still finishes
         // work the last user asked for, so that user is its phone-push target.
-        const opened = await this.openTurnCard(openOwner, this.lastUserOpenId, 'scheduled_wakeup')
+        const opened = await this.openTurnCard(openOwner, this.lastUserOpenId, trigger)
         if (this.proc !== p || this.procEpoch !== epoch) {
+          openOwner.bufferedEvents = undefined
           if (opened && this.currentTurn === opened) {
             await this.closeTurnCard(`⚠️ ${this.backendLabel(p.provider)} 已退出`)
           }
           return
         }
         if (openOwner.userStopped) {
+          openOwner.bufferedEvents = undefined
           // 卡片还没落地时用户已 stop：后端这一轮已中断（result 按打断丢弃），卡片落地就以「🛑 打断」收尾。
           if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断')
           return
         }
         if (!opened || this.currentTurn !== opened) {
-          if (!this.ownsTurnOpen(openOwner)) return
+          if (!this.ownsTurnOpen(openOwner)) {
+            openOwner.bufferedEvents = undefined
+            return
+          }
           // The scheduled turn is already executing inside the SDK. Preserve
           // its report via the same cardless buffer used by background resume
           // turns; result/exit will send an explicit raw-text fallback.
           this.bgResumeCardless = true
+          // 开卡失败：攒下的正文进孤儿缓冲（随 result 纯文本兜底），没有卡可写的工具事件照常无处显示。
+          this.replayOpenWindowEvents(openOwner)
           if (openOwner.sawResult) {
             openOwner.sawResult = false
             logDiagnostic('session: scheduled open failed after result')
@@ -4270,6 +4295,14 @@ export class Session {
             return
           }
           if (event !== 'exit' && (this.stoppingProc === p || this.blockedProc === p)) {
+            return
+          }
+          // Antigravity 的回合外唤醒以第一条输出开卡：卡片落地前到达的正文、工具与计划先按序攒着，落地后回放
+          // （否则开卡这几百毫秒里的工具行会丢失，正文与工具的先后也会乱）。
+          const opening = this.openingTurnOwner
+          if (opening?.bufferedEvents && opening.proc === p && opening.procEpoch === epoch && !this.currentTurn
+            && OPEN_WINDOW_BUFFERED_EVENTS.has(event)) {
+            opening.bufferedEvents.push(dispatch)
             return
           }
           handler(payload, snapshot)
@@ -4428,9 +4461,9 @@ export class Session {
         logError('session: init turn-open handler failed', e)
       })
     })
-    on('scheduled_turn_input', ({ text, promptId }) => {
-      if (p.provider !== 'claude' && p.provider !== 'dsh') return
-      this.startScheduledTurnCard(p, epoch, text, promptId)
+    on('scheduled_turn_input', ({ text, promptId, trigger }) => {
+      if (p.provider !== 'claude' && p.provider !== 'dsh' && p.provider !== 'agy') return
+      this.startScheduledTurnCard(p, epoch, text, promptId, trigger ?? 'scheduled_wakeup')
     })
     on('conversation_materialized', ({ session_id: sessionId }) => {
       if (p.provider !== 'codex') return
@@ -5367,7 +5400,17 @@ export class Session {
       this.appendAssistant(orphan)
       this.finalizeCurrentAssistantSegment()
     }
+    // Antigravity 回合外唤醒：开卡窗口内攒下的正文、工具、提问与计划按原顺序写进这张卡。
+    this.replayOpenWindowEvents(owner)
     return turnState
+  }
+
+  /** 回放开卡窗口内攒下的事件（只有 Antigravity 回合外唤醒的开卡会攒）；回放时 currentTurn 已在或开卡已失败，不会再被攒。 */
+  private replayOpenWindowEvents(owner: TurnOpenOwner): void {
+    const buffered = owner.bufferedEvents
+    owner.bufferedEvents = undefined
+    if (!buffered?.length) return
+    for (const run of buffered) run()
   }
 
   /** Cheap synchronous check called from stream handlers right before
