@@ -16,7 +16,7 @@
  *                       `Working...(Ns)` while tools/non-text work run; at
  *                       turn close it becomes the terminal status line.
  */
-import { transformMarkdownProse } from '../markdown-code'
+import { delimitedSpans, transformMarkdownProse } from '../markdown-code'
 
 export const ELEMENTS = {
   userInput: 'user_input',
@@ -90,7 +90,9 @@ function downgradeExternalImagesInProse(s: string): string {
 /** Final Card JSON safety boundary. Templates have many Markdown sinks
  * (plan/goal/task/Ask/tool fields); recursively neutralize images in every
  * markdown element while preserving intentional Card Kit HTML such as
- * `<font>`. Formula and notification images use structured `tag: 'img'`
+ * `<font>` and `<at id=…>` in prose. A `<at` tag inside a code range is broken
+ * up, which also covers code that templates build with `inlineCodeSpan` /
+ * `fencedCodeBlock`. Formula and notification images use structured `tag: 'img'`
  * elements and are untouched. */
 export function neutralizeMarkdownImagesInCard<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -108,14 +110,27 @@ export function neutralizeMarkdownImagesInCard<T>(value: T): T {
   return out as T
 }
 
+/** 代码区按字面量显示：2026-11-30 用真实飞书卡片实测，行内代码与代码块里 HTML 实体不解码（`&lt;` 原样
+ *  显示）、原始标签不生效（`<font color='red'>` 显示为文字），所以代码区不能转义。但代码区是按我们自己的
+ *  解析判定的，飞书若把某段当正文，里面的 `<at id=all>` 就成了 @所有人：只在 `<at`（后接空白、`/`、`>` 或
+ *  结尾，不分大小写）的 `<` 后插零宽空格，与文本消息的 `neutralizeTextMentions` 相同，看起来不变、不再是
+ *  提及标签。其他标签不动，用户从卡片复制的 HTML 代码保持原样。 */
+function neutralizeMentionsInCode(code: string): string {
+  return code.replace(/<(?=at(?:[\s/>]|$))/gi, `<${String.fromCodePoint(0x200b)}`)
+}
+
 /** 把不可信文本(用户消息 / LLM 正文 / 工具输出 / SDK 结构化字段)规范化成
- *  Card Kit markdown 元素可安全渲染的 content:代码块与行内 code 字面保留,
- *  只清洗其外 prose —— 转义 & < >(防被 CardKit 当 HTML 结构吞)+ 降级外链
- *  图片。代码主动构造的飞书标签(<font> 等)经此函数会被转义;需保留标签做
- *  彩色的场景(如 notify opts.text)用 downgradeExternalImagesForCardKit。
- *  保留 **粗体** / [文字](url) / 列表 / 代码块等合法 markdown。 */
+ *  Card Kit markdown 元素可安全渲染的 content:代码块与行内 code 字面保留
+ *  (只拆开其中的 `<at` 提及标签),只清洗其外 prose —— 转义 & < >(防被 CardKit
+ *  当 HTML 结构吞)+ 降级外链图片。代码主动构造的飞书标签(<font> 等)经此函数会被转义;
+ *  需保留标签做彩色的场景(如 notify opts.text)用 downgradeExternalImagesForCardKit。
+ *  保留 **粗体** / [文字](url) / 列表 / 代码块等合法 markdown。
+ *  公式先降级成代码，再按降级后的代码区清洗：降级出的代码与原有代码一样显示公式原文（先转义的话，
+ *  `\(a<b\)` 会在代码里显示成 `a&lt;b`）；公式里的反引号截出的部分落在代码区外，照常转义。 */
 export function sanitizeMarkdownForCardKit(text: string): string {
-  return transformMarkdownProse(text, s => downgradeMathBlocksInProse(downgradeExternalImagesInProse(escapeHtmlEntities(s))))
+  const prose = (s: string) => transformMarkdownProse(downgradeMathBlocksInProse(s),
+    p => downgradeExternalImagesInProse(escapeHtmlEntities(p)), neutralizeMentionsInCode)
+  return transformMarkdownProse(text, prose, neutralizeMentionsInCode)
 }
 
 /** 飞书卡片 markdown 不渲染 LaTeX($$…$$ / \\[…\\] / \\(…\\) / $…$ 以及
@@ -124,12 +139,21 @@ export function sanitizeMarkdownForCardKit(text: string): string {
  *  $…$ inline 需带数学特征(\\ 命令或 ^ _ =)才降级 —— 「$5 和 $10」这类
  *  普通美元文本不误伤。 */
 function downgradeMathBlocksInProse(s: string): string {
-  return s
-    // \[ … \] 与 $$ … $$(display math)→ 代码块
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_m, body: string) => `\n\`\`\`\n${body.trim()}\n\`\`\`\n`)
-    .replace(/\$\$([\s\S]*?)\$\$/g, (_m, body: string) => `\n\`\`\`\n${body.trim()}\n\`\`\`\n`)
-    // \( … \)(inline math)→ 行内 code;\(…\) 定界符无歧义,直接降级
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_m, body: string) => `\`${body.trim()}\``)
+  // 依次等价于 .replace(/\\\[([\s\S]*?)\\\]/g, …)、/\$\$([\s\S]*?)\$\$/g、/\\\(([\s\S]*?)\\\)/g，
+  // 但线性扫描：懒惰正则为每个未闭合的定界符重扫到文末。
+  const replaceDelimited = (text: string, open: string, close: string, replace: (body: string) => string): string => {
+    let out = ''
+    let last = 0
+    for (const span of delimitedSpans(text, [{ open, close }], 0)) {
+      out += text.slice(last, span.start) + replace(span.body)
+      last = span.end
+    }
+    return out + text.slice(last)
+  }
+  const codeBlock = (body: string) => `\n\`\`\`\n${body.trim()}\n\`\`\`\n`
+  // \[ … \] 与 $$ … $$(display math)→ 代码块;\( … \)(inline math)→ 行内 code,定界符无歧义,直接降级
+  const blocks = replaceDelimited(replaceDelimited(s, '\\[', '\\]', codeBlock), '$$', '$$', codeBlock)
+  return replaceDelimited(blocks, '\\(', '\\)', body => `\`${body.trim()}\``)
     // $…$ 仅在含数学特征(反斜杠命令 / ^ / _ / =)时降级,防美元金额误伤
     .replace(/\$([^$\n]+)\$/g, (m, body: string) =>
       /\\|\^|_|=/.test(body) ? `\`${body.trim()}\`` : m)
@@ -138,7 +162,8 @@ function downgradeMathBlocksInProse(s: string): string {
 /** 只降级外链图片、不转义 HTML —— 给 notify 这种调用方用:opts.text 里想用
  *  <font color='...'> 做彩色强调(Card Kit 支持的合法标签,不执行脚本)。卡
  *  失败的根因是外链图片(img_key 被拒),不是 HTML 标签,故只防图片、保留
- *  <font> 等标签;代码块与行内 code 仍字面保留。 */
+ *  <font> 等标签;代码块与行内 code 仍字面保留,只同 sanitizeMarkdownForCardKit
+ *  一样拆开其中的 `<at`。正文里有意写的 `<at id=…>`(notify 回复提示 @ 回复人)不动。 */
 export function downgradeExternalImagesForCardKit(text: string): string {
-  return transformMarkdownProse(text, downgradeExternalImagesInProse)
+  return transformMarkdownProse(text, downgradeExternalImagesInProse, neutralizeMentionsInCode)
 }

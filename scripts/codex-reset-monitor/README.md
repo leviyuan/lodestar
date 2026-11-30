@@ -1,6 +1,6 @@
 # Codex 重置公告监控
 
-每五分钟独立读取 Codex Resets 公开接口和 Telegram `codexreset` 频道。GLM-5.3-Flash 只分类 JSON；按原规则过滤猜测和重复公告、保留明确公告的补发策略后，通过本机 Lodestar `/notify` 发到 `feishu` 绑定群。双来源连续失败超过两小时只告警一次，恢复后重新计时。读取、模型或通知失败保留错误及待处理队列，不重建状态、不更换来源或模型。
+每五分钟独立读取 Codex Resets 公开接口和 Telegram `codexreset` 频道。GLM-5.3-Flash 只分类 JSON；按原规则过滤猜测和重复公告、保留明确公告的补发策略后，通过本机 Lodestar `/notify` 发到 `feishu` 绑定群；本机 `/notify` 从不经过代理，公开来源沿用系统或环境代理，只跟随同一主机的 HTTPS 重定向，其他重定向按读取失败处理。双来源连续失败超过两小时只告警一次，恢复后重新计时。读取、模型或通知失败保留错误及待处理队列，不重建状态、不更换来源或模型。
 
 源码属于当前项目；去重状态默认位于 `~/.local/share/codex-reset-rss/state.json`，遵循 `XDG_DATA_HOME`，也可显式指定 `CODEX_RESET_STATE_PATH`。状态必须从旧服务迁入，缺失或格式错误会退出。迁移时先停旧定时器并等当前运行结束，再复制最终状态，最后启动新服务。
 

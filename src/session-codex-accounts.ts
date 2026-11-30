@@ -2,7 +2,7 @@ import type { Session } from './session'
 import { createHash } from 'node:crypto'
 import * as feishu from './feishu'
 import { formatFeishuError } from './feishu-errors'
-import { codexAccounts, codexAccountInUse, processCodexAccount } from './codex-accounts'
+import { boundCodexAccount, codexAccounts, codexAccountInUse } from './codex-accounts'
 import { codexLogins, requireDefaultCodexLogin } from './codex-login'
 import { getTokenSource, getTokenSourceForAccount } from './token-source'
 import { buildTokenSourcesFromConfig } from './token-source-builtins'
@@ -14,8 +14,28 @@ import { CodexAccountCard } from './codex-account-card'
 import { codexAccountCard, type CodexAccountCardView } from './cards/codex-account'
 import { logError } from './log'
 import { consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, type CodexResetOutcome } from './usage'
+import { tokenSourceUsageAccount } from './account-usage'
 
 const loginReceipts = new Map<string, Promise<void>>()
+
+/** 存活的中转站（API 来源）Codex 进程：从不绑定订阅账号（与 codex-reset 同按 boundCodexAccount 判定），返回来源名，
+ *  来源已被移出配置时站点名为 MISS；其他情况为 null。 */
+function liveRelayCodexName(s: Session): string | null {
+  const proc = s.proc?.isAlive() && s.proc.provider === 'codex' ? s.proc : null
+  if (!proc || proc.tokenSourceId === 'codex-sub' || boundCodexAccount(proc)) return null
+  const source = getTokenSource(proc.tokenSourceId)
+  return `中转站 · ${source ? tokenSourceUsageAccount(source).label : 'MISS'}`
+}
+
+/** 卡片的「当前使用」：中转站进程写来源名，不显示成「默认」；订阅进程还在首次选号（尚未绑定账号，含首次额度等待）时
+ *  与启动卡一样写「选号中」；否则为进程绑定的账号或本群下次启动的选择。 */
+function currentCodexAccountName(s: Session): string {
+  const relay = liveRelayCodexName(s)
+  if (relay !== null) return relay
+  // liveRelayCodexName 之外还没绑定账号的存活 Codex 进程只能是正在选号的订阅进程。
+  if (s.proc?.isAlive() && s.proc.provider === 'codex' && !boundCodexAccount(s.proc)) return '选号中'
+  return codexAccounts.get(s.codexAccountId()).name
+}
 
 function errorView(error: unknown, name?: string): CodexAccountCardView {
   const message = error instanceof Error ? error.message : String(error)
@@ -97,7 +117,10 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
       const page = argument ? Number(argument) : 1
       const accountId = s.codexAccountId()
       const source = getTokenSourceForAccount('codex-sub', accountId)
-      const modelLabel = () => s.currentProvider() === 'codex' ? s.currentModelLabel() : source?.defaultModel
+      // 中转站（Codex API 来源）的模型不在订阅目录里：选的不是订阅时，订阅账号按本群下次用订阅（如 hi 备注）时的
+      // 模型排序，即该账号订阅来源的默认模型、不限档位，与选了别的后端相同。
+      const subscriptionSelected = s.currentProvider() === 'codex' && !s.currentTokenSource()?.codexApiProvider
+      const modelLabel = () => subscriptionSelected ? s.currentModelLabel() : source?.defaultModel
       let model = modelLabel()
       let catalogError: string | undefined
       if (!model) {
@@ -109,7 +132,7 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
       }
       // Account/usage reads do not require a model. An uninitialized default
       // account must not hide a successfully authenticated named account.
-      const effort = s.currentProvider() === 'codex' ? s.currentEffortLabel() ?? undefined : undefined
+      const effort = subscriptionSelected ? s.currentEffortLabel() ?? undefined : undefined
       const decision = model ? await codexAccountScheduler.choose({ model, effort }) : null
       // The scheduler still receives the live failure and must not rank from
       // stale data; only the account panel gets the last successful rows.
@@ -120,7 +143,8 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
         return usage ? [{ account: c.account, usage, fingerprint: c.identity.startsWith('record:') ? null : c.identity }] : []
       })) : await readAllCodexUsage()
       if (catalogError) logError('session-codex-accounts: scheduling MISS', catalogError)
-      await card.finish({ phase: 'accounts', total: await readCodexAccountEmails(total), currentId: accountId,
+      await card.finish({ phase: 'accounts', total: await readCodexAccountEmails(total),
+        ...(liveRelayCodexName(s) === null ? { currentId: accountId } : {}),
         activationErrors: Object.fromEntries(total.entries.flatMap(entry => {
           const error = codexActivation.error(entry.account.id)
           return error ? [[entry.account.id, error]] : []
@@ -134,21 +158,24 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
     if (command === 'auto') {
       if (argument) throw new Error('codex-auto 不需要备注')
       codexAccounts.selectAuto(s.sessionName)
-      await card.finish({ phase: 'selected', name: '自动选择', current: codexAccounts.get(s.codexAccountId()).name,
+      await card.finish({ phase: 'selected', name: '自动选择', current: currentCodexAccountName(s),
         selected: '自动 · 临期 / 评分', hint: 'Ultra：Pro 且周余量 ≥ 0.5 份' })
       return
     }
     if (command === 'account') {
       if (!argument) {
-        await card.finish({ phase: 'current', current: codexAccounts.get(s.codexAccountId()).name,
+        await card.finish({ phase: 'current', current: currentCodexAccountName(s),
           selected: codexAccounts.preferred(s.sessionName) === null ? '自动 · 临期 / 评分' : codexAccounts.get(codexAccounts.selected(s.sessionName)).name,
           hint: '周剩余份额 ÷（重置小时 − 5）· codex-auto' })
         return
       }
       const account = codexAccounts.find(argument)
-      const model = s.currentProvider() === 'codex' ? s.currentModelLabel() : null
-      const effort = s.currentProvider() === 'codex' ? s.currentEffortLabel() : null
-      const current = codexAccounts.get(s.codexAccountId()).name
+      // 中转站（Codex API 来源）的模型不在订阅目录里：从中转站改选订阅账号时不带过去，用订阅来源的默认模型与档位
+      // （与 hi 备注一致），否则下次启动可能因订阅目录里没有该模型而失败。订阅内换账号照旧沿用所选模型与档位。
+      const keepSelection = s.currentProvider() === 'codex' && !s.currentTokenSource()?.codexApiProvider
+      const model = keepSelection ? s.currentModelLabel() : null
+      const effort = keepSelection ? s.currentEffortLabel() : null
+      const current = currentCodexAccountName(s)
       if (s.currentProvider() === 'codex') feishu.bindSessionModelChecked(s.sessionName, 'codex', model, effort, 'codex-sub')
       codexAccounts.select(s.sessionName, account.id)
       if (s.currentProvider() === 'codex') {
@@ -205,13 +232,14 @@ async function runCodexResetCommand(s: Session, argument: string, messageId?: st
   let account
   try {
     if (!messageId?.trim()) throw new Error('缺少消息 ID，未使用重置卡；请在群内发送 codex-reset [备注]')
+    // An API relay process is never bound to a subscription account; it must not fall back to the default one.
     if (!argument && (!s.proc?.isAlive() || s.proc.provider !== 'codex'
-      || s.proc.codexAccountSelectionMode?.() === null
+      || s.proc.codexAccountSelectionMode?.() === null || !boundCodexAccount(s.proc)
       || (s.proc.turnRetry?.reason === 'quota' && s.proc.turnRetry.phase === 'waiting'))) {
       throw new Error('当前没有正在使用的 Codex 账号；请用 codex-reset 备注，或 codex-reset default 指定默认账号')
     }
     // Capture the actual account before the first await; a queued preference is not the active account.
-    account = argument ? codexAccounts.find(argument) : codexAccounts.get(processCodexAccount(s.proc))
+    account = argument ? codexAccounts.find(argument) : codexAccounts.get(boundCodexAccount(s.proc)!)
   } catch (error) { logError('session-codex-accounts: quota reset failed', error); await sendErrorCard(s, error); return }
   const card = await CodexAccountCard.open(s.chatId, { phase: 'checking', name: account.name,
     title: '正在使用重置卡', message: '正在提交重置请求…' })

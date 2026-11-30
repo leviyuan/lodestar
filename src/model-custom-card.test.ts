@@ -215,4 +215,14 @@ auth_token = "test-token"
     await expect(getTokenSource('glm')!.refreshModels()).rejects.toThrow('catalog unavailable')
     expect(getTokenSource('glm')?.modelCatalogState).toMatchObject({ status: 'ready', error: 'catalog unavailable' })
   })
+
+  test('relay sites never enter the custom-model reply state, even from an old card', async () => {
+    const relay = { id: 'relay:site:codex', relaySiteId: 'site', enabled: true, display: '站点' }
+    const fake: any = { sessionName: 's', modelCustomPrompt: null, tokenSource: (id: string) => id === relay.id ? relay : undefined }
+    const result = await onModelCustomPrompt(fake, relay.id, 'panel-relay', 'om_relay')
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('中转站')
+    expect(result.card).toBeUndefined()
+    expect(fake.modelCustomPrompt).toBeNull()
+  })
 }

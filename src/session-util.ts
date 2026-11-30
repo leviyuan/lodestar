@@ -17,6 +17,9 @@ export type LifecycleProgressOpts = {
    * first direct-start card, because the visible turn number is decided
    * before Codex starts. */
   freshConversationStateAlreadyReset?: boolean
+  /** stop only: the group is gone (dissolved, or the bot left). Card endings and notices cannot be delivered and a
+   * failed one still waits out its one-minute recovery window, so stop only cleans up locally. */
+  chatGone?: boolean
 }
 
 export type WorktreeActionResult = { ok: boolean; message: string; card: object }

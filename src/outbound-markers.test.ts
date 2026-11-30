@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test'
+import { existsSync, linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import { extractSendMarkerPaths, normalizeOutboundPath } from './outbound-markers'
+import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath } from './outbound-markers'
+import { CONFIG_FILE } from './paths'
 
 describe('outbound send markers', () => {
   test('extracts paths that contain square brackets', () => {
@@ -42,6 +46,25 @@ describe('outbound send markers', () => {
     expect(extractSendMarkerPaths(text)).toEqual(['/tmp/after.png'])
     expect(performance.now() - started).toBeLessThan(500)
   })
+
+  test('a line of many unterminated markers is scanned in linear time', () => {
+    // The lazy regex rescanned the rest of the line for each marker: 140 KB took over a second.
+    const text = `${'[[send:'.repeat(20_000)}\n[[send: /tmp/after.png]]`
+    const started = performance.now()
+    expect(extractSendMarkerPaths(text)).toEqual(['/tmp/after.png'])
+    expect(performance.now() - started).toBeLessThan(500)
+  })
+
+  test('matches exactly what the original regex matched', () => {
+    let seed = 7
+    const random = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31
+    const tokens = ['[[send:', ']]', ']', '[', '\n', ' ', 'a', '[[', 'send:', '\t']
+    for (let i = 0; i < 20_000; i++) {
+      const text = Array.from({ length: 1 + Math.floor(random() * 14) }, () => tokens[Math.floor(random() * tokens.length)]).join('')
+      const expected = [...text.matchAll(/\[\[send:([^\n]*?)\]\]/g)].map(match => match[1]!.trim()).filter(Boolean)
+      expect(extractSendMarkerPaths(text)).toEqual(expected)
+    }
+  })
 })
 
 describe('normalizeOutboundPath', () => {
@@ -66,5 +89,41 @@ describe('normalizeOutboundPath', () => {
   test('non-win32: no-op even for MSYS-looking paths', () => {
     expect(normalizeOutboundPath('/c/Users/a/x.jpg', 'linux')).toBe('/c/Users/a/x.jpg')
     expect(normalizeOutboundPath('/c/Users/a/x.jpg', 'darwin')).toBe('/c/Users/a/x.jpg')
+  })
+})
+
+describe('isLodestarConfigFile', () => {
+  test('matches the config file itself and every other way to reach the same file', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'lodestar-config-match-')))
+    try {
+      const config = join(root, 'config.toml')
+      writeFileSync(config, '[feishu]\napp_secret = "secret"\n')
+      const other = join(root, 'notes.toml')
+      writeFileSync(other, 'x = 1\n')
+      symlinkSync(config, join(root, 'link.toml'))
+      symlinkSync(root, join(root, 'dir-link'))
+      linkSync(config, join(root, 'hard.toml'))
+      expect(isLodestarConfigFile(config, config)).toBe(true)
+      expect(isLodestarConfigFile(join(root, 'link.toml'), config)).toBe(true)
+      expect(isLodestarConfigFile(join(root, 'dir-link', 'config.toml'), config)).toBe(true)
+      expect(isLodestarConfigFile(join(root, 'hard.toml'), config)).toBe(true)
+      // A case-insensitive file system (macOS, Windows) reaches the same file with another spelling.
+      const upper = join(root, 'CONFIG.toml')
+      expect(isLodestarConfigFile(upper, config)).toBe(existsSync(upper))
+      // A symlink to the config, given as the config location, still compares by the file it points to.
+      expect(isLodestarConfigFile(config, join(root, 'link.toml'))).toBe(true)
+
+      expect(isLodestarConfigFile(other, config)).toBe(false)
+      expect(isLodestarConfigFile(root, config)).toBe(false)
+      expect(isLodestarConfigFile(join(root, 'missing.toml'), config)).toBe(false)
+      expect(isLodestarConfigFile(other, join(root, 'no-config.toml'))).toBe(false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('defaults to the config file the daemon reads (LODESTAR_CONFIG in tests)', () => {
+    expect(CONFIG_FILE).toBe(process.env.LODESTAR_CONFIG!)
+    expect(isLodestarConfigFile(CONFIG_FILE)).toBe(true)
   })
 })

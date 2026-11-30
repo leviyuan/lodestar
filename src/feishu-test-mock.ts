@@ -283,6 +283,11 @@ mock.module('./feishu', () => ({
   sessionNamesBoundToConversation: (provider: string, sessionId: string) => [...resumeRefs]
     .filter(([key, ref]) => key.endsWith(`:${provider}`) && ref.provider === provider && ref.sessionId === sessionId)
     .map(([key]) => key.slice(0, key.length - provider.length - 1)),
+  sessionNamesSelectingModel: (tokenSourceId: string, model: string) => {
+    const bare = (value: string) => value.replace(/^claude:/i, '').replace(/\[1m\]$/i, '')
+    return [...modelSelections].filter(([, selection]) => selection.tokenSourceId === tokenSourceId
+      && selection.model !== null && bare(selection.model) === bare(model)).map(([name]) => name)
+  },
   bindSessionModel: () => {},
   bindSessionModelChecked: () => {},
   isOpenAIChatGPTAuthenticated: () => true,

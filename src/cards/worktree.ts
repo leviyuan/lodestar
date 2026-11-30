@@ -1,3 +1,5 @@
+import { inlineCodeSpan } from '../markdown-code'
+
 export interface WorktreeCardEntry {
   slug: string
   chatName: string
@@ -147,5 +149,5 @@ export function worktreeNoticeCard(opts: WorktreeNoticeCardOpts): object {
 }
 
 function inlineCode(s: string): string {
-  return '`' + s.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(s)
 }

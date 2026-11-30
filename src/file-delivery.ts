@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
-import type { DeliveredFile, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliverySnapshot } from './file-delivery-types'
-import { formatFeishuError } from './feishu-errors'
+import type { DeliveredFile, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
+import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 export interface FileDeliveryDeps {
   resolveFolder(context: FileDeliveryContext, signal: AbortSignal): Promise<DeliveryFolder>
@@ -15,17 +15,19 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
   readonly snapshot: FileDeliverySnapshot
   private queue: Promise<void> = Promise.resolve()
   private readonly managerOpenId: string
+  private readonly lookupManagerOpenId?: () => Promise<string>
   private folderPromise?: Promise<DeliveryFolder>
   private finishPromise?: Promise<string[]>
   private persistenceError?: string
   private readonly abort = new AbortController()
 
-  constructor(context: FileDeliveryContext, private readonly deps: FileDeliveryDeps) {
-    if (!context.chatId.trim() || !context.managerOpenId.trim()) throw new Error('无法确认交付群或本次交付发起人')
+  constructor(context: FileDeliveryRequest, private readonly deps: FileDeliveryDeps) {
     // The delivery receipt is long-lived local history; keep the delivery
     // context's open_id out of it and use it only for the access grant.
-    const { managerOpenId, ...receiptContext } = context
+    const { managerOpenId, lookupManagerOpenId, ...receiptContext } = context
+    if (!context.chatId.trim() || (!managerOpenId.trim() && !lookupManagerOpenId)) throw new Error('无法确认交付群或本次交付发起人')
     this.managerOpenId = managerOpenId
+    this.lookupManagerOpenId = lookupManagerOpenId
     this.snapshot = { ...receiptContext, version: 1, id: randomUUID(), folderAccessReady: false, files: [] }
   }
 
@@ -56,7 +58,8 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
         this.save()
       } catch (error) {
         entry.status = 'failed'
-        entry.error = `${entry.file ? '文件已上传，后续处理失败：' : ''}${error instanceof Error ? error.message : String(error)}`
+        // Persisted in the receipt and posted to the chat: Feishu rejections can echo member ids.
+        entry.error = `${entry.file ? '文件已上传，后续处理失败：' : ''}${redactMemberIds(error instanceof Error ? error.message : String(error))}`
         try { this.save() } catch (persistError) {
           this.snapshot.error = persistError instanceof Error ? persistError.message : String(persistError)
         }
@@ -90,7 +93,11 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
 
   private getFolder(): Promise<DeliveryFolder> {
     this.folderPromise ??= (async () => {
-      const folder = await this.deps.resolveFolder({ ...this.snapshot, managerOpenId: this.managerOpenId }, this.abort.signal)
+      // A turn without a sender of its own reads the initiator once, here; it stays in memory.
+      const managerOpenId = this.managerOpenId.trim() ? this.managerOpenId : (await this.lookupManagerOpenId?.()) ?? ''
+      this.abort.signal.throwIfAborted()
+      if (!managerOpenId.trim()) throw new Error('无法确认本次交付发起人：本群最近没有可识别的用户消息，或读取失败')
+      const folder = await this.deps.resolveFolder({ ...this.snapshot, managerOpenId }, this.abort.signal)
       this.snapshot.folder = folder
       this.snapshot.folderAccessReady = true
       this.save()
@@ -112,7 +119,7 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
       messageId = await this.deps.sendCard(this.snapshot, error => { sendFailure = error })
       if (!messageId) throw new Error(`飞书未返回交付卡消息 ID：${formatFeishuError(sendFailure)}`)
     } catch (error) {
-      const message = `交付卡发送失败：${error instanceof Error ? error.message : String(error)}`
+      const message = `交付卡发送失败：${redactMemberIds(error instanceof Error ? error.message : String(error))}`
       this.snapshot.error = message
       try { this.save() } catch (persistError) { this.snapshot.error += `；${String(persistError)}` }
       await this.deps.reportError(`❌ ${this.snapshot.error}${this.snapshot.folderAccessReady ? `\n已上传文件所在文件夹：${this.snapshot.folder!.url}` : ''}`)
@@ -121,5 +128,58 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
     this.snapshot.messageId = messageId
     try { this.save() } catch (error) { await this.deps.reportError(`❌ 交付卡已发送，但${String(error)}`) }
     return this.snapshot.files.filter(file => file.status === 'ready').map(file => file.path)
+  }
+}
+
+export interface ChatAttachmentDeps {
+  /** 上传并发出一个聊天附件（`feishu.uploadAndSend`）：发出为 true，失败为 false（失败它自己在群里报）；取消时以取消原因拒绝。 */
+  send(path: string, signal: AbortSignal): Promise<boolean>
+  /** 取消让这些文件没有发出（文件名）：在群里说一次，不等待。 */
+  reportCancelled(names: string[]): void
+  logError(event: string, error: unknown): void
+}
+
+/**
+ * 一轮里不超过 30 MB 的聊天附件，与云空间交付一样归本轮管理：各文件并发上传，收尾（`finish`）等在途的上传与发送落定，
+ * 只返回实际发到群里的路径（footer 的 📎 只计这些）；停止、重启和群解散经会话交付集合 `cancel`，取消信号一路传进上传、
+ * 重试等待与发送环节，已发出的不撤回。上传自身的超时与重试窗口照旧，收尾不另设上限。
+ */
+export class ChatAttachmentBatch implements FileDeliveryHandle {
+  private readonly abort = new AbortController()
+  private readonly uploads: Promise<void>[] = []
+  private readonly delivered: string[] = []
+  private readonly unsent: string[] = []
+  private pending = 0
+  private finishPromise?: Promise<string[]>
+
+  constructor(private readonly deps: ChatAttachmentDeps) {}
+
+  add(path: string): void {
+    if (this.finishPromise) throw new Error('本轮的聊天附件已收尾')
+    this.abort.signal.throwIfAborted()
+    this.pending++
+    this.uploads.push(this.deps.send(path, this.abort.signal).then(
+      sent => { if (sent) this.delivered.push(path) },
+      error => {
+        // uploadAndSend 只在取消时拒绝；其他意外照常算没发出，只记日志。
+        if (this.abort.signal.aborted) this.unsent.push(basename(path))
+        else this.deps.logError('file delivery: chat attachment failed', error)
+      },
+    ).finally(() => { this.pending-- }))
+  }
+
+  cancel(reason: string): boolean {
+    if (this.abort.signal.aborted || this.pending === 0) return false
+    this.abort.abort(new DOMException(reason, 'AbortError'))
+    return true
+  }
+
+  finish(): Promise<string[]> {
+    this.finishPromise ??= (async () => {
+      await Promise.all(this.uploads)
+      if (this.unsent.length) this.deps.reportCancelled([...this.unsent])
+      return [...this.delivered]
+    })()
+    return this.finishPromise
   }
 }

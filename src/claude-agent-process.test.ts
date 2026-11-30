@@ -211,6 +211,24 @@ describe('Claude native initialization and shared writer ownership', () => {
     } finally { spy.mockRestore(); d.cleanup() }
   })
 
+  test('a process killed before initialization never initializes later: no lease, no SDK query', async () => {
+    const sdk = sdkFixture(), d = directories()
+    const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max', resumeSessionId: 'killed-session',
+      transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a }) })
+    const errors: Error[] = []
+    proc.on('error', error => errors.push(error))
+    try {
+      await proc.kill()
+      expect(String(await proc.initializationPromise().then(() => undefined, error => error))).toContain('已退出')
+      expect(String(await proc.listModels().then(() => undefined, error => error))).toContain('not initialized')
+      expect(sdk.captures).toHaveLength(0)
+      // 没有为已停止的进程取会话租约：别的进程可以续接这个会话。
+      const next = acquireClaudeSessionLease({ historyRoot: d.history, sessionId: 'killed-session' })
+      next.release()
+      expect(errors).toEqual([])
+    } finally { sdk.spy.mockRestore(); d.cleanup() }
+  })
+
   test('usage reads the effective child config directory instead of the daemon environment', async () => {
     const sdk = sdkFixture(), d = directories()
     const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max',

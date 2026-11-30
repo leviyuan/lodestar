@@ -11,7 +11,7 @@ import {
   boundResumes, branchBaseBySession, clearedResumes, deletedReactions, projectProfiles, resetFeishuMock,
   modelSelections, sentCards, sentRawTexts, sentTexts, updatedCards, urgentPushes,
   setResumeWriteError, setTurnAnchorWriteError, setUpdateCardHandler,
-  turnAnchorsBySession, resumeRefs, pendingConversationLaunchBySession,
+  turnAnchorsBySession, resumeRefs, pendingConversationLaunchBySession, preferredChatForSession,
   sentImages, uploadedImages, sentLocalFiles, setImageUploadHandler,
   setLastUserMessageSender, setLastUserMessageSenderError, lastUserMessageSenderCalls, addedReactions,
 } from './feishu-test-mock'
@@ -475,6 +475,40 @@ describe('Session in-flight user guidance', () => {
     } finally { await session.closeTurnCard('测试收尾') }
   })
 
+  test('a turn boundary that lands while a declined submission is in flight retries it once', async () => {
+    const { session, proc } = running('dsh')
+    const sent: string[] = []
+    let attempts = 0
+    let decline!: () => void
+    let nativeActive = false
+    proc.steerUserText = (text: string) => {
+      attempts++
+      if (nativeActive) { sent.push(text); return Promise.resolve(true) }
+      // The native turn this request targeted ends before the backend dispatches it.
+      return new Promise<boolean>(resolve => { decline = () => resolve(false) })
+    }
+    try {
+      await session.onUserMessage('during the turn switch')
+      await waitUntil(() => !!decline)
+      nativeActive = true
+      proc.emit('turn_started', { turn_id: 'next' })
+      decline()
+      await session.steeringSend
+      await session.steeringSend
+      expect(sent).toEqual(['during the turn switch'])
+      expect(attempts).toBe(2)
+      expect(session.pendingMidTurnMsgs).toEqual([])
+      expect(proc.sentTexts).toEqual([])
+      // Without a boundary during the request, a declined submission waits for the next one instead of spinning.
+      nativeActive = false
+      await session.onUserMessage('still between turns')
+      decline()
+      await session.steeringSend
+      expect(attempts).toBe(3)
+      expect(session.pendingMidTurnMsgs).toHaveLength(1)
+    } finally { await session.closeTurnCard('测试收尾') }
+  })
+
   test('uncertain steering failures are visible and are never replayed after result', async () => {
     const { session, proc } = running()
     proc.steerUserText = async () => { throw new Error('turn/steer response lost') }
@@ -796,10 +830,11 @@ describe('Session automatic file delivery', () => {
     }
   })
 
-  test('sends files up to exactly 30 MiB to chat and larger files to Drive within the same turn', () => {
+  test('sends files up to exactly 30 MiB to chat and larger files to Drive within the same turn', async () => {
     const session = new Session('mixed-files', 'chat') as any
-    const turn = turnState()
+    const turn = turnState('card_mixed_files')
     session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
     const cloudPaths: string[] = []
     session.createFileDeliveryForTurn = () => ({ add: (path: string) => cloudPaths.push(path), finish: async () => cloudPaths, cancel: () => false })
     const tiny = localFile('report.pdf', 1)
@@ -809,8 +844,134 @@ describe('Session automatic file delivery', () => {
     for (const path of [tiny, boundary, oversized, image, boundary, oversized]) session.sendOutboundPath(path, 'send marker')
     expect(sentLocalFiles).toEqual([['chat', tiny], ['chat', boundary], ['chat', image]])
     expect(cloudPaths).toEqual([oversized])
-    expect(turn.outboundSentPaths).toEqual(new Set([tiny, boundary, image]))
+    // Both channels count at the turn close, once delivered.
+    expect(turn.outboundSentPaths.size).toBe(0)
+    await session.closeTurnCard()
+    expect(turn.outboundSentPaths).toEqual(new Set([tiny, boundary, image, oversized]))
     expect(sentCards).toHaveLength(0)
+    expect(session.fileDeliveries.size).toBe(0)
+  })
+
+  test('the turn close waits for chat attachments and 📎 counts only those that reached the chat', async () => {
+    const session = new Session('attachment-count', 'chat') as any
+    const turn = turnState('card_attachment_count')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const settled: Array<() => void> = []
+    const results = new Map<string, boolean>()
+    const upload = spyOn(feishu, 'uploadAndSend').mockImplementation((_chatId: string, path: string) =>
+      new Promise<boolean>(resolve => { settled.push(() => resolve(results.get(path)!)) }))
+    try {
+      const delivered = localFile('delivered.pdf', 1024)
+      const rejected = localFile('rejected.pdf', 1024)
+      results.set(delivered, true).set(rejected, false)
+      session.sendOutboundPath(delivered, 'send marker')
+      session.sendOutboundPath(rejected, 'send marker')
+      const closed = session.closeTurnCard()
+      // Still uploading: the card stays open and nothing has reached the chat yet.
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(cardkit.isDisposed(turn.cardId)).toBe(false)
+      expect(turn.outboundSentPaths.size).toBe(0)
+      for (const settle of settled) settle()
+      await closed
+      // uploadAndSend posts its own failure notice; the footer must not count that file.
+      expect(turn.outboundSentPaths).toEqual(new Set([delivered]))
+      const footer = calls.find(call => call.method === 'PUT' && call.path === `/cards/${turn.cardId}/elements/footer`)
+      expect(JSON.stringify(footer?.body)).toContain('📎 1')
+      expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+      expect(session.fileDeliveries.size).toBe(0)
+      expect(sentTexts).toEqual([])
+    } finally { upload.mockRestore() }
+  })
+
+  test.each(['during the turn', 'after the turn was captured'] as const)('stop cancels chat attachments %s: kept uploads stay, the rest is reported once', async mode => {
+    const session = new Session('attachment-stop', 'chat_id') as any
+    const turn = turnState(`card_attachment_stop_${mode === 'during the turn' ? 'live' : 'captured'}`)
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const signals: AbortSignal[] = []
+    const upload = spyOn(feishu, 'uploadAndSend').mockImplementation((_chatId: string, path: string, signal?: AbortSignal) => {
+      signals.push(signal!)
+      if (path.endsWith('sent.pdf')) return Promise.resolve(true)
+      return new Promise<boolean>((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }))
+    })
+    try {
+      const sent = localFile('sent.pdf', 1024)
+      session.sendOutboundPath(sent, 'send marker')
+      session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
+      if (mode === 'after the turn was captured') {
+        void session.closeTurnCard()
+        expect(session.currentTurn).toBeNull()
+      }
+      await session.runCommand('stop', 'ou_user')
+      await session.waitForTurnCloses()
+      expect(signals).toHaveLength(2)
+      expect(signals.every(signal => signal.aborted)).toBe(true)
+      expect(signals[1]!.reason.message).toBe('用户停止了任务')
+      expect(turn.outboundSentPaths).toEqual(new Set([sent]))
+      // One notice for the stop, naming what did not go out; no second generic line.
+      expect(sentTexts.filter(text => text.startsWith('🛑'))).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：slow.zip）'])
+      expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+      expect(session.fileDeliveries.size).toBe(0)
+    } finally { upload.mockRestore() }
+  })
+
+  test('kill and daemon shutdown cancel chat attachments of a closing turn as well', async () => {
+    const session = new Session('attachment-kill', 'chat_id') as any
+    const turn = turnState('card_attachment_kill')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const signals: AbortSignal[] = []
+    const upload = spyOn(feishu, 'uploadAndSend').mockImplementation((_chatId: string, _path: string, signal?: AbortSignal) => {
+      signals.push(signal!)
+      return new Promise<boolean>((_resolve, reject) => signal!.addEventListener('abort', () => reject(signal!.reason), { once: true }))
+    })
+    try {
+      session.sendOutboundPath(localFile('video.mov', 1024), 'send marker')
+      const close = session.closeTurnCard()
+      await session.stop('已终止', { announce: false })
+      await close
+      expect(signals[0]!.aborted).toBe(true)
+      expect(signals[0]!.reason.message).toBe('已终止')
+      expect(turn.outboundSentPaths.size).toBe(0)
+      expect(sentTexts).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：video.mov）'])
+      expect(session.fileDeliveries.size).toBe(0)
+    } finally { upload.mockRestore() }
+  })
+
+  test('a backend-started turn without a sender reads the chat\'s last real sender for a Drive delivery', async () => {
+    const runtime = await import('./file-delivery-runtime')
+    const requests: any[] = []
+    const create = spyOn(runtime, 'createFileDelivery').mockImplementation((request: any) => {
+      requests.push(request)
+      return { add: () => {}, finish: async () => [], cancel: () => false }
+    })
+    try {
+      const session = new Session('restored-project', 'chat_id') as any
+      const turn = turnState()
+      turn.userOpenId = ''
+      turn.trigger = 'scheduled_wakeup'
+      session.currentTurn = turn
+      session.lastUserOpenId = ''
+      setLastUserMessageSender('ou_last_real_sender')
+      session.sendOutboundPath(localFile('video.mp4'), 'send marker')
+      expect(sentTexts.filter(text => text.includes('文件交付失败'))).toEqual([])
+      expect(requests).toHaveLength(1)
+      expect(requests[0].managerOpenId).toBe('')
+      // Read live only when the folder is needed, from the chat itself; never kept on the request.
+      expect(lastUserMessageSenderCalls).toEqual([])
+      expect(await requests[0].lookupManagerOpenId()).toBe('ou_last_real_sender')
+      expect(lastUserMessageSenderCalls).toEqual(['chat_id'])
+
+      // A sender this process already saw is used directly.
+      const later = new Session('restored-project-2', 'chat_id') as any
+      const laterTurn = turnState()
+      laterTurn.userOpenId = ''
+      later.currentTurn = laterTurn
+      later.lastUserOpenId = 'ou_recent_sender'
+      later.sendOutboundPath(localFile('video-2.mp4'), 'send marker')
+      expect(requests[1].managerOpenId).toBe('ou_recent_sender')
+    } finally { create.mockRestore() }
   })
 
   test('small files never initialize Drive or require a delivery requester', () => {
@@ -836,6 +997,26 @@ describe('Session automatic file delivery', () => {
     expect(session.currentTurn.fileDelivery).toBeUndefined()
     expect(sentTexts).toHaveLength(2)
     expect(sentTexts.every(text => text.includes('文件交付失败'))).toBe(true)
+  })
+
+  test('refuses the Lodestar config file, also through a symlink, while data-dir files still go out', async () => {
+    const { symlinkSync, writeFileSync } = await import('node:fs')
+    const session = new Session('config-file', 'chat') as any
+    session.currentTurn = turnState()
+    session.createFileDeliveryForTurn = () => { throw new Error('the config file never reaches Drive') }
+    const config = process.env.LODESTAR_CONFIG!
+    const link = join(fileDir, 'settings.toml')
+    symlinkSync(config, link)
+    // Not a security boundary (the Agent can read the config through its shell): only the config file is refused.
+    const log = join(process.env.LODESTAR_DATA_DIR!, 'delivery-test-daemon.log')
+    writeFileSync(log, 'line\n')
+    try {
+      for (const path of [config, link, config]) session.sendOutboundPath(path, 'send marker')
+      session.sendOutboundPath(log, 'send marker')
+      expect(sentLocalFiles).toEqual([['chat', log]])
+      expect(sentTexts).toEqual(Array(2).fill('❌ 不交付 Lodestar 配置文件（含飞书与中转站密钥）'))
+      expect(session.currentTurn.fileDelivery).toBeUndefined()
+    } finally { rmSync(log, { force: true }) }
   })
 
   test('reports a cloud setup failure without falling back to a chat attachment', () => {
@@ -1842,6 +2023,66 @@ describe('Session compact command cancellation', () => {
     }
   })
 
+  test('a stop or kill that arrives while the status card is still opening cancels before anything is sent', async () => {
+    const { session, proc } = compacting('compact-cancel-opening', true)
+    let compactCalls = 0
+    const compactThread = proc.compactThread.bind(proc)
+    proc.compactThread = () => { compactCalls++; return compactThread() }
+    let releaseCard!: () => void
+    const cardGate = new Promise<void>(resolve => { releaseCard = resolve })
+    const originalConvert = cardkit.convertMessageToCard
+    let converting = false
+    const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementation(async (messageId: string) => {
+      converting = true
+      await cardGate
+      return originalConvert(messageId)
+    })
+    try {
+      const command = session.runCommand('cm')
+      await waitUntil(() => converting)
+      // 状态卡还没开好时到达的 stop、kill 同样在到达时取消；压缩还没发出，不打断、不强停空闲的后端。
+      expect(cancelCompactionOnArrival(session, 'text', text('stop'))).toBe(true)
+      session.cancelManualCompaction(true, 10)
+      releaseCard()
+      expect(await command).toBe(true)
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(compactCalls).toBe(0)
+      expect(proc.interrupts).toBe(0)
+      expect(proc.kills).toBe(0)
+      expect(session.manualContextCompactionPending).toBe(false)
+      expect(footers().some(content => content.includes('🛑 上下文压缩已取消'))).toBe(true)
+    } finally {
+      convert.mockRestore()
+      releaseCard()
+      session.dispose()
+    }
+  })
+
+  for (const block of ['an unconfirmed process stop', 'unconfirmed model settings'] as const) {
+    test(`cm is refused like ordinary messages while the session has ${block}`, async () => {
+      const { session, proc } = compacting(`compact-refused-${block.replace(/ /g, '-')}`, true)
+      let compactCalls = 0
+      proc.compactThread = async () => { compactCalls++ }
+      if (block === 'an unconfirmed process stop') {
+        session.blockedProc = proc
+        session.blockedProcReason = 'kill returned while process still reports alive'
+      } else {
+        session.modelSettingsChange = { proc, phase: 'pending', cancel: () => {} }
+      }
+      try {
+        expect(await session.runCommand('cm')).toBe(true)
+        expect(compactCalls).toBe(0)
+        expect(session.manualContextCompactionPending).toBe(false)
+        const reason = block === 'an unconfirmed process stop' ? '会话已阻断' : '模型设置仍在等待后端确认'
+        expect(footers().some(content => content.includes(reason))).toBe(true)
+      } finally {
+        session.modelSettingsChange = null
+        session.blockedProc = null
+        session.dispose()
+      }
+    })
+  }
+
   test('a failure that was not requested is still reported as a failure', async () => {
     const { session, proc } = compacting('compact-cancel-unrequested', true)
     try {
@@ -2716,6 +2957,20 @@ describe('Session model settings completion', () => {
       expect(session.modelSettingsChange).toBeNull()
     } finally { save.mockRestore(); session.dispose() }
   })
+
+  test('a running DSH or Antigravity process without an effort reading shows MISS, never a Codex default, while another provider is selected', () => {
+    for (const provider of ['dsh', 'agy'] as const) {
+      const session = new Session(`runtime-effort-${provider}`, 'chat_id') as any
+      const proc = new FakeAgentProc(provider, 'native-session', provider) as any
+      proc.lastModel = 'running-model'
+      proc.lastEffort = null
+      session.proc = proc
+      session.selectedProvider = 'codex'
+      try {
+        expect(session.runtimeModelSelection()).toEqual({ provider, model: 'running-model', effort: null })
+      } finally { session.dispose() }
+    }
+  })
 })
 
 describe('Session provider switching', () => {
@@ -3234,6 +3489,62 @@ describe('Session provider switching', () => {
       for (const entry of previous) registerTokenSource(entry)
     }
   })
+
+  test('a refresh invalidated by a stop while it runs still ends its pending card', async () => {
+    const { modelActionCompletion } = await import('./session-util')
+    const previous = listTokenSources()
+    let release!: () => void
+    const barrier = new Promise<void>(resolve => { release = resolve })
+    const source: import('./token-source').TokenSource = {
+      id: 'manual-stopped', kind: 'test', agent: 'claude', display: 'Test', enabled: true,
+      models: [{ model: 'kept', display: 'Kept', efforts: ['high'], defaultEffort: 'high' }], defaultModel: 'kept',
+      modelCatalogState: { status: 'ready', updatedAt: 1 }, refreshModels: async () => { await barrier },
+      spawnEnv: env => env, resolveSpawnModel: model => model,
+      readUsage: async () => ({ state: 'not_applicable', windows: [] }),
+    }
+    registerTokenSource(source)
+    const session = new Session('manual-stopped', 'chat_id')
+    try {
+      session.modelPanels.set('panel', { models: [], messageId: 'om_manual' })
+      const pending = await session.onProviderSelect(source.id, 'panel', true)
+      expect(JSON.stringify(pending.card)).toContain('模型目录刷新中')
+      await session.stop('test', { announce: false })
+      release()
+      // 刷新结果作废、不写模型列表，但「刷新中」卡要以终态结束，不能一直转圈。
+      const final = await pending.completion!
+      expect(final.ok).toBe(false)
+      expect(JSON.stringify(final.card)).toContain('模型目录刷新已作废')
+      expect(JSON.stringify(final.card)).not.toContain('kept')
+      let presented: unknown = null
+      await modelActionCompletion(Promise.resolve(final), async result => { presented = result })
+      expect(presented).toBe(final)
+      // 面板已被之后的操作接手时仍不覆盖它。
+      session.modelPanels.set('panel', { models: [] })
+      expect(final.canPresent?.()).toBe(false)
+    } finally {
+      release(); session.dispose(); resetTokenSourceRegistry()
+      for (const entry of previous) registerTokenSource(entry)
+    }
+  })
+
+  test.each(['stop', 'kill', 'clear', 'md', 'provider select', 'model select'] as const)(
+    'a pending custom-model prompt is abandoned by %s, so a later ordinary message is not taken as a model name',
+    async trigger => {
+      const session = new Session('custom-prompt-abandon', 'chat_id') as any
+      session.modelCustomPrompt = { sourceId: 'glm', panelId: 'panel_prompt', cardMessageId: 'om_prompt' }
+      try {
+        if (trigger === 'provider select') await session.onProviderSelect('glm', 'panel_other')
+        else if (trigger === 'model select') await session.onModelSelect('glm-5.2', 'panel_other', 'ou_user')
+        else expect(await session.runCommand(trigger, 'ou_user')).toBe(true)
+        expect(session.modelCustomPrompt).toBeNull()
+        // 提示卡改成已取消，不再让人以为还在等模型名。
+        expect(updatedCards.some(([id, card]) => id === 'om_prompt' && JSON.stringify(card).includes('已取消补录'))).toBe(true)
+        expect(await session.consumeModelCustomMessage('好的', 'ou_user')).toBe(false)
+      } finally {
+        session.dispose()
+      }
+    },
+  )
 
   test('large model catalogs page through a snapshot and reject stale or cross-page choices', async () => {
     const previous = listTokenSources()
@@ -4051,6 +4362,46 @@ describe('Session provider switching', () => {
     })
   }
 
+  for (const entry of ['cold start', 'idle eager open'] as const) {
+    test(`${entry}: a card whose input the backend rejects ends with the failure instead of holding later messages`, async () => {
+      const session = new Session('probe', 'chat_id') as any
+      const proc = new FakeAgentProc('codex', 'rejected-input') as any
+      session.selectedProvider = 'codex'
+      session.selectedTokenSourceId = null
+      if (entry === 'cold start') session.spawnAgent = () => proc
+      else {
+        session.proc = proc
+        session.initCount = 1
+        session.status = 'idle'
+      }
+      const send = proc.sendUserText.bind(proc)
+      proc.sendUserText = () => { throw new Error('input pipe closed') }
+      try {
+        await session.onUserMessage('第一条', [], 'ou_user', 'om_first')
+        // 卡片已落地、输入没送进后端：卡片以失败收尾，原因明确告诉用户，currentTurn 不悬空。
+        expect(session.currentTurn).toBeNull()
+        expect(session.pendingUserMessageCount).toBe(0)
+        expect(session.status).toBe('idle')
+        expect(sentRawTexts.some(text => text.includes('接收消息失败') && text.includes('input pipe closed'))).toBe(true)
+        expect(calls.some(call => call.method === 'PUT' && call.path.endsWith('/elements/footer')
+          && String(call.body?.element ?? '').includes('接收消息失败'))).toBe(true)
+        // 下一条消息照常开卡送入，不会排在一张等不到 result 的卡后面。
+        proc.sendUserText = send
+        session.initCount = 1
+        await session.onUserMessage('第二条', [], 'ou_user', 'om_second')
+        expect(proc.sentTexts).toEqual(['第二条'])
+        expect(session.pendingMidTurnMsgs).toEqual([])
+        expect(session.currentTurn).not.toBeNull()
+      } finally {
+        if (session.currentTurn) {
+          session.stopFooterStatus(session.currentTurn)
+          await cardkit.dispose(session.currentTurn.cardId)
+        }
+        await session.stop('test cleanup', { announce: false }).catch(() => {})
+      }
+    })
+  }
+
 })
 
 describe('Session starts from cached model catalogs', () => {
@@ -4372,6 +4723,65 @@ describe('Session turn close vs mid-turn rotation race', () => {
         session.stopFooterStatus(turn)
         await cardkit.dispose(turn.cardId)
       }
+    }
+  })
+
+  test('a pending question and approval keep their buttons on the next card and the Task panel restarts there', async () => {
+    // 换卡常常正是提问/审批这一项撞上容量上限，旧卡上根本没有它：新卡必须带按钮重建，否则两张卡都无从作答。
+    const session = new Session('rotate-interactions', 'chat_id') as any
+    session.proc = new FakeAgentProc('codex', 'rotate-interactions')
+    const turn = turnState('card_interactions_old')
+    turn.userOpenId = ''
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const newCardId = 'card_interactions_new'
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : null })
+      return new Response(JSON.stringify({ code: 0, data: path === '/cards/id_convert' ? { card_id: newCardId } : {} }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+    const added = () => calls.filter(call => call.method === 'POST' && call.path === `/cards/${newCardId}/elements`)
+      .map(call => JSON.parse(call.body.elements)[0])
+    try {
+      // 已完成的工具留在旧卡，所以新卡的编号与旧卡错开。
+      sessionTools.addTool(session, 'done-1', 'Bash', { command: '# desc: 查看状态\ngit status' })
+      sessionTools.completeTool(session, 'done-1', 'clean', false)
+      sessionTools.addTool(session, 'ask-1', 'AskUserQuestion', { questions: [
+        { question: '用哪个方案？', header: '方案', options: [{ label: '方案甲' }, { label: '方案乙' }] },
+      ] })
+      session.pendingPermissions.set('req-ask', { toolUseId: 'ask-1' })
+      sessionTools.addTool(session, 'bash-1', 'Bash', { command: '# desc: 删除构建目录\nrm -rf dist' })
+      session.pendingPermissions.set('req-bash', { toolUseId: 'bash-1' })
+      // 换卡时 TaskCreate 的合并面板还开着。
+      sessionTools.addTool(session, 'task-1', 'TaskCreate', { subject: '整理', description: '整理目录' })
+      sessionTools.completeTool(session, 'task-1', 'Task #1 created successfully: 整理', false)
+      await cardkit.flush(turn.cardId)
+
+      session.startMidTurnRotate(turn)
+      await turn.rotating
+      await cardkit.flush(newCardId)
+      const ask = added().find(element => JSON.stringify(element).includes('用哪个方案'))
+      expect(JSON.stringify(ask)).toContain('"kind":"ask"')
+      expect(JSON.stringify(ask)).toContain('方案乙')
+      const approval = added().find(element => JSON.stringify(element).includes('删除构建目录'))
+      expect(JSON.stringify(approval)).toContain('"kind":"permission"')
+      expect(JSON.stringify(approval)).toContain('"request_id":"req-bash"')
+      expect(turn.toolByUseId.get('ask-1').i).toBe(Number(ask.element_id.slice('tool_'.length)))
+
+      // 换卡后的下一次 TaskCreate 在新卡上新建面板（tool_2），不去改写新卡上并不存在的旧编号（tool_3）。
+      sessionTools.addTool(session, 'task-2', 'TaskCreate', { subject: '验证', description: '跑测试' })
+      await cardkit.flush(newCardId)
+      expect(turn.taskCreateI).toBe(2)
+      expect(turn.toolByUseId.get('task-2').i).toBe(2)
+      expect(added().some(element => element.element_id === 'tool_2')).toBe(true)
+      expect(calls.some(call => call.method === 'PUT' && /^\/cards\/card_interactions_new\/elements\/tool_\d+$/.test(call.path))).toBe(false)
+    } finally {
+      if (turn.rotating) await turn.rotating
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
     }
   })
 
@@ -5397,6 +5807,68 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     }
   })
 
+  /** SDK 自发恢复轮开卡失败，后端这一轮继续无卡续写（bgResumeCardless）。 */
+  async function cardlessResumeTurn(): Promise<{ session: any; proc: any }> {
+    const { session, proc } = wiredClaudeSession()
+    const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementationOnce(async () => { throw new Error('id_convert failed') })
+    try {
+      proc.emit('bg_task_settled', { task_id: 't1', status: 'completed' })
+      proc.emit('init', { session_id: 'claude-session-1' })
+      await waitFor(() => session.bgResumeCardless === true && !session.openingTurn)
+    } finally {
+      convert.mockRestore()
+    }
+    return { session, proc }
+  }
+
+  test('a resume turn continuing without a card still holds new messages and cm until its result', async () => {
+    const { session, proc } = await cardlessResumeTurn()
+    const compact = spyOn(proc, 'compactThread')
+    try {
+      proc.emit('assistant_text', { text: '恢复轮正文', parentToolUseId: null })
+      // cm 把它当作正在执行的 turn，不发 /compact（Claude 的 /compact 会以 priority now 打断这一轮）。
+      expect(await session.runCommand('cm', 'ou_user')).toBe(true)
+      expect(compact).not.toHaveBeenCalled()
+      // 新消息排在这一轮后面：不另开卡、不送进后端，否则这一轮的输出混进新卡，它的 result 还会提前收掉新卡。
+      await session.onUserMessage('新问题', [], 'ou_user', 'om_new')
+      expect(proc.sentTexts).toEqual([])
+      expect(session.currentTurn).toBeNull()
+      expect(session.pendingMidTurnMsgs.map((msg: any) => msg.text)).toEqual(['新问题'])
+      // 这一轮结束：正文纯文本兜底，排队的消息再开自己的卡送入。
+      emitClaudeResult(proc)
+      await waitFor(() => proc.sentTexts.length === 1 && session.currentTurn !== null && !session.openingTurn)
+      expect(proc.sentTexts).toEqual(['新问题'])
+      expect(session.currentTurn.trigger).toBe('user_message')
+      expect(sentTexts.join('\n')).toContain('恢复轮正文')
+    } finally {
+      compact.mockRestore()
+      if (session.currentTurn) await session.closeTurnCard('测试收尾')
+    }
+  })
+
+  test('stop interrupts a resume turn that continues without a card', async () => {
+    const { session, proc } = await cardlessResumeTurn()
+    let interrupts = 0
+    proc.sendInterrupt = () => { interrupts++ }
+    proc.emit('assistant_text', { text: '打断前的正文', parentToolUseId: null })
+    expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+    // 不回「当前没有正在执行的 turn」：后端这一轮确实被打断。
+    expect(interrupts).toBe(1)
+    expect(session.userInterrupted).toBe(true)
+    expect(session.bgResumeCardless).toBe(false)
+    expect(JSON.stringify(sentCards)).not.toContain('当前没有正在执行的 turn')
+    expect(sentTexts.join('\n')).not.toContain('当前没有正在执行的 turn')
+    expect(sentTexts.some(text => text.startsWith('🛑 已打断'))).toBe(true)
+    // 打断后的尾巴与这一轮的 result 按打断丢弃，不再纯文本兜底。
+    proc.emit('assistant_text', { text: '打断后的尾巴', parentToolUseId: null })
+    emitClaudeResult(proc)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(sentTexts.join('\n')).not.toContain('打断前的正文')
+    expect(sentTexts.join('\n')).not.toContain('打断后的尾巴')
+    expect(session.userInterrupted).toBe(false)
+    expect(session.status).toBe('idle')
+  })
+
   test('用户打断后,残留的 post-interrupt 正文被丢弃,不推送 📄 兜底消息', async () => {
     const session = new Session('probe', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'claude-session-1')
@@ -6380,6 +6852,48 @@ describe('Session startup account assignment labels', () => {
       expect(JSON.parse(writes[0].body.element).header.title.content).toBe('📥 收到 (1) 🚀 · 账号 Claude·默认')
       expect(session.currentTurn).toBe(turn)
     } finally {
+      session.stopFooterStatus(session.currentTurn)
+      if (session.currentTurn) await cardkit.dispose(session.currentTurn.cardId)
+    }
+  })
+
+  test('a Codex cold start that waits for quota names the account once picked and drops the wait footer when the turn starts', async () => {
+    const { bindProcessCodexAccount } = await import('./codex-accounts')
+    const session = new Session('startup-account-quota-wait', 'chat_id') as any
+    session.selectedProvider = 'codex'
+    session.selectedTokenSourceId = 'codex-sub'
+    session.selectedModel = 'gpt-5.6-sol'
+    session.selectedEffort = 'xhigh'
+    const proc = new FakeAgentProc('codex', null, 'codex-sub') as any
+    proc.initialization = new Promise<void>(() => {})
+    proc.quotaWaitPromise = () => Promise.resolve()
+    proc.turnRetry = { reason: 'quota', phase: 'waiting', message: '暂无可用账号 · 自动等待恢复', attempt: 0, delayMs: 60_000 }
+    session.spawnAgent = () => proc
+    try {
+      await session.startColdUserTurn('直接做一下', '直接做一下', 'ou_user')
+      const turn = session.currentTurn
+      expect(turn).not.toBeNull()
+      const writes = (element: string) => calls.filter(call => call.method === 'PUT' && call.path === `/cards/${turn.cardId}/elements/${element}`)
+        .map(call => JSON.parse(call.body.element))
+      await cardkit.flush(turn.cardId)
+      // Every account waits for quota: the footer shows that wait, not a thinking clock.
+      expect(writes('footer').at(-1).content).toContain('⏳ 暂无可用账号 · 自动等待恢复')
+      expect(writes('user_input')).toHaveLength(0)
+      // Quota returns and an account is picked: the 🚀 header stops saying 选号中.
+      bindProcessCodexAccount(proc, 'default', false)
+      proc.emit('codex_account_changed', { accountId: 'default', previousAccountId: null, diagnostics: [] })
+      await waitUntil(() => writes('user_input').length === 1)
+      expect(writes('user_input')[0].header.title.content).toBe('📥 收到 (1) 🚀 · 账号 Codex·默认')
+      // The queued input starts the native turn; the wait label must not linger until the first output.
+      proc.turnRetry = null
+      proc.sessionId = 'picked-thread'
+      proc.emit('init', { session_id: proc.sessionId })
+      proc.emit('turn_started', { turn_id: 'first' })
+      await cardkit.flush(turn.cardId)
+      expect(writes('footer').at(-1).content).toContain('Thinking')
+      expect(writes('footer').at(-1).content).not.toContain('自动等待恢复')
+    } finally {
+      proc.alive = false
       session.stopFooterStatus(session.currentTurn)
       if (session.currentTurn) await cardkit.dispose(session.currentTurn.cardId)
     }
@@ -7574,6 +8088,68 @@ describe('Session lifecycle reliability', () => {
     expect(session.shouldRevive()).toBe(false)
   })
 
+  test('a daemon restore waiting for Codex quota says so and queues messages for the original conversation instead of reporting a failed restore', async () => {
+    const session = new Session('daemon-restore-quota', 'chat_id') as any
+    session.selectedProvider = 'codex'
+    const ref = { provider: 'codex' as const, sessionId: 'thread-quota', cwd: session.workDir }
+    session.lastSessionRef = ref
+    session.lastSessionId = ref.sessionId
+    resumeRefs.set(`${session.sessionName}:codex`, ref)
+    // 全部账号都在等额度：进程续接原会话，还没选出账号。
+    const proc = new FakeAgentProc('codex') as any
+    proc.quotaWaitPromise = () => Promise.resolve()
+    proc.turnRetry = { reason: 'quota', phase: 'waiting', attempt: 0, delayMs: 60_000, message: '暂无可用账号 · 自动等待恢复' }
+    let spawns = 0
+    session.spawnAgent = (resumeRef: any) => { spawns++; expect(resumeRef).toEqual(ref); return proc }
+    session.waitForCodexInitialization = async () => ({ state: 'waiting_quota' })
+    try {
+      expect(await session.restoreAfterDaemonRestart()).toBe(true)
+      expect(session.status).toBe('starting')
+      expect(session.daemonRestoreRequired).toBe(true)
+      await session.onUserMessage('额度恢复后接着做')
+      expect(sentTexts.join('\n')).not.toContain('恢复尚未成功')
+      expect(sentTexts.at(-1)).toContain('正在等待 Codex 额度恢复')
+      // 交给续接原会话的进程排队，不新建会话。
+      expect(spawns).toBe(1)
+      expect(proc.sentTexts).toEqual(['额度恢复后接着做'])
+      expect(session.lastSessionId).toBe(ref.sessionId)
+      // 等待以失败结束（不再处于额度等待）：仍按恢复失败处理，消息不送出。
+      proc.turnRetry = null
+      await session.onUserMessage('不得送出')
+      expect(proc.sentTexts).toHaveLength(1)
+      expect(sentTexts.at(-1)).toContain('恢复尚未成功')
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('restart continuation during the Codex quota wait sends nothing and names the wait instead of a failed restore', async () => {
+    const { RestartContinuationQuotaWaitError, restartContinuationFailureText } = await import('./daemon-session-recovery')
+    const session = new Session('daemon-continue-quota', 'chat_id') as any
+    session.selectedProvider = 'codex'
+    const ref = { provider: 'codex' as const, sessionId: 'thread-continue-quota', cwd: session.workDir }
+    session.lastSessionRef = ref
+    session.lastSessionId = ref.sessionId
+    resumeRefs.set(`${session.sessionName}:codex`, ref)
+    const proc = new FakeAgentProc('codex') as any
+    proc.quotaWaitPromise = () => Promise.resolve()
+    proc.turnRetry = { reason: 'quota', phase: 'waiting', attempt: 0, delayMs: 60_000, message: '暂无可用账号 · 自动等待恢复' }
+    session.spawnAgent = () => proc
+    session.waitForCodexInitialization = async () => ({ state: 'waiting_quota' })
+    try {
+      expect(await session.restoreAfterDaemonRestart()).toBe(true)
+      const waiting = await session.continueAfterDaemonRestart().then(() => undefined, (error: unknown) => error)
+      expect(waiting).toBeInstanceOf(RestartContinuationQuotaWaitError)
+      expect(restartContinuationFailureText(waiting))
+        .toBe('⚠️ 重启后未自动续接：所有 Codex 账号额度暂时用尽，额度恢复后在本群发一条消息即可在原会话继续。')
+      expect(proc.sentTexts).toEqual([])
+      // 等待以失败结束（不再处于额度等待）：其他原因的提示照旧。
+      proc.turnRetry = null
+      const failed = await session.continueAfterDaemonRestart().then(() => undefined, (error: unknown) => error)
+      expect(failed).not.toBeInstanceOf(RestartContinuationQuotaWaitError)
+      expect(restartContinuationFailureText(failed)).toBe('⚠️ 重启自动续接失败：原会话尚未恢复为空闲可用状态，未发送自动续接请求')
+      expect(proc.sentTexts).toEqual([])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
   test('explicit fresh start clears a failed daemon recovery guard', async () => {
     const session = new Session('daemon-restore-fresh', 'chat_id') as any
     session.selectedProvider = 'codex'
@@ -8276,6 +8852,37 @@ describe('Session lifecycle reliability', () => {
     }
   })
 
+  test('a stop after the group is gone only cleans up locally: no card ending or notice is attempted or waited for', async () => {
+    const session = new Session('gone-chat-stop', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'thread-gone')
+    session.proc = proc
+    session.status = 'working'
+    const turn = turnState('card_gone_chat')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    // A dissolved group: anything that waited on Feishu output here would never finish.
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ method: String(init?.method ?? 'GET'), path: new URL(String(input)).pathname, body: null })
+      return await new Promise<Response>(() => {})
+    }) as typeof fetch
+    try {
+      const outcome = await Promise.race([
+        session.stop('群已解散', { announce: true, chatGone: true }).then(() => 'stopped'),
+        new Promise(resolve => setTimeout(() => resolve('waiting on Feishu'), 2_000)),
+      ])
+      expect(outcome).toBe('stopped')
+      expect(calls).toEqual([])
+      expect(sentTexts).toEqual([])
+      expect(sentRawTexts).toEqual([])
+      expect(session.currentTurn).toBeNull()
+      expect(session.status).toBe('stopped')
+      expect(proc.killCalls).toBe(1)
+      expect(session.proc).toBeNull()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+    } finally { session.dispose() }
+  })
+
   test('keeps CardKit state and sends fallback when the terminal footer transaction misses', async () => {
     const session = new Session('terminal-miss', 'chat_id') as any
     const turn = turnState('card_terminal_miss')
@@ -8296,6 +8903,7 @@ describe('Session lifecycle reliability', () => {
       }
       return baseFetch(input, init)
     }) as typeof fetch
+    const retained = spyOn(cardkit, 'disposeLater')
 
     try {
       await session.closeTurnCard()
@@ -8307,7 +8915,10 @@ describe('Session lifecycle reliability', () => {
       // A disposed card returns false immediately. A successful repair PATCH
       // proves closeTurnCard deliberately retained the state after the miss.
       expect(await cardkit.patchSettingsChecked(turn.cardId, { config: { streaming_mode: false } })).toBe(true)
+      // 保留有期限：到期回收，不让这一轮与 Session 永久驻留内存。
+      expect(retained).toHaveBeenCalledWith(turn.cardId)
     } finally {
+      retained.mockRestore()
       globalThis.fetch = baseFetch
       await cardkit.dispose(turn.cardId)
     }
@@ -9666,6 +10277,52 @@ describe('Session task-end notifications', () => {
     }
   })
 
+  test('work started and settled inside an open turn never pushes the previous card', async () => {
+    // 本轮启动、又在本轮内结束的后台任务由本轮收尾决定推送；本轮不推送（换卡失败、终态收尾）时不能改推上一轮的旧卡。
+    for (const cardRotationFailed of [false, true]) {
+      urgentPushes.length = 0
+      const session = new Session('probe', 'chat_id') as any
+      session.lastUserOpenId = 'ou_user'
+      try {
+        await closeWith(session, { ...turnState('card_previous'), messageId: 'om_previous_turn' })
+        expect(urgentPushes).toEqual([['om_previous_turn', ['ou_user']]])
+        const turn = { ...turnState('card_open'), messageId: 'om_open_turn', cardRotationFailed }
+        session.currentTurn = turn
+        session.applyBgStore({ active: [task('running')], pending: [] })
+        session.backgroundTasks = [task('completed')]
+        session.noteBackgroundWorkSettled()
+        expect(session.completionPushPending).toBeNull()
+        await closeWith(session, turn, '⚠️ Codex 出错,用户已介入')
+        session.clearCompletionNoticeTimer()
+        await session.deliverCompletionNotice()
+        expect(urgentPushes).toEqual([['om_previous_turn', ['ou_user']]])
+      } finally {
+        session.dispose()
+      }
+    }
+  })
+
+  test('a push owed by an earlier close survives a settle inside the next turn', async () => {
+    // 上一轮收尾时后台还在跑而欠下的推送是显式意图：任务在下一轮进行中结束时照样保留并记下这一代。
+    const session = new Session('probe', 'chat_id') as any
+    session.lastUserOpenId = 'ou_user'
+    session.backgroundTasks = [task('running')]
+    try {
+      await closeWith(session, { ...turnState('card_owing'), messageId: 'om_owing_turn' })
+      expect(session.completionPushPending).toEqual({ messageId: 'om_owing_turn', userOpenId: 'ou_user' })
+      session.currentTurn = { ...turnState('card_next'), messageId: 'om_next_turn' }
+      session.backgroundTasks = [task('completed')]
+      session.noteBackgroundWorkSettled()
+      expect(session.completionPushPending).toEqual({ messageId: 'om_owing_turn', userOpenId: 'ou_user', taskEndGeneration: 0 })
+      await closeWith(session, session.currentTurn, '⚠️ Codex 出错,用户已介入')
+      session.clearCompletionNoticeTimer()
+      await session.deliverCompletionNotice()
+      expect(urgentPushes).toEqual([['om_owing_turn', ['ou_user']]])
+    } finally {
+      session.dispose()
+    }
+  })
+
   test('a session that already pushed once still pushes continuation turns that finish', async () => {
     // 常态是会话此前已推送过：⏰ 唤醒、DSH「继续执行」与恢复轮完成时仍要推给最后发送者。
     const session = new Session('probe', 'chat_id') as any
@@ -10423,6 +11080,27 @@ describe('Session with Antigravity CLI', () => {
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
+  test('an answer the agy question form cannot carry is declined: the panel turns ❌ with the reason instead of ✅, and the turn goes on', async () => {
+    const optionsOnly = { type: 'object', properties: { q1: { type: 'string', title: '选哪个？', oneOf: [{ const: '1', title: '甲' }, { const: '2', title: '乙' }] } } }
+    const { session, fake, idle } = await realAgySession('agy-ask-declined', () => ({ acp: { prompts: [{ events: [
+      { request: { method: 'elicitation/create', params: { toolCallId: 'call_q', mode: 'form', message: 'q', requestedSchema: optionsOnly } } },
+      acpText('没有收到回答，按默认继续。'),
+    ] }] } }))
+    try {
+      await session.onUserMessage('问我一个问题', [], 'ou_user', 'om_agy_ask')
+      await waitUntil(() => session.hasPendingAsk(), 10_000)
+      await session.onAskMessageAnswer('丙', 'ou_user', 'om_agy_answer')
+      await waitUntil(() => idle() && JSON.stringify(calls).includes('没有收到回答，按默认继续。'), 10_000)
+      const answers = fake.log().filter(entry => entry.type === 'acp-answer').map(entry => entry.message.result)
+      expect(answers).toEqual([{ action: 'decline' }])
+      const written = JSON.stringify(calls)
+      expect(written).toContain('❌ 回答未送达 · 1/1')
+      expect(written).not.toContain('已回答 · 1/1')
+      expect(sentRawTexts).toContain('⚠️ Antigravity 回答未送达，已拒绝该提问：「选哪个？」只能从选项中选择，没有自由回答：丙')
+      expect(addedReactions.some(([messageId]) => messageId === 'om_agy_answer')).toBe(false)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
   test('🧠 for Antigravity is the plain share of the real context window reported by usage_update (no Codex baseline)', async () => {
     const { session, prompts, idle } = await realAgySession('agy-context', () => ({ acp: { prompts: [
       { events: [acpText('看完了。'), { sessionUpdate: 'usage_update', used: 100_000, size: 1_048_576 }] },
@@ -10452,6 +11130,95 @@ describe('Session with Antigravity CLI', () => {
       expect(boundResumes).toContainEqual([session.sessionName, 'conv-saved', 'agy'])
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
+
+  test('a model chosen while agy runs is saved only after agy takes it: a rejected one is not saved and restart resumes on the confirmed model', async () => {
+    const { session, fake, prompts, spawns, requests, idle } = await realAgySession('agy-model-mid-turn', () => ({ acp: {
+      newSessionId: 'conv-model', badModels: ['typo-model-xhigh'],
+      prompts: [{ events: [acpText('处理中。'), { delayMs: 500 }, acpText('完成。')] }],
+    } }))
+    const { AgyProcess } = await import('./agy-process')
+    const source = session.currentTokenSource()
+    // 进程按会话保存的选择启动（restart 用的就是它）；补录的 typo-model 在目录里，agy 却不认。
+    session.spawnAgent = (resumeRef?: any, explicitLaunch?: any) => new AgyProcess({
+      workDir: fake.dir, tokenSourceId: 'agy', command: source.agyCommand, model: session.selectedModel,
+      effort: session.selectedEffort, modelSlug: `${session.selectedModel}-${session.selectedEffort}`,
+      resolveModelSlug: (model: string, effort: string) => `${model}-${effort}`,
+      launch: explicitLaunch ?? (resumeRef ? { kind: 'resume', source: resumeRef } : { kind: 'fresh' }),
+      hostEnv: fake.env, timing: { interruptGraceMs: 1_500, stopGraceMs: 300, closeAfterExitMs: 200 },
+    })
+    session.modelPanels.set('agy-models', { models: [{ provider: 'agy', sourceId: 'agy', model: 'typo-model',
+      displayName: 'typo-model', efforts: [{ effort: 'xhigh' }] }] })
+    const save = spyOn(feishu, 'bindSessionModelChecked')
+    const setModel = () => requests('session/set_model').map(message => message.params.modelId)
+    try {
+      await session.onUserMessage('跑任务', [], 'ou_user', 'om_agy_model_1')
+      await waitUntil(() => prompts().length === 1 && session.currentTurn !== null, 10_000)
+      const result = await session.onModelEffortSelect('typo-model', 'xhigh', 'agy-models', '', 'agy')
+      // 本轮结束后才下发，agy 拒绝：选择不保存，进程留在确认过的模型上。
+      expect(result.ok).toBe(false)
+      expect(result.message).toContain('Unknown model ID: typo-model-xhigh')
+      expect(result.message).toContain('本次完整设置未保存')
+      expect(save.mock.calls.some(call => call[2] === 'typo-model')).toBe(false)
+      expect(session.selectedModel).toBe('gemini-4-neon')
+      expect(session.proc.lastModel).toBe('gemini-4-neon')
+      expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'typo-model-xhigh'])
+      await waitUntil(() => idle(), 10_000)
+      expect(await session.restart(true, { announce: false })).toBe(true)
+      expect(spawns()).toHaveLength(2)
+      expect(requests('session/resume')[0].params.sessionId).toBe('conv-model')
+      expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'typo-model-xhigh', 'gemini-4-neon-xhigh'])
+      expect(session.proc.isAlive()).toBe(true)
+      expect(session.proc.sessionId).toBe('conv-model')
+    } finally {
+      save.mockRestore()
+      await session.stop('测试收尾', { announce: false })
+    }
+  }, 20_000)
+
+  test('a catalog model chosen while agy runs is saved at once and holds no message; it goes out right before the next turn', async () => {
+    const { session, fake, prompts, requests, idle } = await realAgySession('agy-model-catalog-mid-turn', () => ({ acp: {
+      newSessionId: 'conv-catalog',
+      prompts: [{ events: [acpText('处理中。'), { waitForSteer: true }, acpText('已按补充处理。')] }, {}, { events: [acpText('换模型后回答。')] }],
+    } }))
+    const { AgyProcess } = await import('./agy-process')
+    const source = session.currentTokenSource()
+    session.spawnAgent = (resumeRef?: any, explicitLaunch?: any) => new AgyProcess({
+      workDir: fake.dir, tokenSourceId: 'agy', command: source.agyCommand, model: session.selectedModel,
+      effort: session.selectedEffort, modelSlug: `${session.selectedModel}-${session.selectedEffort}`,
+      resolveModelSlug: (model: string, effort: string) => `${model}-${effort}`,
+      // gemini-4-carbon/low 是 agy models 列出的目录项（来源的 effortModelIds 里有它）。
+      isCatalogModel: (model: string) => model === 'gemini-4-carbon',
+      launch: explicitLaunch ?? (resumeRef ? { kind: 'resume', source: resumeRef } : { kind: 'fresh' }),
+      hostEnv: fake.env, timing: { interruptGraceMs: 1_500, stopGraceMs: 300, closeAfterExitMs: 200 },
+    })
+    session.modelPanels.set('agy-models', { models: [{ provider: 'agy', sourceId: 'agy', model: 'gemini-4-carbon',
+      displayName: 'Gemini 4 Carbon', efforts: [{ effort: 'low' }] }] })
+    const save = spyOn(feishu, 'bindSessionModelChecked')
+    const setModel = () => requests('session/set_model').map(message => message.params.modelId)
+    try {
+      await session.onUserMessage('跑任务', [], 'ou_user', 'om_agy_catalog_1')
+      await waitUntil(() => prompts().length === 1 && session.currentTurn !== null, 10_000)
+      const result = await session.onModelEffortSelect('gemini-4-carbon', 'low', 'agy-models', '', 'agy')
+      expect(result.ok).toBe(true)
+      expect(result.pending).toBeUndefined()
+      expect(save.mock.calls.some(call => call[2] === 'gemini-4-carbon')).toBe(true)
+      expect(session.selectedModel).toBe('gemini-4-carbon')
+      expect(session.modelSettingsBlockReason()).toBeNull()
+      // 本轮还在用原模型，没有下发；这时发的消息照常追加进本轮，不被「确认中」拦下。
+      expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
+      await session.onUserMessage('补充', [], 'ou_user', 'om_agy_catalog_2')
+      await waitUntil(() => idle() && prompts().length === 2 && JSON.stringify(calls).includes('已按补充处理。'), 10_000)
+      expect(prompts()[1]).toBe('补充')
+      expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
+      await session.onUserMessage('下一条', [], 'ou_user', 'om_agy_catalog_3')
+      await waitUntil(() => idle() && prompts().length === 3 && JSON.stringify(calls).includes('换模型后回答。'), 10_000)
+      expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-low'])
+      expect(session.proc.lastModel).toBe('gemini-4-carbon')
+    } finally {
+      save.mockRestore()
+      await session.stop('测试收尾', { announce: false })
+    }
+  }, 20_000)
 
   function agySession(name: string) {
     const session = new Session(name, 'chat_id') as any
@@ -10598,6 +11365,7 @@ describe('Session with Antigravity CLI', () => {
       ],
     } }))
     resumeRefs.set('agy-other-group:agy', { provider: 'agy', sessionId: 'conv-bound', cwd: fake.dir })
+    preferredChatForSession.set('agy-other-group', 'chat_other')
     resumeRefs.set('agy-rs-guard:agy', { provider: 'agy', sessionId: 'conv-mine', cwd: fake.dir })
     session.lastSessionRef = { provider: 'agy', sessionId: 'conv-mine', cwd: fake.dir }
     session.lastSessionId = 'conv-mine'
@@ -10629,6 +11397,77 @@ describe('Session with Antigravity CLI', () => {
       peer.dispose()
       await session.stop('测试收尾', { announce: false })
     }
+  })
+
+  test('rs onto a different agy conversation starts its turn numbering and counters afresh; resuming the group\'s own conversation keeps them', async () => {
+    const { session, fake } = await realAgySession('agy-rs-counters', dir => ({ acp: {
+      sessions: [
+        { sessionId: 'conv-counters-other', cwd: dir, title: '另一段会话', updatedAt: '2026-11-29T07:40:00Z' },
+        { sessionId: 'conv-counters-mine', cwd: dir, title: '本群的会话', updatedAt: '2026-11-29T07:41:00Z' },
+      ],
+    } }))
+    session.lastSessionRef = { provider: 'agy', sessionId: 'conv-counters-mine', cwd: fake.dir }
+    session.lastSessionId = 'conv-counters-mine'
+    const goal = { objective: '上一段会话的目标', status: 'in_progress' }
+    session.turnCounter = 7
+    session.currentGoal = goal
+    session.cumStats = { tokens: 123, costUsd: 0, turns: 4 }
+    session.lastTurnDelta = { tokens: 12, costUsd: 0, durationMs: 900 }
+    const pick = async (preview: string) => {
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      const choice = resumePick(sentCards.at(-1), preview)
+      expect((await session.onResumeSelect(choice.panelId, choice.choiceId, 'ou_user')).ok).toBe(true)
+    }
+    try {
+      await pick('本群的会话')
+      expect(session.turnCounter).toBe(7)
+      expect(session.currentGoal).toBe(goal)
+      await session.stop('换一段会话', { announce: false })
+      await pick('另一段会话')
+      expect(session.lastSessionId).toBe('conv-counters-other')
+      expect(session.turnCounter).toBe(0)
+      expect(session.currentGoal).toBeNull()
+      expect(session.cumStats).toEqual({ tokens: 0, costUsd: 0, turns: 0 })
+      expect(session.lastTurnDelta).toBeNull()
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('rs: another group whose name normalizes to the same session name and runs the conversation still blocks it', async () => {
+    const { session, spawns } = await realAgySession('agy-rs-twin', dir => ({ acp: {
+      sessions: [{ sessionId: 'conv-twin', cwd: dir, title: '同名群正在跑的会话', updatedAt: '2026-11-29T07:40:00Z' }],
+    } }))
+    // daemon 按 chat_id 登记会话：`my proj` 与 `my_proj` 两个群各有一个同名 Session，同一工作目录。
+    const twin = new Session('agy-rs-twin', 'chat_twin') as any
+    twin.proc = new FakeAgentProc('agy', 'conv-twin', 'agy') as any
+    try {
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      const pick = resumePick(sentCards.at(-1), '同名群正在跑的会话')
+      const refused = await session.onResumeSelect(pick.panelId, pick.choiceId, 'ou_user')
+      expect(refused.ok).toBe(false)
+      expect(refused.message).toContain('该会话已在另一个同名群「agy-rs-twin」中使用')
+      expect(spawns()).toEqual([])
+      expect(session.isRunning()).toBe(false)
+    } finally {
+      twin.dispose()
+      await session.stop('测试收尾', { announce: false })
+    }
+  })
+
+  test('rs: a resume point left under a group name that no group uses any more (the group was renamed) does not block the conversation', async () => {
+    const { session, fake, requests } = await realAgySession('agy-rs-renamed', dir => ({ acp: {
+      sessions: [{ sessionId: 'conv-renamed', cwd: dir, title: '改名前保存的会话', updatedAt: '2026-11-29T07:41:00Z' }],
+    } }))
+    // 已停止的群改名：sessionFor 解除了旧群名的绑定，旧群名保存的续接点仍在（改回原名时还能接上）。
+    resumeRefs.set('agy-rs-renamed*old:agy', { provider: 'agy', sessionId: 'conv-renamed', cwd: fake.dir })
+    try {
+      expect(await session.runCommand('rs', 'ou_user')).toBe(true)
+      const renamed = resumePick(sentCards.at(-1), '改名前保存的会话')
+      const result = await session.onResumeSelect(renamed.panelId, renamed.choiceId, 'ou_user')
+      expect(result.ok).toBe(true)
+      expect(requests('session/resume').map(message => message.params.sessionId)).toEqual(['conv-renamed'])
+      // 旧群名的续接点不动：只是不再把它当作别的群在用。
+      expect(resumeRefs.get('agy-rs-renamed*old:agy')?.sessionId).toBe('conv-renamed')
+    } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
   test('rs while the Antigravity process runs keeps the restart semantics', async () => {

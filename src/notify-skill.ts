@@ -73,9 +73,12 @@ Body (JSON):
 | \`allow_reply\` |   | Boolean, default false. Selects the custom text reply type; cannot be combined with nonempty \`buttons\`. Only this type has a fixed 「回复」 button at the bottom. Clicking sends a separate 「等待用户输入」 card; the clicker's next text in that conversation is returned to the caller. |
 | \`callback\` |   | Optional loopback HTTP URL (e.g. \`http://127.0.0.1:9999/hook\`) — **push mode**: the daemon POSTs the button choice or submitted text here. Must be \`http://\` on \`127.0.0.1\` / \`localhost\` / \`::1\`. Omit for **pull mode** (see below). |
 
-Response: \`200 {ok, message_id, notify_id?}\` (notify_id returned
+Response: \`200 {ok, message_id, notify_id?, image_errors?}\` (notify_id returned
 when buttons are present or allow_reply is true) / \`400\` bad params / \`404\` project not
 bound to a conversation / \`413\` JSON body exceeds 4 MiB / \`502\` Feishu / Lark API rejected.
+\`image_errors\` (\`[{index, src, error}]\`, \`index\` = position in \`images\`) lists images that
+failed to upload; the card itself was sent and shows them in red, so do not resend it. Paths,
+emails and IM ids in \`src\` / \`error\` are redacted.
 
 \`GET /notify/result/<notify_id>\` — pull the verdict with no callback
 server: \`{notify_id, project, message_id, resolved, unknown, button?,

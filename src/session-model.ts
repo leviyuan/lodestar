@@ -240,7 +240,14 @@ function refreshModelPanel(s: Session, source: TokenSource, panelId: string, mod
   const current = (expected = panel) => Session.all.has(s) && !s.modelSettingsChangesClosed
     && s.modelPanelRefreshEpoch === epoch && s.modelPanels.get(panelId) === expected && s.tokenSource(source.id) === source
     && source.spawnRevision === revision && (accountId === undefined || s.tokenSourceAccountId(source.id) === accountId)
-  const stale = (): ModelActionResult => ({ ok: false, message: '模型面板或账号已变化，本次刷新未覆盖当前面板，请重新打开模型列表。', canPresent: () => false })
+  // 作废的刷新不覆盖已被更新操作接手的面板；面板仍停在本次的「⏳ 模型目录刷新中」（期间 stop/kill/restart，或账号、
+  // 来源变化）时写成终态，不能让卡片一直转圈。
+  const staleMessage = '会话已停止或重启，或账号已变化：本次刷新没有写入面板，请重新打开模型列表。'
+  const stale = (): ModelActionResult => ({
+    ok: false, message: staleMessage,
+    canPresent: () => Session.all.has(s) && !s.modelSettingsChangesClosed && s.modelPanels.get(panelId) === panel,
+    card: cards.selectionResultCard({ title: '模型目录刷新已作废', message: staleMessage, ok: false }),
+  })
   const failed = (message: string): ModelActionResult => ({
     ok: false, message, canPresent: () => current(),
     card: cards.selectionResultCard({ title: '模型目录刷新失败', message, ok: false }),
@@ -372,9 +379,18 @@ export async function onModelListEdit(
     return { ok: false, message: '模型管理选项已失效，请重新发送 md' }
   }
   if (action === 'delete') {
-    const users = [...Session.all].filter(session => session.currentTokenSource()?.id === sourceId
+    // 已加载的会话看实际状态，未加载的看持久化的选择（否则删除后它们留下悬空的模型）。
+    // 拒绝回执发在本群：其他群名不回显，只报数量。
+    const loaded = [...Session.all]
+    const users = loaded.filter(session => session.currentTokenSource()?.id === sourceId
       && session.currentModelLabel() === model.replace(/\[1m\]$/, ''))
-    if (users.length) return { ok: false, message: `补录模型仍被会话 ${users.map(session => session.sessionName).join('、')} 选用，请先切换再删除` }
+    const saved = feishu.sessionNamesSelectingModel(sourceId, model)
+      .filter(name => !loaded.some(session => session.sessionName === name))
+    const self = users.includes(s)
+    const others = users.length - (self ? 1 : 0) + saved.length
+    if (self || others) {
+      return { ok: false, message: `补录模型仍被${self ? '本群' : ''}${self && others ? '及' : ''}${others ? `其他 ${others} 个会话` : ''}选用，请先切换再删除` }
+    }
   }
   try {
     if (action === 'delete') await removeCustomTokenSourceModel(sourceId, model, s.tokenSourceAccountId(sourceId))
@@ -404,6 +420,9 @@ export async function onModelCustomPrompt(
   const ts = s.tokenSource(sourceIdRaw.trim())
   if (!ts) return { ok: false, message: `未知账号: ${sourceIdRaw}` }
   if (!ts.enabled) return { ok: false, message: `${ts.display} 未配置` }
+  // 中转站模型只来自站点目录与 [relay.<站点>] 的 models / custom_models，MD 不提供补录；
+  // 旧卡或伪造回调也不能把站点来源写成 [token_source.relay:…] 节。
+  if (ts.relaySiteId) return { ok: false, message: `${ts.display} 是中转站，MD 不提供补录；请在中转站配置的 models 或 custom_models 中添加模型` }
   const panelId = panelIdRaw.trim()
   if (!panelId) return { ok: false, message: '补录面板缺少 panel_id，请重新发送 model' }
   s.modelCustomPrompt = { sourceId: ts.id, panelId, cardMessageId }
@@ -591,6 +610,18 @@ export async function onModelPanelCancel(
     message: '已取消',
     card: cards.modelCancelledCard(s.sessionName),
   }
+}
+
+/** 补录等待态只属于点出它的那次模型操作：会话控制命令（stop/kill/restart/clear）与新的 md、选账号、选模型都放弃它，
+ *  提示卡改成「已取消」，之后的普通消息照常送给 Agent，不会在很久以后被当成模型名写进配置。 */
+export function abandonModelCustomPrompt(s: Session): void {
+  const pending = s.modelCustomPrompt
+  if (!pending) return
+  s.modelCustomPrompt = null
+  if (!pending.cardMessageId) return
+  void feishu.updateCard(pending.cardMessageId, cards.modelCancelledCard(s.sessionName)).catch(error => {
+    logError('session-model: abandoned custom model prompt card update failed', error)
+  })
 }
 
 /** 取消按钮(旧副本删除:见上方带补录态清理的版本)。 */

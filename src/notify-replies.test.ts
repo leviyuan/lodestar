@@ -550,6 +550,23 @@ describe('notification text reply workflow', () => {
     expect(h.notices.every(text => text.includes(diagnostic))).toBe(true)
   })
 
+  test('Feishu rejections shown in the toast, group notices and both cards drop echoed member ids', async () => {
+    const member = `ou_${'0123456789abcdef'.repeat(2)}`
+    register(registration())
+    const h = harness()
+    h.controls.send = async () => false
+    h.controls.sendFailure = { code: 230002, msg: `bot is invisible to user ids: [${member}]`, log_id: 'open-log' }
+    expect((await h.open()).message).toContain('code=230002 message=bot is invisible to user ids: […] log_id=open-log')
+    h.controls.send = async () => true
+    await h.open()
+    h.controls.update = async () => { throw { code: 300121, msg: `replace rejected for user ids: [${member}]`, log_id: 'receipt-log' } }
+    expect(await h.runtime.consume(incoming())).toBe(true)
+    // The reply card, the notification card and the notices all carry the failure without the id.
+    const shown = [...h.notices, ...h.updated.map(entry => JSON.stringify(entry.card))]
+    expect(shown.filter(text => text.includes('replace rejected for user ids: […]')).length).toBeGreaterThanOrEqual(3)
+    expect(shown.some(text => text.includes(member))).toBe(false)
+  })
+
   test('failure to send an error notice reports its diagnostics and retains the original failure', async () => {
     register(registration())
     const h = harness()

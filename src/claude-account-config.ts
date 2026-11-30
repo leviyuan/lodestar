@@ -18,6 +18,11 @@ function entry(path: string) {
   try { return lstatSync(path) }
   catch (error: any) { if (error.code === 'ENOENT') return null; throw error }
 }
+/** The entry's target, or null when it is a link that cannot be followed (dangling or looping). */
+function followed(path: string) {
+  try { return statSync(path) }
+  catch (error: any) { if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return null; throw error }
+}
 function contains(parent: string, child: string): boolean {
   const path = relative(parent, child)
   return !path || (!isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`))
@@ -44,10 +49,17 @@ export function syncClaudeAccountConfig(accountDir: string, sharedDir: string, e
     const names = new Set([...GLOBAL_DIRECTORIES, ...GLOBAL_FILES, ...readdirSync(shared), ...readdirSync(account)])
     // Validate sources before replacing any account entries. Missing global
     // files get dangling links, so a future global file is picked up directly.
-    const plan = [...names].filter(name => !isClaudeAccountPrivateEntry(name) && !excludedNames.has(name)).map(name => {
+    const plan = [...names].filter(name => !isClaudeAccountPrivateEntry(name) && !excludedNames.has(name)).flatMap(name => {
       const source = join(shared, name), destination = join(account, name)
       const sourceEntry = entry(source)
-      const sourceType = sourceEntry ? statSync(source) : null
+      const sourceType = sourceEntry ? followed(source) : null
+      if (sourceEntry && !sourceType) {
+        // A broken link for a known global resource stays an explicit failure. Any other link that
+        // cannot be followed (an editor lock file such as `.#CLAUDE.md`) has nothing to share: skip
+        // it and leave the account entry as it is, instead of failing every named account.
+        if (GLOBAL_DIRECTORIES.includes(name) || GLOBAL_FILES.includes(name)) statSync(source)
+        return []
+      }
       const isDirectory = sourceType?.isDirectory() ?? (GLOBAL_DIRECTORIES.includes(name) || !!entry(destination)?.isDirectory())
       if (sourceEntry?.isSymbolicLink()) {
         const target = realpathSync(source)
@@ -55,7 +67,7 @@ export function syncClaudeAccountConfig(accountDir: string, sharedDir: string, e
           throw new Error(`Claude 全局配置链接指向备注账号或其祖先，拒绝形成循环：${name}`)
         }
       }
-      return { source, destination, sourceEntry, isDirectory }
+      return [{ source, destination, sourceEntry, isDirectory }]
     })
     for (const { source, destination, sourceEntry, isDirectory } of plan) {
       if (isDirectory && !sourceEntry) mkdirSync(source, { recursive: true, mode: 0o700 })

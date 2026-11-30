@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { PerKeyActor, createPerChatAdmission } from './card-action-runtime'
-import { DaemonSessionRecovery, type RecoverableSession } from './daemon-session-recovery'
+import {
+  DaemonSessionRecovery, RestartContinuationQuotaWaitError, restartContinuationFailureText, type RecoverableSession,
+} from './daemon-session-recovery'
 import { drainDynamicWork } from './inflight-work'
 
 function deferred() {
@@ -150,6 +152,14 @@ describe('daemon session recovery', () => {
     expect(h.logs.join('\n')).toContain('session.recovery.continuation_failed')
     expect(h.logs.join('\n')).not.toContain('session.recovery.failed')
     expect(h.logs.join('\n')).not.toContain('alias')
+  })
+
+  test('the group notice says plainly that every Codex account waits for quota; other reasons stay verbatim', () => {
+    expect(restartContinuationFailureText(new RestartContinuationQuotaWaitError()))
+      .toBe('⚠️ 重启后未自动续接：所有 Codex 账号额度暂时用尽，额度恢复后在本群发一条消息即可在原会话继续。')
+    expect(restartContinuationFailureText(new Error('原会话尚未恢复为空闲可用状态，未发送自动续接请求')))
+      .toBe('⚠️ 重启自动续接失败：原会话尚未恢复为空闲可用状态，未发送自动续接请求')
+    expect(restartContinuationFailureText('submission unknown')).toBe('⚠️ 重启自动续接失败：submission unknown')
   })
 
   test('an interrupted early boot and a second restart preserve every unreadied session', async () => {

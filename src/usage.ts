@@ -10,6 +10,7 @@ import type { ChildProcessByStdio } from 'node:child_process'
 import { spawn } from 'cross-spawn'
 import type { Readable, Writable } from 'node:stream'
 import { resolveCodexBin } from './codex-process'
+import { scrubAgentHostEnv } from './agent-env'
 import { terminateProcessTree } from './process-tree'
 import { log, logError, logDiagnostic } from './log'
 import { EventEmitter } from 'node:events'
@@ -137,8 +138,15 @@ export function consumeCodexResetCredit(
       const generation = usageGenerations.get(accountId)
       let usage: UsageSnapshot
       try {
-        usage = await usageReads.read(accountId, async () => snapshotFromReadResponse(
-          await requestCodexQuotaWithRetry(() => app.request('account/rateLimits/read', {})), account.planType))
+        usage = await usageReads.read(accountId, async () => {
+          // The reset week is stamped from the server's read time; activation needs the real read interval.
+          let readStartedAt: number | undefined
+          const response = await requestCodexQuotaWithRetry(() => {
+            readStartedAt = Date.now()
+            return app.request('account/rateLimits/read', {})
+          })
+          return snapshotFromReadResponse(response, account.planType, readStartedAt)
+        })
       } catch (error) {
         usage = { state: 'network', reason: error instanceof Error ? error.message : String(error) }
       }
@@ -191,7 +199,8 @@ export class AppServerOnce extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       cwd: opts.cwd,
-      env: opts.env ?? codexAccounts.env(accountId, { ...process.env, ...config.codex.env }, true, opts.login),
+      // Same host-variable scrub as the Codex task process; the account home is set afterwards.
+      env: opts.env ?? codexAccounts.env(accountId, scrubAgentHostEnv({ ...process.env, ...config.codex.env }), true, opts.login),
     }) as ChildProcessByStdio<Writable, Readable, Readable>
     this.exitPromise = new Promise(resolve => { this.resolveExit = resolve })
     this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk))

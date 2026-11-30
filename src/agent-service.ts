@@ -40,12 +40,20 @@ let prunedRunIds: Set<string> | null = null
 function loadPrunedRunIds(dir = AGENT_RUNS_DIR): Set<string> {
   if (dir === AGENT_RUNS_DIR && prunedRunIds) return prunedRunIds
   const ids = new Set<string>()
-  try {
-    const value = JSON.parse(readFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), 'utf8'))
-    if (Array.isArray(value?.runs)) {
-      for (const id of value.runs) if (typeof id === 'string' && id) ids.add(id)
+  // 只有清单不存在才是“没有清理记录”。读不出或格式不符时不能当成空集合缓存，否则下一轮清理会只写入
+  // 新登记、覆盖历史记录：抛给调用方，清理本轮跳过并记日志，status 照常报读取错误。
+  let value: unknown
+  try { value = JSON.parse(readFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), 'utf8')) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw new Error(`${PRUNED_ARTIFACT_MANIFEST} is unreadable: ${messageOf(error)}`, { cause: error })
     }
-  } catch {}
+  }
+  if (value !== undefined) {
+    const runs = (value as { runs?: unknown } | null)?.runs
+    if (!Array.isArray(runs)) throw new Error(`${PRUNED_ARTIFACT_MANIFEST} is invalid: missing runs array`)
+    for (const id of runs) if (typeof id === 'string' && id) ids.add(id)
+  }
   if (dir === AGENT_RUNS_DIR) prunedRunIds = ids
   return ids
 }
@@ -121,11 +129,22 @@ export class AgentService {
     this.loadDurableRuns()
     // Prompt/output retention must also advance while the daemon stays up for
     // more than 30 days; boot alone only catches restarts.
-    this.retentionSweep = setInterval(() => {
-      try { pruneExpiredRunArtifacts() }
-      catch (e) { logError('agent-service: retention sweep failed', e) }
-    }, RUN_RETENTION_SWEEP_MS)
+    this.retentionSweep = setInterval(() => this.sweepRunText(), RUN_RETENTION_SWEEP_MS)
     this.retentionSweep.unref?.()
+  }
+
+  /** 每日清理。磁盘正文删掉后，内存里同一 run 的正文也按「已清理」返回，不能在 30 天后继续从内存回吐明文；
+   * 清单先于删除写入，所以删除失败的 run 同样按已清理处理。清单读不出时本轮跳过（上面已记日志）。 */
+  private sweepRunText(now = Date.now()): void {
+    try { pruneExpiredRunArtifacts(AGENT_RUNS_DIR, now) }
+    catch (e) { logError('agent-service: retention sweep failed', e) }
+    let pruned: Set<string>
+    try { pruned = loadPrunedRunIds() } catch { return }
+    for (const run of this.runs.values()) {
+      if (!pruned.has(run.snapshot.runId) || !isTerminal(run.snapshot.status)) continue
+      markRunTextPruned(run.snapshot)
+      run.artifactsUnloaded = false
+    }
   }
 
   rootPrincipal(session: Session): Extract<AgentPrincipal, { kind: 'session' }> {
@@ -139,6 +158,15 @@ export class AgentService {
 
   principalForCapability(capability: string): AgentPrincipal | null {
     return this.capabilities.get(capability) ?? null
+  }
+
+  /** 会话取消代次（stop/kill/restart、停机时前进）。`/agents` 请求鉴权时记下，读完请求体或外部探测之后核对：
+   * 变了说明期间会话已停止，不能沿用旧身份新建任务或改配置。 */
+  cancellationEpochFor(principal: AgentPrincipal): number {
+    const owner = principal.kind === 'session'
+      ? { kind: 'session' as const, name: principal.session.sessionName, chatId: principal.session.chatId, workDir: principal.session.workDir }
+      : principal.context.owner
+    return this.currentCancellationEpoch({ owner })
   }
 
   startRun(principal: AgentPrincipal, request: AgentRunRequest): Promise<AgentRunSnapshot> {
@@ -476,6 +504,9 @@ export class AgentService {
       } catch (error) {
         this.runs.set(runId, run)
         if (options.parentRunId) parent?.children.add(runId)
+        // Agent 没有启动，不存在重复执行：这条失败记录不占 request_id，调用方用同一编号重试会重新执行。
+        delete snapshot.requestId
+        delete snapshot.requestHash
         const reason = `Agent 卡片初始化失败，Agent 未启动: ${messageOf(error)}`
         for (const worker of workers) {
           worker.status = 'failed'

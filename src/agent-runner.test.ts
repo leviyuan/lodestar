@@ -1,8 +1,11 @@
 import { describe, expect, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { AgentWorkerFailure, collectAgentTurn } from './agent-runner'
+import { AgyAnswerNotRepresentableError } from './agy-process'
 import { bindProcessCodexAccount } from './codex-accounts'
 import * as liveCodexUsage from './codex-live-usage'
+import * as tokenSources from './token-source'
+import * as tokenSourceCache from './token-source-cache'
 
 class FakeProcess extends EventEmitter {
   provider = 'claude' as const
@@ -150,6 +153,22 @@ describe('delegated Codex final quota refresh', () => {
       expect(quota).not.toHaveBeenCalled()
       expect(proc.isAlive()).toBe(false)
     } finally { await handle.cancel(); quota.mockRestore() }
+  })
+
+  test('an Antigravity worker asks for a quota re-read when it ends, like the main session footer after an agy turn', async () => {
+    const proc = new FakeProcess() as any
+    proc.provider = 'agy'; proc.tokenSourceId = 'agy'
+    const agy = { id: 'agy', kind: 'agy' } as any
+    const lookup = spyOn(tokenSources, 'getTokenSourceForAccount').mockImplementation(id => id === 'agy' ? agy : undefined)
+    const refresh = spyOn(tokenSourceCache, 'refreshTokenSourceUsageSoon').mockImplementation(() => {})
+    const handle = collectAgentTurn(proc, 'work', {}, () => {})
+    try {
+      proc.emit('result', { is_error: false })
+      await handle.done
+      for (let i = 0; i < 50 && refresh.mock.calls.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(refresh.mock.calls[0]![0]).toBe(agy)
+    } finally { await handle.cancel(); lookup.mockRestore(); refresh.mockRestore() }
   })
 
   test.each(['before-result', 'during-quota', 'submission-error'])('stops without quota delay on %s', async scenario => {
@@ -377,6 +396,45 @@ describe('full delegated Agent runner', () => {
     handle.answer('second', { second: 'two' })
     expect(handle.pendingInput()).toBeNull()
     expect(proc.permissionResponses.map((response: any[]) => response[0])).toEqual(['first', 'second'])
+    proc.emit('result', { is_error: false })
+    await handle.done
+  })
+
+  test('an Antigravity conversation opened but never published (cancelled before its first prompt) is still registered as delegated', async () => {
+    const proc = new FakeProcess() as any
+    proc.provider = 'agy'; proc.tokenSourceId = 'agy'
+    proc.sessionId = null
+    proc.openedSessionId = 'agy-unpublished'
+    const remembered: Array<[string, string]> = []
+    const sessions: string[] = []
+    const refresh = spyOn(tokenSourceCache, 'refreshTokenSourceUsageSoon').mockImplementation(() => {})
+    const handle = collectAgentTurn(proc, 'work', { onSession: id => sessions.push(id) },
+      (provider, sessionId) => { remembered.push([provider, sessionId]) })
+    try {
+      await handle.cancel('cancelled by user')
+      expect(await handle.done.then(() => null, error => error)).toBeInstanceOf(AgentWorkerFailure)
+      expect(remembered).toEqual([['agy', 'agy-unpublished']])
+      // 只为把它排除出主群 rs：不当作这次任务的会话。
+      expect(sessions).toEqual([])
+    } finally { refresh.mockRestore() }
+  })
+
+  test('an answer the backend cannot carry fails the answer call and leaves the same question waiting for another answer', async () => {
+    const proc = new FakeProcess() as any
+    proc.sendPermissionResponse = (...args: any[]) => {
+      if (args[2]?.updatedInput?.answers?.q1 === '丙') throw new AgyAnswerNotRepresentableError('「选哪个？」只能从选项中选择，没有自由回答：丙')
+      proc.permissionResponses.push(args)
+    }
+    const handle = collectAgentTurn(proc, 'ask', {}, () => {})
+    proc.emit('can_use_tool', { request_id: 'ask', tool_name: 'AskUserQuestion',
+      input: { questions: [{ id: 'q1', question: '选哪个？', options: [{ label: '甲' }, { label: '乙' }] }] } })
+    expect(() => handle.answer('ask', { q1: '丙' }))
+      .toThrow('answer not delivered; the question is still waiting for an answer: 「选哪个？」只能从选项中选择，没有自由回答：丙')
+    expect(handle.pendingInput()?.requestId).toBe('ask')
+    expect(proc.permissionResponses).toEqual([])
+    handle.answer('ask', { q1: '乙' })
+    expect(handle.pendingInput()).toBeNull()
+    expect(proc.permissionResponses.map((response: any[]) => response[2].updatedInput.answers)).toEqual([{ q1: '乙' }])
     proc.emit('result', { is_error: false })
     await handle.done
   })

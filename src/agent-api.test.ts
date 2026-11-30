@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { createServer, request, type Server } from 'node:http'
+import { connect } from 'node:net'
 import { agentVisibleText, handleAgentRequest } from './agent-api'
 import { buildAgentIdentityCatalog } from './agent-identities'
 import { listTokenSources, registerTokenSource, resetTokenSourceRegistry, type TokenSource } from './token-source'
+import { loadConfig } from './config'
+import * as configModule from './config'
+import * as relayConfig from './relay-config'
 
 let server: Server | null = null
 afterEach(() => { server?.close(); server = null })
@@ -13,6 +17,7 @@ async function serve(onStart?: (request: any) => void, projectMode = false, runO
   const service = {
     rootPrincipal: () => ({ kind: 'session', session, depth: -1 }),
     principalForCapability: () => null,
+    cancellationEpochFor: () => 0,
     async startRun(principal: any, request: any) {
       onStart?.(request)
       current = {
@@ -84,6 +89,9 @@ test('agent-visible path redaction recognizes any absolute path form but leaves 
     ['cwd:/opt/alpha-team', 'cwd:<path>'],
     ['--dir=/home/alice/alpha-team', '--dir=<path>'],
     ['thread omt_0123456789abcdef0123', 'thread <id>'],
+    // Proxy/upstream URL accounts, including an unescaped `@` in the password.
+    ['proxy http://alice:secret@127.0.0.1:7890 refused', 'proxy http://<credentials>@127.0.0.1:7890 refused'],
+    ['HTTP 401 for https://user:p@ss@gateway.example/v1/models', 'HTTP 401 for https://<credentials>@gateway.example/v1/models'],
   ]
   for (const [input, expected] of hidden) expect(agentVisibleText(input)).toBe(expected)
   const kept = [
@@ -231,6 +239,94 @@ describe('delegated Agent HTTP API', () => {
     } finally { globalThis.fetch = originalFetch }
   })
 
+  test('a pasted relay api_key with surrounding whitespace is trimmed before the endpoint test', async () => {
+    const originalFetch = globalThis.fetch
+    const authorizations: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('http://127.0.0.1:')) return originalFetch(input, init)
+      authorizations.push(new Headers(init?.headers).get('authorization') ?? 'MISS')
+      return Response.json({ data: [{ id: 'model-a', name: 'Model A' }] })
+    }) as unknown as typeof fetch
+    try {
+      const base = await serve()
+      const response = await fetch(`${base}/agents/relays/test`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+        body: JSON.stringify({ site_id: 'demo', protocol: 'openai', base_url: 'https://gateway.test/v1', api_key: '  relay-key\r\n' }),
+      })
+      expect(response.status).toBe(200)
+      expect(authorizations).toEqual(['Bearer relay-key'])
+    } finally { globalThis.fetch = originalFetch }
+  })
+
+  test('relay reload results redact source catalog errors like other Agent-visible diagnostics', async () => {
+    const reload = spyOn(relayConfig, 'reloadRelays').mockResolvedValue([
+      { id: 'relay:demo:codex', siteId: 'demo', agent: 'codex', display: 'demo', enabled: true, status: 'failed', models: [],
+        error: 'DSH exited\nruntime /Users/alice/.local/share/lodestar/agent-runtimes/dsh\nproxy http://u:pw@127.0.0.1:7890\nmail alice@corp.example' },
+      { id: 'relay:demo:dsh', siteId: 'demo', agent: 'dsh', display: 'demo', enabled: true, status: 'ready', models: ['m'] },
+    ])
+    try {
+      const base = await serve()
+      const response = await fetch(`${base}/agents/relays/reload`, {
+        method: 'POST', headers: { authorization: 'Bearer secret', 'content-type': 'application/json' }, body: '{"site_id":"demo"}',
+      })
+      expect(response.status).toBe(200)
+      const value = await response.json() as any
+      expect(value.sources[0].error).toBe('DSH exited\nruntime <path>\nproxy http://<credentials>@127.0.0.1:7890\nmail <email>')
+      expect(value.sources[1]).toEqual({ id: 'relay:demo:dsh', siteId: 'demo', agent: 'dsh', display: 'demo', enabled: true, status: 'ready', models: ['m'] })
+      expect(reload).toHaveBeenCalledWith('demo')
+    } finally { reload.mockRestore() }
+  })
+
+  test('an uppercase relay site_id is refused before any upstream request: Codex provider ids are lowercase', async () => {
+    const originalFetch = globalThis.fetch
+    let upstream = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('http://127.0.0.1:')) return originalFetch(input, init)
+      upstream++
+      return Response.json({ data: [] })
+    }) as unknown as typeof fetch
+    try {
+      const base = await serve()
+      for (const path of ['/agents/relays/test', '/agents/relays/configure']) {
+        const response = await fetch(`${base}${path}`, {
+          method: 'POST',
+          headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+          body: JSON.stringify({ site_id: 'OpenAIProxy', protocol: 'openai', base_url: 'https://gateway.test/v1', api_key: 'relay-key' }),
+        })
+        expect(response.status).toBe(409)
+        expect(((await response.json()) as { error: string }).error).toContain('lowercase')
+      }
+      expect(upstream).toBe(0)
+    } finally { globalThis.fetch = originalFetch }
+  })
+
+  test('a relay site_id sharing another site\'s Codex provider id is refused before any upstream request', async () => {
+    const originalFetch = globalThis.fetch
+    let upstream = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('http://127.0.0.1:')) return originalFetch(input, init)
+      upstream++
+      return Response.json({ data: [] })
+    }) as unknown as typeof fetch
+    const current = loadConfig()
+    const load = spyOn(configModule, 'loadConfig').mockReturnValue({ ...current,
+      relays: { 'foo-bar': { api_key: 'old', base_url: 'https://old.test', protocol: 'openai' } } })
+    try {
+      const base = await serve()
+      for (const path of ['/agents/relays/test', '/agents/relays/configure']) {
+        const response = await fetch(`${base}${path}`, {
+          method: 'POST',
+          headers: { authorization: 'Bearer secret', 'content-type': 'application/json' },
+          body: JSON.stringify({ site_id: 'foo.bar', protocol: 'openai', base_url: 'https://gateway.test/v1', api_key: 'relay-key' }),
+        })
+        expect(response.status).toBe(409)
+        expect(((await response.json()) as { error: string }).error).toContain('「foo-bar」')
+      }
+      expect(upstream).toBe(0)
+    } finally { load.mockRestore(); globalThis.fetch = originalFetch }
+  })
+
   test('project-bound Agents cannot mutate the global relay registry', async () => {
     const base = await serve(undefined, true)
     const response = await fetch(`${base}/agents/relays/test?project=project`, {
@@ -301,10 +397,105 @@ describe('delegated Agent HTTP API', () => {
     expect((await fetch(`${base}/agents/identities`, { headers: { authorization: 'Bearer wrong' } })).status).toBe(403)
   })
 
+  test('stop, kill or restart while the body or a relay probe is in flight refuses the request without side effects', async () => {
+    const session = { sessionName: 'project', chatId: 'chat', workDir: '/repo', codexAccountId: () => 'default' } as any
+    const state = { live: true, epoch: 0 }
+    const calls: string[] = []
+    const run = { runId: 'agent_1', sessionName: 'project', chatId: 'chat', workDir: '/repo', description: 'd', prompt: 'p',
+      depth: 0, status: 'running', createdAt: new Date().toISOString(), workers: [] }
+    const service = {
+      rootPrincipal: () => ({ kind: 'session', session, depth: -1 }),
+      principalForCapability: () => null,
+      cancellationEpochFor: () => state.epoch,
+      async startRun() { calls.push('run'); return run },
+      async followUp() { calls.push('follow-up'); return run },
+      async answer() { calls.push('answer'); return run },
+    }
+    let onAuthorize = () => {}
+    server = createServer((req, res) => {
+      void handleAgentRequest(req, res, new URL(req.url ?? '/', `http://${req.headers.host}`), {
+        service: service as any,
+        authorizeSession: token => { onAuthorize(); return token === 'secret' && state.live ? session : null },
+      })
+    })
+    await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as import('node:net').AddressInfo
+    let duringProbe = () => {}
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith('http://127.0.0.1:')) return originalFetch(input, init)
+      calls.push('probe')
+      duringProbe()
+      return Response.json({ data: [{ id: 'model-a', name: 'Model A' }] })
+    }) as unknown as typeof fetch
+    // Headers are authorized first; the rest of the body is sent only after `beforeBody` ran.
+    // A raw socket, because an HTTP client may hold the request until the body is complete.
+    const post = (path: string, value: object, beforeBody = () => {}) => new Promise<{ status: number; error: string }>((resolve, reject) => {
+      const body = Buffer.from(JSON.stringify(value))
+      const socket = connect(port, '127.0.0.1')
+      let first = true
+      onAuthorize = () => {
+        if (!first) return
+        first = false
+        queueMicrotask(() => { beforeBody(); socket.write(body.subarray(1)) })
+      }
+      let text = ''
+      socket.setEncoding('utf8')
+      socket.on('data', chunk => { text += chunk })
+      socket.on('end', () => {
+        const payload = text.slice(text.indexOf('\r\n\r\n'))
+        resolve({ status: Number(text.split(' ')[1]), error: JSON.parse(payload.slice(payload.indexOf('{'), payload.lastIndexOf('}') + 1)).error })
+      })
+      socket.on('error', reject)
+      socket.write(`POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer secret\r\n`
+        + `Content-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`)
+      socket.write(body.subarray(0, 1))
+    })
+    const relay = { site_id: 'inflight-revoked', protocol: 'openai', base_url: 'https://gateway.test/v1', api_key: 'relay-key' }
+    const requests: Array<[string, object]> = [
+      ['/agents/runs', { description: '任务', identity_ids: ['agent:a'], prompt: 'work' }],
+      ['/agents/runs/agent_1/follow-up', { description: '继续', prompt: 'next' }],
+      ['/agents/runs/agent_1/answer', { request_id: 'r', answers: { q: 'a' } }],
+      ['/agents/relays/test', relay],
+      ['/agents/relays/configure', relay],
+      ['/agents/relays/reload', { site_id: 'inflight-revoked' }],
+    ]
+    const revocations = {
+      // stop keeps the main process and its capability but cancels delegated work.
+      stop: () => { state.epoch++ },
+      // kill/restart also revoke the capability.
+      kill: () => { state.live = false; state.epoch++ },
+    }
+    try {
+      for (const [name, revoke] of Object.entries(revocations)) {
+        for (const [path, value] of requests) {
+          Object.assign(state, { live: true, epoch: 0 })
+          const response = await post(path, value, revoke)
+          expect([name, path, response.status]).toEqual([name, path, 403])
+          expect(response.error).toContain('revoked')
+        }
+        // Revoked during the external relay probe: no response for test, nothing written for configure.
+        for (const path of ['/agents/relays/test', '/agents/relays/configure']) {
+          Object.assign(state, { live: true, epoch: 0 })
+          duringProbe = revoke
+          const response = await post(path, relay)
+          duringProbe = () => {}
+          expect([name, path, response.status]).toEqual([name, path, 403])
+        }
+      }
+      expect(calls).toEqual(['probe', 'probe', 'probe', 'probe'])
+      expect(loadConfig().relays['inflight-revoked']).toBeUndefined()
+      // A capability that stays valid still goes through.
+      Object.assign(state, { live: true, epoch: 0 })
+      expect((await post('/agents/runs', requests[0][1])).status).toBe(202)
+      expect(calls.at(-1)).toBe('run')
+    } finally { globalThis.fetch = originalFetch }
+  })
+
   test('identity catalog failures stay inside the JSON error boundary', async () => {
     const session = { sessionName: 'project', chatId: 'chat', workDir: '/repo',
       codexAccountId: () => { throw new Error('account binding unavailable') } } as any
-    const service = { rootPrincipal: () => ({ kind: 'session', session, depth: -1 }), principalForCapability: () => null }
+    const service = { rootPrincipal: () => ({ kind: 'session', session, depth: -1 }), principalForCapability: () => null, cancellationEpochFor: () => 0 }
     server = createServer((req, res) => {
       const url = new URL(req.url ?? '/', `http://${req.headers.host}`)
       // Mirrors the notify server: an escaped rejection becomes a plain-text 500.

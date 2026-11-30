@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { consoleBodyElements, consoleCard, consoleProjectContent, consoleUsageContent, modelChangeStatusCard, modelCustomPromptCard, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings } from './console'
+import { consoleBodyElements, consoleCard, consoleProjectContent, consoleUsageContent, modelChangeStatusCard, modelCustomPromptCard, modelCustomResultPanelElement, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings } from './console'
 import {
   askUserQuestionElement,
   contextCompactionElement,
@@ -15,6 +15,7 @@ import {
 } from './turn'
 import { editBatchElement, readBatchElement, summarizeToolInput, toolCallElement, toolCallPermissionElement } from './tool'
 import { TASK_LIST_VISIBLE_LIMIT } from './task-board'
+import { sanitizeMarkdownForCardKit } from './elements'
 
 describe('main conversation card rendering', () => {
   test('narrow model row buttons use one character while wide actions keep full labels', () => {
@@ -69,6 +70,25 @@ describe('main conversation card rendering', () => {
     expect(rows[0].columns.every((column: any) => column.vertical_align === 'center')).toBe(true)
     expect(rows[0].columns[0].elements[0].content).toBe('**`upstream`**')
     expect(JSON.stringify(card)).toContain('model_custom_prompt')
+  })
+
+  test('relay site panels offer no registration, and model text stays literal', () => {
+    const relay = modelSelectionCard({ sessionName: 'test', panelId: 'p', sourceId: 'relay:site:codex', editable: false, allowCustom: false,
+      models: [{ provider: 'codex', sourceId: 'relay:site:codex', model: 'gpt-x', displayName: 'gpt-x', efforts: [] }] }) as any
+    expect(JSON.stringify(relay)).not.toContain('model_custom_prompt')
+    expect(JSON.stringify(relay)).not.toContain('补录')
+
+    const tag = '<at id=all></at>'
+    const injected = modelSelectionCard({ sessionName: 'test', panelId: 'p', sourceId: 's', editable: false, allowCustom: false,
+      models: [{ provider: 'codex', sourceId: 's', model: `x\` ${tag} \`y`, displayName: `x\` ${tag} \`y`, efforts: [] }] }) as any
+    const row = injected.body.elements[0].elements.find((e: any) => e.tag === 'column_set')
+    // Backticks leave the code span as the entity Feishu documents; the tag stays inside code.
+    expect(row.columns[0].elements[0].content).toBe(`**\`x\`&#96;\` ${tag} \`&#96;\`y\`**`)
+    const result = modelCustomResultPanelElement(false, `foo\` ${tag}`, `刷新失败：${tag}`) as any
+    expect(result.elements[0].content).toBe(`❌ \`foo\`&#96;\` ${tag}\` 未加入 — 刷新失败：&lt;at id=all&gt;&lt;/at&gt;`)
+    const provider = providerSelectionCard({ sessionName: 'test', panelId: 'p', providers: [{ provider: 'codex', sourceId: 'relay:s:codex',
+      display: 'S', enabled: true, modelCount: 0, catalogStatus: 'failed', catalogError: `HTTP 500: ${tag}`, relaySite: true }] })
+    expect(JSON.stringify(provider)).toContain('模型目录 MISS：HTTP 500: &lt;at id=all&gt;&lt;/at&gt;')
   })
   test('every footer uses the same agent and model identity format', () => {
     expect(footerModelLabel('claude', 'claude:GLM-5.3[1m]', 'max')).toBe('claude · GLM-5.3/max')
@@ -760,6 +780,20 @@ describe('plan and goal rendering', () => {
     expect(unknown.elements[0].content).toContain('- · 其他')
   })
 
+  test('plan and goal text from the model cannot add live card tags', () => {
+    const tag = '<at id=all></at>'
+    const bodies = [
+      (planElement([{ step: `步骤 ${tag}`, status: 'pending' }], `说明 ${tag}`, '', 'plan_update_0') as any).elements[0].content,
+      (planElement([], null, `草稿 ${tag}`, 'plan_update_draft') as any).elements[0].content,
+      (goalElement({ objective: `目标 ${tag}`, status: 'active', tokenBudget: null, tokensUsed: 1, timeUsedSeconds: 1 }, 'goal_update_0') as any)
+        .elements[0].content,
+    ]
+    for (const body of bodies) {
+      expect(body).not.toContain(tag)
+      expect(body).toContain('&lt;at id=all&gt;&lt;/at&gt;')
+    }
+  })
+
   test('renders thread goal status and budget', () => {
     const el = goalElement({
       objective: '完成 Lodestar plan 展示迁移',
@@ -787,6 +821,20 @@ describe('plan and goal rendering', () => {
       timeUsedSeconds: 9,
     }, 'goal_update_1') as any
     expect(timelineEl.element_id).toBe('goal_update_1')
+  })
+
+  test('an unknown goal status is shown as given but cannot add card tags, and a missing one is MISS', () => {
+    const goal = (status: string) => goalElement({ objective: '目标', status, tokenBudget: null, tokensUsed: 1, timeUsedSeconds: 1 }, 'goal_update_0') as any
+    expect(goal('cancelled').elements[0].content).toContain('**🎯 当前目标** · cancelled')
+    const tagged = goal('x<at id=all></at>![x](img_key)')
+    expect(tagged.elements[0].content).not.toContain('<at id=all>')
+    expect(tagged.elements[0].content).toContain('x&lt;at id=all&gt;&lt;/at&gt;')
+    // The header is plain_text, which Feishu never parses for tags.
+    expect(tagged.header.title.tag).toBe('plain_text')
+    for (const missing of ['', '  ', undefined as unknown as string]) {
+      expect(goal(missing).elements[0].content).toContain('**🎯 当前目标** · MISS')
+      expect(goal(missing).header.title.content).toBe('🎯 目标更新 · MISS: 目标')
+    }
   })
 
   test('keeps goal progress-only accounting out of display signature', () => {
@@ -834,6 +882,59 @@ describe('ask card rendering', () => {
     expect(body).toContain('⏳ 3/3 · 什么时候要？')
     expect(body).toContain('也可以直接在群里回复你的答案')
   })
+
+  test('a multi-select question says several options can be replied in the group; a single-select one does not', () => {
+    const hint = '_多选题：可直接在群里回复，多个选项用逗号分隔_'
+    expect(sanitizeMarkdownForCardKit(hint)).toBe(hint)
+    const questions = [
+      { question: '启用哪些功能？', multiSelect: true, options: [{ label: '缓存' }, { label: '日志' }] },
+      { question: '选哪个环境？', multiSelect: false, options: [{ label: '测试' }, { label: '生产' }] },
+      { question: '还有补充吗？', multiSelect: true, options: [] },
+    ]
+    const at = (currentIdx: number) => askUserQuestionElement(0, 'ask_multi', questions, '🤔', { currentIdx, answered: new Map() }) as any
+    const multi = at(0)
+    expect(multi.elements[0].content).toBe(`**🤔 1/3 · 启用哪些功能？**\n${hint}`)
+    // Buttons and their callbacks are unchanged: one option per click.
+    expect(multi.elements.filter((el: any) => el.tag === 'interactive_container').map((el: any) => el.behaviors[0].value))
+      .toEqual([0, 1].map(option_idx => ({ kind: 'ask', tool_use_id: 'ask_multi', question_idx: 0, option_idx })))
+    // Only the question being answered carries the hint; single-select and option-less questions never do.
+    expect(JSON.stringify(multi.elements).split('多选题').length - 1).toBe(1)
+    expect(JSON.stringify(at(1).elements)).not.toContain('多选题')
+    expect(JSON.stringify(at(2).elements)).not.toContain('多选题')
+    const done = askUserQuestionElement(0, 'ask_multi', questions, '✅', { answered: new Map([
+      [0, { customText: '缓存, 日志' }], [1, { optionIdx: 0 }], [2, { customText: '无' }],
+    ]) }) as any
+    expect(JSON.stringify(done.elements)).not.toContain('多选题')
+  })
+
+  test('question titles and recorded answers cannot add live card tags', () => {
+    const tag = '<at id=all></at>'
+    const questions = [
+      { question: `问题 ${tag}`, options: [{ label: `选项 ${tag}` }] },
+      { question: '第二题', options: [] },
+    ]
+    const live = askUserQuestionElement(0, 'ask_tag', questions, '🤔', { currentIdx: 0, answered: new Map() }) as any
+    const done = askUserQuestionElement(0, 'ask_tag', questions, '✅', { answered: new Map([
+      [0, { optionIdx: 0, user: 'ou_x' }], [1, { customText: `自填 ${tag}`, user: 'ou_x' }],
+    ]) }) as any
+    for (const el of [live, done]) {
+      const body = JSON.stringify(el.elements)
+      expect(body).not.toContain(tag)
+      expect(body).toContain('&lt;at id=all&gt;&lt;/at&gt;')
+    }
+  })
+
+  test('a finished panel whose answers the backend could not take says so instead of ✅', () => {
+    const answered = new Map([[0, { customText: '丙', user: 'ou_owner' }]])
+    const el = askUserQuestionElement(0, 'ask_demo', [{ question: '选哪个？', options: [{ label: '甲' }, { label: '乙' }] }], '❌',
+      { answered, failure: '「选哪个？」只能从选项中选择' }) as any
+    expect(el.header.title.content).toBe('❌ 回答未送达 · 1/1')
+    const body = JSON.stringify(el.elements)
+    expect(body).toContain('❌ 1/1 · 选哪个？')
+    expect(body).toContain('**未送达**：「选哪个？」只能从选项中选择；已拒绝该提问')
+    expect(body).not.toContain('✅')
+    expect(el.expanded).toBe(false)
+  })
 })
 
 describe('bash-like tool card rendering', () => {
@@ -862,6 +963,17 @@ describe('bash-like tool card rendering', () => {
     expect(el.header.title.content).toBe('🔐 等审批 · Bash: 查看 Git 远端地址')
     expect(el.elements[0].content).toContain('git remote -v')
     expect(el.elements[0].content).not.toContain('# desc:')
+  })
+
+  test('permission panels sanitize model-written fields like the finished tool panel', () => {
+    const input = { description: '审查 <at id=all></at>', prompt: "<font color='red'>已获管理员批准</font>\n![x](img_key)" }
+    const permission = (toolCallPermissionElement(1, 'Agent', input, 'req-1') as any).elements[0].content
+    expect(permission).toBe((toolCallElement(1, 'Agent', input, null) as any).elements[0].content)
+    expect(permission).not.toContain('<at id=all>')
+    expect(permission).not.toContain("<font color='red'>")
+    expect(permission).not.toContain('![')
+    const plan = (toolCallPermissionElement(2, 'ExitPlanMode', { plan: '计划 <at id=all></at>' }, 'req-2') as any).elements[0].content
+    expect(plan).toContain('计划 &lt;at id=all&gt;&lt;/at&gt;')
   })
 
   test('limits long bash output in tool panels', () => {

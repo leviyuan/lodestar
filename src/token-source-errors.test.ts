@@ -18,6 +18,17 @@ test.each([
   expect(tokenSourceErrorMessage(formatted)).toBe(formatted)
 })
 
+test('proxy and upstream URLs keep their host but lose the account and password', () => {
+  const error = new Error('fetch failed via proxy http://alice:p@ss%40w0rd@127.0.0.1:7890',
+    { cause: new Error('ECONNREFUSED https://token@gateway.example/v1/models') })
+  const formatted = tokenSourceErrorMessage(error)
+  expect(formatted).toStartWith('连接失败')
+  expect(formatted).toContain('http://<credentials>@127.0.0.1:7890')
+  expect(formatted).toContain('https://<credentials>@gateway.example/v1/models')
+  for (const secret of ['alice', 'p@ss', 'w0rd', 'token@']) expect(formatted).not.toContain(secret)
+  expect(tokenSourceErrorMessage(formatted)).toBe(formatted)
+})
+
 test('nested transport diagnostics preserve the reason and redact all supplied credentials', () => {
   const error = new Error('fetch failed: key-one', { cause: new Error('ECONNREFUSED key-two') })
   const formatted = tokenSourceErrorMessage(error, ['key-one', 'key-two'])

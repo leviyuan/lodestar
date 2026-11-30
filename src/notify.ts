@@ -24,7 +24,9 @@
  *     }
  *   For a text-reply card, omit buttons and set "allow_reply": true.
  *   For a plain notification, omit both. All three types support text/images.
- *   → 200 { ok: true, message_id, notify_id? }
+ *   → 200 { ok: true, message_id, notify_id?, image_errors? }
+ *         image_errors=[{index,src,error}] lists images that failed to upload
+ *         (the card shows them in red); the card itself was sent
  *   → 400 bad/empty json or missing/invalid field
  *   → 404 project not bound to any Feishu group
  *   → 502 feishu sendCard failed (network / API rejection)
@@ -54,11 +56,12 @@
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { log, logError } from './log'
-import { isLoopback } from './network-proxy'
+import { ConfigError } from './config-error'
+import { isLoopback, isLoopbackHost } from './network-proxy'
 import * as feishu from './feishu'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { FeishuRequestError } from './feishu-retry'
-import { redactFeishuDiagnostic } from './agent-visible-text'
+import { agentVisibleText, redactFeishuDiagnostic } from './agent-visible-text'
 import { downgradeExternalImagesForCardKit, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
   buildNotifyResult,
@@ -161,7 +164,7 @@ export function buildNotifyCard(opts: {
       // No silent fallback: surface the failed upload inline so the caller
       // knows which local image never made it onto the card.
       const detail = img.error ? `\n${sanitizeMarkdownForCardKit(img.error)}` : ''
-      elements.push({ tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${img.src}${detail}</font>` })
+      elements.push({ tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${sanitizeMarkdownForCardKit(img.src)}${detail}</font>` })
     }
   }
   // opts.text 用只降图片、不转义 HTML 的变体:notify 调用方会主动用 <font color='...'>
@@ -182,7 +185,8 @@ export function buildNotifyCard(opts: {
       // 只有服务重启会把主卡改成 cancelled：输入没有提交，用户需要重新点击「回复」。
       marker = `<font color='orange'>⚠️ 回复已失效${r.detail ? `（${sanitizeMarkdownForCardKit(r.detail)}）` : ''}，请重新点击「回复」 · ${hhmm}</font>`
     } else if (r.status === 'failed') {
-      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${r.text}`} · 回调失败:${sanitizeMarkdownForCardKit(r.detail ?? '未知')} · ${hhmm}</font>`
+      // 失败原因可能是飞书拒绝原文（如回复回执卡更新失败），群内展示前去掉回显的成员 ID。
+      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${r.text}`} · 回调失败:${sanitizeMarkdownForCardKit(redactMemberIds(r.detail ?? '未知'))} · ${hhmm}</font>`
     } else if (r.status === 'delivered') {
       marker = `<font color='green'>✅ ${choice} · 反馈已送达 · ${hhmm}</font>`
     } else if (r.status === 'unknown') {
@@ -283,7 +287,7 @@ export function buildNotifyReplyCard(
     elements.push({ tag: 'markdown', content: '服务重启，本次回复已失效，尚未提交任何内容。请点击原通知的「回复」按钮后重新输入。' })
   }
   const detail = resolution?.detail ?? state.error
-  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${sanitizeMarkdownForCardKit(detail)}</font>` })
+  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${sanitizeMarkdownForCardKit(redactMemberIds(detail))}</font>` })
   if (status === 'failed') elements.push({ tag: 'markdown', content: '请点击原通知的「回复」按钮后重新输入。' })
   if (status === 'unknown') elements.push({ tag: 'markdown', content: '无法确认是否已送达，请联系通知发起方核实；已禁止自动重试。' })
   if (resolution?.reply) elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(resolution.reply) })
@@ -381,20 +385,63 @@ export function isCrossOriginBrowserRequest(headers: IncomingHttpHeaders): boole
   try { return !isLoopback(new URL(String(origin))) } catch { return true }
 }
 
-export function startNotifyServer(opts: NotifyOptions): Server | undefined {
+/**
+ * DNS rebinding: a page whose own name re-resolves to 127.0.0.1 reaches this port as a
+ * same-origin request (a GET carries no `Origin`; `Sec-Fetch-Site` is same-origin), but its
+ * `Host` still names that domain. Local callers address the port by a loopback address or
+ * `localhost`; a request without `Host` (HTTP/1.0) does not come from a browser.
+ */
+export function isLoopbackHostHeader(host: string | undefined): boolean {
+  if (host === undefined) return true
+  if (!/^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/.test(host)) return false
+  try { return isLoopbackHost(new URL(`http://${host}/`)) } catch { return false }
+}
+
+/** `[notify]` 端口承载 /notify 与 Agent API，Agent 拿到的也是这个地址：监听不了就不能启动。只写配置的回环地址、
+ * 端口与系统错误码，启动入口可以原样输出（不含路径与凭据）。 */
+export function notifyListenError(bind: string, port: number, error: unknown): ConfigError {
+  const raw = (error as { code?: unknown } | null)?.code
+  const code = typeof raw === 'string' && /^E[A-Z0-9_]{1,30}$/.test(raw) ? raw : 'MISS'
+  const reason = code === 'EADDRINUSE' ? '端口已被其他进程占用' : code === 'EACCES' ? '没有权限监听这个端口'
+    : code === 'EADDRNOTAVAIL' ? '本机没有这个地址' : '监听失败'
+  const address = bind.includes(':') ? `[${bind}]:${port}` : `${bind}:${port}`
+  return new ConfigError(`lodestar: [notify] 无法监听 ${address}（${code}，${reason}）；/notify 与 Agent API 依赖这个端口，`
+    + 'daemon 不启动。释放该端口或修改 [notify].port 后重新启动', { cause: error })
+}
+
+export interface NotifyListener {
+  server: Server
+  /** 开始处理请求；之前已经连上的请求等到这里才路由。 */
+  serve(handlers?: Pick<NotifyOptions, 'extraHandler'>): void
+}
+
+/**
+ * 先绑定、后路由：监听成功才 resolve，绑定失败（端口被占用等）以 `notifyListenError` reject。daemon 在预热之前就绑定，
+ * 端口被别的进程占着时立即启动失败；请求等 `serve` 接好路由（其依赖都已就绪）才处理。
+ */
+export function listenNotifyServer(bind: string, port: number): Promise<NotifyListener> {
+  let route!: (handlers: Pick<NotifyOptions, 'extraHandler'>) => void
+  const routed = new Promise<Pick<NotifyOptions, 'extraHandler'>>(resolve => { route = resolve })
   // node:http instead of Bun.serve so the same source runs on both
   // Bun (dev: `bun daemon.ts`) and Node (prod: `npm i -g @leviyuan/lodestar`).
   // Bun has full node:http compat so dev behavior is byte-for-byte preserved.
-  try {
+  return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
       // Routing only needs the request target. Never let an untrusted Host
       // header escape the async error boundary and crash the HTTP listener.
-      const work = Promise.resolve().then(async () => {
+      const work = routed.then(async handlers => {
         let url: URL
         try { url = new URL(req.url ?? '/', 'http://localhost') }
         catch {
           res.statusCode = 400
           res.end('bad request URL')
+          return
+        }
+        if (!isLoopbackHostHeader(req.headers.host)) {
+          log('notify.request.host_rejected')
+          res.statusCode = 403
+          res.setHeader('content-type', 'text/plain; charset=utf-8')
+          res.end('requests must address this server by a loopback host')
           return
         }
         if (isCrossOriginBrowserRequest(req.headers)) {
@@ -404,7 +451,7 @@ export function startNotifyServer(opts: NotifyOptions): Server | undefined {
           res.end('cross-origin requests are not accepted')
           return
         }
-        if (!await opts.extraHandler?.(req, res, url)) await handleNotifyRequest(req, res)
+        if (!await handlers.extraHandler?.(req, res, url)) await handleNotifyRequest(req, res)
       })
       work.catch((err: any) => {
         logError('notify.handler.failed', err)
@@ -417,16 +464,28 @@ export function startNotifyServer(opts: NotifyOptions): Server | undefined {
         }
       })
     })
-    server.on('error', (err: Error) => {
+    const bindFailed = (err: unknown) => {
       logError('notify.server.bind_failed', err)
-    })
-    server.listen(opts.port, opts.bind, () => {
-      log('notify.server.ready')
-    })
-    return server
-  } catch (e) {
-    logError('notify.server.bind_failed', e)
-  }
+      reject(notifyListenError(bind, port, err))
+    }
+    server.on('error', bindFailed)
+    try {
+      server.listen(port, bind, () => {
+        server.off('error', bindFailed)
+        // 监听之后的错误（如 accept 失败）只记日志，监听照常。
+        server.on('error', (err: Error) => logError('notify.server.failed', err))
+        log('notify.server.ready')
+        resolve({ server, serve: handlers => route(handlers ?? {}) })
+      })
+    } catch (e) { bindFailed(e) }
+  })
+}
+
+/** 绑定并立即路由（测试与不需要分两步的调用方）。 */
+export async function startNotifyServer(opts: NotifyOptions): Promise<Server> {
+  const listener = await listenNotifyServer(opts.bind, opts.port)
+  listener.serve({ extraHandler: opts.extraHandler })
+  return listener.server
 }
 
 export async function handleNotifyRequest(
@@ -452,7 +511,7 @@ export async function handleNotifyRequest(
       'lodestar notify\n' +
       'POST /notify        body={project,text,title?,level?,images?,buttons?,allow_reply?,callback?}  → push card to the project\'s bound conversation\n' +
       'GET  /notify/result/<notify_id>  → poll a button choice or text reply (pull mode, no callback server)\n' +
-      'levels: info|warn|error (default info); images=[/abs/*.png] uploaded + embedded\n' +
+      'levels: info|warn|error (default info); images=[/abs/*.png] uploaded + embedded, failed uploads listed in the 200 response as image_errors\n' +
       'card types: plain (neither field), selection (buttons), text reply (allow_reply:true); do not combine buttons and allow_reply:true\n' +
       'all types support text + images; callback=http://127.0.0.1:PORT/path optional for selection/reply (push) — omit to poll\n')
   }
@@ -523,12 +582,16 @@ export async function handleNotifyRequest(
 
   const imageInputs = Array.isArray(body.images) ? body.images : []
   const images: Array<{ key: string; src: string; error?: string }> = []
-  for (const entry of imageInputs) {
+  const imageErrors: Array<{ index: number; src: string; error: string }> = []
+  for (const [index, entry] of imageInputs.entries()) {
     const src = String(entry ?? '').trim()
     if (!src) continue
     let failure: unknown
     const key = await transport.uploadImageKey(src, error => { failure = error })
-    images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: formatFeishuError(failure) }) })
+    // 失败原因写在群卡片上：飞书拒绝原因可能回显成员 ID，按群内展示口径去掉。
+    images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: redactMemberIds(formatFeishuError(failure)) }) })
+    // 调用方从响应里得知哪张图没上去（index 对应请求的 images 下标）；响应按 Agent 可见口径脱敏。
+    if (!key) imageErrors.push({ index, src: agentVisibleText(src), error: notifyVisibleError(failure) })
   }
 
   // notify_id is generated up-front so it can be baked into every
@@ -562,11 +625,13 @@ export async function handleNotifyRequest(
   }
 
   // Never echo the conversation id: /notify is reachable by any local
-  // process, including a backend Agent.
+  // process, including a backend Agent. The card is sent, so failed images
+  // stay a 200 (a resend would duplicate the card) and are listed instead.
   sendJson(200, {
     ok: true,
     message_id: messageId,
     ...(notifyId ? { notify_id: notifyId } : {}),
+    ...(imageErrors.length ? { image_errors: imageErrors } : {}),
   })
 }
 

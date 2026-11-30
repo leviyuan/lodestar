@@ -100,7 +100,7 @@ export {
   agentRunElementId,
   agentCardSummary,
   delegationCardSummary,
-  agentWorkerPreviewChars,
+  agentWorkerPreviewBytes,
   agentRunSummary,
 } from './cards/agents'
 export {

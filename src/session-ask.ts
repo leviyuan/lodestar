@@ -7,6 +7,7 @@
  */
 
 import type { Session } from './session'
+import { AnswerNotRepresentableError } from './agent-process'
 import * as cardkit from './cardkit'
 import * as cards from './cards'
 import * as feishu from './feishu'
@@ -136,8 +137,8 @@ export async function onAskAnswer(
  * the text was actually recorded as the answer to the current
  * question — onAskMessageAnswer uses this to decide whether to stamp
  * the ✅ "answer received" reaction on the chat message. Stray /
- * empty / stale inputs return false and earn no ✅. (Card-action
- * callers ignore the return — they have their own toast.) */
+ * empty / stale inputs, and answers the backend declined, return
+ * false and earn no ✅. (Card-action callers turn it into a toast.) */
 export async function onAskCustomAnswer(
   s: Session,
   toolUseId: string,
@@ -198,58 +199,69 @@ export function advanceAsk(
   }
   pending.currentIdx = nextIdx
 
+  // All done and the permission request id is known: hand the answers to the backend first, then paint the
+  // terminal panel — a backend that cannot carry them declines the question, and finalizeAsk paints ❌ instead
+  // of a ✅ that never reached it. Without a request id yet, renderPermission finalizes when it arrives.
+  const declined = nextIdx === undefined && pending.requestId ? finalizeAsk(s, toolUseId) !== null : false
+  if (!declined) paintAsk(s, toolUseId, pending.questions, nextIdx === undefined ? '✅' : '🤔', { currentIdx: nextIdx, answered: pending.answered })
+  if (nextIdx === undefined && !pending.requestId) refreshPendingAsks(s)
+  // A declined answer was not taken: no ✅ reaction on the chat message, and the card toast says it was not accepted.
+  return !declined
+}
+
+/** 写提问面板。终态面板只靠这一次写入落地：答案已经交给后端(回合会继续)，写入丢了卡片就会永远停在「等你确认」。
+ * 写入改成可确认 + 一次重试，失败留固定类别诊断，不再 fire-and-forget。 */
+function paintAsk(s: Session, toolUseId: string, questions: cards.AskQuestion[], status: '🤔' | '✅' | '❌', state: cards.AskState): void {
   const turn = s.currentTurn
   const meta = turn?.toolByUseId.get(toolUseId)
-  if (turn && meta) {
-    const el = cards.askUserQuestionElement(
-      meta.i, toolUseId, pending.questions,
-      nextIdx === undefined ? '✅' : '🤔',
-      { currentIdx: nextIdx, answered: pending.answered },
-    )
-    // 终态面板只靠这一次写入落地：答案已经交给后端(回合会继续)，写入丢了
-    // 卡片就会永远停在「等你确认」。写入改成可确认 + 一次重试，失败留固定
-    // 类别诊断，不再 fire-and-forget。
-    const elementId = cards.ELEMENTS.tool(meta.i)
-    void (async () => {
-      const write = () => cardkit.replaceElementChecked(turn.cardId, elementId, el, { notifyCardFailure: false })
-      if (await write()) return
-      if (await write()) return
-      logDiagnostic('session-ask: answer panel repaint failed')
-    })().catch(error => logError('session-ask: answer panel repaint failed', error))
-  }
-
-  if (nextIdx === undefined) {
-    // All done. Finalize iff we have the permission request id;
-    // otherwise renderPermission will pick it up when it arrives.
-    if (pending.requestId) finalizeAsk(s, toolUseId)
-    else {
-      refreshPendingAsks(s)
-    }
-  }
-  return true
+  if (!turn || !meta) return
+  const el = cards.askUserQuestionElement(meta.i, toolUseId, questions, status, state)
+  const elementId = cards.ELEMENTS.tool(meta.i)
+  void (async () => {
+    const write = () => cardkit.replaceElementChecked(turn.cardId, elementId, el, { notifyCardFailure: false })
+    if (await write()) return
+    if (await write()) return
+    logDiagnostic('session-ask: answer panel repaint failed')
+  })().catch(error => logError('session-ask: answer panel repaint failed', error))
 }
 
 /** Settle a fully-answered AskUserQuestion: emit the SDK allow
  * with the full `answers` record folded into `updatedInput`,
- * drop bookkeeping, restore status. The terminal panel paint was
- * already done by the final advanceAsk; this is just protocol. */
-export function finalizeAsk(s: Session, toolUseId: string): void {
+ * drop bookkeeping, restore status. The ✅ panel is painted by the
+ * final advanceAsk. A backend that cannot carry the answers (an
+ * Antigravity choice-only question answered with other text) gets
+ * the question declined instead: the panel turns ❌ with the reason,
+ * the chat is told, and the reason is returned. */
+export function finalizeAsk(s: Session, toolUseId: string): string | null {
   const pending = s.pendingAsks.get(toolUseId)
-  if (!pending || !pending.requestId) return
+  if (!pending || !pending.requestId) return null
   const meta = s.currentTurn?.toolByUseId.get(toolUseId)
   const originalInput = meta?.input ?? {}
-  s.proc?.sendPermissionResponse(pending.requestId, 'allow', {
-    updatedInput: { ...originalInput, answers: pending.answers },
-  })
+  let failure: string | null = null
+  try {
+    s.proc?.sendPermissionResponse(pending.requestId, 'allow', {
+      updatedInput: { ...originalInput, answers: pending.answers },
+    })
+  } catch (error) {
+    if (!(error instanceof AnswerNotRepresentableError)) throw error
+    failure = error.message
+    logDiagnostic('session-ask: answer not representable, question declined')
+    s.proc?.sendPermissionResponse(pending.requestId, 'deny', { denyMessage: `回答未送达：${failure}` })
+  }
   s.pendingPermissions.delete(pending.requestId)
   if (meta) {
-    meta.output = JSON.stringify({ answers: pending.answers })
-    meta.isError = false
+    meta.output = failure !== null ? `回答未送达：${failure}` : JSON.stringify({ answers: pending.answers })
+    meta.isError = failure !== null
   }
   s.pendingAsks.delete(toolUseId)
   refreshPendingAsks(s)
   if (s.pendingPermissions.size === 0 && s.status === 'awaiting_permission') {
     s.status = 'working'
   }
+  if (failure !== null) {
+    paintAsk(s, toolUseId, pending.questions, '❌', { currentIdx: undefined, answered: pending.answered, failure })
+    void feishu.sendTextRaw(s.chatId, `⚠️ ${s.backendLabel(s.proc?.provider)} 回答未送达，已拒绝该提问：${failure}`)
+  }
   // 用户答完 → 球踢回 SDK,期望模型基于 answers 推理出后续动作。
+  return failure
 }

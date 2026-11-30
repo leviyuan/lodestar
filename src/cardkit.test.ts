@@ -469,6 +469,31 @@ describe('checked card writes', () => {
     }
   })
 
+  test('deleting an element whose add was rejected stays local and later updates cannot recreate it', async () => {
+    const id = 'card_delete_never_added'
+    cardkit.recordCardCreated(id, 1)
+    let addRejected = true
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(init?.method)
+      calls.push({ method, path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) })
+      if (method === 'POST' && addRejected) return Response.json({ code: 300121, msg: 'invalid element' })
+      // 远端没有这个元素：真的发出 DELETE 只会失败。
+      if (method === 'DELETE') return Response.json({ code: 300313, msg: 'element not found' })
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+    try {
+      expect(await cardkit.addElementChecked(id, { tag: 'markdown', element_id: 'row_0', content: 'never landed' })).toBe(false)
+      addRejected = false
+      const before = calls.length
+      expect(await cardkit.deleteElementChecked(id, 'row_0')).toBe(true)
+      expect(calls).toHaveLength(before)
+      // 已删除的元素不会被迟到的更新重新插入。
+      expect(await cardkit.replaceElementChecked(id, 'row_0', { tag: 'markdown', element_id: 'row_0', content: 'late' })).toBe(false)
+      expect(calls).toHaveLength(before)
+      expect(cardkit.getElementCount(id)).toBe(1)
+    } finally { await cardkit.dispose(id) }
+  })
+
   test('delete errors preserve upstream details without marking the element deleted', async () => {
     const cardId = 'delete_error_details'
     cardkit.recordCardCreated(cardId, 1)
@@ -762,6 +787,22 @@ describe('disposed card write guard (review #3)', () => {
     await cardkit.addElement(cardId, { tag: 'markdown', element_id: 'rv1', content: 'ok' })
     await cardkit.flush(cardId)
     expect(calls.some(c => c.method === 'POST' && c.path === `/cards/${cardId}/elements` && JSON.parse(c.body.elements)[0]?.element_id === 'rv1')).toBe(true)
+    await cardkit.dispose(cardId)
+  })
+
+  test('a card kept after a failed terminal write is released after its TTL, never a re-registered one', async () => {
+    const cardId = 'card_retained_ttl'
+    cardkit.recordCardCreated(cardId, 1)
+    cardkit.disposeLater(cardId, 5)
+    expect(cardkit.isDisposed(cardId)).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(cardkit.isDisposed(cardId)).toBe(true)
+    // 到期前同 id 重新登记的卡不受旧计时影响。
+    cardkit.recordCardCreated(cardId, 1)
+    cardkit.disposeLater(cardId, 5)
+    cardkit.recordCardCreated(cardId, 1)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(cardkit.isDisposed(cardId)).toBe(false)
     await cardkit.dispose(cardId)
   })
 

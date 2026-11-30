@@ -1,13 +1,32 @@
-// The path is trimmed after matching. Optional-padding groups around the lazy capture
-// overlapped it, so an unterminated `[[send:` followed by blanks backtracked cubically
-// and stalled the event loop on every streamed delta.
-const SEND_MARKER_RE = /\[\[send:([^\n]*?)\]\]/g
+import { realpathSync, statSync, type Stats } from 'node:fs'
+import { CONFIG_FILE } from './paths'
 
+const SEND_MARKER = '[[send:'
+
+/** Paths of `[[send: …]]` markers, matched exactly as `/\[\[send:([^\n]*?)\]\]/g` and trimmed.
+ * This runs on the whole accumulated reply for every streamed delta, so it scans linearly: the
+ * lazy regex rescanned the rest of the line for every unterminated marker (quadratic per delta). */
 export function extractSendMarkerPaths(text: string): string[] {
   const paths: string[] = []
-  for (const m of text.matchAll(SEND_MARKER_RE)) {
-    const path = m[1]?.trim()
+  // Next `]]` and line break after the current marker; markers only move forward, so each of
+  // these is searched past its last answer and the text is scanned once.
+  let close = -2
+  let lineEnd = -2
+  for (let start = text.indexOf(SEND_MARKER); start >= 0;) {
+    const body = start + SEND_MARKER.length
+    if (close !== -1 && close < body) close = text.indexOf(']]', body)
+    if (close === -1) break
+    if (lineEnd < body) {
+      lineEnd = text.indexOf('\n', body)
+      if (lineEnd < 0) lineEnd = text.length
+    }
+    if (close > lineEnd) {
+      start = text.indexOf(SEND_MARKER, start + 1)
+      continue
+    }
+    const path = text.slice(body, close).trim()
     if (path) paths.push(path)
+    start = text.indexOf(SEND_MARKER, close + 2)
   }
   return paths
 }
@@ -28,4 +47,19 @@ export function normalizeOutboundPath(p: string, platform: string = process.plat
   const m = MSYS_DRIVE_PREFIX_RE.exec(p)
   if (!m) return p
   return `${m[1].toUpperCase()}:\\` + p.slice(m[0].length).replace(/\//g, '\\')
+}
+
+/** `[[send:]]` 的目标是不是 Lodestar 配置文件（`CONFIG_FILE`，含 `LODESTAR_CONFIG` 指定的文件；内有飞书应用密钥与中转站 Key）。
+ * 按目标文件比较：软链接按指向的文件，同一文件的硬链接或大小写不同的写法也算。只防误发，不是安全边界——Agent 有 shell，
+ * 本就能读取并打印配置。配置文件或目标读不到时不算。 */
+export function isLodestarConfigFile(path: string, configFile: string = CONFIG_FILE): boolean {
+  let config: Stats
+  let target: Stats
+  try {
+    config = statSync(configFile)
+    target = statSync(path)
+  } catch { return false }
+  // 文件系统不提供 inode（报 0）时只比较 realpath。
+  if (config.ino !== 0 && target.ino === config.ino && target.dev === config.dev) return true
+  try { return realpathSync(path) === realpathSync(configFile) } catch { return false }
 }

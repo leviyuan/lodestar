@@ -86,11 +86,20 @@ export async function runWorktreeCommand(
 
   const projectName = worktreeProjectName(s)
   const projectDir = worktreeProjectDir(s)
+  // 群名超过上限时，入站消息的群名会被 sanitizeSessionName 截断，WT 群再也对不上这个 worktree：
+  // 建分支、目录和群之前就拒绝（同 btw 的备注上限）。
+  const chatName = worktree.worktreeChatName(projectName, slug)
+  if (chatName.length > feishu.SESSION_NAME_MAX) {
+    const room = feishu.SESSION_NAME_MAX - projectName.length - 2
+    await feishu.sendText(s.chatId, `❌ 群名太长（${chatName.length} > ${feishu.SESSION_NAME_MAX}），`
+      + (room > 0 ? `请换一个不超过 ${room} 个字符的 wt 名称。` : '项目群名已接近上限，不能再建 wt 群。'))
+    return
+  }
   // WT 群与临时群同一规则：外部群里发起或外部联系人发起时建外部群（机器人不能当群主）。群类型和群主
   // 在建 worktree 和分支之前就确定，查询失败或群主不合格直接报错，不留下半成品。
   let group: NewGroupFields
   try {
-    group = await newGroupFields(s, userOpenId, requester, worktree.worktreeChatName(projectName, slug), 'worktree')
+    group = await newGroupFields(s, userOpenId, requester, chatName, 'worktree')
   } catch (e) {
     await feishu.sendText(s.chatId, `❌ wt 失败: ${redactMemberIds(messageOf(e))}`)
     return
@@ -116,7 +125,7 @@ export async function runWorktreeCommand(
           branch: ensured.branch,
           status: action,
         }), error => { parentFailure = error })
-        if (!parentMsg) await feishu.sendTextRaw(s.chatId, `❌ wt 卡片失败: ${slug}\n${formatFeishuError(parentFailure)}`)
+        if (!parentMsg) await feishu.sendTextRaw(s.chatId, `❌ wt 卡片失败: ${slug}\n${redactMemberIds(formatFeishuError(parentFailure))}`)
         let childFailure: unknown
         const childMsg = await feishu.sendCard(chat.chatId, cards.worktreeNoticeCard({
           slug,
@@ -124,7 +133,7 @@ export async function runWorktreeCommand(
           status: '就绪',
           body: '开始吧。',
         }), error => { childFailure = error })
-        if (!childMsg) await feishu.sendTextRaw(chat.chatId, `❌ wt 卡片失败: ${slug}\n${formatFeishuError(childFailure)}`)
+        if (!childMsg) await feishu.sendTextRaw(chat.chatId, `❌ wt 卡片失败: ${slug}\n${redactMemberIds(formatFeishuError(childFailure))}`)
       } catch (e) {
         await feishu.sendText(s.chatId, `❌ wt 已建，拉群失败: ${redactMemberIds(messageOf(e))}`)
       }
@@ -188,9 +197,10 @@ export async function showWorktrees(s: Session): Promise<void> {
     const card = await buildWorktreeListCard(s)
     let failure: unknown
     const messageId = await feishu.sendCard(s.chatId, card, error => { failure = error })
-    if (!messageId) await feishu.sendTextRaw(s.chatId, `❌ wt 列表失败\n${formatFeishuError(failure)}`)
+    // 列表读群与发卡都会带回飞书拒绝原文，可能回显成员 ID：同其他 wt 群内提示一样先去掉。
+    if (!messageId) await feishu.sendTextRaw(s.chatId, `❌ wt 列表失败\n${redactMemberIds(formatFeishuError(failure))}`)
   } catch (e) {
-    await feishu.sendText(s.chatId, `❌ wt 列表失败: ${messageOf(e)}`)
+    await feishu.sendText(s.chatId, `❌ wt 列表失败: ${redactMemberIds(messageOf(e))}`)
   }
 }
 
@@ -203,7 +213,7 @@ async function worktreeActionResult(
   try {
     return { ok, message, card: await buildWorktreeListCard(s, { type, content: message }) }
   } catch (e) {
-    const listError = `列表刷新失败: ${messageOf(e)}`
+    const listError = `列表刷新失败: ${redactMemberIds(messageOf(e))}`
     logError('session-worktree: wt action panel refresh failed', e)
     return {
       ok: false,
@@ -217,6 +227,13 @@ async function worktreeActionResult(
       }),
     }
   }
+}
+
+/** 依次进入这些群的 actor（daemon 注入的 `runInChat`，等待有上限，超时整个操作报错、什么都不删）再执行。 */
+function inChats<T>(s: Session, chatIds: string[], task: () => Promise<T>): Promise<T> {
+  const run = s.opts.runInChat
+  if (!run) return task()
+  return chatIds.reduceRight<() => Promise<T>>((inner, chatId) => () => run(chatId, inner), task)()
 }
 
 export async function onWorktreeDisband(s: Session, slugRaw: string): Promise<WorktreeActionResult> {
@@ -251,47 +268,62 @@ export async function onWorktreeDisband(s: Session, slugRaw: string): Promise<Wo
         return { ok: false, message, type: 'error' as const }
       }
       worktree.assertProjectWorktreeClean(projectDir, projectName, slug)
-      const disbandedTemps: string[] = []
-      // 外部临时群机器人不能解散，只能退群；群留给群主手动解散，单独计数。
-      const leftTemps: string[] = []
-      for (const name of tempNames) {
-        const tempChatId = (chatIndex.get(name) ?? [])[0]
-        if (!tempChatId) continue
-        const result = await s.opts.onDisbandTempSession!(name, tempChatId)
-        if (!result.ok) {
-          const done = [
-            ...(disbandedTemps.length ? [`已解散 ${disbandedTemps.join('、')}`] : []),
-            ...(leftTemps.length ? [`机器人已退出 ${leftTemps.join('、')}`] : []),
-          ].join('；')
-          const message = `❌ 解散 ${slug} 失败: 临时群 ${name} 未解散${done ? `（${done}）` : ''}: ${result.error ?? '未知'}`
+      // WT 群的消息与卡片操作在它自己的 actor 里串行：从别的群删除时进到那里再复查、解散、释放会话并删目录，检查之后
+      // 这个群不会再冷启动进程。就在 WT 群里发起时已经持有它（actor 不可重入，不再排队）。临时群各自在解散时同样处理。
+      const lockedWorktreeChats = s.opts.runInChat ? (chatIndex.get(chatName) ?? []).filter(id => id !== s.chatId) : []
+      return await inChats(s, lockedWorktreeChats, async () => {
+        if (s.hasRunningPeerSession(chatName)) {
+          const message = `❌ 解散 ${slug} 失败: Codex 正在运行，请先在 ${chatName} 群里 stop 或 kill。`
           return { ok: false, message, type: 'error' as const }
         }
-        if (result.left) leftTemps.push(name)
-        else disbandedTemps.push(name)
-      }
-      const disbanded = await feishu.disbandChatForSession(chatName)
-      // 外部 WT 群机器人只是退群，收不到解散事件（未订阅解散事件的应用同样收不到）：
-      // daemon 里该群的 Session 在这里一并停止释放，按 chat 的状态一起清理。不等待，不占着 worktree 锁排队。
-      if (disbanded.chatId && (disbanded.disbanded || disbanded.left)) {
-        void notifyChatGone(disbanded.chatId, disbanded.left ? 'left' : 'disbanded')
-          .catch(error => logError('session-worktree: wt group release failed', error))
-      }
-      const removed = worktree.removeProjectWorktreeIfClean(projectDir, projectName, slug)
-      const message = [
-        `✅ ${slug} 已解散`,
-        removed.removedWorktree ? 'dir removed' : 'dir missing',
-        // 外部 WT 群机器人不能解散，只能退群：群留给群主手动解散，目录照删。
-        disbanded.disbanded ? 'group removed' : disbanded.left ? '机器人已退出 WT 群，请群主手动解散' : 'group missing',
-        removed.branch,
-        disbandedTemps.length + leftTemps.length === 0 ? '无临时群' : [
-          ...(disbandedTemps.length > 0 ? [`临时群 ${disbandedTemps.length} 个已解散`] : []),
-          ...(leftTemps.length > 0 ? [`外部临时群 ${leftTemps.length} 个机器人已退出，请群主手动解散`] : []),
-        ].join('；'),
-      ].join('\n')
-      return { ok: true, message, type: 'success' as const }
+        const disbandedTemps: string[] = []
+        // 外部临时群机器人不能解散，只能退群；群留给群主手动解散，单独计数。
+        const leftTemps: string[] = []
+        for (const name of tempNames) {
+          const tempChatId = (chatIndex.get(name) ?? [])[0]
+          if (!tempChatId) continue
+          const result = await s.opts.onDisbandTempSession!(name, tempChatId, { lockTarget: tempChatId !== s.chatId })
+          if (!result.ok) {
+            const done = [
+              ...(disbandedTemps.length ? [`已解散 ${disbandedTemps.join('、')}`] : []),
+              ...(leftTemps.length ? [`机器人已退出 ${leftTemps.join('、')}`] : []),
+            ].join('；')
+            const message = `❌ 解散 ${slug} 失败: 临时群 ${name} 未解散${done ? `（${done}）` : ''}: ${redactMemberIds(result.error ?? '未知')}`
+            return { ok: false, message, type: 'error' as const }
+          }
+          if (result.left) leftTemps.push(name)
+          else disbandedTemps.push(name)
+        }
+        const disbanded = await feishu.disbandChatForSession(chatName)
+        // 外部 WT 群机器人只是退群，收不到解散事件（未订阅解散事件的应用同样收不到）：
+        // daemon 里该群的 Session 在这里一并停止释放（群已不存在，只做本地清理），按 chat 的状态一起清理。持有该群 actor
+        // 时就地释放、再删目录；否则不等待，不占着 worktree 锁排队。
+        if (disbanded.chatId && (disbanded.disbanded || disbanded.left)) {
+          const kind = disbanded.left ? 'left' : 'disbanded'
+          if (disbanded.chatId === s.chatId || lockedWorktreeChats.includes(disbanded.chatId)) {
+            await notifyChatGone(disbanded.chatId, kind, { locked: true })
+          } else {
+            void notifyChatGone(disbanded.chatId, kind)
+              .catch(error => logError('session-worktree: wt group release failed', error))
+          }
+        }
+        const removed = worktree.removeProjectWorktreeIfClean(projectDir, projectName, slug)
+        const message = [
+          `✅ ${slug} 已解散`,
+          removed.removedWorktree ? 'dir removed' : 'dir missing',
+          // 外部 WT 群机器人不能解散，只能退群：群留给群主手动解散，目录照删。
+          disbanded.disbanded ? 'group removed' : disbanded.left ? '机器人已退出 WT 群，请群主手动解散' : 'group missing',
+          removed.branch,
+          disbandedTemps.length + leftTemps.length === 0 ? '无临时群' : [
+            ...(disbandedTemps.length > 0 ? [`临时群 ${disbandedTemps.length} 个已解散`] : []),
+            ...(leftTemps.length > 0 ? [`外部临时群 ${leftTemps.length} 个机器人已退出，请群主手动解散`] : []),
+          ].join('；'),
+        ].join('\n')
+        return { ok: true, message, type: 'success' as const }
+      })
     })
   } catch (e) {
-    const message = `❌ 解散 ${slug} 失败: ${messageOf(e)}`
+    const message = `❌ 解散 ${slug} 失败: ${redactMemberIds(messageOf(e))}`
     outcome = { ok: false, message, type: 'error' }
   }
   return worktreeActionResult(s, outcome.ok, outcome.message, outcome.type)

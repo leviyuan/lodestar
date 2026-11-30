@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
   codexControlRetryTiming, consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, peekUsage, refreshUsageFromConnection,
 } from './usage'
+import { unusedCodexWeek } from './codex-quota'
 
 const ACCOUNT = 'reset-test-account'
 const OTHER = 'reset-test-other'
@@ -59,6 +60,29 @@ describe('Codex earned reset redemption', () => {
     expect(peekUsage(ACCOUNT)).toBe(result.usage)
     expect(peekSuccessfulUsage(ACCOUNT)).toBe(result.usage)
     expect(peekUsage(OTHER)).toBe(other)
+  })
+
+  test('the readback keeps its request start, so a freshly reset week across a second boundary stays fully unused', async () => {
+    const WEEK = 7 * 24 * 3_600_000
+    let clock = 1_800_000_000_900
+    const now = spyOn(Date, 'now').mockImplementation(() => clock)
+    try {
+      const app = new ResetApp()
+      // The server stamps the untouched week from the second it handled the read; the reply lands in the next second.
+      app.limits = { rateLimits: { limitId: 'codex', primary: { usedPercent: 0, windowDurationMins: 10080,
+        resetsAt: Math.floor(clock / 1000) + WEEK / 1000 } }, rateLimitResetCredits: { availableCount: 0 } }
+      const request = app.request.bind(app)
+      app.request = async (method, params) => {
+        const response = await request(method, params)
+        if (method === 'account/rateLimits/read') clock += 300
+        return response
+      }
+      const result = await consumeCodexResetCredit(ACCOUNT, 'fresh-week', () => app)
+      if (result.usage.state !== 'ok') throw new Error('Expected a successful quota read')
+      expect(result.usage.readStartedAt).toBe(1_800_000_000_900)
+      expect(result.usage.fetchedAt).toBe(1_800_000_001_200)
+      expect(unusedCodexWeek(result.usage, '')).toBe(true)
+    } finally { now.mockRestore() }
   })
 
   test('keeps all four service outcomes distinct and reads limits after each outcome', async () => {

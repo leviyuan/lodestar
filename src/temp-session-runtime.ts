@@ -37,6 +37,12 @@ export interface CreateTempSessionResult {
   join?: 'added' | 'present'
 }
 
+export interface DisbandTempSessionOptions {
+  /** 从别的群发起（wt 删除）：在目标群的消息/卡片 actor 里串行执行，并在那里确认会话没有运行中的进程才停止、解散。
+   *  `bye` 本身就在该群 actor 里执行（PerKeyActor 不可重入），不设。 */
+  lockTarget?: boolean
+}
+
 export interface DisbandTempSessionResult {
   ok: boolean
   error?: string
@@ -89,13 +95,15 @@ export interface TempSessionRuntimeDeps<TSession extends TempSessionHandle> {
   hasTempSessionLease(sessionName: string, chatId: string): boolean
   replaceTurnAnchors(sessionName: string, anchors: TurnAnchor[], base: ConversationBranchBase): void
   runExclusive?<T>(chatId: string, task: () => Promise<T>): Promise<T>
+  /** 从别的群进入目标群的 actor（等待有上限，超时不执行并报错），`lockTarget` 解散用。 */
+  runInChat?<T>(chatId: string, task: () => Promise<T>): Promise<T>
   log(message: string): void
 }
 
 export interface TempSessionRuntime<TSession extends TempSessionHandle> {
   sessionFor(chatId: string, sessionName: string): TSession
   createTempSession(opts: CreateTempSessionOptions): Promise<CreateTempSessionResult>
-  disbandTempSession(chatName: string, expectedChatId: string): Promise<DisbandTempSessionResult>
+  disbandTempSession(chatName: string, expectedChatId: string, opts?: DisbandTempSessionOptions): Promise<DisbandTempSessionResult>
 }
 
 function messageOf(error: unknown): string {
@@ -251,9 +259,10 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
     }
   }
 
-  const disbandTempSession = async (
+  const disbandTempSessionUnlocked = async (
     chatName: string,
     expectedChatId: string,
+    requireIdle: boolean,
   ): Promise<DisbandTempSessionResult> => {
     const knownChatId = deps.chatIdForSession(chatName)
     if (!expectedChatId || knownChatId !== expectedChatId) {
@@ -267,6 +276,12 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
       return { ok: false, error: `${failure}；未执行停止或删群` }
     }
     const session = deps.registry.get(knownChatId)
+    // 从别的群发起的解散在目标群 actor 里检查：检查之后、删群之前这个群不会再冷启动进程。
+    if (requireIdle && session?.isRunning()) {
+      const failure = `临时群 ${chatName} 的会话正在运行`
+      deps.log(formatLogError('temp-session: disband target running', failure))
+      return { ok: false, error: `${failure}，请先在群里 stop 或 kill；未执行停止或删群` }
+    }
     try {
       if (session) await session.stop('bye 解散', { announce: false })
     } catch (stopError) {
@@ -296,6 +311,23 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
       // 外部群:机器人已经退群,调用方不能再往这个群里报错,用 `left` 告诉它改报到别处。
       if (removed.left) return { ok: false, left: true, error: `机器人已退出外部临时群，但本地状态清理失败: ${failure}` }
       return { ok: false, error: `临时群已确认解散，但本地状态清理失败: ${failure}` }
+    }
+  }
+
+  const disbandTempSession = async (
+    chatName: string,
+    expectedChatId: string,
+    opts: DisbandTempSessionOptions = {},
+  ): Promise<DisbandTempSessionResult> => {
+    if (!opts.lockTarget) return disbandTempSessionUnlocked(chatName, expectedChatId, false)
+    try {
+      return deps.runInChat
+        ? await deps.runInChat(expectedChatId, () => disbandTempSessionUnlocked(chatName, expectedChatId, true))
+        : await disbandTempSessionUnlocked(chatName, expectedChatId, true)
+    } catch (error) {
+      const failure = messageOf(error)
+      deps.log(formatLogError('temp-session: disband target actor failed', failure))
+      return { ok: false, error: `${failure}；未执行停止或删群` }
     }
   }
 

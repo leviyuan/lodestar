@@ -7,7 +7,7 @@ import type {
 import { isAgyReasoningEffort, isClaudeReasoningEffort, isDshReasoningEffort } from './agent-process'
 import { DshProcess } from './dsh-process'
 import { AgyProcess, AGY_FORK_UNSUPPORTED } from './agy-process'
-import { agyLaunchModel } from './agy'
+import { agyCatalogModel, agyLaunchModel } from './agy'
 import { existsSync, readdirSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { ClaudeAgentProcess, assertClaudeCodeAvailable } from './claude-agent-process'
@@ -175,6 +175,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
       effort: opts.effort,
       modelSlug,
       resolveModelSlug,
+      isCatalogModel: (candidate, effort) => agyCatalogModel(getTokenSource(sourceId) ?? source, candidate, effort),
       launch: opts.launch,
       // 经 ACP 的系统提示追加下发：新建与续接（含委派续跑）都以本次启动的约定为准。
       developerInstructions: opts.developerInstructions,

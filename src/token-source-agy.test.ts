@@ -7,6 +7,7 @@ import {
   AGY_HOST_INSTRUCTIONS_TITLE,
   AGY_LOCATION_HINT,
   AGY_LOGIN_HINT,
+  agyCatalogModel,
   agyLaunchModel,
   agySessionTitle,
   canonicalDir,
@@ -16,8 +17,10 @@ import {
   parseAgyModels,
   readAgyModels,
   runAgyCommand,
+  utf8Tail,
 } from './agy'
 import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake'
+import { rememberAgyTier, rememberedAgyTier, resetAgyTiers } from './agy-usage'
 import { tokenSourceFactories, type TokenSource } from './token-source'
 import { agyRuntime } from './token-source-agy'
 import { withModelVisibility } from './token-source-visibility'
@@ -117,6 +120,12 @@ describe('agy models catalog', () => {
     expect(agyLaunchModel(source, 'gemini-4-neon', 'max')).toBeUndefined()
     expect(agyLaunchModel(source, 'gemini-4-neon', 'default')).toBeUndefined()
     expect(agyLaunchModel(source, 'unknown', 'high')).toBeUndefined()
+    // Only catalog slugs switch mid-turn without waiting for agy: a custom id has to be confirmed first.
+    expect(agyCatalogModel(source, 'gemini-4-neon', 'xhigh')).toBe(true)
+    expect(agyCatalogModel(source, 'gemini-pro-orchestrator-neon', 'default')).toBe(true)
+    expect(agyCatalogModel(source, 'gemini-5-preview', 'default')).toBe(false)
+    expect(agyCatalogModel(source, 'gemini-4-neon', 'max')).toBe(false)
+    expect(agyCatalogModel(source, 'unknown', 'high')).toBe(false)
   })
 })
 
@@ -205,6 +214,21 @@ describe('runAgyCommand (one-shot agy reads)', () => {
       { env, cwd: root, timeoutMs: 5_000, killGraceMs: 100, maxBuffer: 1024 })
     expect(big.failure).toBe('输出超过 1KB 上限')
     expect(Date.now() - started).toBeLessThan(4_000)
+  })
+
+  test('the kept stderr tail starts on a character boundary, never with a replacement character', async () => {
+    const bytes = Buffer.from('x中文报错', 'utf8')
+    // 末尾 8 字节从「文」的第二个字节开始：挪到「报」；正好落在字符开头的不动。
+    expect(utf8Tail(bytes, 8).toString('utf8')).toBe('报错')
+    expect(utf8Tail(bytes, 9).toString('utf8')).toBe('文报错')
+    expect(utf8Tail(bytes, 10).toString('utf8')).toBe('文报错')
+    expect(utf8Tail(bytes, 12).toString('utf8')).toBe('中文报错')
+    expect(utf8Tail(bytes, 64).toString('utf8')).toBe('x中文报错')
+    // 超过上限的 stderr 只留末尾一段（64KB），截断处落在汉字中间也不出现替换字符。
+    const long = await runAgyCommand(process.execPath, ['-e', `process.stderr.write('x' + '中'.repeat(50_000), () => process.exit(1))`],
+      { env, cwd: root, timeoutMs: 5_000 })
+    expect(long.stderr).not.toContain('�')
+    expect(long.stderr.endsWith('中中中')).toBe(true)
   })
 })
 
@@ -402,13 +426,46 @@ describe('Antigravity token source', () => {
     expect(reads[0]!.bin).toBe('/opt/agy')
     expect(reads[0]!.env.LODESTAR_DATA_DIR).toBeUndefined()
 
+    // 会话握手记下的档位属于当时登录的账号：读额度报未登录时一并丢掉，重新登录（可能换了账号）后不会挂在新账号上。
+    resetAgyTiers()
+    rememberAgyTier('/opt/agy', 'Google AI Ultra')
     agyRuntime.usage = async () => { throw new Error(`agy /usage 额度查询失败（退出码 1）：authentication required。${AGY_LOGIN_HINT}`) }
     expect(await source.readUsage()).toMatchObject({ state: 'no_credentials', windows: [], reason: expect.stringContaining(AGY_LOGIN_HINT) })
-    // 地区不受支持同样是 403，但不是没登录：按读取失败显示，缓存保留上次成功的额度。
+    expect(rememberedAgyTier('/opt/agy')).toBeUndefined()
+    // 地区不受支持同样是 403，但不是没登录：按读取失败显示，缓存保留上次成功的额度，档位也留着。
+    rememberAgyTier('/opt/agy', 'Google AI Ultra')
     agyRuntime.usage = async () => { throw new Error(`agy /usage 额度查询失败（退出码 3）：not currently available in your location (403)。${AGY_LOCATION_HINT}`) }
     expect(await source.readUsage()).toMatchObject({ state: 'network', reason: expect.stringContaining(AGY_LOCATION_HINT) })
+    expect(rememberedAgyTier('/opt/agy')).toBe('Google AI Ultra')
+    resetAgyTiers()
     agyRuntime.usage = async () => { throw new Error('agy /usage 额度查询失败（超时（30s））') }
     expect(await source.readUsage()).toMatchObject({ state: 'network', windows: [], reason: 'agy /usage 额度查询失败（超时（30s））' })
+  })
+
+  test('a region 403 keeps the cached catalog and quota; only a real login failure clears them', async () => {
+    const { cachedTokenSource, disposeCachedTokenSource, refreshTokenSourceUsage } = await import('./token-source-cache')
+    installed()
+    const quota = { state: 'ok' as const, fetchedAt: 1, windows: [{ kind: 'agy:weekly:0:gemini-weekly', label: 'Gemini 周', percent: 12, resetsAt: null }] }
+    agyRuntime.usage = async () => quota
+    const source = cachedTokenSource(() => build(), {}, 'agy-region-test', 'same-settings')
+    const failure = (work: Promise<void>) => work.then(() => 'resolved', error => String(error))
+    try {
+      await source.refreshModels(); await refreshTokenSourceUsage(source)
+      const region = `not currently available in your location (403)。${AGY_LOCATION_HINT}`
+      agyRuntime.models = async () => { throw new Error(`agy models 失败（退出码 3）：${region}`) }
+      agyRuntime.usage = async () => { throw new Error(`agy /usage 额度查询失败（退出码 3）：${region}`) }
+      expect(await failure(source.refreshModels())).toContain(AGY_LOCATION_HINT)
+      expect(await failure(refreshTokenSourceUsage(source))).toContain(AGY_LOCATION_HINT)
+      expect(source.modelCatalogState).toMatchObject({ status: 'ready', error: expect.stringContaining(AGY_LOCATION_HINT) })
+      expect(source.models.map(model => model.model)).toContain('gemini-4-neon')
+      expect(await source.readUsage()).toEqual(quota)
+
+      const login = `authentication required。${AGY_LOGIN_HINT}`
+      agyRuntime.models = async () => { throw new Error(`agy models 失败（退出码 1）：${login}`) }
+      expect(await failure(source.refreshModels())).toContain(AGY_LOGIN_HINT)
+      expect(source.modelCatalogState).toMatchObject({ status: 'failed' })
+      expect(await source.readUsage()).toMatchObject({ state: 'no_credentials' })
+    } finally { disposeCachedTokenSource(source) }
   })
 
   test('the configured default model and effort are validated against the catalog', async () => {

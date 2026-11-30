@@ -16,6 +16,28 @@ export function relaySourceId(siteId: string, agent: RelayAgent): string {
   return `relay:${siteId}:${agent}`
 }
 
+/** Codex provider id of a site's Codex view. Native Codex sessions record it, so the mapping
+ * never changes, although distinct site ids can map to one id (`a.b`/`a-b`, long ids). */
+export function relayCodexProviderId(siteId: string): string {
+  return `relay-${siteId}`.replace(/[^a-z0-9_-]/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'relay'
+}
+
+/** Sites whose Codex views share a provider id, each with the other sites using it. A shared id
+ * would resume the other site's native sessions, so none of these Codex views may start. */
+export function relayCodexProviderConflicts(relays: Record<string, RelayConfig>): Map<string, string[]> {
+  const sites = new Map<string, string[]>()
+  for (const [siteId, cfg] of Object.entries(relays)) {
+    if (!relayAgentTargets(cfg).includes('codex')) continue
+    const id = relayCodexProviderId(siteId)
+    sites.set(id, [...sites.get(id) ?? [], siteId])
+  }
+  const conflicts = new Map<string, string[]>()
+  for (const group of sites.values()) {
+    if (group.length > 1) for (const siteId of group) conflicts.set(siteId, group.filter(other => other !== siteId))
+  }
+  return conflicts
+}
+
 function list(raw: string | undefined): string[] {
   return [...new Set((raw ?? '').split(',').map(value => value.trim()).filter(Boolean))]
 }
@@ -60,8 +82,10 @@ function dshModels(models: readonly TokenSourceModel[], native: readonly DshMode
 
 type RelayDshCatalogQuery = typeof queryDshRuntime
 
+/** `codexProviderConflicts`: other sites whose Codex views share this site's provider id
+ * (`relayCodexProviderConflicts`); only the Codex view is affected. */
 export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: RelayAgent,
-  dshCatalogQuery: RelayDshCatalogQuery = queryDshRuntime): TokenSource {
+  dshCatalogQuery: RelayDshCatalogQuery = queryDshRuntime, codexProviderConflicts: readonly string[] = []): TokenSource {
   const protocol = cfg.protocol?.trim().toLowerCase() as RelayProtocol | undefined
   const key = cfg.api_key?.trim() ?? ''
   let base = ''
@@ -72,15 +96,20 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
   if (protocol === 'anthropic' && agent !== 'claude') throw new Error(`relay ${siteId} 的 anthropic 地址只能用于 Claude Code`)
   if (protocol === 'openai' && agent === 'claude') throw new Error(`relay ${siteId} 的 openai 地址不能用于 Claude Code`)
   const codexApiProvider: CodexApiProvider | undefined = agent === 'codex' ? {
-    id: `relay-${siteId}`.replace(/[^a-z0-9_-]/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'relay',
+    id: relayCodexProviderId(siteId),
     name: cfg.display?.trim() || siteId, baseUrl: `${base}/v1`, envKey: 'LODESTAR_RELAY_API_KEY',
   } : undefined
+  const providerConflict = codexApiProvider && codexProviderConflicts.length
+    ? `Codex provider id「${codexApiProvider.id}」与中转站「${codexProviderConflicts.join('」「')}」撞名：原生会话记录这个 id，`
+      + '会续接到对方站点的会话，该站点的 Codex 视图已停用；请删除其中一个站点或改用不撞名的站点标识'
+    : undefined
   const source: TokenSource = {
     id: relaySourceId(siteId, agent), kind: `relay-${protocol ?? 'unknown'}-${agent}`, agent,
     relaySiteId: siteId, relayProtocol: protocol, display: cfg.display?.trim() || siteId,
     usageAccount: { id: `relay:${siteId}`, label: cfg.display?.trim() || siteId },
     enabled, models: [], defaultModel: '',
-    modelCatalogState: { status: enabled ? 'idle' : 'disabled', updatedAt: Date.now(), ...(addressError ? { error: addressError } : {}) },
+    modelCatalogState: providerConflict ? { status: 'failed', updatedAt: Date.now(), error: providerConflict }
+      : { status: enabled ? 'idle' : 'disabled', updatedAt: Date.now(), ...(addressError ? { error: addressError } : {}) },
     resolveSpawnModel(model) { return model || source.defaultModel || undefined },
     ...(codexApiProvider ? { codexApiProvider } : {}),
     modelEnvironmentRevision(model: string) {
@@ -89,6 +118,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
     },
     async refreshModels() {
       source.models = []
+      if (providerConflict) { source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: providerConflict }; return }
       if (!source.enabled) { source.modelCatalogState = { status: 'disabled', updatedAt: Date.now() }; return }
       source.modelCatalogState = { status: 'loading', updatedAt: null }
       try {
@@ -119,6 +149,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       }
     },
     spawnEnv(baseEnv, selectedModel) {
+      if (providerConflict) throw new Error(providerConflict)
       if (!key) throw new Error('中转站 API Key 缺失')
       const model = selectedModel || source.defaultModel
       if (!model) throw new Error('中转站尚未选择模型')

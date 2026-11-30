@@ -2,14 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { FileDeliveryBatch, type FileDeliveryDeps } from './file-delivery'
+import { ChatAttachmentBatch, FileDeliveryBatch, type FileDeliveryDeps } from './file-delivery'
 import { scrubLegacyDeliveryReceipts } from './file-delivery-runtime'
-import type { FileDeliverySnapshot } from './file-delivery-types'
+import type { FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
 
 const folder = { token: 'folder', url: 'https://example.feishu.cn/drive/folder/folder' }
 const context = { chatId: 'chat', managerOpenId: 'user', projectName: 'project', createdAt: 1_800_000_000_000 }
 
-function fixture(overrides: Partial<FileDeliveryDeps> = {}) {
+function fixture(overrides: Partial<FileDeliveryDeps> = {}, request: FileDeliveryRequest = context) {
   const saved: FileDeliverySnapshot[] = []
   const cards: FileDeliverySnapshot[] = []
   const grants: unknown[][] = []
@@ -31,7 +31,7 @@ function fixture(overrides: Partial<FileDeliveryDeps> = {}) {
     reportError: async message => { errors.push(message) },
     ...overrides,
   }
-  return { batch: new FileDeliveryBatch(context, deps), saved, cards, grants, uploads, errors, folderCount: () => folders }
+  return { batch: new FileDeliveryBatch(request, deps), saved, cards, grants, uploads, errors, folderCount: () => folders }
 }
 
 describe('cloud file delivery receipts', () => {
@@ -99,6 +99,26 @@ describe('cloud file delivery receipts', () => {
     expect(f.cards[0].files.every(file => file.status === 'failed' && file.error?.includes('permission denied'))).toBe(true)
   })
 
+  test('member ids echoed by Feishu stay out of the saved receipt, the chat notice and the delivery card', async () => {
+    const member = `ou_${'7a8b9c0d'.repeat(4)}`
+    const f = fixture({
+      resolveFolder: async () => { throw new Error(`设置交付文件夹权限 HTTP 400: code=1063001 message=invalid member_id: ${member} log_id=grant-log`) },
+      sendCard: async (_snapshot, onFailure) => {
+        onFailure?.({ code: 232043, msg: `bot is invisible to user ids: [${member}]`, error: { log_id: 'card-log' } })
+        return null
+      },
+    })
+    f.batch.add('/tmp/report.pdf')
+    expect(await f.batch.finish()).toEqual([])
+    const persisted = JSON.stringify(f.saved)
+    expect(persisted).not.toContain(member)
+    expect(f.errors.join('\n')).not.toContain(member)
+    // The diagnosis itself is kept.
+    expect(f.saved.at(-1)?.files[0].error).toContain('code=1063001')
+    expect(f.saved.at(-1)?.error).toContain('code=232043')
+    expect(f.errors.join('\n')).toContain('log_id=card-log')
+  })
+
   test('a rejected card reports the failure and the accessible folder without claiming successful delivery', async () => {
     const f = fixture({ sendCard: async (_snapshot, onFailure) => {
       onFailure?.({ code: 230001, msg: 'delivery card rejected', error: { log_id: 'delivery-log' } })
@@ -147,6 +167,82 @@ describe('cloud file delivery receipts', () => {
   })
 })
 
+describe('chat attachments of a turn', () => {
+  function attachments() {
+    const signals = new Map<string, AbortSignal>()
+    const settle = new Map<string, (sent: boolean) => void>()
+    const cancelled: string[][] = []
+    const errors: string[] = []
+    const batch = new ChatAttachmentBatch({
+      send: (path, signal) => new Promise<boolean>((resolve, reject) => {
+        signals.set(path, signal)
+        settle.set(path, resolve)
+        // uploadAndSend rejects with the abort reason once cancelled, unless the file already went out.
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      }),
+      reportCancelled: names => { cancelled.push(names) },
+      logError: event => { errors.push(event) },
+    })
+    return { batch, signals, settle, cancelled, errors }
+  }
+
+  test('the close waits for every upload and returns only the files that reached the chat', async () => {
+    const a = attachments()
+    a.batch.add('/tmp/a/report.pdf')
+    a.batch.add('/tmp/a/rejected.zip')
+    let closed = false
+    const finish = a.batch.finish().then(paths => { closed = true; return paths })
+    await Promise.resolve()
+    expect(closed).toBe(false)
+    a.settle.get('/tmp/a/report.pdf')!(true)
+    await Promise.resolve()
+    expect(closed).toBe(false)
+    // A failed upload posts its own notice in uploadAndSend; it is just not counted.
+    a.settle.get('/tmp/a/rejected.zip')!(false)
+    expect(await finish).toEqual(['/tmp/a/report.pdf'])
+    expect(a.cancelled).toEqual([])
+    // Nothing in flight any more: there is nothing to cancel, and the close is over.
+    expect(a.batch.cancel('用户停止了任务')).toBe(false)
+    expect(() => a.batch.add('/tmp/a/late.pdf')).toThrow('本轮的聊天附件已收尾')
+  })
+
+  test('cancel aborts the uploads in flight, keeps what already went out and reports the rest once', async () => {
+    const a = attachments()
+    a.batch.add('/tmp/a/sent.pdf')
+    a.batch.add('/tmp/a/slow.zip')
+    a.batch.add('/tmp/a/slower.mp4')
+    a.settle.get('/tmp/a/sent.pdf')!(true)
+    const finish = a.batch.finish()
+    expect(a.batch.cancel('用户停止了任务')).toBe(true)
+    expect([...a.signals.values()].every(signal => signal.aborted)).toBe(true)
+    expect(a.signals.get('/tmp/a/slow.zip')!.reason.message).toBe('用户停止了任务')
+    expect(a.batch.cancel('已终止')).toBe(false)
+    expect(await finish).toEqual(['/tmp/a/sent.pdf'])
+    expect(a.cancelled).toEqual([['slow.zip', 'slower.mp4']])
+    expect(a.errors).toEqual([])
+    // A marker that shows up after the stop is not uploaded.
+    const late = attachments()
+    late.batch.add('/tmp/a/first.pdf')
+    late.batch.cancel('用户停止了任务')
+    expect(() => late.batch.add('/tmp/a/after-stop.pdf')).toThrow('用户停止了任务')
+    expect(late.signals.has('/tmp/a/after-stop.pdf')).toBe(false)
+  })
+
+  test('an unexpected upload error is logged and not counted, never reported as cancelled', async () => {
+    const errors: string[] = []
+    const cancelled: string[][] = []
+    const batch = new ChatAttachmentBatch({
+      send: async () => { throw new Error('unexpected') },
+      reportCancelled: names => { cancelled.push(names) },
+      logError: event => { errors.push(event) },
+    })
+    batch.add('/tmp/a/report.pdf')
+    expect(await batch.finish()).toEqual([])
+    expect(errors).toEqual(['file delivery: chat attachment failed'])
+    expect(cancelled).toEqual([])
+  })
+})
+
 test('cloud file delivery receipts do not persist the initiator open_id', async () => {
   const f = fixture()
   f.batch.add('/tmp/report.pdf')
@@ -155,6 +251,31 @@ test('cloud file delivery receipts do not persist the initiator open_id', async 
   expect('managerOpenId' in receipt).toBe(false)
   // The grant still uses the live initiator from the delivery context.
   expect(f.grants[0][2]).toBe('user')
+})
+
+test('a turn without its own sender reads the initiator once for the grant and never persists it', async () => {
+  const initiator = `ou_${'3c4d5e6f'.repeat(4)}`
+  let lookups = 0
+  const f = fixture({}, { ...context, managerOpenId: '', lookupManagerOpenId: async () => { lookups++; return initiator } })
+  f.batch.add('/tmp/report.pdf'); f.batch.add('/tmp/video.mp4')
+  expect(await f.batch.finish()).toEqual(['/tmp/report.pdf', '/tmp/video.mp4'])
+  expect(lookups).toBe(1)
+  expect(f.grants.map(args => args[2])).toEqual([initiator])
+  expect(f.saved.every(receipt => !JSON.stringify(receipt).includes(initiator))).toBe(true)
+  expect(f.cards.every(card => !JSON.stringify(card).includes(initiator))).toBe(true)
+
+  // Nobody to grant management to: each file fails visibly, nothing is uploaded or shared.
+  const unknown = fixture({}, { ...context, managerOpenId: '', lookupManagerOpenId: async () => '' })
+  unknown.batch.add('/tmp/report.pdf')
+  expect(await unknown.batch.finish()).toEqual([])
+  expect(unknown.uploads).toEqual([])
+  expect(unknown.folderCount()).toBe(0)
+  expect(unknown.errors).toHaveLength(1)
+  expect(unknown.errors[0]).toContain('无法确认本次交付发起人')
+  expect(unknown.cards[0].files[0].status).toBe('failed')
+
+  // Without a sender or a way to read one, the batch is still refused up front.
+  expect(() => new FileDeliveryBatch({ ...context, managerOpenId: '' }, {} as FileDeliveryDeps)).toThrow('无法确认交付群或本次交付发起人')
 })
 
 test('legacy delivery receipts lose the persisted initiator open_id', () => {

@@ -637,6 +637,22 @@ describe('session-temp Codex btw/fork', () => {
     expect(h.createCalls[0].seedAnchors).toEqual([])
   })
 
+  test('分叉群名超过群名上限时明确拒绝，不建会被截断、之后无法操作的群', async () => {
+    // 'p'×55 + '*0000-0000' = 65 > 64：入站消息的群名会被截成 64 个字符，对不上建群时注册的会话。
+    const h = makeHarness('p'.repeat(55))
+    turnAnchorsBySession.set(h.session.sessionName, [codexAnchor('first-input', 'original-thread', 'turn-1')])
+    branchBaseBySession.set(h.session.sessionName, { kind: 'fresh' })
+
+    await showForkList(h.session, 'ou_owner')
+    const value = pickerValue(sentCards[0], 'first-input')
+    const result = await onForkSelect(h.session, value.panelId, value.choiceId, 'ou_owner')
+
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('群名太长（65 > 64）')
+    expect(h.createCalls).toHaveLength(0)
+    expect(sentTexts.some(text => text.includes('正在分叉'))).toBe(false)
+  })
+
   test('fork 后续输入使用前一 checkpoint 自带 source 并 seed 分叉前锚点', async () => {
     const h = makeHarness()
     const first = codexAnchor('first-input', 'root-thread', 'turn-root')
@@ -1149,6 +1165,39 @@ describe('session-temp Antigravity rs（就地续接）', () => {
     // 不能分叉：选中的会话原样就地续接，基线就是它本身，不保留旧锚点。
     expect(first.rollbackCalls).toEqual([{ kind: 'resume', source: { provider: 'agy', sessionId: 'conv-shared', cwd: '/workspace/project' } }])
     expect(first.rollbackStates[0]).toEqual({ anchors: [], base: first.rollbackCalls[0], pendingLaunch: null })
+  })
+
+  test('两个群名规范化后相同（my proj / my_proj）：按群区分认领，后到的照样被拒，先到的认领不被它清掉', async () => {
+    const first = agyHarness('agy_twin')
+    const second = agyHarness('agy_twin')
+    second.session.chatId = 'oc_agy_twin_other'
+    const third = agyHarness('agy-third')
+    for (const h of [first, second, third]) h.state.history = [row('conv-twin', 'twin-input')]
+    let release!: () => void
+    first.session.rollbackTo = async (launch: ConversationLaunch) => {
+      first.rollbackCalls.push(launch)
+      await new Promise<void>(resolve => { release = resolve })
+      first.session.lastSessionId = 'conv-twin'
+      first.session.proc = restoredOn('conv-twin')
+      return true
+    }
+    const picks = []
+    for (const h of [first, second, third]) {
+      await showResumeList(h.session, 'ou_owner')
+      picks.push(pickerValue(sentCards.at(-1), 'twin-input'))
+    }
+    const pending = onResumeSelect(first.session, picks[0]!.panelId, picks[0]!.choiceId, 'ou_owner')
+    while (first.rollbackCalls.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+    const refused = await onResumeSelect(second.session, picks[1]!.panelId, picks[1]!.choiceId, 'ou_owner')
+    expect(refused.ok).toBe(false)
+    expect(refused.message).toContain('该会话已在另一个同名群「agy_twin」中使用')
+    expect(second.rollbackCalls).toEqual([])
+    // 同名群被拒之后，先到的认领仍在：别的群照样被拒。
+    const stillClaimed = await onResumeSelect(third.session, picks[2]!.panelId, picks[2]!.choiceId, 'ou_owner')
+    expect(stillClaimed.message).toContain('该会话已在群「agy_twin」中使用')
+    expect(third.rollbackCalls).toEqual([])
+    release()
+    expect((await pending).ok).toBe(true)
   })
 
   test('进程没有恢复在所选会话上时不算续接成功；列会话失败如实报错', async () => {

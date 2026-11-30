@@ -1,4 +1,4 @@
-import type { AgentProcess, AgentReasoningEffort, AgentTurnRetry } from './agent-process'
+import { AnswerNotRepresentableError, type AgentProcess, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
 import { assertAgentIdentityIdAllowed, assertAgentSourceAllowed, type AgentIdentity } from './agent-identities'
 import { createAgentProcess } from './agent-launch'
 import { rememberAgentSession } from './agent-session-registry'
@@ -133,6 +133,15 @@ export function collectAgentTurn(
       return error instanceof Error ? error : new Error(String(error))
     }
   }
+  /** Antigravity opens a fresh conversation right before the first prompt and publishes it only once that prompt is
+   * sent. A run that ends in between (cancelled while the model is being set) leaves an empty conversation in agy:
+   * register it as delegated so it stays out of the main rs list, without making it this run's session. */
+  const rememberOpenedSession = (): Error | null => {
+    const opened = proc.sessionId ? null : proc.openedSessionId
+    if (!opened || opened === expectedSessionId) return null
+    try { remember(proc.provider, opened); return null }
+    catch (error) { return error instanceof Error ? error : new Error(String(error)) }
+  }
   const cleanupListeners = () => {
     proc.off('assistant_text', onText)
     proc.off('tool_use', onToolUse)
@@ -171,8 +180,18 @@ export function collectAgentTurn(
       }
       try { await proc.kill(3000) }
       catch (cause) { closeError = cause instanceof Error ? cause : new Error(String(cause)) }
+      const openedError = rememberOpenedSession()
+      // Antigravity quota comes from a separate read-only command (every 5 minutes in the background):
+      // refresh it once after a delegated run, as the main session's footer does after an agy turn.
+      if (proc.provider === 'agy') {
+        const source = getTokenSourceForAccount(proc.tokenSourceId)
+        if (source?.kind === 'agy') {
+          void import('./token-source-cache').then(({ refreshTokenSourceUsageSoon }) => refreshTokenSourceUsageSoon(source))
+            .catch(cause => logError('agent worker quota refresh failed', cause))
+        }
+      }
       cleanupListeners()
-      const failures = [error, registryError, closeError].filter((value): value is Error => !!value)
+      const failures = [error, registryError, openedError, closeError].filter((value): value is Error => !!value)
       const failure = failures.length > 1
         ? new AggregateError(failures, failures.map(value => value.message).join('; '))
         : failures[0]
@@ -316,7 +335,15 @@ export function collectAgentTurn(
       if (pending.request.requestId !== requestId) {
         throw new Error(`delegated agent input request mismatch: expected ${pending.request.requestId}`)
       }
-      proc.sendPermissionResponse(requestId, 'allow', { updatedInput: { ...pending.originalInput, answers } })
+      try { proc.sendPermissionResponse(requestId, 'allow', { updatedInput: { ...pending.originalInput, answers } }) }
+      catch (error) {
+        // The backend refused the answer before taking it (an Antigravity choice-only question answered with
+        // other text): nothing reached the Agent and the question still waits, so the caller can answer again.
+        if (error instanceof AnswerNotRepresentableError) {
+          throw new Error(`answer not delivered; the question is still waiting for an answer: ${error.message}`)
+        }
+        throw error
+      }
       waiting.shift()
       if (waiting[0]) callbacks.onNeedsInput?.(waiting[0].request)
     },

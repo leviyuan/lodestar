@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { AgentIdentity } from '../agent-identities'
 import type { AgentRunSnapshot } from '../agent-run-types'
-import { agentIdentityListCard, agentRunCard, agentRunSummary, agentRunElementId, delegationCardSummary } from './agents'
+import { agentIdentityListCard, agentRunCard, agentRunSummary, agentRunElementId, agentWorkerPreviewBytes, delegationCardSummary } from './agents'
 import { sessionWorkloadLabel } from './task-kind'
 
 const identity: AgentIdentity = {
@@ -104,6 +104,87 @@ describe('delegated Agent cards', () => {
     const content = (agentRunCard(run) as any).body.elements[0].elements[0].content
     expect(content).toContain('结果超过卡片安全上限，已截断')
     expect(content).not.toContain('结果截断标记')
+  })
+
+  test('many workers share the byte budget and a long failure reason is cut', () => {
+    const worker = (id: string) => ({
+      identityId: id, identityName: id, tokenSourceId: 'glm', provider: 'claude' as const, model: 'GLM-5.3', effort: 'max',
+      status: 'failed' as const, output: `${'r'.repeat(30_000)}结果尾`, error: `${'e'.repeat(10_000)}原因尾`, steps: [],
+    })
+    const run = (count: number): AgentRunSnapshot => ({
+      runId: `budget-${count}`, sessionName: 'project', chatId: 'chat', workDir: '/repo', description: '并行', prompt: '并行',
+      depth: 0, status: 'failed', createdAt: '2026-09-06T00:00:00Z', workers: Array.from({ length: count }, (_, i) => worker(`w${i}`)),
+    })
+    expect([1, 2, 8, 20, 40].map(agentWorkerPreviewBytes)).toEqual([20_000, 10_000, 2_500, 1_000, 1_000])
+    const one = (agentRunCard(run(1)) as any).body.elements[0].elements[0].content as string
+    expect(one).not.toContain('原因尾')
+    expect(one).not.toContain('结果尾')
+    // One worker: the reason keeps up to 6000 bytes, the result the rest of the 20000.
+    const longest = (content: string, char: string) => Math.max(...content.match(new RegExp(`${char}{100,}`, 'g'))!.map(match => match.length))
+    expect(longest(one, 'e')).toBeGreaterThan(5_900)
+    expect(longest(one, 'e')).toBeLessThanOrEqual(6_000)
+    expect(longest(one, 'e') + longest(one, 'r')).toBeGreaterThan(19_800)
+    expect(longest(one, 'e') + longest(one, 'r')).toBeLessThanOrEqual(20_000)
+    const ten = (agentRunCard(run(10)) as any).body.elements[0].elements[0].content as string
+    // 20000 / 10 workers: reason and result of each worker share 2000 bytes, the reason half of it.
+    expect(longest(ten, 'e')).toBeLessThanOrEqual(1_000)
+    expect(longest(ten, 'e') + longest(ten, 'r')).toBeLessThanOrEqual(2_000)
+    expect(ten.match(/结果超过卡片安全上限，已截断/g)).toHaveLength(20)
+  })
+
+  test('the whole card stays under the 30 KB Card Kit limit for 1, 2, 4 and 8 workers with long Chinese or English results', () => {
+    const run = (count: number, output: string, error?: string, detail = ''): AgentRunSnapshot => ({
+      runId: `size-${count}`, sessionName: 'project', chatId: 'chat', workDir: '/repo', description: '并行审查'.repeat(15),
+      prompt: '任务说明'.repeat(200), depth: 0, status: error ? 'failed' : 'completed', createdAt: '2026-09-06T00:00:00Z',
+      finishedAt: '2026-09-06T00:10:00Z', workers: Array.from({ length: count }, (_, i) => ({
+        identityId: `a${i}`, identityName: `Agent 名称 ${i}`, tokenSourceId: 'glm', provider: 'claude' as const, model: 'GLM-5.3',
+        effort: 'max', status: error ? 'failed' as const : 'completed' as const, output, durationMs: 65_000, ...(error ? { error } : {}),
+        steps: ['mcp__lodestar__read_file', 'tool result', 'Codex 额度换号'].map(tool => ({ at: '', phase: 'info' as const, tool, detail })),
+      })),
+    })
+    const outputs = {
+      chinese: `${'中文结论段落，包含“引号”与换行。\n'.repeat(2_000)}结果末尾`,
+      english: `${'English result line with "quotes" and <tags> & more.\n'.repeat(2_000)}result tail`,
+    }
+    for (const [language, output] of Object.entries(outputs)) {
+      for (const count of [1, 2, 4, 8]) {
+        // Long failure reasons and the longest step details (3 × 180 characters per worker) included.
+        for (const [error, detail] of [[undefined, ''], [`失败原因 ${'E'.repeat(30_000)}`, '重试原因说明'.repeat(40)]] as const) {
+          const card = agentRunCard(run(count, output, error, detail))
+          const bytes = Buffer.byteLength(JSON.stringify(card))
+          expect({ language, count, error: !!error, over: bytes >= 30_000 }).toEqual({ language, count, error: !!error, over: false })
+          const content = (card as any).body.elements[0].elements[0].content as string
+          expect(content.match(/…\n\n_结果超过卡片安全上限，已截断。_/g)).toHaveLength(count * (error ? 2 : 1))
+          expect(content).not.toContain(language === 'chinese' ? '结果末尾' : 'result tail')
+        }
+      }
+    }
+  })
+
+  test('a cut result never splits a character, including emoji outside the BMP', () => {
+    const run: AgentRunSnapshot = {
+      runId: 'emoji', sessionName: 'project', chatId: 'chat', workDir: '/repo', description: '表情', prompt: '表情',
+      depth: 0, status: 'completed', createdAt: '2026-09-06T00:00:00Z', workers: ['a', 'b', 'c'].map(id => ({
+        identityId: id, identityName: id, tokenSourceId: 'glm', provider: 'claude' as const, model: 'GLM-5.3', effort: 'max',
+        status: 'completed' as const, output: `x${'🙂'.repeat(10_000)}`, steps: [],
+      })),
+    }
+    const content = (agentRunCard(run) as any).body.elements[0].elements[0].content as string
+    expect(content).toContain('🙂…\n\n_结果超过卡片安全上限，已截断。_')
+    expect(content).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/)
+  })
+
+  test('option labels with backticks stay literal inline code', () => {
+    const run: AgentRunSnapshot = {
+      runId: 'label', sessionName: 'project', chatId: 'chat', workDir: '/repo', description: '提问', prompt: '提问',
+      depth: 0, status: 'needs_input', createdAt: '2026-09-06T00:00:00Z', workers: [{
+        identityId: identity.id, identityName: identity.displayName, tokenSourceId: 'glm', provider: 'claude',
+        model: identity.model, effort: 'max', status: 'needs_input', output: '', steps: [],
+        pendingInput: { requestId: 'r', questions: [{ id: 'q', question: '选?', options: [{ label: 'a` <at id=all></at> `b' }] }] },
+      }],
+    }
+    const content = (agentRunCard(run) as any).body.elements[0].elements[0].content as string
+    expect(content).toContain('选项：`a`&#96;` <at id=all></at> `&#96;`b`')
   })
 
   test('keeps parallel workers in one row and namespaces repeated identities by run', () => {

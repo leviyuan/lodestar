@@ -56,6 +56,40 @@ test('short-lived account probes exclude deletion until confirmed close, includi
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })
 
+test('quota and account probes start Codex without the daemon secrets, like the task process', () => {
+  const script = `
+    import { mock } from 'bun:test'
+    import assert from 'node:assert/strict'
+    import { EventEmitter } from 'node:events'
+    import { PassThrough } from 'node:stream'
+    const launches = []
+    mock.module('cross-spawn', () => ({ spawn: (bin, args, options) => {
+      launches.push(options)
+      const child = new EventEmitter()
+      Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        exitCode: null, signalCode: null, kill: () => true })
+      return child
+    } }))
+    Object.assign(process.env, { FEISHU_APP_SECRET: 'app-secret', LODESTAR_RESTART_CONTINUE_CHAT_ID: 'oc_private',
+      LODESTAR_RELAY_PROBE: 'kept', PROBE_KEEP: 'kept' })
+    const { AppServerOnce } = await import('./src/usage')
+    const { codexAccounts } = await import('./src/codex-accounts')
+    new AppServerOnce({ bin: 'mock-codex' })
+    const env = launches[0].env
+    for (const name of ['FEISHU_APP_SECRET', 'LODESTAR_CONFIG', 'LODESTAR_DATA_DIR', 'LODESTAR_RESTART_CONTINUE_CHAT_ID']) {
+      assert.equal(env[name], undefined, name)
+    }
+    assert.equal(env.PROBE_KEEP, 'kept')
+    assert.equal(env.LODESTAR_RELAY_PROBE, 'kept')
+    assert.equal(env.CODEX_HOME, codexAccounts.defaultHome)
+    process.exit(0)
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
+
 test('server requests cannot masquerade as a matching account/read response', () => {
   const app: any = Object.create(AppServerOnce.prototype)
   EventEmitter.call(app)

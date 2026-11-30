@@ -3,7 +3,7 @@
  * 标题副标题写运行中的项目数，标签写出等审批、工作中的项目数和挂掉的服务数；活跃项目每个多行，
  * 账号与当前模型同一行，账号额度每个账号一块、每个窗口一行。模板不判断可见性，只渲染调用方给的行，
  * 也不区分读者：谁能拿到这张面板就看到同样的账号、模型、主机和额度。正文用辅助字号、间距收紧，整张卡更紧凑。
- * 唯一的按钮是结尾的「刷新」：只重读这张面板（`p2p_panel_refresh`），不碰任何项目。
+ * 唯一的按钮是结尾的「刷新」：只重读这张面板（`p2p_panel_refresh`），不碰任何项目；结果只用飞书 toast 提示，不写在卡上。
  */
 import type { AccountUsage } from '../account-usage'
 import { mainSessionName } from '../session-name'
@@ -15,7 +15,8 @@ import { sessionWorkloadLabel } from './task-kind'
 
 /** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
 export const P2P_CONSOLE_HINT = '单聊只能查看；在项目群里发 hi / btw 使用。'
-/** 结尾刷新按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。 */
+/** 结尾刷新按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。
+ * 面板发出时另带 `chat_id`（发出面板的单聊），daemon 只在这个单聊里执行刷新。 */
 export const P2P_REFRESH_ACTION = { kind: 'p2p_panel_refresh' } as const
 
 /** 一个 markdown 元素最多放这么多块（同 bl），避免项目或账号很多时单元素内容超限；卡片组件数也远低于 200。 */
@@ -29,6 +30,8 @@ export interface P2pConsoleOpts {
   accountUsages?: AccountUsage[]
   /** 部分项目读取失败等提示，不含 ID。 */
   notice?: string
+  /** 面板要发往的单聊：刷新按钮绑定它，转发到别处的卡不能刷新。 */
+  chatId?: string
 }
 
 const grey = (text: string): string => `<font color='grey'>${text}</font>`
@@ -110,8 +113,9 @@ function textTag(content: string, color: string): object {
 }
 
 /** 卡片结尾一行：左边是单聊说明，右边是刷新按钮，两边垂直居中，不另占一行。
- * 点了按点击人重读整张面板：原卡能更新就原地更新，不能就发一张新的（`p2p-panel.ts` 的 `refreshP2pPanel`）。 */
-function footerElement(): object {
+ * 点了按点击人重读整张面板：原卡能更新就原地更新，不能就发一张新的（`p2p-panel.ts` 的 `refreshP2pPanel`）；
+ * 结果用飞书 toast 提示，卡上不写。 */
+function footerElement(chatId?: string): object {
   return {
     tag: 'column_set',
     columns: [
@@ -120,7 +124,7 @@ function footerElement(): object {
         tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
         elements: [{
           tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
-          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION } }],
+          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION, ...(chatId ? { chat_id: chatId } : {}) } }],
         }],
       },
     ],
@@ -158,7 +162,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
         projectsSection(opts.peers),
         usageSection(opts.accountUsages),
         consoleHostElement(opts.sysinfo),
-        footerElement(),
+        footerElement(opts.chatId),
       ],
     },
   }

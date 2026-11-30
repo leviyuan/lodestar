@@ -1,12 +1,15 @@
 /** reclaude：经第三方启动器运行 Claude Code。定位命令、读取本机绑定状态。 */
-import { execFile } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
+import { spawn } from 'cross-spawn'
 import { scrubAgentHostEnv } from './agent-env'
+import { terminateProcessTree } from './process-tree'
 
 export const RECLAUDE_DIAGNOSTIC_PREFIX = 'reclaude:'
 const STATUS_TIMEOUT_MS = 20_000
+const STATUS_MAX_BYTES = 4 * 1024 * 1024
 
 /** 一个组织在本机的绑定；Claude Code 的配置、登录态与会话记录都在它的目录下。 */
 export interface ReclaudeBinding {
@@ -106,12 +109,48 @@ export function selectReclaudeBinding(status: ReclaudeStatus, org: string | unde
   return status.current
 }
 
+type StatusFailure = Error & { code?: unknown; killed?: boolean }
+
+/** 与 `execFile` 回调同形的结果。用 cross-spawn：Windows 上 npm 装的 reclaude 是 `.cmd` 包装，Node 不经 shell
+ * 直接执行 `.cmd` 会报 spawn EINVAL，cross-spawn 经 cmd.exe 并正确转义参数；超时结束整个进程树（直接子进程是 cmd.exe）。 */
+function runStatusCommand(bin: string, env: NodeJS.ProcessEnv,
+  callback: (error: StatusFailure | null, stdout: string, stderr: string) => void): void {
+  let child: ChildProcess
+  try { child = spawn(bin, ['status', '--check', '--json'], { env, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true }) }
+  catch (error) { callback(error as StatusFailure, '', ''); return }
+  const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] }
+  const bytes = { stdout: 0, stderr: 0 }
+  let settled = false
+  const finish = (error: StatusFailure | null) => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    callback(error, Buffer.concat(output.stdout).toString('utf8'), Buffer.concat(output.stderr).toString('utf8'))
+  }
+  // 没启动起来的子进程没有 pid，不发信号；与 execFile 一样，超时或输出超限即结算。
+  const stop = () => {
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+    if (!terminateProcessTree(child, 'SIGTERM')) child.kill('SIGTERM')
+  }
+  const timer = setTimeout(() => { stop(); finish(Object.assign(new Error('reclaude status timed out'), { killed: true })) }, STATUS_TIMEOUT_MS)
+  for (const stream of ['stdout', 'stderr'] as const) {
+    child[stream]?.on('data', (chunk: Buffer) => {
+      bytes[stream] += chunk.length
+      if (bytes[stream] <= STATUS_MAX_BYTES) { output[stream].push(chunk); return }
+      stop()
+      finish(Object.assign(new Error(`reclaude status ${stream} exceeds ${STATUS_MAX_BYTES} bytes`), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }))
+    })
+  }
+  child.once('error', error => finish(error))
+  child.once('close', code => finish(code === 0 ? null : Object.assign(new Error(`reclaude status exited with ${code ?? 'a signal'}`), { code })))
+}
+
 /** 只读查询：`--check` 不下载也不修改本机安装。第三方命令拿不到 Lodestar 宿主变量（配置与数据路径、续接群 ID、飞书凭据）。 */
 export function readReclaudeStatus(
   bin: string, env: NodeJS.ProcessEnv = scrubAgentHostEnv({ ...process.env, PATH: reclaudePath(process.env.PATH) }),
 ): Promise<ReclaudeStatus> {
   return new Promise((resolve, reject) => {
-    execFile(bin, ['status', '--check', '--json'], { env, timeout: STATUS_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+    runStatusCommand(bin, env,
       (error, stdout, stderr) => {
         // 检查出问题时（如在线检查超时）reclaude 以非零退出，但仍输出完整状态：以状态内容为准。
         // 输出是 JSON 却缺字段时与退出码 0 一样明确报不兼容，不退回成只报退出码；不是 JSON 才按退出失败报告。

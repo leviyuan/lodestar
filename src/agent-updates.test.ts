@@ -846,11 +846,37 @@ test('of waiters that judged the same dead lock stale only one takes it over; an
     const seenByB = await observe(lockPath)
     const a = holderName(process.pid, randomUUID())
     expect(await reclaim(lockPath, seenByA, a)).toBe('held')
-    // B finds no file it judged: nothing is moved, nothing has to be moved back.
-    expect(await reclaim(lockPath, seenByB, holderName(process.pid, randomUUID()))).toBe('changed')
+    // B finds no file it judged: nothing is moved, nothing has to be moved back, and the start
+    // record B wrote ahead of its takeover is removed again.
+    const tokenB = randomUUID()
+    expect(await reclaim(lockPath, seenByB, holderName(process.pid, tokenB), { name: `start-${tokenB}`, content: 'linux:1' })).toBe('changed')
     expect((await readdir(lockPath)).filter(name => name.startsWith('holder-'))).toEqual([a])
+    expect(await readdir(lockPath)).not.toContain(`start-${tokenB}`)
     expect((await readdir(join(root, 'codex'))).filter(name => name.startsWith('.stale-lock-'))).toEqual([])
   }
+})
+
+test('a takeover writes its start identity before the rename, so a taker killed right after it can still be proven gone', async () => {
+  const root = await scratch()
+  const { observe, reclaim, holderGone, holderName } = updateLockForTest
+  const lockPath = join(root, 'codex/update.lock')
+  await mkdir(lockPath, { recursive: true })
+  await writeFile(join(lockPath, holderName(await exitedPid(), randomUUID())), '')
+  // The taker's PID is later given to a live process with another start identity.
+  const live = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 60_000)'])
+  try {
+    await Bun.sleep(200)
+    const identity = await processStartId(live.pid)
+    expect(identity).not.toBeNull()
+    const token = randomUUID()
+    const taker = holderName(live.pid, token)
+    const takerStart = identity!.replace(/\d+$/, digits => String(Number(digits) + 5_000))
+    expect(await reclaim(lockPath, await observe(lockPath), taker, { name: `start-${token}`, content: takerStart })).toBe('held')
+    // Killed here, before publishing its other records: the holder file already has its identity.
+    const seen = await observe(lockPath)
+    expect(seen).toMatchObject({ holder: taker, start: takerStart })
+    expect(await holderGone(seen, new Map())).toBe(true)
+  } finally { live.kill() }
 })
 
 test('an abandoned lock directory is removed only while it has no holder; a lock appears complete', async () => {

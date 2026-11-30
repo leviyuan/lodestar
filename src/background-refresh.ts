@@ -1,7 +1,10 @@
 import { log, logError } from './log'
+import { boundedRetryAfterMs } from './usage-cache'
 
 const resources = new Set<BackgroundRefresh>()
 let running = false
+// Node and Bun run a longer timer after 1 ms; a far due time must not become a busy loop.
+const MAX_TIMER_MS = 2 ** 31 - 1
 
 /** A refresh owns its I/O; readers never receive or await this promise. */
 export class BackgroundRefresh {
@@ -31,11 +34,10 @@ export class BackgroundRefresh {
       this.dueAt = Date.now() + this.interval
     }, error => {
       this.failures++
-      const retryAfter = Number((error as { retryAfterMs?: number })?.retryAfterMs)
       this.dueAt = Date.now() + Math.max(
         this.minimumRetryMs,
         Math.min(300_000, 60_000 * 2 ** Math.min(this.failures - 1, 3)),
-        Number.isFinite(retryAfter) ? retryAfter : 0,
+        boundedRetryAfterMs((error as { retryAfterMs?: unknown })?.retryAfterMs) ?? 0,
       )
       if (this.failures === 1) logError(this.label === 'usage' ? 'usage refresh failed' : 'model catalog refresh failed', error)
       throw error
@@ -53,7 +55,7 @@ export class BackgroundRefresh {
     this.timer = setTimeout(() => {
       // The error is recorded above; cached readers keep their own explicit state.
       void this.refresh().catch(() => {})
-    }, Math.max(0, this.dueAt - Date.now()))
+    }, Math.min(MAX_TIMER_MS, Math.max(0, this.dueAt - Date.now())))
     this.timer.unref?.()
   }
 

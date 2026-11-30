@@ -10,7 +10,7 @@
  * - 会话列表：`sessions`（单页）或 `pages`（按游标分页）、`repeatCursor`、`listError`、`listResult`（原样作为 result）、
  *   `hang`（不回 session/list）；
  * - 会话：`newSessionId`（默认 `sess-<启动序号>`，同一进程第 k 次 session/new 为 `sess-<启动序号>-k`）、`newDelayMs`
- *   （session/new 延迟回复）、`newError`、`resumeError`、`resumeReturnsSessionId`、`badModels`
+ *   （session/new 延迟回复）、`newError`、`resumeError`、`resumeDelayMs`（session/resume 延迟回复）、`resumeReturnsSessionId`、`badModels`
  *   （set_model 以 -32602 拒绝的 modelId）、`tier`（session/new 与 session/resume 结果里的 `_meta.antigravity.tier`）；
  * - 回合：`prompts`（按全局 prompt 次序，跨进程连续计数）每项 `events`（依次发出的 `session/update` 内容，或
  *   `{delayMs}`、`{waitForCancel: true}`、`{waitForSteer: true}`、`{request: {method, params}}`（发服务端请求并等回答）、
@@ -276,11 +276,16 @@ if (argv[0] === 'models') {
           else respond()
           return
         }
-        case 'session/resume':
+        case 'session/resume': {
           if (spec.resumeError) return reply(message.id, { error: spec.resumeError })
           sessionId = params.sessionId
-          return reply(message.id, { result: { sessionId: spec.resumeReturnsSessionId ?? sessionId,
+          const respond = () => reply(message.id, { result: { sessionId: spec.resumeReturnsSessionId ?? sessionId,
             _meta: { antigravity: { tier: spec.tier ?? { name: 'Antigravity Starter Quota', id: 'free-tier' } } } } })
+          // resumeDelayMs：模拟慢的 session/resume（续接握手期间还能换模型）。
+          if (spec.resumeDelayMs) setTimeout(respond, spec.resumeDelayMs)
+          else respond()
+          return
+        }
         case 'session/set_model':
           if ((spec.badModels ?? []).includes(params.modelId)) {
             return reply(message.id, { error: { code: -32602, message: 'Unknown model ID: ' + params.modelId } })

@@ -720,6 +720,38 @@ describe('AgentService', () => {
     expect(terminal.workers[0].sessionId).toBe('sid-input')
   })
 
+  test('an answer the worker could not deliver fails the call and the run keeps waiting on the same question', async () => {
+    let resolve!: (value: AgentWorkerResult) => void
+    let pending: any = null
+    const { service, root } = harness({
+      startWorker: opts => {
+        const done = new Promise<AgentWorkerResult>(ok => { resolve = ok })
+        queueMicrotask(() => {
+          pending = { requestId: 'req-1', questions: [{ id: 'q1', question: '选哪个？', options: [{ label: '甲' }, { label: '乙' }] }] }
+          opts.callbacks?.onNeedsInput?.(pending)
+        })
+        return {
+          done,
+          pendingInput: () => pending,
+          answer(_requestId, answers) {
+            if (answers.q1 !== '乙') throw new Error('answer not delivered; the question is still waiting for an answer: 「选哪个？」只能从选项中选择，没有自由回答：丙')
+            pending = null
+            resolve(result('sid-input'))
+          },
+          async cancel() {},
+        }
+      },
+    })
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'ask' })
+    await waitFor(service, root, started.runId, 'needs_input')
+    const refused = await service.answer(root, started.runId, { requestId: 'req-1', answers: { q1: '丙' } }).then(() => null, error => error)
+    expect(String(refused?.message)).toContain('answer not delivered')
+    expect(service.getRun(root, started.runId)).toMatchObject({ status: 'needs_input',
+      workers: [{ status: 'needs_input', pendingInput: { requestId: 'req-1' } }] })
+    await service.answer(root, started.runId, { requestId: 'req-1', answers: { q1: '乙' } })
+    await waitFor(service, root, started.runId, 'completed')
+  })
+
   test('follows up through the same provider-native session', async () => {
     const calls: Array<{ prompt: string; resume?: string }> = []
     const { service, root } = harness({
@@ -1584,6 +1616,28 @@ describe('project-owned Agent runs', () => {
     expect(a.runId).toBe(b.runId)
     await waitFor(h.service, principal, a.runId, 'completed')
     expect(starts).toBe(2)
+  })
+
+  test('a carded run whose card failed before the Agent started does not hold its request id; the retry runs', async () => {
+    let cards = 0
+    let starts = 0
+    const h = harness({
+      sendCard: async () => { if (++cards === 1) throw new Error('card rejected'); return 'message-retry' },
+      startWorker: () => { starts++; return resolvedHandle(result('after-retry', 'retried output')) },
+    })
+    const principal = h.service.projectPrincipal(context())
+    const input = { ...request, display: 'card' as const, requestId: 'job-card' }
+    expect(String(await h.service.startRun(principal, input).then(() => null, error => error))).toContain('card rejected')
+    expect(starts).toBe(0)
+    const retried = await h.service.startRun(principal, input)
+    expect(retried.requestId).toBe('job-card')
+    expect((await waitFor(h.service, principal, retried.runId, 'completed')).workers[0]!.output).toBe('retried output')
+    // From here on the request id belongs to the run that started.
+    expect((await h.service.startRun(principal, input)).runId).toBe(retried.runId)
+    expect(starts).toBe(1)
+    const failed = (h.artifacts as AgentRunSnapshot[]).filter(run => run.runId !== retried.runId)
+    expect(failed.length).toBeGreaterThan(0)
+    expect(failed.every(run => run.status === 'failed' && run.requestId === undefined)).toBe(true)
   })
 
   test('project calls reject input requests without entering needs_input or accepting answers', async () => {

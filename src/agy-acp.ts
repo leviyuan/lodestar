@@ -120,7 +120,12 @@ export class AgyAcpConnection {
     })
     const child = this.child
     child.stdin?.on('error', () => {}) // EPIPE after an exit; the exit itself reports the failure
-    child.stderr?.on('data', (chunk: Buffer) => { this.stderr = (this.stderr + chunk.toString('utf8')).slice(-8192) })
+    // 按流解码：跨读取块的多字节字符（中文报错、AGY_ERROR 里的说明）不会被切成替换字符；截尾也不从代理对中间切开。
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      const tail = (this.stderr + chunk).slice(-8192)
+      this.stderr = /^[\uDC00-\uDFFF]/.test(tail) ? tail.slice(1) : tail
+    })
     if (child.stdout) {
       createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => this.onLine(line))
     }

@@ -15,14 +15,14 @@ import {
 } from './chat-disband'
 
 class FakeSession {
-  stops: Array<{ reason: string; announce: boolean }> = []
+  stops: Array<{ reason: string; announce: boolean; chatGone?: boolean }> = []
   disposed = 0
   stopError: Error | null = null
   /** Runs while stop is still killing the process (it can take seconds). */
   duringStop: (() => Promise<void> | void) | null = null
   constructor(readonly sessionName: string) {}
-  async stop(reason: string, opts: { announce: boolean }): Promise<void> {
-    this.stops.push({ reason, announce: opts.announce })
+  async stop(reason: string, opts: { announce: boolean; chatGone?: boolean }): Promise<void> {
+    this.stops.push({ reason, announce: opts.announce, ...(opts.chatGone !== undefined ? { chatGone: opts.chatGone } : {}) })
     await this.duringStop?.()
     if (this.stopError) throw this.stopError
   }
@@ -87,7 +87,7 @@ describe('dissolved group cleanup', () => {
     await h.runtime.handleDisbandedEvent({ chat_id: 'oc_old' })
 
     expect(h.exclusive).toEqual(['oc_old'])
-    expect(oldGroup.stops).toEqual([{ reason: '群已解散', announce: false }])
+    expect(oldGroup.stops).toEqual([{ reason: '群已解散', announce: false, chatGone: true }])
     expect(oldGroup.disposed).toBe(1)
     expect([...h.registry.keys()]).toEqual(['oc_new'])
     expect(newGroup.stops).toEqual([])
@@ -108,7 +108,7 @@ describe('dissolved group cleanup', () => {
 
     await h.runtime.handleDisbandedEvent({ chat_id: 'oc_proj' })
 
-    expect(session.stops).toEqual([{ reason: '群已解散', announce: false }])
+    expect(session.stops).toEqual([{ reason: '群已解散', announce: false, chatGone: true }])
     expect(h.registry.size).toBe(0)
     expect(h.cleared).toEqual([['proj', 'oc_proj']])
     expect(h.forgotten).toEqual(['oc_proj'])
@@ -160,7 +160,7 @@ describe('dissolved group cleanup', () => {
 
     await h.runtime.handleDisbandedEvent({ chat_id: 'oc_old' })
 
-    expect(oldGroup.stops).toEqual([{ reason: '群已解散', announce: false }])
+    expect(oldGroup.stops).toEqual([{ reason: '群已解散', announce: false, chatGone: true }])
     expect(oldGroup.disposed).toBe(1)
     // Only the name still bound to the dissolved chat after the stop is cleared.
     expect(h.cleared).toEqual([['other', 'oc_old']])
@@ -234,13 +234,29 @@ describe('dissolved group cleanup', () => {
 
     await h.runtime.forgetGoneChat('oc_ext_wt', 'left')
 
-    expect(session.stops).toEqual([{ reason: '机器人已退群', announce: false }])
+    expect(session.stops).toEqual([{ reason: '机器人已退群', announce: false, chatGone: true }])
     expect(session.disposed).toBe(1)
     expect(h.registry.size).toBe(0)
     expect(h.forgotten).toEqual(['oc_ext_wt'])
     expect(h.logs).toEqual(['daemon.chat.left'])
     await h.runtime.forgetGoneChat('', 'left')
     expect(h.exclusive).toEqual(['oc_ext_wt'])
+  })
+
+  test('a caller already in the gone group\'s actor releases it in place instead of queueing behind itself', async () => {
+    const session = new FakeSession('proj[wt]')
+    const h = harness({ sessions: { oc_wt: session }, bindings: { 'proj[wt]': 'oc_wt' },
+      runExclusive: () => Promise.reject(new Error('must not queue behind the caller')) })
+
+    await h.runtime.forgetGoneChat('oc_wt', 'disbanded', { locked: true })
+
+    // Released before the caller goes on (the wt deletion removes the directory next), with no Feishu output attempted.
+    expect(session.stops).toEqual([{ reason: '群已解散', announce: false, chatGone: true }])
+    expect(session.disposed).toBe(1)
+    expect(h.registry.size).toBe(0)
+    expect(h.cleared).toEqual([['proj[wt]', 'oc_wt']])
+    expect(h.exclusive).toEqual([])
+    expect(h.errors).toEqual([])
   })
 
   test('startup reconciliation probes each bound group once and cleans only the dissolved ones', async () => {
@@ -281,6 +297,12 @@ describe('Session-side hook for a WT group the bot removed', () => {
     await notifyChatGone('oc_wt2', 'disbanded')
     await notifyChatGone('', 'left')
     expect(calls).toEqual([['oc_wt', 'left'], ['oc_wt2', 'disbanded']])
+    // A caller holding the group's actor says so; the handler then runs the release in place.
+    const passed: unknown[] = []
+    setGoneChatHandler(async (_chatId, _kind, opts) => { passed.push(opts) })
+    await notifyChatGone('oc_wt', 'disbanded', { locked: true })
+    await notifyChatGone('oc_wt', 'disbanded')
+    expect(passed).toEqual([{ locked: true }, undefined])
   })
 })
 
@@ -520,5 +542,23 @@ describe('daemon wiring for dissolved groups', () => {
     )
     // Name-level state is never cleared directly by the daemon any more.
     expect(calls.filter(call => /clearSessionConversationState$/.test(call.expression.getText(source)))).toEqual([])
+  })
+
+  test('a wt deletion enters other groups only through the bounded actor entry; bye and new temp groups keep the plain actor', () => {
+    expect(topLevel('CROSS_CHAT_ACTOR_WAIT_MS')?.initializer?.getText(source)).toBe('30_000')
+    expect(topLevel('runInChat')?.initializer?.getText(source).replace(/\s+/g, ' '))
+      .toBe('<T>(chatId: string, task: () => Promise<T>): Promise<T> => chatActor.enqueueWithin(chatId, task, CROSS_CHAT_ACTOR_WAIT_MS)')
+    const runtime = topLevel('tempSessionRuntime')?.initializer as ts.CallExpression
+    const deps = Object.fromEntries((runtime.arguments[0] as ts.ObjectLiteralExpression).properties
+      .map(property => [property.name!.getText(source), property]))
+    expect(deps.runExclusive!.getText(source)).toBe('runExclusive: (chatId, task) => chatActor.enqueue(chatId, task)')
+    expect(ts.isShorthandPropertyAssignment(deps.runInChat!)).toBe(true)
+    // Every Session gets the bounded entry for the wt deletions it starts.
+    const sessionOptions = /new Session\(sessionName, chatId, \{([\s\S]*?)\n    \}\)/.exec(source.getText())?.[1] ?? ''
+    expect(sessionOptions).toContain('onDisbandTempSession: disbandTempSession,')
+    expect(sessionOptions).toContain('runInChat,')
+    const disband = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'disbandTempSession')!
+    expect(disband.body!.getText(source)).toContain('tempSessionRuntime.disbandTempSession(chatName, expectedChatId, opts)')
   })
 })

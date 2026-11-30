@@ -10,7 +10,7 @@
 import { isAgyReasoningEffort } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
 import { AGY_DISPLAY, AGY_LOCATION_HINT, AGY_LOGIN_HINT, findAgy, groupAgyModels, readAgyModels, type AgyCatalogEntry } from './agy'
-import { readAgyQuota } from './agy-usage'
+import { forgetAgyAccount, readAgyQuota } from './agy-usage'
 import { ensureDataDir } from './log'
 import { DATA_DIR } from './paths'
 import { registerTokenSourceFactory, type TokenSource, type UsageSnapshotUnified } from './token-source'
@@ -100,6 +100,8 @@ registerTokenSourceFactory({
           // 地区不受支持也是 403，不能当成未登录。
           const reason = error instanceof Error ? error.message : String(error)
           const auth = reason.includes(AGY_LOGIN_HINT) || isUsageAuthError(reason) && !reason.includes(AGY_LOCATION_HINT)
+          // 已登出：之前记下的档位与积分不能带到重新登录的（可能是另一个）账号上。
+          if (auth) forgetAgyAccount(bin)
           return { state: auth ? 'no_credentials' : 'network', windows: [], reason }
         }
       },

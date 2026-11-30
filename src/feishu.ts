@@ -15,8 +15,8 @@ import * as lark from '@larksuiteoapi/node-sdk'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { constants, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { open, type FileHandle } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { config, type ProjectProfile } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
@@ -40,6 +40,7 @@ import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
 import { sync as spawnSync } from 'cross-spawn'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
+import { scrubAgentHostEnv } from './agent-env'
 import { writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
 import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
@@ -216,13 +217,16 @@ function sdkApiError(label: string, raw: unknown): FeishuRequestError {
 
 const RAW_FETCH_TIMEOUT_MS = 15_000
 
-function withOutputRecovery<T>(label: string, operation: (recovery: FeishuRecoveryWindow) => Promise<T>): Promise<T> {
+function withOutputRecovery<T>(
+  label: string, operation: (recovery: FeishuRecoveryWindow) => Promise<T>, signal?: AbortSignal,
+): Promise<T> {
   const recovery = new FeishuRecoveryWindow()
   // Generated SDK methods do not accept HTTP timeouts. Keep the deadline in
   // this async call tree so token acquisition and every transport request use
   // its remaining budget, without changing concurrent callers' timeouts.
+  // `signal` cancels further attempts and retry waits; a request already sent completes.
   return sdkRecovery.run(recovery, async () => {
-    try { return await withFeishuRetry(label, () => operation(recovery), { recovery }) }
+    try { return await withFeishuRetry(label, () => operation(recovery), { recovery, signal }) }
     catch (error) {
       // A definitive upstream rejection is not retried, but it does not need
       // to interrupt the group before the output's one-minute grace period.
@@ -1017,6 +1021,14 @@ export function getSessionModelSelection(sessionName: string): SessionModelSelec
   return parent ? (selectedModelByName.get(parent) ?? null) : null
 }
 
+/** Sessions whose saved selection is `model` on token source `tokenSourceId`, loaded or not
+ * (`claude:` prefix and `[1m]` suffix ignored, as in Session.currentModelLabel). */
+export function sessionNamesSelectingModel(tokenSourceId: string, model: string): string[] {
+  const bare = (value: string) => value.replace(/^claude:/i, '').replace(/\[1m\]$/i, '')
+  return [...selectedModelByName].filter(([, selection]) => selection.tokenSourceId === tokenSourceId
+    && selection.model !== null && bare(selection.model) === bare(model)).map(([name]) => name)
+}
+
 /**
  * Remove conversation-scoped state after a session has been permanently
  * deleted. Callers must not use this for ordinary provider switches/restarts.
@@ -1682,6 +1694,18 @@ export async function listChatOwners(deadlineAt?: number): Promise<ChatOwner[]> 
   return out
 }
 
+/** 会话的群模式（`im.chat.get` 的 `chat_mode`：`group`、`topic`、单聊 `p2p`），没返回时为 null；读取失败直接抛出。
+ * 单聊面板据此核对按钮还没绑定单聊的旧面板是不是在单聊里刷新。 */
+export async function fetchChatMode(chatId: string): Promise<string | null> {
+  if (!chatId) throw new Error('cannot read chat mode without chat_id')
+  const res = await inLookupWindow(lookupWindow(undefined), 'feishu chat.get', async () => {
+    const chat = await client.im.chat.get({ path: { chat_id: chatId } })
+    if (chat.code && chat.code !== 0) throw sdkApiError('feishu chat.get', chat)
+    return chat
+  })
+  return typeof res.data?.chat_mode === 'string' ? res.data.chat_mode : null
+}
+
 /** `openId` 当前是否在群里（实时分页 `chatMembers.get`）。只比较、不保留成员列表；读取失败或到了 `deadlineAt` 直接抛出。 */
 export async function isChatMember(chatId: string, openId: string, deadlineAt?: number): Promise<boolean> {
   if (!chatId) throw new Error('cannot check group membership without chat_id')
@@ -1702,6 +1726,31 @@ export async function isChatMember(chatId: string, openId: string, deadlineAt?: 
     pageToken = res.data?.page_token
   } while (pageToken)
   return false
+}
+
+/**
+ * 群名绑定改绑前读原绑定群（`chat-binding.ts`）：实时群名与 `chat_status`，并确认机器人仍在群里。`im.chat.get` 对不在群里的
+ * 调用方不报错，只返回群名、头像、人数和群状态，所以群没解散时另取一条 `chatMembers.get`（机器人不在群里时飞书拒绝为 232011）。
+ * 两次请求共用单聊面板同款的查询窗口，瞬态错误按既有退避重试；失败原样抛出（标签和错误不带 chat_id），由调用方按错误码分类。
+ */
+export async function readBoundChat(chatId: string): Promise<{ name: string | null; status: string | null }> {
+  if (!chatId) throw new Error('cannot read a group without chat_id')
+  const recovery = lookupWindow(undefined)
+  const chat = await inLookupWindow(recovery, 'feishu chat.get', async () => {
+    const res = await client.im.chat.get({ path: { chat_id: chatId } })
+    if (res.code && res.code !== 0) throw sdkApiError('feishu chat.get', res)
+    return res
+  })
+  const name = typeof chat.data?.name === 'string' ? chat.data.name : null
+  const status = typeof chat.data?.chat_status === 'string' ? chat.data.chat_status : null
+  if (isNormalChatStatus(status)) {
+    await inLookupWindow(recovery, 'feishu chatMembers.get', async () => {
+      const page = await client.im.chatMembers.get({ path: { chat_id: chatId }, params: { member_id_type: 'open_id', page_size: 1 } })
+      if (page.code && page.code !== 0) throw sdkApiError('feishu chatMembers.get', page)
+      return page
+    })
+  }
+  return { name, status }
 }
 
 /** Resolve ONE chat's name by chat_id via `im.chat.get`, bypassing the
@@ -1741,6 +1790,7 @@ async function sendViaSdkWithRetry(
   msgType: 'text' | 'interactive' | 'image' | 'file',
   content: string,
   onFailure?: (error: unknown) => void,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   // Same uuid across retries → Feishu dedupes on its side so a successful-
   // but-response-lost first attempt doesn't produce a duplicate message.
@@ -1757,7 +1807,7 @@ async function sendViaSdkWithRetry(
       const messageId = res?.data?.message_id
       if (typeof messageId !== 'string' || !messageId.trim()) throw new Error(`send${what} message_id MISS`)
       return messageId
-    })
+    }, signal)
   } catch (error) {
     onFailure?.(error)
     return null
@@ -1782,8 +1832,16 @@ function isNormalChatStatus(status: string | null): boolean {
   return status === null || status === 'normal'
 }
 
+/** 文本消息（`msg_type: text`）会把内容里的 `<at user_id="all">`、`<at user_id="ou_…">` 解析成真实提及，
+ * 而发出的文本常带用户回复、Agent 输出、路径或上游错误原文：两个文本出口都在这类 `<` 后插一个零宽空格，
+ * 看起来不变，只是不再是提及标签，不能借机 @所有人或 @某人。Lodestar 不在文本消息里 @人（提醒用卡片的 `<at id=…>`）；
+ * 以后真要在文本里提及，另加显式参数，不能放开这里。 */
+export function neutralizeTextMentions(text: string): string {
+  return text.replace(/<(?=at(?:[\s/>]|$))/gi, `<${String.fromCodePoint(0x200b)}`)
+}
+
 export async function sendText(chatId: string, text: string, onFailure?: (error: unknown) => void): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Text', chatId, 'text', JSON.stringify({ text }), onFailure))
+  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Text', chatId, 'text', JSON.stringify({ text: neutralizeTextMentions(text) }), onFailure))
 }
 
 export async function sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null> {
@@ -1898,7 +1956,7 @@ async function sendTextRawOrdered(chatId: string, text: string): Promise<string 
       body: JSON.stringify({
         receive_id: chatId,
         msg_type: 'text',
-        content: JSON.stringify({ text }),
+        content: JSON.stringify({ text: neutralizeTextMentions(text) }),
       }),
     })
     const json = await readFeishuResponse(res, `sendTextRaw chat=${chatId}`)
@@ -1967,7 +2025,8 @@ export async function deleteReaction(messageId: string, reactionId: string): Pro
 export async function urgentApp(messageId: string, openIds: string[]): Promise<void> {
   if (!messageId) { log('feishu urgent delivery missing message'); return }
   if (openIds.length === 0) { log('feishu urgent delivery missing recipients'); return }
-  const url = `${OPEN_API_BASE}/im/v1/messages/${messageId}/urgent_app?user_id_type=open_id`
+  if (!isFeishuPathId(messageId)) { log('feishu urgent delivery invalid message'); return }
+  const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/urgent_app?user_id_type=open_id`
   try {
     // Callers fire this without awaiting it; a failed token refresh must be logged here
     // like every other delivery failure instead of surfacing as an unhandled rejection.
@@ -1983,18 +2042,69 @@ export async function urgentApp(messageId: string, openIds: string[]): Promise<v
   } catch (e) { logError('feishu urgent delivery failed', e) }
 }
 
+/** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
+ * path segments of an authenticated request: anything else, including `.`/`..`, is
+ * refused before a request is made. */
+function isFeishuPathId(value: string): boolean {
+  return /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
+}
+
+/** Copy a response body into a file chunk by chunk: memory stays bounded whatever the
+ * size, and a broken transfer rejects. (Bun's `Readable.fromWeb` pipeline instead hangs
+ * on an errored body and leaks the error as an unhandled rejection.) */
+async function writeBodyToFile(body: ReadableStream<Uint8Array>, file: FileHandle): Promise<void> {
+  const reader = body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      for (let offset = 0; offset < value.length;) offset += (await file.write(value, offset, value.length - offset)).bytesWritten
+    }
+  } catch (error) {
+    // Stop the transfer on a local write failure; an already failed body has nothing to cancel.
+    await reader.cancel(error).catch(() => {})
+    throw error
+  }
+}
+
+const MAX_ERROR_BODY_BYTES = 64 * 1024
+
+/** A failed download's body is read only for its diagnostics (code/message/log_id): keep
+ * at most 64 KB and cancel the rest instead of buffering it. A cut JSON body still fails
+ * with its HTTP status and log_id. */
+async function boundedErrorResponse(response: Response): Promise<Response> {
+  const chunks: Uint8Array[] = []
+  let size = 0
+  const reader = response.body?.getReader()
+  if (reader) {
+    try {
+      while (size < MAX_ERROR_BODY_BYTES) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const part = value.subarray(0, MAX_ERROR_BODY_BYTES - size)
+        chunks.push(part)
+        size += part.length
+      }
+    } finally { await reader.cancel().catch(() => {}) }
+  }
+  return new Response(Buffer.concat(chunks), { status: response.status, statusText: response.statusText, headers: response.headers })
+}
+
 // ── Attachment download (image/file) ───────────────────────────────────
 export async function downloadAttachment(
   messageId: string, key: string, type: 'image' | 'file', name?: string,
 ): Promise<string | undefined> {
+  let path: string | undefined
+  let created = false
   try {
+    if (!isFeishuPathId(messageId) || !isFeishuPathId(key)) throw new Error('附件的消息 ID 或资源 key 格式无效')
     const token = await getTenantToken()
-    const url = `${OPEN_API_BASE}/im/v1/messages/${messageId}/resources/${key}?type=${type}`
+    const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${type}`
     const res = await rawFetch(url, { headers: { Authorization: `Bearer ${token}` } })
     if (!res.ok) {
-      await readFeishuResponse(res, `download ${type}`)
+      await readFeishuResponse(await boundedErrorResponse(res), `download ${type}`)
     }
-    const buf = Buffer.from(await res.arrayBuffer())
+    if (!res.body) throw new Error('附件响应正文 MISS')
     const dir = attachmentDir()
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const safeName = name
@@ -2004,10 +2114,16 @@ export async function downloadAttachment(
     // sanitized names can collide when simultaneous attachments arrive, so
     // never overwrite a previous message's bytes (including a pre-existing
     // symlink), and keep new files private to the owner.
-    const path = join(dir, `${Date.now()}-${randomUUID()}-${safeName}`)
-    writeFileSync(path, buf, { flag: 'wx', mode: 0o600 })
+    path = join(dir, `${Date.now()}-${randomUUID()}-${safeName}`)
+    const file = await open(path, 'wx', 0o600)
+    created = true
+    try { await writeBodyToFile(res.body, file) } finally { await file.close() }
     return path
   } catch (e) {
+    // Remove only a partial file this download created, never a pre-existing path.
+    if (path && created) {
+      try { rmSync(path, { force: true }) } catch (error) { logError('feishu attachment partial cleanup failed', error) }
+    }
     logError('feishu attachment download failed', e)
     return undefined
   }
@@ -2025,21 +2141,44 @@ function looksLikeImage(filePath: string): boolean {
   return IMAGE_EXTS.has(extname(filePath).toLowerCase())
 }
 
-async function uploadMultipart(filePath: string, type: 'image' | 'file'): Promise<string> {
-  const label = `upload${type === 'image' ? 'Image' : 'File'}`
-  // Validate local bytes before entering upstream recovery. Local read/size
-  // errors are immediate, and retries use the same immutable content even if
-  // the source path changes while waiting.
-  let file: Blob
+/** A local file that is not uploaded; `reason` selects the fixed log literal. */
+class UploadFileRejected extends Error {
+  constructor(readonly reason: 'not a file' | 'size limit', message: string) { super(message) }
+}
+
+/** Validate and read an outbound upload through one descriptor, so the file that
+ * passed the checks is the one whose bytes are sent: O_NONBLOCK keeps a FIFO from
+ * blocking the open, and reads stop at the checked size. Local errors surface
+ * before upstream recovery; retries reuse these immutable bytes. */
+async function readUploadFile(filePath: string): Promise<Blob> {
+  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
-    file = new Blob([Uint8Array.from(await readFile(filePath))])
-    if (file.size > MAX_UPLOAD_BYTES) throw new Error(`${basename(filePath)} 超过 30 MB`)
-  } catch (error) {
-    logError('feishu attachment validation failed', error)
-    throw error
-  }
+    const initial = await handle.stat()
+    if (!initial.isFile()) throw new UploadFileRejected('not a file', '路径不是普通文件')
+    if (initial.size > MAX_UPLOAD_BYTES) {
+      throw new UploadFileRejected('size limit', `${basename(filePath)} 超过 30 MB (${(initial.size / 1024 / 1024).toFixed(1)} MB)`)
+    }
+    const bytes = new Uint8Array(initial.size)
+    let read = 0
+    while (read < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, read, bytes.length - read, read)
+      if (!bytesRead) break
+      read += bytesRead
+    }
+    const current = await handle.stat()
+    if (read !== initial.size || current.size !== initial.size
+      || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
+      throw new Error(`${basename(filePath)} 在读取时发生变化`)
+    }
+    return new Blob([bytes])
+  } finally { await handle.close() }
+}
+
+async function uploadMultipart(filePath: string, type: 'image' | 'file', file: Blob, signal?: AbortSignal): Promise<string> {
+  const label = `upload${type === 'image' ? 'Image' : 'File'}`
   const upload = async (recovery: FeishuRecoveryWindow): Promise<string> => {
     const token = await getTenantToken(recovery)
+    signal?.throwIfAborted()
     // Rebuild the multipart body; the immutable Blob can be reused.
     const form = new FormData()
     if (type === 'image') form.append('image_type', 'message')
@@ -2051,21 +2190,23 @@ async function uploadMultipart(filePath: string, type: 'image' | 'file'): Promis
     // File transfers have their own longer deadline. Token acquisition, upload,
     // response reads and retry waits still consume the same recovery budget.
     const timeoutMs = recovery.timeoutMs(type === 'file' ? FILE_UPLOAD_TIMEOUT_MS : RAW_FETCH_TIMEOUT_MS)
+    // The caller's cancellation aborts the transfer itself; the deadline still reports as a timeout.
+    const deadline = AbortSignal.timeout(timeoutMs)
     const data = await fetchFeishuJson(`${OPEN_API_BASE}/im/v1/${type}s`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       body: form,
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     }, label)
     const key = data.data?.[`${type}_key`]
     if (typeof key !== 'string' || !key.trim()) throw new Error(`${label} ${type}_key MISS`)
     return key
   }
-  if (type === 'image') return withOutputRecovery(`${label} ${filePath}`, upload)
+  if (type === 'image') return withOutputRecovery(`${label} ${filePath}`, upload, signal)
   const recovery = new FeishuRecoveryWindow(FILE_UPLOAD_RECOVERY_MS, FILE_UPLOAD_MAX_RETRIES)
   // Unlike message/card recovery, rejected uploads and exhausted attempts must
   // report immediately instead of waiting out the entire long upload window.
-  return withFeishuRetry(`${label} ${filePath}`, () => upload(recovery), { recovery })
+  return withFeishuRetry(`${label} ${filePath}`, () => upload(recovery), { recovery, signal })
 }
 
 /** Upload a local image for embedding inside a Card Kit card. Returns the
@@ -2074,78 +2215,77 @@ async function uploadMultipart(filePath: string, type: 'image' | 'file'): Promis
  * key so the caller can place an `{tag:'image'}` element instead of sending
  * a standalone image message. */
 export async function uploadImageKey(filePath: string, onFailure?: (error: unknown) => void): Promise<string | null> {
+  let file: Blob
   try {
-    const stats = statSync(filePath)
-    if (!stats.isFile()) {
-      log('feishu image upload rejected: not a file')
-      onFailure?.(new Error('路径不是普通文件'))
-      return null
-    }
-    if (stats.size > MAX_UPLOAD_BYTES) {
-      log('feishu image upload rejected: size limit')
-      onFailure?.(new Error(`${basename(filePath)} 超过 30 MB`))
-      return null
-    }
+    file = await readUploadFile(filePath)
   } catch (e) {
-    logError('feishu image validation failed', e)
+    if (!(e instanceof UploadFileRejected)) logError('feishu image validation failed', e)
+    else log(e.reason === 'size limit' ? 'feishu image upload rejected: size limit' : 'feishu image upload rejected: not a file')
     onFailure?.(e)
     return null
   }
-  try { return await uploadMultipart(filePath, 'image') }
+  try { return await uploadMultipart(filePath, 'image', file) }
   catch (error) {
     onFailure?.(error)
     return null
   } // Final upload diagnostics are logged by withFeishuRetry.
 }
 
-export async function sendImage(chatId: string, imageKey: string, onFailure?: (error: unknown) => void): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Image', chatId, 'image', JSON.stringify({ image_key: imageKey }), onFailure))
+export async function sendImage(chatId: string, imageKey: string, onFailure?: (error: unknown) => void, signal?: AbortSignal): Promise<string | null> {
+  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Image', chatId, 'image', JSON.stringify({ image_key: imageKey }), onFailure, signal))
 }
 
-export async function sendFile(chatId: string, fileKey: string, onFailure?: (error: unknown) => void): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('File', chatId, 'file', JSON.stringify({ file_key: fileKey }), onFailure))
+export async function sendFile(chatId: string, fileKey: string, onFailure?: (error: unknown) => void, signal?: AbortSignal): Promise<string | null> {
+  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('File', chatId, 'file', JSON.stringify({ file_key: fileKey }), onFailure, signal))
 }
 
 /** Upload a local file and post it as an image or file message in the
  * chat.  Type is inferred from extension.  Returns true on success.
  * All failures (missing file, oversize, upload reject, send reject)
  * log and surface an inline error message in the chat so the user
- * knows. */
-export async function uploadAndSend(chatId: string, filePath: string): Promise<boolean> {
+ * knows. `signal` cancels the upload (the transfer and its retry waits) and
+ * the send before it goes out; a message already sent stays. Cancellation
+ * rejects with the abort reason and posts nothing: the caller reports it. */
+export async function uploadAndSend(chatId: string, filePath: string, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted()
+  let file: Blob
   try {
-    const stats = statSync(filePath)
-    if (!stats.isFile()) {
+    file = await readUploadFile(filePath)
+  } catch (e) {
+    if (e instanceof UploadFileRejected && e.reason === 'not a file') {
       log('feishu attachment upload rejected: not a file')
       await sendText(chatId, `❌ 出站文件: 路径不是文件 — ${filePath}`)
-      return false
-    }
-    if (stats.size > MAX_UPLOAD_BYTES) {
+    } else if (e instanceof UploadFileRejected) {
       log('feishu attachment upload rejected: size limit')
-      await sendText(chatId, `❌ 出站文件: ${basename(filePath)} 超过 30 MB (${(stats.size / 1024 / 1024).toFixed(1)} MB)`)
-      return false
+      await sendText(chatId, `❌ 出站文件: ${e.message}`)
+    } else {
+      logError('feishu attachment validation failed', e)
+      await sendText(chatId, `❌ 出站文件: 无法读取 ${filePath} (${e})`)
     }
-  } catch (e) {
-    logError('feishu attachment validation failed', e)
-    await sendText(chatId, `❌ 出站文件: 无法读取 ${filePath} (${e})`)
     return false
   }
   const type = looksLikeImage(filePath) ? 'image' : 'file'
   const label = type === 'image' ? '出站图片' : '出站文件'
   try {
-    const key = await uploadMultipart(filePath, type)
+    signal?.throwIfAborted()
+    const key = await uploadMultipart(filePath, type, file, signal)
+    signal?.throwIfAborted()
     let sendError: unknown
     const onFailure = (error: unknown) => { sendError = error }
-    const msgId = await (type === 'image' ? sendImage(chatId, key, onFailure) : sendFile(chatId, key, onFailure))
+    const msgId = await (type === 'image' ? sendImage(chatId, key, onFailure, signal) : sendFile(chatId, key, onFailure, signal))
     if (!msgId) {
+      signal?.throwIfAborted()
       logError('feishu attachment delivery failed after upload', sendError)
-      await sendText(chatId, `❌ ${label}发送失败: ${basename(filePath)}（上传已完成）\n${formatFeishuError(sendError)}`)
+      // 群内提示：飞书拒绝原文可能回显成员 ID，与其他群内错误同样先去掉。
+      await sendText(chatId, `❌ ${label}发送失败: ${basename(filePath)}（上传已完成）\n${redactMemberIds(formatFeishuError(sendError))}`)
       return false
     }
     log('feishu attachment delivered')
     return true
   } catch (e) {
+    if (signal?.aborted) throw signal.reason
     logError('feishu attachment upload failed', e)
-    await sendText(chatId, `❌ ${label}上传失败: ${basename(filePath)} — ${formatFeishuError(e)}`)
+    await sendText(chatId, `❌ ${label}上传失败: ${basename(filePath)} — ${redactMemberIds(formatFeishuError(e))}`)
     return false
   }
 }
@@ -2162,7 +2302,7 @@ export function provisionProject(workDir: string): void {
 export function isOpenAIChatGPTAuthenticated(accountId = DEFAULT_CODEX_ACCOUNT): boolean {
   const result = spawnSync(resolveCodexBin(), ['login', 'status', ...codexAccounts.cliArgs(accountId)], {
     timeout: 10_000, shell: false, encoding: 'utf8',
-    env: codexAccounts.env(accountId, { ...process.env, ...config.codex.env }),
+    env: codexAccounts.env(accountId, scrubAgentHostEnv({ ...process.env, ...config.codex.env })),
   })
   if (result.error) logError('codex login status failed', result.error)
   return result.status === 0 && /Logged in using ChatGPT/i.test(`${result.stdout}\n${result.stderr}`)

@@ -16,7 +16,7 @@ const fixture = `
   let raw = '12345\\n/project/daemon.ts'
   let command = 'bun\\0/project/daemon.ts\\0'
   let cwd = '/project'
-  let fileError, commandError, probeError
+  let fileError, commandError, probeError, comm
   let stat = '12345 (bun) S 1 12345 12345 0 -1 4194304 0 0'
   let emptyCommandReads = 0
   let commandReads = 0
@@ -39,7 +39,12 @@ const fixture = `
     readlinkSync() { return cwd },
   }))
   mock.module('node:child_process', () => ({ ...cp,
-    execFileSync(bin, args) { executions.push([bin, args]); if (commandError) throw commandError; return command },
+    execFileSync(bin, args) {
+      executions.push([bin, args])
+      if (commandError) throw commandError
+      // macOS \`ps -o comm=\` is the whole argv[0]; by default the first word of the command line.
+      return args.at(-1) === 'comm=' ? comm ?? command.split(' ')[0] : command
+    },
   }))
   process.kill = (pid, signal) => { assert.equal(signal, 0); if (probeError) throw probeError; return true }
   const platform = value => Object.defineProperty(process, 'platform', { value, configurable: true })
@@ -151,6 +156,13 @@ test('macOS and Windows command queries surface failures and preserve entry boun
     assert.equal(isOurDaemon(12345, '/project/daemon.ts'), false)
     command = '/usr/local/bin/node /project with spaces/daemon.ts'
     assert.throws(() => isOurDaemon(12345, '/project with spaces/daemon.ts'), /无法区分的空格/)
+    // A runtime path with spaces (fnm under ~/Library/Application Support, started by its execPath).
+    comm = '/Users/a/Library/Application Support/fnm/node-versions/v22.19.0/installation/bin/node'
+    command = comm + ' /project/daemon.ts'
+    assert.equal(isOurDaemon(12345, '/project/daemon.ts'), true)
+    command = comm + ' /project/daemon.ts.old'
+    assert.equal(isOurDaemon(12345, '/project/daemon.ts'), false)
+    comm = undefined
     commandError = new Error('ps timed out')
     assert.throws(() => isOurDaemon(12345, '/project/daemon.ts'), /ps timed out/)
     commandError = undefined
@@ -225,6 +237,28 @@ test.skipIf(process.platform === 'win32')('a real Bun process started through a 
       const marker = stdout.toString().trim()
       assert.equal(marker, join(dir, 'real', 'daemon.js'))
       assert.equal(isOurDaemon(child.pid, marker), true)
+    } finally { child.kill(); rmSync(dir, { recursive: true, force: true }) }
+  `)
+})
+
+test.skipIf(process.platform !== 'darwin')('a real macOS daemon whose runtime path contains a space is recognized', () => {
+  runScript(`
+    import assert from 'node:assert/strict'
+    import { spawn } from 'node:child_process'
+    import { once } from 'node:events'
+    import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+    import { tmpdir } from 'node:os'
+    import { join } from 'node:path'
+    import { isOurDaemon } from './src/pid-guard'
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lodestar-pid-space-')))
+    mkdirSync(join(dir, 'Application Support'))
+    symlinkSync(process.execPath, join(dir, 'Application Support', 'bun'))
+    writeFileSync(join(dir, 'daemon.js'), "console.log('up'); setTimeout(() => {}, 30000)")
+    const child = spawn(join(dir, 'Application Support', 'bun'), [join(dir, 'daemon.js')], { stdio: ['ignore', 'pipe', 'ignore'] })
+    try {
+      await once(child.stdout, 'data')
+      assert.equal(isOurDaemon(child.pid, join(dir, 'daemon.js')), true)
+      assert.equal(isOurDaemon(child.pid, join(dir, 'other.js')), false)
     } finally { child.kill(); rmSync(dir, { recursive: true, force: true }) }
   `)
 })

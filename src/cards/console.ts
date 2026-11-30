@@ -10,6 +10,7 @@ import type { UsageSnapshot } from '../usage'
 import type { UsageSnapshotUnified, TokenSourceModelCatalogState } from '../token-source'
 import type { AgentProvider } from '../agent-process'
 import { ELEMENTS } from './elements'
+import { inlineCodeSpan } from '../markdown-code'
 import { formatDuration } from './duration'
 import { codexCreditsSummary, fmtCountdown, fmtResetIn } from './usage'
 import type { AccountUsage } from '../account-usage'
@@ -570,9 +571,11 @@ function providerChoiceElement(p: ProviderChoice, panelId: string): object {
       ],
     }
   }
-  const catalog = p.catalogStatus === 'failed' ? `模型目录 MISS${p.catalogError ? `：${p.catalogError}` : ''}`
+  // 目录错误可含上游接口（中转站等）返回的原文。
+  const catalogError = p.catalogError ? escapeMarkdown(p.catalogError) : ''
+  const catalog = p.catalogStatus === 'failed' ? `模型目录 MISS${catalogError ? `：${catalogError}` : ''}`
     : p.catalogStatus === 'loading' || p.catalogStatus === 'idle' ? '模型目录加载中'
-    : `${p.modelCount} 个模型${p.catalogError ? ` · 刷新 MISS：${p.catalogError}` : ''}`
+    : `${p.modelCount} 个模型${catalogError ? ` · 刷新 MISS：${catalogError}` : ''}`
   const flags = [p.selected ? '当前账号' : '', catalog].filter(Boolean).join(' · ')
   return {
     tag: 'column_set',
@@ -650,7 +653,8 @@ export function modelSelectionPanelElement(opts: ModelSelectionCardOpts): object
         tag: 'markdown',
         content: [
           `当前: ${settingsLine(opts.currentModel, opts.currentEffort)}`,
-          opts.mode === 'add' ? '显示账号接口中的模型。' : '接口模型可隐藏，补录模型可删除。有多个 effort 档位时再选择档位。',
+          opts.mode === 'add' ? '显示账号接口中的模型。'
+            : `${opts.editable ? '接口模型可隐藏，补录模型可删除。' : ''}有多个 effort 档位时再选择档位。`,
         ].join('\n'),
       },
       ...(opts.models.length
@@ -663,8 +667,8 @@ export function modelSelectionPanelElement(opts: ModelSelectionCardOpts): object
       }] : []),
       // 列表外模型补录:上游列表滞后(新模型已可用但未列出)时用。点击进入
       // 「群里直接回复模型名」应答态(同 AskUserQuestion 的消息应答语义),
-      // 回复后端点校验,存在才补进列表。
-      {
+      // 回复后端点校验,存在才补进列表。中转站站点(allowCustom 为 false)不补录。
+      ...(opts.editable || opts.allowCustom ? [{
         tag: 'button',
         text: { tag: 'plain_text', content: opts.editable ? (opts.mode === 'add' ? '返回模型列表' : '显示模型') : '补录模型' },
         type: 'default',
@@ -678,7 +682,7 @@ export function modelSelectionPanelElement(opts: ModelSelectionCardOpts): object
             ...(opts.editable ? { mode: opts.mode === 'add' ? 'select' : 'add' } : {}),
           },
         }],
-      },
+      }] : []),
     ],
   }
 }
@@ -757,9 +761,10 @@ export function modelCustomResultPanelElement(
     expanded: true,
     elements: [{
       tag: 'markdown',
+      // model 是用户回复的原文，reason 可含上游错误；都按字面量显示。
       content: ok
-        ? `✅ \`${model}\` 已加入列表${reason ? `\n${reason}` : ''}`
-        : `❌ \`${model}\` 未加入 — ${reason}`,
+        ? `✅ ${inlineCode(model)} 已加入列表${reason ? `\n${escapeMarkdown(reason)}` : ''}`
+        : `❌ ${inlineCode(model)} 未加入 — ${escapeMarkdown(reason)}`,
     }],
   }
 }
@@ -994,7 +999,7 @@ function escapeMarkdown(s: string): string {
 }
 
 function inlineCode(s: string): string {
-  return '`' + s.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(s)
 }
 
 /** Settings patch applied when a turn finishes — flips streaming off

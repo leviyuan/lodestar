@@ -9,13 +9,13 @@ import {
   agentCardTaskKindShortLabel,
   type AgentCardTaskKind,
 } from './task-kind'
-import { boundedResultContent, compactTaskContent } from './task-content'
+import {
+  boundedResultBytes, cardJsonBytes, compactTaskContent,
+  TASK_ERROR_PREVIEW_BYTES, TASK_MIN_PREVIEW_BYTES, TASK_PANEL_MAX_BYTES, TASK_RESULT_PREVIEW_BYTES,
+} from './task-content'
+import { inlineCodeSpan } from '../markdown-code'
 
 export type { AgentCardTaskKind } from './task-kind'
-
-const WORKER_TOTAL_PREVIEW_CHARS = 48_000
-const WORKER_MAX_PREVIEW_CHARS = 8_000
-const WORKER_MIN_PREVIEW_CHARS = 512
 
 export interface AgentIdentityListCardOpts {
   panelId: string
@@ -71,6 +71,21 @@ export function agentRunCard(run: AgentRunSnapshot): object {
 export function agentRunElement(run: AgentRunSnapshot): object {
   const project = run.owner?.kind === 'project'
   const context = runDisplayContext(run)
+  const panel = (previewBytes: number) => [
+    `**${escapeMarkdown(context.description)}**`,
+    ...(project ? [`项目 ${inlineCode(run.owner!.name)} · ${inlineCode(run.runId)}`] : []),
+    agentRunFooterElement(run).content,
+    `**任务说明**\n${sanitizeMarkdownForCardKit(compactTaskContent(context.prompt))}`,
+    ...run.workers.map(worker => agentWorkerElement(worker, previewBytes, project).content),
+  ].join('\n\n')
+  const previewBytes = agentWorkerPreviewBytes(run.workers.length)
+  let content = panel(previewBytes)
+  // Steps and questions sit outside the preview budget; when they take more room than usual,
+  // every worker's previews give up an equal share of the overshoot.
+  const over = cardJsonBytes(content) - TASK_PANEL_MAX_BYTES
+  if (over > 0 && previewBytes > TASK_MIN_PREVIEW_BYTES) {
+    content = panel(Math.max(TASK_MIN_PREVIEW_BYTES, previewBytes - Math.ceil(over / run.workers.length)))
+  }
   return {
     tag: 'collapsible_panel',
     element_id: agentRunElementId(run.runId),
@@ -78,13 +93,7 @@ export function agentRunElement(run: AgentRunSnapshot): object {
     expanded: false,
     elements: [{
       tag: 'markdown',
-      content: [
-        `**${escapeMarkdown(context.description)}**`,
-        ...(project ? [`项目 ${inlineCode(run.owner!.name)} · ${inlineCode(run.runId)}`] : []),
-        agentRunFooterElement(run).content,
-        `**任务说明**\n${sanitizeMarkdownForCardKit(compactTaskContent(context.prompt))}`,
-        ...run.workers.map(worker => agentWorkerElement(worker, WORKER_MAX_PREVIEW_CHARS, project).content),
-      ].join('\n\n'),
+      content,
     }, ...(project && !isTerminal(run.status) ? [{
       tag: 'button', text: { tag: 'plain_text', content: '停止本次任务' }, type: 'danger',
       behaviors: [{ type: 'callback', value: { kind: 'agent_project_cancel', run_id: run.runId } }],
@@ -146,8 +155,9 @@ function kindCounts(tasks: Array<{ kind?: AgentCardTaskKind }>): string | null {
   return parts.length > 2 ? null : parts.join('·')
 }
 
-/** Render a bounded worker result; only the task prompt uses the shorter limit. */
-export function agentWorkerElement(worker: AgentWorkerResult, outputPreviewChars = WORKER_MAX_PREVIEW_CHARS, project = false) {
+/** Render a bounded worker result; only the task prompt uses the shorter limit. The failure reason
+ * and the result share `previewBytes` of card JSON, the reason taking at most half. */
+export function agentWorkerElement(worker: AgentWorkerResult, previewBytes = TASK_RESULT_PREVIEW_BYTES, project = false) {
   const status = workerStatusLabel(worker)
   const output = worker.output
   const pendingInput = worker.pendingInput
@@ -161,8 +171,11 @@ export function agentWorkerElement(worker: AgentWorkerResult, outputPreviewChars
       if (question.options.length) body.push(`  选项：${question.options.map(option => inlineCode(option.label)).join(' / ')}`)
     }
   }
-  if (worker.error) body.push('', worker.status === 'cancelled' ? '**停止原因**' : '**失败原因**', sanitizeMarkdownForCardKit(worker.error))
-  if (output) body.push('', worker.status === 'failed' || worker.status === 'cancelled' ? '**已生成的内容**' : '**结果**', sanitizeMarkdownForCardKit(boundedResultContent(output, outputPreviewChars)))
+  const error = worker.error
+    ? boundedResultBytes(worker.error, Math.min(TASK_ERROR_PREVIEW_BYTES, Math.floor(previewBytes / 2)), sanitizeMarkdownForCardKit) : ''
+  if (worker.error) body.push('', worker.status === 'cancelled' ? '**停止原因**' : '**失败原因**', error)
+  if (output) body.push('', worker.status === 'failed' || worker.status === 'cancelled' ? '**已生成的内容**' : '**结果**',
+    boundedResultBytes(output, previewBytes - cardJsonBytes(error), sanitizeMarkdownForCardKit))
   if (!worker.output && !worker.error && !worker.pendingInput) {
     body.push('', worker.status === 'completed'
       ? '_任务已完成，没有正文输出。_'
@@ -209,10 +222,11 @@ export function agentRunFooterElement(run: AgentRunSnapshot) {
   }
 }
 
-export function agentWorkerPreviewChars(workerCount: number): number {
-  // Keep the shared-card budget bounded when several workers finish together.
+/** Card JSON bytes of results and failure reasons each worker of a run may use. */
+export function agentWorkerPreviewBytes(workerCount: number): number {
+  // Workers split the run's budget evenly, down to a readable floor.
   const count = Math.max(1, Math.floor(workerCount))
-  return Math.min(WORKER_MAX_PREVIEW_CHARS, Math.max(WORKER_MIN_PREVIEW_CHARS, Math.floor(WORKER_TOTAL_PREVIEW_CHARS / count)))
+  return Math.max(TASK_MIN_PREVIEW_BYTES, Math.floor(TASK_RESULT_PREVIEW_BYTES / count))
 }
 
 export function agentRunSummary(run: AgentRunSnapshot): string {
@@ -288,7 +302,7 @@ function runStatusLabel(run: AgentRunSnapshot): string {
 }
 
 function inlineCode(value: string): string {
-  return '`' + value.replace(/`/g, '\\`') + '`'
+  return inlineCodeSpan(value)
 }
 
 function escapeMarkdown(value: string): string {

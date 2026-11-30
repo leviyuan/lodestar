@@ -679,6 +679,15 @@ export function deleteElement(
     `deleteElement ${elementId}`,
     async recovery => {
       if (deleted()) return
+      // 插入被明确拒绝、远端从未创建过的元素没有可删的对象：只在本地记为已删除。发 DELETE 必然失败并占住本卡队列
+      // 整个恢复窗口，保留 failedAdds 又会让之后的更新把它重新插入。结果未知的插入（uncertainAdds）可能已落地，照常删除。
+      if (s.failedAdds.has(elementId) && !s.uncertainAdds.has(elementId)) {
+        s.failedAdds.delete(elementId)
+        s.failedReplacements.delete(elementId)
+        s.contentFingerprints.delete(elementId)
+        markElementDead(s, elementId)
+        return
+      }
       const seq = nextSeq(cardId)
       await call('DELETE', `/cards/${cardId}/elements/${elementId}`, {
         sequence: seq,
@@ -829,4 +838,16 @@ export async function dispose(cardId: string): Promise<void> {
   cancelSummary(cardId)
   await s.queue
   cards.delete(cardId)
+}
+
+/** 终态写入失败的卡先保留状态（失败后仍可补写、诊断），但不能永久驻留：它的 onFailure 闭包还引着轮次与 Session。
+ *  到期后照常 dispose（飞书自己的 streaming 也在 10 分钟后关闭）；期间同 id 重新登记的卡不受影响。 */
+export const RETAINED_CARD_TTL_MS = 30 * 60_000
+export function disposeLater(cardId: string, delayMs = RETAINED_CARD_TTL_MS): void {
+  const s = cards.get(cardId)
+  if (!s) return
+  const timer = setTimeout(() => {
+    if (cards.get(cardId) === s) void dispose(cardId).catch(error => logError('cardkit retained card dispose failed', error))
+  }, delayMs)
+  timer.unref?.()
 }

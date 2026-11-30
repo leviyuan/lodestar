@@ -153,7 +153,18 @@ function compactContextWindowLabel(snapshot: ContextUsageSnapshot | null): strin
 
 export async function runCompactCommand(s: Session): Promise<void> {
   s.clearStaleIdleQueueState('compact')
-  const noActiveTurn = !s.currentTurn && s.pendingUserMessageCount === 0 && s.pendingMidTurnMsgs.length === 0 && !s.openingTurn
+  // 旧进程未确认退出时会话已阻断，普通消息不送，压缩同样不发：等一个已判定停不下来的进程会一直占住本群队列。
+  const blocked = s.blockedProcessMessage()
+  if (blocked) {
+    const message = `❌ ${blocked}。请重试 kill/restart，或等待旧进程退出。`
+    const statusCard = await s.openStatusCard('compact', '❌ 会话已阻断', 'red')
+    if (statusCard) await s.closeStatusCard(statusCard, message)
+    else await feishu.sendText(s.chatId, message)
+    return
+  }
+  // 开卡失败后无卡续写的恢复轮/⏰ 轮（bgResumeCardless）后端仍在跑，同样算正在执行的 turn。
+  const noActiveTurn = !s.currentTurn && !s.bgResumeCardless && s.pendingUserMessageCount === 0
+    && s.pendingMidTurnMsgs.length === 0 && !s.openingTurn
   if (!s.isRunning() || !s.proc) {
     s.status = 'stopped'
     s.opts.onLifecycleChange?.()
@@ -174,6 +185,15 @@ export async function runCompactCommand(s: Session): Promise<void> {
     }
     return
   }
+  // 模型设置还在等后端确认（或确认失败）时普通消息不送；压缩同样用这个模型，一并拒绝。
+  const settingsBlocked = s.modelSettingsBlockReason()
+  if (settingsBlocked) {
+    const message = `⚠️ ${settingsBlocked} 本次未压缩。`
+    const statusCard = await s.openStatusCard('compact', '⚠️ 模型设置未完成', 'grey')
+    if (statusCard) await s.closeStatusCard(statusCard, message)
+    else await feishu.sendText(s.chatId, message)
+    return
+  }
   if (s.manualContextCompactionPending) {
     const statusCard = await s.openStatusCard('compact', '⏳ 上下文压缩已在进行中', 'grey')
     if (statusCard) await s.closeStatusCard(statusCard, '⏳ 上下文压缩已在进行中')
@@ -184,17 +204,30 @@ export async function runCompactCommand(s: Session): Promise<void> {
   const proc = s.proc
   const threadLabel = proc.sessionId ? diagnosticIdLabel(proc.sessionId) : ''
   const initialStatus = s.withModel(threadLabel ? `🧠 压缩上下文 thread=${threadLabel}` : '🧠 压缩上下文…')
-  const statusCard = await s.openStatusCard('compact', initialStatus, 'orange')
+  // 开状态卡期间到达的 stop、kill、restart、clear 同样在到达时取消这次压缩（cancelCompactionOnArrival 看这个
+  // 标记），所以开卡之前就占位；压缩还没发出时取消只记号，开卡回来即以「已取消」收尾、不再发起。
+  s.manualContextCompactionPending = true
+  s.manualContextCompactionCancelled = false
+  let statusCard: Awaited<ReturnType<Session['openStatusCard']>>
+  try { statusCard = await s.openStatusCard('compact', initialStatus, 'orange') }
+  catch (error) {
+    s.manualContextCompactionPending = false
+    throw error
+  }
   const finishStatus = async (status: string) => {
     if (statusCard) await s.closeStatusCard(statusCard, status)
     else await feishu.sendText(s.chatId, status)
   }
+  if (s.manualContextCompactionCancelled) {
+    s.manualContextCompactionPending = false
+    await finishStatus('🛑 上下文压缩已取消')
+    return
+  }
   const watch = watchManualCompaction(proc)
   const usageWatch = watchManualCompactionUsage(proc, proc.sessionId)
-  s.manualContextCompactionPending = true
-  s.manualContextCompactionCancelled = false
   try {
     s.setStatusCard(statusCard, s.withModel('🧠 发起上下文压缩'))
+    s.manualContextCompactionDispatched = true
     await proc.compactThread()
     s.setStatusCard(statusCard, s.withModel('⏳ 等待压缩完成事件'))
     const notice = await watch.promise
@@ -219,5 +252,6 @@ export async function runCompactCommand(s: Session): Promise<void> {
   } finally {
     usageWatch.cancel()
     s.manualContextCompactionPending = false
+    s.manualContextCompactionDispatched = false
   }
 }

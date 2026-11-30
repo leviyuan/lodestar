@@ -23,6 +23,7 @@ async function respond(req: import('node:http').IncomingMessage, res: import('no
   origins.push({ method: req.method, auth: req.headers.authorization, body, type: req.headers['content-type'],
     contentLength: req.headers['content-length'], transferEncoding: req.headers['transfer-encoding'] })
   if (req.url === '/escape') { res.writeHead(302, { location: 'https://network.invalid/escaped' }); res.end(); return }
+  if (req.url === '/escape-name') { res.writeHead(307, { location: 'http://capture.localhost/escaped' }); res.end(); return }
   res.setHeader('content-type', 'application/json')
   if (req.url?.includes('/models/user')) res.end(JSON.stringify({ data: [{ id: 'vendor/model', name: 'Test model',
     architecture: { output_modalities: ['text'] }, supported_parameters: ['tools'], context_length: 4096 }] }))
@@ -199,6 +200,9 @@ for (const runtime of ['bun', 'node']) describe(`${runtime} real outbound proxy 
     expect(origins[0]?.auth).toBe('Bearer private-fixture')
     const escaped = await run(runtime, { kind: 'local', url: `${directUrl}/escape` }, { HTTPS_PROXY: proxyUrl })
     expect(escaped.error).toContain('must remain on loopback')
+    // A `*.localhost` name is loopback only for RFC 6761 resolvers; elsewhere DNS answers it.
+    const named = await run(runtime, { kind: 'local', url: `${directUrl}/escape-name` }, { HTTP_PROXY: proxyUrl })
+    expect(named.error).toContain('must remain on loopback')
     expect(proxyRequests).toHaveLength(0)
   })
 

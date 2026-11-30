@@ -84,9 +84,16 @@ function redactPaths(text: string): string {
   return out + text.slice(copied)
 }
 
-/** Replace emails, IM identifiers and absolute host paths; no length limit. */
+/** `scheme://user:pass@host` (proxy or upstream URLs): keep the scheme and host, drop the
+ * account. The userinfo runs to the last `@` before the host, so an unescaped `@` in a
+ * password cannot leave its tail behind. */
+export function redactUrlCredentials(value: string): string {
+  return value.replace(/\b([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/?#"'`<>]*@/g, '$1<credentials>@')
+}
+
+/** Replace URL credentials, emails, IM identifiers and absolute host paths; no length limit. */
 export function redactAgentVisible(value: string): string {
-  return redactPaths(value
+  return redactPaths(redactUrlCredentials(value)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<email>')
     .replace(/\b(?:ou|on|oc|om|omt)_[0-9a-z]{12,}\b/g, '<id>'))
 }

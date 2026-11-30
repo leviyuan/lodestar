@@ -73,6 +73,34 @@ test('updates credentials without losing slots or adjacent sections without wait
   `)
 })
 
+test('a rewrite keeps a quoted table name with ] after the section and replaces a spaced header in place', () => {
+  runConfigUpdate(`
+    const { writeFileSync } = await import('node:fs')
+    writeFileSync(configFile, ['[feishu]', 'app_id = "test"', 'app_secret = "test"', '[ token_source.glm ]', 'auth_token = "old-token"',
+      '[projects."repo[wt]"]', 'cwd = "/abs/repo[wt]"', '[notify]', 'port = 9876', ''].join('\\n'))
+    saveTokenSourceConfigs({ glm: { auth_token: 'new-token' } })
+    const saved = readFileSync(configFile, 'utf8')
+    assert.equal((saved.match(/token_source\\.glm/g) || []).length, 1)
+    assert.ok(!saved.includes('old-token'))
+    assert.ok(saved.includes('[projects."repo[wt]"]\\ncwd = "/abs/repo[wt]"'))
+    const { loadConfig } = await import(${JSON.stringify(join(import.meta.dir, 'config.ts'))})
+    const loaded = loadConfig()
+    assert.equal(loaded.token_sources.glm.auth_token, 'new-token')
+    assert.ok(Object.values(loaded.projects).some(profile => profile.cwd === '/abs/repo[wt]'))
+  `)
+})
+
+test.skipIf(process.platform === 'win32')('a symlinked config keeps its link and the update lands in the link target', () => {
+  runConfigUpdate(`
+    const { lstatSync, renameSync, symlinkSync } = await import('node:fs')
+    const target = configFile + '.dotfiles'
+    renameSync(configFile, target); symlinkSync(target, configFile)
+    saveTokenSourceConfigs({ glm: { auth_token: 'new-token' } })
+    assert.ok(lstatSync(configFile).isSymbolicLink())
+    assert.ok(readFileSync(target, 'utf8').includes('auth_token = "new-token"'))
+  `)
+})
+
 test('batch save writes both Agent views of a shared account without duplicating secrets', () => {
   runConfigUpdate(`
     saveTokenSourceConfigs({
@@ -215,6 +243,19 @@ test('every parsable field survives a rewrite of its section unchanged', () => {
     saveTokenSourceConfigs({ roundtrip: { enabled: true, default: false } })
     assert.deepEqual(loadConfig().token_sources.roundtrip, { ...every, hidden_models: 'haiku,opus', enabled: true, default: false })
     assert.equal(loadConfig().token_sources.glm.auth_token, 'old-token')
+  `)
+})
+
+test('a tab survives repeated saves; a line break is refused before anything is written', () => {
+  runConfigUpdate(`
+    const { loadConfig } = await import(${JSON.stringify(join(import.meta.dir, 'config.ts'))})
+    const display = 'Team\\t"A" C:\\\\temp'
+    saveTokenSourceConfigs({ roundtrip: { display } })
+    saveTokenSourceConfigs({ roundtrip: { model: 'opus' } })
+    assert.equal(loadConfig().token_sources.roundtrip.display, display)
+    const before = readFileSync(configFile, 'utf8')
+    assert.throws(() => saveTokenSourceConfigs({ roundtrip: { display: 'two\\nlines' } }), /display 不能包含换行符/)
+    assert.equal(readFileSync(configFile, 'utf8'), before)
   `)
 })
 

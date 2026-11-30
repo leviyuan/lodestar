@@ -155,11 +155,27 @@ function expandTilde(v: string): string {
   return v.replace(/^~(?=\/|$)/, homedir())
 }
 
-/** /notify is an unauthenticated loopback API; reject any non-loopback bind. */
+/** /notify is an unauthenticated loopback API; reject any non-loopback bind. A `*.localhost`
+ * name is not accepted: the Agent API URL and Host check only trust addresses and `localhost`. */
 function isLoopbackBind(bind: string): boolean {
   const host = bind.replace(/^\[|\]$/g, '').toLowerCase()
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true
+  if (host === 'localhost' || host === '::1') return true
   return /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)
+}
+
+/** A table header's name as parseToml keys it (inner text, trimmed), or null for any other line.
+ * Quoted key parts may contain `]`, as in a worktree project `[projects."repo[wt]"]`. */
+export function tomlTableName(raw: string): string | null {
+  const line = stripTomlComment(raw).trim()
+  const header = line.match(/^\[([^\]]+)\]$/) ?? line.match(/^\[((?:[^\]"']|"(?:[^"\\]|\\.)*"|'[^']*')+)\]$/)
+  return header ? header[1].trim() : null
+}
+
+/** Basic-string body that parseToml reads back unchanged: only `\` and `"` are escaped (a tab
+ * stays raw). The reader is line based, so a value with a line break cannot be stored. */
+export function tomlEscape(value: string, key = '配置值'): string {
+  if (/[\r\n]/.test(value)) throw new Error(`${key} 不能包含换行符`)
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
 function parseToml(text: string): Record<string, Record<string, string>> {
@@ -168,9 +184,9 @@ function parseToml(text: string): Record<string, Record<string, string>> {
   for (const raw of text.split('\n')) {
     const line = stripTomlComment(raw).trim()
     if (!line) continue
-    const sec = line.match(/^\[([^\]]+)\]$/)
-    if (sec) {
-      section = sec[1].trim()
+    const name = tomlTableName(line)
+    if (name !== null) {
+      section = name
       out[section] ??= {}
       continue
     }
@@ -183,7 +199,7 @@ function parseToml(text: string): Record<string, Record<string, string>> {
         v = v.slice(1, -1)
         // TOML basic strings (double-quoted) get \\, \" unescaped;
         // single-quoted literal strings stay raw per TOML spec.
-        // Mirror escapeTomlString() in src/setup.ts.
+        // Mirror escapeTomlString() in src/setup.ts and tomlEscape() above.
         if (dq) v = v.replace(/\\([\\"])/g, '$1')
       }
       out[section][kv[1]] = v

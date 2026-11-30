@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
+import { appendFileSync, closeSync, constants, mkdtempSync, openSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -227,6 +229,69 @@ describe('Feishu Drive delivery transport', () => {
     }))
     await expect(client.uploadFile(path, folder, () => {})).rejects.toThrow('上传期间被修改')
     expect(finishes).toBe(0)
+  })
+
+  test('reads multipart parts only up to the checked size and refuses a source that grew during upload', async () => {
+    const source = Buffer.alloc(21 * 1024 * 1024, 3)
+    const path = file(source)
+    let sent = 0, finishes = 0
+    const client = new FeishuDriveClient(deps(async (url, init) => {
+      if (url.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'id', block_size: 4 * 1024 * 1024, block_num: 6 } })
+      if (url.endsWith('/upload_part')) {
+        const form = init.body as FormData
+        if (form.get('seq') === '0') appendFileSync(path, Buffer.alloc(4 * 1024 * 1024, 4))
+        sent += (form.get('file') as Blob).size
+        return Response.json({ code: 0 })
+      }
+      finishes++
+      throw new Error('Should not complete a grown source')
+    }))
+    const error = await client.uploadFile(path, folder, () => {}).then(() => undefined, error => error)
+    expect(error?.message).toBe('交付文件在上传期间被修改，未完成上传')
+    expect(sent).toBe(source.length)
+    expect(finishes).toBe(0)
+  })
+
+  // The session checked the path before queueing it: the upload checks again through its own
+  // descriptor, so a path replaced in between neither blocks the open nor grows what is read.
+  test('reads a small upload only up to the checked size and refuses a file that grew after the check', async () => {
+    const path = file(Buffer.alloc(1024, 1))
+    let requests = 0
+    const client = new FeishuDriveClient(deps(async () => { requests++; throw new Error('a changed file must not upload') }))
+    const probe = await open(path, 'r'); const handle = Object.getPrototypeOf(probe); await probe.close()
+    const { stat, read } = handle
+    let grown = false, bytesRead = 0
+    handle.stat = async function (this: unknown, ...args: unknown[]) {
+      const stats = await stat.apply(this, args)
+      if (!grown) { grown = true; appendFileSync(path, Buffer.alloc(8 * 1024 * 1024, 2)) }
+      return stats
+    }
+    handle.read = async function (this: unknown, ...args: unknown[]) {
+      const result = await read.apply(this, args); bytesRead += result.bytesRead; return result
+    }
+    try {
+      const error = await client.uploadFile(path, folder, () => {}).then(() => undefined, error => error)
+      expect(error?.message).toBe('交付文件在读取时发生变化')
+    } finally { handle.stat = stat; handle.read = read }
+    expect(bytesRead).toBe(1024)
+    expect(requests).toBe(0)
+  })
+
+  test.skipIf(process.platform === 'win32')('refuses a path replaced by a FIFO at once instead of blocking on the open', async () => {
+    const path = file(Buffer.from('checked'), 'pipe.bin')
+    rmSync(path); execFileSync('mkfifo', [path])
+    let requests = 0
+    const client = new FeishuDriveClient(deps(async () => { requests++; throw new Error('a FIFO must not upload') }))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settled = await Promise.race([
+      client.uploadFile(path, folder, () => {}).then(() => 'uploaded', error => error),
+      new Promise(resolve => { timer = setTimeout(() => resolve('blocked'), 3000) }),
+    ])
+    clearTimeout(timer)
+    // Release a regressed blocking open so it cannot outlive the test.
+    if (settled === 'blocked') closeSync(openSync(path, constants.O_WRONLY | constants.O_NONBLOCK))
+    expect((settled as Error)?.message).toBe('交付路径不是普通文件')
+    expect(requests).toBe(0)
   })
 
   test('surfaces account upload limits without switching transport', async () => {

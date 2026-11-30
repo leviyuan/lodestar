@@ -282,5 +282,14 @@ export function rememberAgyTier(command: string, tier: string): void {
 
 export function rememberedAgyTier(command: string): string | undefined { return tiers.get(command) }
 
+/**
+ * 读额度时 agy 报未登录：记下的档位与缓存的积分属于登出的账号，一并丢掉（`/usage` 不报账号身份，换号后旧值无从比对）。
+ * 重新登录后积分照常重读，档位等下一次打开会话（session/new、session/resume）再报。
+ */
+export function forgetAgyAccount(command: string): void {
+  tiers.delete(command)
+  creditsCache.delete(command)
+}
+
 /** 仅供测试：清掉记下的档位。 */
 export function resetAgyTiers(): void { tiers.clear() }

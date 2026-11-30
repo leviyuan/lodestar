@@ -745,6 +745,9 @@ export class ClaudeAgentProcess extends EventEmitter {
   }
 
   private async initializeQuery(): Promise<void> {
+    // 已停止（包括还没初始化就被 kill）的进程不再初始化：先于取会话租约检查，否则租约取到后无人释放，
+    // 这个原生会话在本 daemon 里再也续接不了。
+    if (!this.alive || this.abortController.signal.aborted) return
     const model = resolveClaudeSdkModel(this.opts.model)
     const profile = this.opts.profile
     const settingSources = this.opts.settingSources ?? settingSourcesFromProfile(profile)
@@ -781,7 +784,6 @@ export class ClaudeAgentProcess extends EventEmitter {
           ...(this.opts.forkSession && this.opts.resumeSessionAt ? { sourceCheckpointId: this.opts.resumeSessionAt } : {}),
         })
       }
-      if (!this.alive || this.abortController.signal.aborted) return
       // resolveClaudeExecutableConfig 在 [claude].bin 配错路径时同步抛出;
       // 必须在 try 内调用,确保错误走 error/exit 事件而非穿透到调用方。
       const { query } = await loadClaudeSdk()

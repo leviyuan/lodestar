@@ -63,6 +63,7 @@ describe('lodestar agent subcommand', () => {
 
   test('rejects a malformed or non-local DSH context when it is the only context', () => {
     for (const dsh of ['{}', 'not json', JSON.stringify({ baseUrl: 'http://example.com:9876', capability: 'x' }),
+      JSON.stringify({ baseUrl: 'http://agent.localhost:9876', capability: 'x' }),
       JSON.stringify({ baseUrl: 'file:///tmp/x', capability: 'x' }), JSON.stringify({ baseUrl: 'http://127.0.0.1:1', capability: '' })]) {
       const proc = Bun.spawnSync([process.execPath, CLI, 'agent', 'identities'], {
         env: { ...process.env, DSH_LODESTAR_AGENT_CONTEXT: dsh },

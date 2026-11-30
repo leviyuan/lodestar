@@ -138,6 +138,11 @@ export function agyLaunchModel(source: TokenSource, model: string, effort: Agent
   return entry.effortModelIds?.[effort] ?? (effort === 'default' ? entry.model : undefined)
 }
 
+/** 这一档来自 `agy models` 目录（逐档记下了原生 slug）。补录模型没有 `effortModelIds`：agy 认不认要等它确认。 */
+export function agyCatalogModel(source: TokenSource, model: string, effort: AgentReasoningEffort): boolean {
+  return !!tokenSourceRuntimeModel(source, model)?.effortModelIds?.[effort]
+}
+
 /** stderr 只保留最后几行，供失败提示展示给用户，不写日志。 */
 export function agyStderrTail(text: string, lines = 3): string[] {
   return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
@@ -385,6 +390,13 @@ function commandSpawnFailure(error: unknown): string {
     : `命令无法执行（${typeof code === 'string' ? code : error instanceof Error ? error.message : String(error)}）`
 }
 
+/** 字节流末尾至多 `max` 字节，起点挪到 UTF-8 字符边界：不把截断处的多字节字符解成替换字符。 */
+export function utf8Tail<T extends ArrayBufferLike>(bytes: Buffer<T>, max: number): Buffer<T> {
+  let start = Math.max(0, bytes.length - max)
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++
+  return bytes.subarray(start)
+}
+
 /** 退出状态的说明：`退出码 N` 或 `被信号 SIGKILL 终止`。 */
 export function agyExitText(result: Pick<AgyCommandResult, 'exitCode' | 'signal'>): string {
   return result.signal ? `被信号 ${result.signal} 终止` : `退出码 ${result.exitCode ?? 'MISS'}`
@@ -451,7 +463,7 @@ export function runAgyCommand(bin: string, args: readonly string[], options: Agy
     })
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr = Buffer.concat([stderr, chunk])
-      if (stderr.length > AGY_STDERR_TAIL * 2) stderr = stderr.subarray(stderr.length - AGY_STDERR_TAIL)
+      if (stderr.length > AGY_STDERR_TAIL * 2) stderr = utf8Tail(stderr, AGY_STDERR_TAIL)
     })
     child.stdout?.on('error', () => {})
     child.stderr?.on('error', () => {})

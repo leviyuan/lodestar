@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -9,7 +10,9 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -96,6 +99,7 @@ class MonitorTests(unittest.TestCase):
         self.classify = self.stack.enter_context(patch.object(judge_policy, "classify", side_effect=confirmed_decisions))
         # Fail closed if a test accidentally reaches a network or model boundary.
         self.stack.enter_context(patch.object(monitor.urllib.request, "urlopen", side_effect=AssertionError("Unexpected network request")))
+        self.stack.enter_context(patch.object(monitor.urllib.request.OpenerDirector, "open", side_effect=AssertionError("Unexpected network request")))
         self.stack.enter_context(patch.object(judge_policy.subprocess, "run", side_effect=AssertionError("Unexpected classifier process")))
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -238,6 +242,64 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(monitor.RateLimited("Wed, 30 Sep 2026 23:00:00 GMT").retry_at, current)
             with self.assertRaises(ValueError):
                 monitor.RateLimited("invalid")
+
+
+class TransportTests(unittest.TestCase):
+    """Only loopback sockets; public sources are never contacted."""
+
+    def test_source_redirects_stay_on_https_same_origin(self):
+        handler = monitor.SameOriginRedirects()
+        request = urllib.request.Request("https://codex-resets.com/api/v1/status")
+        follow = handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, "https://codex-resets.com/api/v1/status?page=2")
+        self.assertEqual(follow.full_url, "https://codex-resets.com/api/v1/status?page=2")
+        for target in ("http://codex-resets.com/api/v1/status", "https://example.invalid/status",
+                       "https://codex-resets.com.example.invalid/", "https://codex-resets.com:8443/status"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, target)
+        self.assertTrue(any(isinstance(h, monitor.SameOriginRedirects) for h in monitor.SOURCE_OPENER.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPRedirectHandler for h in monitor.SOURCE_OPENER.handlers))
+        # The source fetch goes through that opener, and a refused redirect is not retried.
+        with patch.object(monitor.SOURCE_OPENER, "open", side_effect=ValueError("公开来源重定向到非预期地址，已拒绝")) as opened:
+            with self.assertRaises(ValueError):
+                monitor.get_bytes(monitor.STATUS_URL, "application/json")
+        self.assertEqual(opened.call_count, 1)
+
+    def test_local_notify_never_uses_a_proxy(self):
+        class Notify(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.dumps({"ok": True, "message_id": "om_local"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Notify)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        # A proxy that would refuse every connection: reaching the server proves it was bypassed.
+        dead = socket_port_without_listener()
+        proxies = {name: f"http://127.0.0.1:{dead}" for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+        with patch.dict(os.environ, proxies, clear=False), \
+                patch.dict(os.environ, {"no_proxy": "", "NO_PROXY": ""}, clear=False), \
+                patch.object(monitor, "NOTIFY_URL", f"http://127.0.0.1:{server.server_address[1]}/notify"):
+            urllib.request.install_opener(None)
+            self.assertEqual(monitor.notify("标题", "正文"), "om_local")
+        # ProxyHandler({}) replaces the default proxy handler and registers no proxy at all.
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in monitor.LOCAL_OPENER.handlers))
+
+
+def socket_port_without_listener():
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 if __name__ == "__main__":

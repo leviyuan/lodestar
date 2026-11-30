@@ -102,8 +102,9 @@ interface TempPanelState {
 
 const panelsBySession = new WeakMap<Session, Map<string, TempPanelState>>()
 const reservedTempChatNames = new Set<string>()
-/** 正在就地续接的 Antigravity 会话 → 发起的会话名：两个群同时点选同一会话时，后到的在检查时就能看到。 */
-const claimedAgyConversations = new Map<string, string>()
+/** 正在就地续接的 Antigravity 会话 → 发起的群（Session，按 chat_id 登记）：两个群同时点选同一会话时，后到的在检查时就能
+ *  看到。按群而不是群名区分：规范化后同名的两个群（`my proj` 与 `my_proj`）也不能同时续接它。 */
+const claimedAgyConversations = new Map<string, Session>()
 
 /** rs 就地续接成功的回执（agy 没有分叉）。 */
 export const AGY_IN_PLACE_RESUMED = '已就地续接该会话（agy 不支持分叉，本群直接接着写这个会话）'
@@ -808,6 +809,10 @@ export async function onForkSelect(
     const chatName = reserveTempChatName(panel.baseName)
     let result
     try {
+      // 超过群名上限的分叉群名会被入站消息截断，对不上已注册的会话：建群之前就拒绝（同 btw）。
+      if (chatName.length > feishu.SESSION_NAME_MAX) {
+        return { ok: false, message: `分叉失败: 群名太长（${chatName.length} > ${feishu.SESSION_NAME_MAX}），当前群名之后放不下分叉后缀，未建群` }
+      }
       // 群类型、群主不合格或查询失败时直接失败，不建群。
       const external = await externalTempGroupFields(s, userOpenId, requester, null)
       await feishu.sendText(s.chatId, `🔱 正在分叉到 ${chatName}…`)
@@ -885,13 +890,14 @@ async function resumeInPlace(
 ): Promise<TempSelectionResult> {
   const sourceId = launch.source.sessionId
   const claimedBy = claimedAgyConversations.get(sourceId)
-  const holder = claimedBy && claimedBy !== s.sessionName ? claimedBy : s.agyConversationHolder(sourceId)
+  const holder = claimedBy && claimedBy !== s ? claimedBy.sessionName : s.agyConversationHolder(sourceId)
   if (holder) {
+    const group = holder === s.sessionName ? `另一个同名群「${holder}」` : `群「${holder}」`
     return finish(false,
-      `该会话已在群「${holder}」中使用；Antigravity CLI 不能分叉，两个群续接同一会话会同时写入它。请到该群继续，或另选会话、发送 hi 开始新会话`,
+      `该会话已在${group}中使用；Antigravity CLI 不能分叉，两个群续接同一会话会同时写入它。请到该群继续，或另选会话、发送 hi 开始新会话`,
       'unchanged')
   }
-  claimedAgyConversations.set(sourceId, s.sessionName)
+  claimedAgyConversations.set(sourceId, s)
   try {
     if (!await s.rollbackTo(launch, { anchors: [], base: launch, pendingLaunch: null })) {
       return finish(false, '续接失败；原会话绑定未改，请检查日志后重试', 'unchanged')
@@ -899,7 +905,7 @@ async function resumeInPlace(
   } catch (error) {
     return finish(false, `续接失败: ${messageOf(error)}`, 'unknown')
   } finally {
-    if (claimedAgyConversations.get(sourceId) === s.sessionName) claimedAgyConversations.delete(sourceId)
+    if (claimedAgyConversations.get(sourceId) === s) claimedAgyConversations.delete(sourceId)
   }
   const proc = s.proc
   // 以进程确实恢复在所选会话上为准：session/resume 成功后进程即公布该会话（已接入）；没有公布时只能用

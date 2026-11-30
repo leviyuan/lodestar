@@ -48,6 +48,12 @@ export interface FileDeliveryContext {
   createdAt: number
 }
 
+export interface FileDeliveryRequest extends FileDeliveryContext {
+  /** Reads the initiator when the turn has none of its own (a backend-started turn);
+   * called at most once, when the folder is first needed. Never persisted. */
+  lookupManagerOpenId?: () => Promise<string>
+}
+
 export interface FileDeliveryHandle {
   add(path: string): void
   cancel(reason: string): boolean

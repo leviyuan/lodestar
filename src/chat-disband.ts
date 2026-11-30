@@ -3,13 +3,15 @@
  * （外部群机器人不能解散、只能退群，退群后收不到解散事件）。daemon.ts 导入即启动服务，逻辑放在这里
  * 注入依赖单测，daemon 只做接线。
  *
- * 同名群各有自己的 Session（registry 按 chat_id），但绑定、resume、模型与 turns 按群名保存，群名绑定
- * 跟着最近说话的群走。所以只有群名绑定确实指向被清理的群时才清群名级状态；否则只停止并释放该群自己的
+ * 同名群各有自己的 Session（registry 按 chat_id），但绑定、resume、模型与 turns 按群名保存；群名绑定只在
+ * 原绑定群已不在、改名或机器人退群时改绑，或由 `bind` 显式接管（`chat-binding.ts`）。所以只有群名绑定确实
+ * 指向被清理的群时才清群名级状态；否则只停止并释放该群自己的
  * Session、清它自己的活跃时间/租约/群名缓存，不碰同名的另一个群。项目目录与云空间文件不删。
  */
 
 export interface ChatDisbandSession {
-  stop(reason: string, opts: { announce: boolean }): Promise<void>
+  /** `chatGone`：群已不存在，卡片收尾与文字提示都发不出去，只做本地清理、不等飞书输出的恢复窗口。 */
+  stop(reason: string, opts: { announce: boolean; chatGone?: boolean }): Promise<void>
   dispose(): void
 }
 
@@ -39,8 +41,9 @@ export type ChatGoneKind = 'disbanded' | 'left'
 export interface ChatDisbandRuntime {
   /** `im.chat.disbanded_v1` 入口；当前 SDK 把事件体拍平，旧形态在 `event` 下。失败只记日志。 */
   handleDisbandedEvent(data: unknown): Promise<void>
-  /** 清理一个已经不存在的群；同群串行，失败只记日志。 */
-  forgetGoneChat(chatId: string, kind: ChatGoneKind): Promise<void>
+  /** 清理一个已经不存在的群；同群串行，失败只记日志。`locked`：调用方已在该群的 actor 里（wt 删除 WT 群），
+   *  直接执行，不再排队（PerKeyActor 不可重入）。 */
+  forgetGoneChat(chatId: string, kind: ChatGoneKind, opts?: { locked?: boolean }): Promise<void>
   /** 启动核对：逐个检查已绑定的群，已解散的按解散清理。 */
   reconcileDissolvedChats(wasDissolved: (chatId: string) => Promise<boolean>): Promise<void>
 }
@@ -56,7 +59,7 @@ export function createChatDisbandRuntime<TSession extends ChatDisbandSession>(
   const forget = async (chatId: string, kind: ChatGoneKind, reason: string): Promise<void> => {
     const session = deps.registry.get(chatId)
     if (session) {
-      try { await session.stop(reason, { announce: false }) }
+      try { await session.stop(reason, { announce: false, chatGone: true }) }
       catch (e) { deps.logError('daemon.chat.disbanded_stop_failed', e) }
       deps.registry.delete(chatId)
       session.dispose()
@@ -81,9 +84,10 @@ export function createChatDisbandRuntime<TSession extends ChatDisbandSession>(
     deps.log(kind === 'left' ? 'daemon.chat.left' : 'daemon.chat.disbanded')
   }
 
-  const forgetGoneChat = (chatId: string, kind: ChatGoneKind): Promise<void> => {
+  const forgetGoneChat = (chatId: string, kind: ChatGoneKind, opts: { locked?: boolean } = {}): Promise<void> => {
     if (!chatId) return Promise.resolve()
-    return deps.runExclusive(chatId, () => forget(chatId, kind, kind === 'left' ? '机器人已退群' : '群已解散'))
+    const run = () => forget(chatId, kind, kind === 'left' ? '机器人已退群' : '群已解散')
+    return (opts.locked ? run() : deps.runExclusive(chatId, run))
       .catch(e => deps.logError('daemon.chat.disbanded_failed', e))
   }
 
@@ -149,12 +153,14 @@ export function chatWasDissolved(
 // wt 删除 WT 群后（外部群机器人只能退群，飞书不会再推解散事件）由 Session 侧代码通知 daemon 释放该群的
 // Session。Session 侧没有 daemon 的 registry，daemon 启动时在这里登记处理函数；脚本直接构造 Session
 // 时没有登记，什么也不做。
-let goneChatHandler: ((chatId: string, kind: ChatGoneKind) => Promise<void>) | null = null
+type GoneChatHandler = (chatId: string, kind: ChatGoneKind, opts?: { locked?: boolean }) => Promise<void>
+let goneChatHandler: GoneChatHandler | null = null
 
-export function setGoneChatHandler(handler: ((chatId: string, kind: ChatGoneKind) => Promise<void>) | null): void {
+export function setGoneChatHandler(handler: GoneChatHandler | null): void {
   goneChatHandler = handler
 }
 
-export async function notifyChatGone(chatId: string, kind: ChatGoneKind): Promise<void> {
-  if (chatId && goneChatHandler) await goneChatHandler(chatId, kind)
+/** `locked`：调用方已在该群的 actor 里，就地释放（之后再删目录），不排到自己后面。 */
+export async function notifyChatGone(chatId: string, kind: ChatGoneKind, opts?: { locked?: boolean }): Promise<void> {
+  if (chatId && goneChatHandler) await goneChatHandler(chatId, kind, opts)
 }

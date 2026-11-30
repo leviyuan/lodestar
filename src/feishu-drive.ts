@@ -1,3 +1,4 @@
+import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { networkFetch } from './network'
@@ -169,7 +170,10 @@ export class FeishuDriveClient {
 
   async uploadFile(filePath: string, folder: DeliveryFolder, onUploaded: (file: DeliveredFile) => void, signal?: AbortSignal): Promise<DeliveredFile> {
     signal?.throwIfAborted()
-    const handle = await open(filePath, 'r')
+    // The caller checked the path earlier; check and read through this one descriptor.
+    // O_NONBLOCK keeps a path since replaced by a FIFO from blocking the open, and every
+    // read stops at the checked size, so a file that changes is refused, not buffered.
+    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
     try {
       const initial = await handle.stat()
       if (!initial.isFile()) throw new Error('交付路径不是普通文件')
@@ -178,9 +182,15 @@ export class FeishuDriveClient {
       const metadata = { file_name: name, parent_type: 'explorer', parent_node: folder.token, size: initial.size }
       let result: any
       if (initial.size <= DRIVE_SINGLE_UPLOAD_BYTES) {
-        const bytes = await handle.readFile()
+        const bytes = Buffer.alloc(initial.size)
+        let read = 0
+        while (read < bytes.length) {
+          const chunk = await handle.read(bytes, read, bytes.length - read, read)
+          if (!chunk.bytesRead) break
+          read += chunk.bytesRead
+        }
         const current = await handle.stat()
-        if (bytes.length !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
+        if (read !== initial.size || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
           throw new Error('交付文件在读取时发生变化')
         }
         result = await this.request('上传交付文件', '/drive/v1/files/upload_all', 'POST', () => {

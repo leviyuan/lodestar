@@ -1,5 +1,18 @@
 import type { PerKeyActor } from './card-action-runtime'
 
+/** 原会话恢复了，只是续接它的 Codex 进程在等全部账号的额度：这次没有发自动续接请求，也不重试。 */
+export class RestartContinuationQuotaWaitError extends Error {
+  constructor() { super('所有 Codex 账号额度暂时用尽，未发送自动续接请求') }
+}
+
+/** 自动续接没有发出时发到群里的提示：等额度不是故障，说清楚之后怎么继续；其他原因照旧带上原文。 */
+export function restartContinuationFailureText(error: unknown): string {
+  if (error instanceof RestartContinuationQuotaWaitError) {
+    return '⚠️ 重启后未自动续接：所有 Codex 账号额度暂时用尽，额度恢复后在本群发一条消息即可在原会话继续。'
+  }
+  return `⚠️ 重启自动续接失败：${error instanceof Error ? error.message : error}`
+}
+
 export interface RecoverableSession {
   readonly sessionName: string
   shouldRevive(): boolean

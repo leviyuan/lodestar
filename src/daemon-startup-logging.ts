@@ -20,3 +20,11 @@ export function finishStartupLogging(): void {
   process.off('uncaughtException', startupFailed)
   process.off('unhandledRejection', startupFailed)
 }
+
+/** boot() failed after the handoff: a ConfigError (including a `[notify]` port that cannot be bound) is shown
+ * verbatim like a startup ConfigError, anything else only as its safe log summary. The caller's staged shutdown
+ * exits non-zero so the service manager retries. */
+export function reportBootFailure(error: unknown): void {
+  if (error instanceof ConfigError) process.stderr.write(`${error.message}\n`)
+  logError('daemon.boot.failed', error)
+}

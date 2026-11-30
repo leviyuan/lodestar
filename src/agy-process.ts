@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { extname, isAbsolute, join } from 'node:path'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgyReasoningEffort } from './agent-process'
-import { isAgyReasoningEffort, NothingToCompactError } from './agent-process'
+import { AnswerNotRepresentableError, isAgyReasoningEffort, NothingToCompactError } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
 import { AGY_SAFE_ARG, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
 import { AgyAcpClosedError, AgyAcpConnection, AgyAcpRpcError, AgyAcpTimeoutError, type AcpId } from './agy-acp'
@@ -80,6 +80,8 @@ export interface AgySpawnOptions {
   modelSlug: string
   /** 换模型时按当前目录解析新 slug；目录没有该组合时返回 undefined。 */
   resolveModelSlug(model: string, effort: AgyReasoningEffort): string | undefined
+  /** 这一档来自 `agy models` 目录：执行中选它立即返回、下一轮之前下发。缺省或 false（补录模型）时等 agy 确认。 */
+  isCatalogModel?(model: string, effort: AgyReasoningEffort): boolean
   launch?: ConversationLaunch
   /** 宿主约定：经 ACP 的系统提示追加（`_meta.antigravity.systemPrompt.append`）下发，新建与续接都带上。 */
   developerInstructions?: string
@@ -563,7 +565,25 @@ export function agyQuestionsFromSchema(schema: unknown): AgyQuestion[] {
 }
 
 /** 回答里有表单表达不了的内容（只能从选项里选、又没有自由回答字段）。 */
-export class AgyAnswerNotRepresentableError extends Error {}
+export class AgyAnswerNotRepresentableError extends AnswerNotRepresentableError {}
+
+/**
+ * 多选题的文字回答按逗号、顿号分开；选项名本身可能含这些符号，所以从左到右先认完整的选项名（最长的优先，其后须是分隔符或
+ * 结尾），认不出的部分才按分隔符切开。
+ */
+function agyMultiAnswerParts(value: string, names: string[]): string[] {
+  const known = [...new Set(names.filter(Boolean))].sort((a, b) => b.length - a.length)
+  const parts: string[] = []
+  let rest = value
+  while (rest) {
+    const name = known.find(candidate => rest.startsWith(candidate) && /^\s*(?:[,，、]|$)/.test(rest.slice(candidate.length)))
+    const separator = /\s*[,，、]/.exec(rest)
+    const part = name ?? (separator ? rest.slice(0, separator.index) : rest)
+    if (part) parts.push(part)
+    rest = rest.slice(part.length).replace(/^\s*[,，、]?\s*/, '')
+  }
+  return parts
+}
 
 /**
  * 面板的回答（按问题原文；委派调用按属性名）→ elicitation 表单内容：选项回原生 const，其余写进自由回答。
@@ -579,7 +599,7 @@ export function agyElicitationContent(questions: AgyQuestion[], answers: Record<
       ?? question.options.find(option => option.value === text)
     if (question.multi) {
       const whole = match(value)
-      const parts = whole ? [value] : value.split(/\s*[,，、]\s*/).filter(Boolean)
+      const parts = whole ? [value] : agyMultiAnswerParts(value, question.options.flatMap(option => [option.label, option.value]))
       const picked: string[] = []
       const other: string[] = []
       for (const part of parts) {
@@ -709,6 +729,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private model: string
   private effort: AgyReasoningEffort
   private modelSlug: string
+  /** agy 最近一次确认下发成功的模型（握手或 applyModel 的 set_model）：换进程续接时新进程先回到它。 */
+  private confirmedModel: AgyChild['applied'] = null
+  /** 执行中（含压缩）、握手中或进程退役后记下、还没下发的模型：setModelSettings 等它被 agy 确认或拒绝才完成。 */
+  private modelAck: { slug: string; applying: boolean; resolve: () => void; reject: (error: Error) => void } | null = null
   private child: AgyChild | null = null
   private readonly children = new Set<AgyChild>()
   private turn: AgyTurn | null = null
@@ -774,6 +798,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   get resumedSessionId(): string | null {
     return this.launch.kind === 'resume' ? this.launch.source.sessionId : null
   }
+
+  /** 本进程在 agy 里打开的会话，含建好了、第一条 prompt 还没发出（尚未公布为 sessionId）的：委派调用据此登记，
+   *  免得在这期间被取消留下的空会话混进主群 rs。 */
+  get openedSessionId(): string | null { return this.sessionId ?? this.unpublishedSessionId }
 
   sendInitialize(): void { void this.initializationPromise().catch(() => {}) }
 
@@ -914,7 +942,11 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
 
   hasPendingNativeTurn(): boolean { return this.turn !== null }
 
-  /** 提问面板的回答（或拒绝）→ elicitation 响应。只有 agy 的 elicitation 才会经 can_use_tool 发给 Session。 */
+  /**
+   * 提问面板的回答（或拒绝）→ elicitation 响应。只有 agy 的 elicitation 才会经 can_use_tool 发给 Session。
+   * 表单装不下的回答（选项题答了选项之外的内容、又没有自由回答字段）抛 `AgyAnswerNotRepresentableError`：什么都不回，
+   * 提问仍在等待，由调用方决定——主会话拒绝该提问并以原因收起面板，委派调用的 answer 报错、可以改答。
+   */
   sendPermissionResponse(
     requestId: string | number,
     decision: 'allow' | 'deny',
@@ -926,8 +958,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       logDiagnostic('agy-process: permission response without a request')
       return
     }
-    this.asks.delete(key)
     if (decision === 'deny') {
+      this.asks.delete(key)
       ask.child.conn.respond(ask.rpcId, { action: 'decline' })
       this.safeEmit('tool_result', { tool_use_id: ask.toolUseId, content: payload?.denyMessage ?? '已拒绝回答',
         is_error: true, parentToolUseId: null })
@@ -937,15 +969,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     let content: Record<string, unknown>
     try { content = agyElicitationContent(ask.questions, answers) }
     catch (error) {
-      if (!(error instanceof AgyAnswerNotRepresentableError)) throw error
-      // 表达不了的回答不能悄悄丢掉一部分：如实拒绝这次提问，并告诉群里原因。
-      logDiagnostic('agy-process: question answer not representable')
-      const reason = `回答没有交给 Antigravity：${error.message}`
-      ask.child.conn.respond(ask.rpcId, { action: 'decline' })
-      this.safeEmit('tool_result', { tool_use_id: ask.toolUseId, content: reason, is_error: true, parentToolUseId: null })
-      this.safeEmit('turn_input_error', { error: reason })
-      return
+      if (error instanceof AgyAnswerNotRepresentableError) logDiagnostic('agy-process: question answer not representable')
+      throw error
     }
+    this.asks.delete(key)
     ask.child.conn.respond(ask.rpcId, { action: 'accept', content })
     this.safeEmit('tool_result', { tool_use_id: ask.toolUseId, content: JSON.stringify({ answers }), is_error: false, parentToolUseId: null })
   }
@@ -957,6 +984,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     this.closing = true
     this.alive = false
     this.pending.length = 0
+    this.settleModelAck(null, new Error('Antigravity CLI 进程已关闭，模型设置未下发'))
     const turn = this.turn
     if (turn) {
       turn.settled = true
@@ -1000,20 +1028,29 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       supportedReasoningEfforts: model.efforts.map(reasoningEffort => ({ reasoningEffort, description: '' })) }))
   }
 
-  /** 空闲时立即 `session/set_model`（失败如实报错并保留原模型）；执行中（含压缩）记下，下一轮开始前再下发。 */
+  /**
+   * 空闲时立即 `session/set_model`（失败如实报错并保留原模型）。执行中（含压缩）、握手中或进程退役后先记下：目录模型
+   * （`isCatalogModel`）立即返回，下一轮之前下发；补录模型 agy 可能不认，空闲时再下发，agy 确认或拒绝后才返回——Session
+   * 在此之前显示「确认中」、不保存选择，被拒的模型不会留作下次续接握手的模型。
+   */
   async setModelSettings(model: string, effort: AgentReasoningEffort): Promise<void> {
     if (!this.alive || this.closing) throw new Error('Antigravity CLI 进程已关闭')
     if (!isAgyReasoningEffort(effort)) throw new Error(`Antigravity effort 无效: ${String(effort)}`)
     const slug = this.opts.resolveModelSlug(model, effort)
     if (!slug) throw new Error(`Antigravity 模型目录中没有 ${model}/${effort}`)
     assertSafeArg(slug, '模型 ')
+    this.settleModelAck(null, new Error('Antigravity 模型设置已被新的选择取代'))
     const previous = { model: this.model, effort: this.effort, slug: this.modelSlug }
     this.model = model
     this.effort = effort
     this.modelSlug = slug
-    const child = this.child
     // 还没建会话（第一条消息之前）时只记下：建会话后、第一条消息之前随 set_model 下发。
-    if (this.turn || this.compaction || !child || child.state !== 'ready' || child.conn.closed || !child.sessionId) return
+    if (!this.openedSessionId && !this.resumedSessionId) return
+    const child = this.child
+    if (this.turn || this.compaction || !child || child.state !== 'ready' || child.conn.closed || !child.sessionId) {
+      if (this.opts.isCatalogModel?.(model, effort)) return
+      return this.awaitModelAck(slug)
+    }
     try { await this.applyModel(child) }
     catch (error) {
       if (this.modelSlug === slug) {
@@ -1148,6 +1185,9 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private async handshake(child: AgyChild, resumeId: string | null): Promise<void> {
     let step = 'initialize'
     const timeout = this.timing.handshakeTimeoutMs
+    // 握手用开始时的模型：握手期间新选的模型等握手完成后按 setModelSettings 的规则下发（目录模型下一轮之前，补录模型
+    // 等 agy 确认），agy 不认只是这次设置失败，不让启动失败。
+    const initial = { slug: this.modelSlug, model: this.model, effort: this.effort }
     try {
       const init = asRecord(await child.conn.request('initialize', {
         protocolVersion: 1,
@@ -1180,9 +1220,12 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
         child.sessionId = resumeId
         this.captureTier(result)
         step = 'session/set_model'
-        const applied = { slug: this.modelSlug, model: this.model, effort: this.effort }
+        // 换进程续接（打断或压缩取消超时之后）先回到旧进程确认过的模型：执行中记下、还没下发的新模型照常由 applyModel
+        // 在这一轮之前下发，agy 不认时只让这一轮失败并回到原模型，不让握手失败、结束整个会话。首次续接按握手开始时所选的模型握手。
+        const applied = this.initialized && this.confirmedModel ? { ...this.confirmedModel } : initial
         await child.conn.request('session/set_model', { sessionId: child.sessionId, modelId: applied.slug }, timeout)
         child.applied = applied
+        this.confirmedModel = applied
       }
       child.state = 'ready'
     } catch (error) {
@@ -1300,6 +1343,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (!this.alive) return
     this.alive = false
     this.pending.length = 0
+    this.settleModelAck(null, new Error(reason))
     if (this.turn) this.finishTurn(this.turn, reason)
     this.cancelAsks(null)
     this.cancelCompaction(reason)
@@ -1319,6 +1363,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private failStartup(child: AgyChild | null, reason: string): void {
     if (!this.alive) return
     this.alive = false
+    this.settleModelAck(null, new Error(reason))
     const dropped = this.pending.splice(0).length
     for (const other of this.children) {
       other.expected = true
@@ -1354,7 +1399,12 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   // ── turns ──────────────────────────────────────────────────────────
 
   private pump(): void {
-    if (!this.alive || this.closing || this.compaction || !this.pending.length) return
+    if (!this.alive || this.closing || this.compaction) return
+    // 没有排队的输入：空闲（或回合还在进行）时补发执行中记下的模型。
+    if (!this.pending.length) {
+      this.applyModelWhenIdle()
+      return
+    }
     const current = this.turn
     if (current) {
       // 回合外唤醒期间排队的新输入（Session 已为它开好卡）：并入这次唤醒，以它的 prompt 返回为结束。
@@ -1472,9 +1522,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (!child.sessionId) {
       try { await this.openSession(child) }
       catch (error) {
+        // 没建成会话：停掉这个进程，下一条消息起新进程再建——本轮已按打断结算之后才迟到的失败也一样，不留作当前进程。
+        if (!child.expected) this.retireChild(child)
         if (this.turn !== turn || turn.settled) return
-        // 没建成会话：本轮如实报错（登录、地区等提示同启动失败），停掉这个进程，下一条消息起新进程再建。
-        this.retireChild(child)
+        // 本轮如实报错（登录、地区等提示同启动失败）。
         this.finishTurn(turn, messageOf(error))
         return
       }
@@ -1559,22 +1610,76 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const target = { slug: this.modelSlug, model: this.model, effort: this.effort }
     if (child.applied?.slug === target.slug) {
       child.applied = target
+      this.confirmedModel = target
       if (!this.turn?.native) {
         this.lastModel = target.model
         this.lastEffort = target.effort
       }
+      this.settleModelAck(target.slug, null)
       return
     }
     try {
       await child.conn.request('session/set_model', { sessionId: child.sessionId, modelId: target.slug }, this.timing.controlTimeoutMs)
     } catch (error) {
-      throw new Error(this.requestFailureText(`切换模型 ${target.slug} `, child, error))
+      const failure = new Error(this.requestFailureText(`切换模型 ${target.slug} `, child, error))
+      this.settleModelAck(target.slug, failure)
+      throw failure
     }
     child.applied = target
+    this.confirmedModel = target
     if (!this.turn?.native) {
       this.lastModel = target.model
       this.lastEffort = target.effort
     }
+    this.settleModelAck(target.slug, null)
+  }
+
+  /** 记下的模型等空闲时下发（见 applyModelWhenIdle），下发结果才是 setModelSettings 的结果。 */
+  private awaitModelAck(slug: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.modelAck = { slug, applying: false, resolve, reject }
+      this.applyModelWhenIdle()
+    })
+  }
+
+  /** 结清等待下发的模型设置；`slug` 为 null 时不论哪个模型（进程关闭、被新的选择取代）。 */
+  private settleModelAck(slug: string | null, error: Error | null): void {
+    const ack = this.modelAck
+    if (!ack || slug !== null && ack.slug !== slug) return
+    this.modelAck = null
+    if (error) ack.reject(error)
+    else ack.resolve()
+  }
+
+  /**
+   * 空闲（本轮、压缩、握手都已结束）时下发记下的模型。当前进程已退役（打断超时）就先起新进程续接本会话——下一条消息
+   * 本来也要这样做；会话还没在 agy 里建出来时无处下发，只记下（与第一条消息之前相同）。下发失败回到 agy 实际在用的模型。
+   */
+  private applyModelWhenIdle(): void {
+    const ack = this.modelAck
+    if (!ack || ack.applying) return
+    ack.applying = true
+    // 下一个微任务再看：本轮因进程退出而结束时，紧接着的 die 先结清这次确认，不为它另起进程。
+    void Promise.resolve().then(async () => {
+      try {
+        if (this.modelAck !== ack || this.turn || this.compaction || this.pending.length || !this.initialized
+          || !this.alive || this.closing) return
+        const child = await this.ensureChild()
+        // 期间开始的新一轮（或压缩）在发 prompt 之前自己下发，applyModel 结清这次确认。
+        if (this.modelAck !== ack || this.turn || this.compaction) return
+        if (!child.sessionId) this.settleModelAck(ack.slug, null)
+        else await this.applyModel(child)
+      } catch (error) {
+        if (this.modelSlug === ack.slug && this.confirmedModel) {
+          this.model = this.confirmedModel.model
+          this.effort = this.confirmedModel.effort
+          this.modelSlug = this.confirmedModel.slug
+        }
+        if (this.modelAck === ack) this.settleModelAck(ack.slug, error instanceof Error ? error : new Error(String(error)))
+      } finally {
+        ack.applying = false
+      }
+    })
   }
 
   private sendPrompt(turn: AgyTurn, child: AgyChild, content: object[], kind: AgyPrompt['kind'], inputId: string | null): AgyPrompt {
@@ -1605,8 +1710,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       prompt.usage = agyUsage(result?.usage)
     }
     if (turn.prompts.some(other => !other.resolved)) {
-      // 回合中追加：较早的 prompt 在新 prompt 到达时就结束，之后的工作与回复属于最新的 prompt。
-      const next = turn.prompts.find(other => other.seq > prompt.seq && other.kind === 'steer' && !other.consumed && !other.resolved)
+      // 回合中追加：较早的 prompt 在新 prompt 到达时就结束，之后的工作与回复属于最新的 prompt。只有正常结束（让出）的
+      // prompt 才确认下一条追加；以错误返回的（例如当场被拒的追加）没有让出什么，下一条追加由它自己的响应结算。
+      const next = error === null
+        ? turn.prompts.find(other => other.seq > prompt.seq && other.kind === 'steer' && !other.consumed && !other.resolved) : undefined
       if (next) this.consumeSteer(turn, next)
       if (turn.interrupted) this.cancelNative(turn)
       return

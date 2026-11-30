@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import * as lark from '@larksuiteoapi/node-sdk'
 import {
   ActionDeduper,
+  ActorWaitTimeoutError,
   PerKeyActor,
   createCardActionAdmission,
   createPerChatAdmission,
@@ -10,6 +11,7 @@ import {
   cardActionDedupeKeys,
   validateCardActionAdmission,
   type ActionCompletion,
+  type CardActionAnswer,
 } from './card-action-runtime'
 import { drainDynamicWork, trackWork } from './inflight-work'
 import { agentRunElement } from './cards/agents'
@@ -41,6 +43,44 @@ describe('PerKeyActor', () => {
     await expect(actor.enqueue('chat', async () => { throw new Error('boom') })).rejects.toThrow('boom')
     await actor.enqueue('chat', async () => { events.push('next') })
     expect(events).toEqual(['next'])
+  })
+
+  test('a bounded entry from another chat waits its FIFO turn, and gives up its slot for good past the bound', async () => {
+    const actor = new PerKeyActor()
+    const events: string[] = []
+    let release!: () => void
+    const busy = actor.enqueue('chat-t', () => new Promise<void>(resolve => { release = resolve }))
+    const inTime = actor.enqueueWithin('chat-t', async () => { events.push('ran'); return 'done' }, 1_000)
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(events).toEqual([])
+    release()
+    await busy
+    expect(await inTime).toBe('done')
+
+    let hold!: () => void
+    const blocking = actor.enqueue('chat-t', () => new Promise<void>(resolve => { hold = resolve }))
+    const late = await actor.enqueueWithin('chat-t', async () => { events.push('late') }, 30).then(() => undefined, error => error)
+    expect(late).toBeInstanceOf(ActorWaitTimeoutError)
+    expect(late.message).toContain('目标群还有正在处理的消息或操作')
+    hold()
+    await blocking
+    // The slot passes without running; the FIFO goes on behind it.
+    await actor.enqueue('chat-t', async () => { events.push('next') })
+    expect(events).toEqual(['ran', 'next'])
+    const closed = new PerKeyActor()
+    closed.close()
+    expect(String(await closed.enqueueWithin('chat-t', async () => {}, 1_000).then(() => undefined, error => error))).toContain('per-key actor closed')
+  })
+
+  test('two chats entering each other cannot hang both: the bounded wait breaks the cycle', async () => {
+    const actor = new PerKeyActor()
+    const aInsideB = actor.enqueue('chat-a', () => actor.enqueueWithin('chat-b', async () => 'a-in-b', 50))
+    const bInsideA = actor.enqueue('chat-b', () => actor.enqueueWithin('chat-a', async () => 'b-in-a', 50))
+    const outcomes = await Promise.all([aInsideB, bInsideA].map(work => work.then(value => value, error => error)))
+    expect(outcomes.some(outcome => outcome instanceof ActorWaitTimeoutError)).toBe(true)
+    // Both chats keep serving.
+    expect(await actor.enqueue('chat-a', async () => 'a-free')).toBe('a-free')
+    expect(await actor.enqueue('chat-b', async () => 'b-free')).toBe('b-free')
   })
 })
 
@@ -145,11 +185,11 @@ describe('card action identity', () => {
 
   test('admits the 1:1 panel refresh exactly as its card emits it', () => {
     const values: Array<Record<string, unknown>> = []
-    JSON.stringify(p2pConsoleCard({ peers: [] }), (_key, node) => {
+    JSON.stringify(p2pConsoleCard({ peers: [], chatId: 'oc_p2p' }), (_key, node) => {
       if (node && typeof node === 'object' && node.type === 'callback' && node.value) values.push(node.value)
       return node
     })
-    expect(values).toEqual([{ kind: 'p2p_panel_refresh' }])
+    expect(values).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
     // Rejected at admission, the button would only toast 不支持的操作.
     expect(validateCardActionAdmission(data(values[0]!))).toBeNull()
   })
@@ -188,7 +228,7 @@ describe('card action identity', () => {
 })
 
 interface TestAck {
-  state: 'accepted' | 'inflight' | 'completed' | 'closed' | 'invalid'
+  state: 'accepted' | 'inflight' | 'completed' | 'closed' | 'invalid' | 'answered'
   message?: string
 }
 
@@ -220,7 +260,8 @@ function actionEvent(
 
 function admissionHarness(overrides: Partial<{
   afterAck: () => Promise<void>
-  execute: (data: any) => Promise<TestResult>
+  answerWithinMs: (data: any) => number | null
+  execute: (data: any, answer: CardActionAnswer<TestAck>) => Promise<TestResult>
   present: (data: any, result: TestResult) => Promise<void>
   presentExecutionFailure: (data: any, error: unknown) => Promise<void>
   presentPresentationFailure: (data: any, error: unknown) => Promise<void>
@@ -245,6 +286,7 @@ function admissionHarness(overrides: Partial<{
     deduper,
     scope: data => String(data?.context?.open_chat_id ?? '') || '__notify__',
     afterAck: overrides.afterAck ?? (() => Promise.resolve()),
+    ...(overrides.answerWithinMs ? { answerWithinMs: overrides.answerWithinMs } : {}),
     execute: overrides.execute ?? (async data => {
       executeCalls++
       effects.push(`execute:${data.event_id}`)
@@ -491,6 +533,60 @@ describe('CardActionAdmission integration', () => {
     expect(failing.admission.accept(actionEvent('refresh-failed', 'oc_p2p', value))).toEqual({ state: 'accepted' })
     await failing.drain()
     expect(failing.admission.accept(actionEvent('refresh-retry', 'oc_p2p', value))).toEqual({ state: 'accepted' })
+  })
+
+  // The 1:1 panel refresh answers its own click: Feishu shows a card swap and toast only from the callback's reply.
+  test('an action that waits for its answer gets it as the ACK in time, else the accepted response; others ACK at once', async () => {
+    const value = { kind: 'p2p_panel_refresh' }
+    const waitFor = (ms: number) => (data: any) => data.action.value.kind === 'p2p_panel_refresh' ? ms : null
+    // Answered in time: the answer is the ACK, and the handler hears so only once the dispatcher may have sent it.
+    const ackSent = deferred<void>()
+    const taken: boolean[] = []
+    const fast = admissionHarness({
+      answerWithinMs: waitFor(60_000),
+      afterAck: () => ackSent.promise,
+      execute: async (_data, answer) => {
+        taken.push(await answer({ state: 'answered', message: 'card' }))
+        return { __businessOk: true }
+      },
+    })
+    const fastAck = fast.admission.accept(actionEvent('answer-fast', 'oc_p2p', value))
+    expect(fastAck).toBeInstanceOf(Promise)
+    expect(await fastAck).toEqual({ state: 'answered', message: 'card' })
+    expect(taken).toEqual([])
+    ackSent.resolve()
+    await fast.drain()
+    expect(taken).toEqual([true])
+    // Every other action still gets its ACK at once and runs only after it.
+    expect(fast.admission.accept(actionEvent('plain'))).toEqual({ state: 'accepted' })
+    await fast.drain()
+
+    // Not answered in time: the accepted response goes out, a double click is merged, and the late handler presents itself.
+    const gate = deferred<void>()
+    const late: boolean[] = []
+    const slow = admissionHarness({
+      answerWithinMs: waitFor(10),
+      execute: async (_data, answer) => {
+        await gate.promise
+        late.push(await answer({ state: 'answered' }))
+        return { __businessOk: true }
+      },
+    })
+    const slowAck = slow.admission.accept(actionEvent('answer-slow', 'oc_p2p', value))
+    expect(slow.admission.accept(actionEvent('answer-double', 'oc_p2p', value))).toEqual({ state: 'inflight' })
+    expect(await slowAck).toEqual({ state: 'accepted' })
+    gate.resolve()
+    await slow.drain()
+    expect(late).toEqual([false])
+
+    // A handler that finishes, or throws, without answering does not hold the ACK until the wait runs out.
+    for (const execute of [async () => ({ __businessOk: true }), async (): Promise<TestResult> => { throw new Error('boom') }]) {
+      const quiet = admissionHarness({ answerWithinMs: waitFor(60_000), execute })
+      const started = Date.now()
+      expect(await quiet.admission.accept(actionEvent('answer-none', 'oc_p2p', value))).toEqual({ state: 'accepted' })
+      expect(Date.now() - started).toBeLessThan(5_000)
+      await quiet.drain()
+    }
   })
 
   test('model list edits can repeat after a reverse edit while duplicate events stay suppressed', async () => {

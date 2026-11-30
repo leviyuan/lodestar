@@ -178,6 +178,41 @@ test('all message types retry transient SDK failures with the same UUID and reje
   `)
 })
 
+// Text messages turn <at user_id="all"> and friends into real mentions; the texts carry user replies,
+// Agent output, paths and upstream errors, so neither text exit may let them @all or @someone.
+test('text messages cannot carry real mentions: both text exits defuse <at …> without changing what is shown', async () => {
+  await runIsolated(`
+    const hostile = '模型 <at user_id="all"></at> 未加入；<AT user_id="ou_0123456789abcdef0123456789abcdef">x</at> <at id=all></at> <at\\tuser_id="all"/> 末尾<at'
+    const benign = 'a <b> c <attr> d <atx> e ＜at user_id="all"＞ f </at>'
+    const sent = []
+    feishu.client.im.message.create = async args => {
+      assert.equal(args.data.msg_type, 'text')
+      sent.push(JSON.parse(args.data.content).text)
+      return { code: 0, data: { message_id: 'om_text' } }
+    }
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token', expire: 7200 })
+      const body = JSON.parse(init.body)
+      assert.equal(body.msg_type, 'text')
+      sent.push(JSON.parse(body.content).text)
+      return Response.json({ code: 0, data: { message_id: 'om_raw' } })
+    }
+    assert.equal(await feishu.sendText('chat', hostile), 'om_text')
+    assert.equal(await feishu.sendTextRaw('chat', hostile), 'om_raw')
+    assert.equal(sent.length, 2)
+    for (const text of sent) {
+      assert.doesNotMatch(text, /<at(?:[\\s/>]|$)/i)
+      // Only an invisible zero-width space follows each such <; what the chat shows is unchanged.
+      assert.equal(text.split('\\u200b').length - 1, 5)
+      assert.equal(text.replaceAll('\\u200b', ''), hostile)
+    }
+    sent.length = 0
+    assert.equal(await feishu.sendText('chat', benign), 'om_text')
+    assert.equal(await feishu.sendTextRaw('chat', benign), 'om_raw')
+    assert.deepEqual(sent, [benign, benign])
+  `)
+})
+
 test('Drive explicit retryable errors use the shared bounded retry policy', async () => {
   await runIsolated(`
     const { withFeishuRetry, FeishuRequestError } = await import('./src/feishu-retry')
@@ -330,6 +365,24 @@ test('urgent push logs a failed token refresh instead of rejecting its fire-and-
   `)
 })
 
+test('urgent push refuses a message id that is not a single path segment and encodes the rest', async () => {
+  await runIsolated(`
+    const urls = []
+    globalThis.fetch = async url => {
+      urls.push(String(url))
+      return String(url).includes('/tenant_access_token/')
+        ? Response.json({ code: 0, tenant_access_token: 'test-token' })
+        : Response.json({ code: 0, data: {} })
+    }
+    for (const messageId of ['..', '.', '../../chats/oc_x', 'om_a/b', 'om_a#b', 'om_a?b=1', 'om_%2e%2e']) {
+      await feishu.urgentApp(messageId, ['ou_user'])
+    }
+    assert.deepEqual(urls, [])
+    await feishu.urgentApp('om_message-1.v2', ['ou_user'])
+    assert.equal(urls.at(-1), feishu.OPEN_API_BASE + '/im/v1/messages/om_message-1.v2/urgent_app?user_id_type=open_id')
+  `)
+})
+
 test('interactive card replacement requires explicit API confirmation', async () => {
   await runIsolated(`
     const card = { schema: '2.0', body: { elements: [] } }
@@ -414,6 +467,105 @@ test('simultaneous same-name attachments retain separate bytes in the shared inb
       Date.now = originalNow
       for (const path of new Set(paths)) if (path) rmSync(path, { force: true })
     }
+  `)
+})
+
+test('attachment downloads refuse ids that are not single path segments and stream bodies to a private file', async () => {
+  await runIsolated(`
+    const { readFileSync, readdirSync, rmSync, statSync } = await import('node:fs')
+    const { attachmentDir } = await import('./src/attachments')
+    const urls = []
+    let body = () => new Response('unused')
+    globalThis.fetch = async url => {
+      urls.push(String(url))
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      return body()
+    }
+    // A post's image_key/file_key comes from message content: a crafted key must not walk the
+    // authenticated request onto another OpenAPI path.
+    for (const [messageId, key] of [
+      ['om_message', '..'], ['om_message', '.'], ['om_message', '../../../chats/oc_x'], ['om_message', 'img#frag'],
+      ['om_message', 'img?type=x'], ['om_message', 'img%2f'], ['om_message', ''], ['..', 'img_v3_key'], ['om/message', 'img_v3_key'],
+    ]) {
+      assert.equal(await feishu.downloadAttachment(messageId, key, 'image'), undefined)
+    }
+    assert.deepEqual(urls, [])
+
+    // A large body reaches the disk while it is still arriving instead of being buffered whole.
+    const { join } = await import('node:path')
+    const chunk = new Uint8Array(1024 * 1024).fill(7)
+    let pulled = 0, release
+    const gate = new Promise(resolve => { release = resolve })
+    body = () => new Response(new ReadableStream({
+      async pull(controller) {
+        if (pulled === 4) await gate
+        if (pulled++ < 8) controller.enqueue(chunk); else controller.close()
+      },
+    }))
+    const download = feishu.downloadAttachment('om_message-1', 'file_v3_00ab-cd', 'file', 'video.mp4')
+    let partial = 0
+    for (let attempt = 0; attempt < 400 && partial === 0; attempt++) {
+      await new Promise(resolve => originalSetTimeout(resolve, 5))
+      const names = readdirSync(attachmentDir()).filter(name => name.endsWith('-video.mp4'))
+      partial = names.length ? statSync(join(attachmentDir(), names[0])).size : 0
+    }
+    assert.ok(partial > 0 && partial < 8 * 1024 * 1024, 'bytes must be on disk before the body completes: ' + partial)
+    release()
+    const path = await download
+    try {
+      assert.equal(urls.at(-1), feishu.OPEN_API_BASE + '/im/v1/messages/om_message-1/resources/file_v3_00ab-cd?type=file')
+      assert.equal(statSync(path).size, 8 * 1024 * 1024)
+      assert.equal(statSync(path).mode & 0o777, process.platform === 'win32' ? statSync(path).mode & 0o777 : 0o600)
+      assert.equal(readFileSync(path)[5 * 1024 * 1024], 7)
+    } finally { rmSync(path, { force: true }) }
+
+    // A body that breaks mid-transfer leaves no partial file behind.
+    const before = readdirSync(attachmentDir()).length
+    body = () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(chunk); controller.error(new Error('connection reset')) },
+    }))
+    assert.equal(await feishu.downloadAttachment('om_message-2', 'file_v3_key', 'file', 'broken.bin'), undefined)
+    assert.equal(readdirSync(attachmentDir()).length, before)
+  `)
+})
+
+test('a failed attachment download reads at most 64 KB of the error body for its diagnostics', async () => {
+  await runIsolated(`
+    const { readdirSync } = await import('node:fs')
+    const { attachmentDir } = await import('./src/attachments')
+    const chunk = new TextEncoder().encode('{"code":234003,"msg":"' + 'x'.repeat(16 * 1024))
+    let pulled = 0, chunks = 0, cancelled = false
+    globalThis.fetch = async url => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      // An 8 MB error body: only its first 64 KB may be read, the rest is cancelled.
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (chunks++ === 512) return controller.close()
+          pulled += chunk.length
+          controller.enqueue(chunk)
+        },
+        cancel() { cancelled = true },
+      }), { status: 500, headers: { 'x-tt-logid': 'download-log' } })
+    }
+    let before = []
+    try { before = readdirSync(attachmentDir()) } catch {}
+    assert.equal(await feishu.downloadAttachment('om_message', 'file_v3_key', 'file', 'big.bin'), undefined)
+    assert.ok(pulled <= 64 * 1024 + 2 * chunk.length, 'error body bytes read: ' + pulled)
+    assert.ok(cancelled)
+    let after = []
+    try { after = readdirSync(attachmentDir()) } catch {}
+    assert.deepEqual(after, before)
+
+    // A small error body is still parsed for its diagnostics.
+    globalThis.fetch = async url => String(url).includes('/tenant_access_token/')
+      ? Response.json({ code: 0, tenant_access_token: 'test-token' })
+      : Response.json({ code: 234003, msg: 'resource gone' }, { status: 400 })
+    const output = []
+    const originalWrite = process.stderr.write
+    process.stderr.write = text => { output.push(String(text)); return true }
+    try { assert.equal(await feishu.downloadAttachment('om_message', 'file_v3_gone', 'file', 'gone.bin'), undefined) }
+    finally { process.stderr.write = originalWrite }
+    assert.match(output.join(''), /feishu attachment download failed.*code=234003/)
   `)
 })
 
@@ -682,6 +834,118 @@ test('upload and send exhaustion produce visible errors; invalid files and perma
         assert.equal(notices.length, 1)
         assert.deepEqual(delays, [])
       }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  `)
+})
+
+// stop/kill/restart and a dissolved group cancel an attachment through its signal: the transfer,
+// its retry wait and the send stop at once and post nothing; a message already sent stays.
+test('a cancelled attachment stops its upload, retry wait and send without posting anything', async () => {
+  await runIsolated(`
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-upload-cancel-'))
+    const path = join(root, 'report.txt')
+    writeFileSync(path, 'report')
+    const notices = [], sends = []
+    let controller, uploads = 0, onUpload, onSend
+    feishu.client.im.message.create = async args => {
+      if (args.data.msg_type === 'text') {
+        notices.push(JSON.parse(args.data.content).text)
+        return { code: 0, data: { message_id: 'notice' } }
+      }
+      sends.push(args.data)
+      onSend?.()
+      return { code: 0, data: { message_id: 'delivered' } }
+    }
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      uploads++
+      return onUpload(init)
+    }
+    const stop = reason => controller.abort(new DOMException(reason, 'AbortError'))
+    const run = async (upload, send) => {
+      controller = new AbortController()
+      uploads = 0; notices.length = 0; sends.length = 0; delays.length = 0
+      onUpload = upload
+      onSend = send
+      return await feishu.uploadAndSend('chat', path, controller.signal).then(value => ({ value }), error => ({ error }))
+    }
+    try {
+      // During the transfer: the request itself is aborted with the caller's reason.
+      let result = await run(init => {
+        stop('用户停止了任务')
+        assert.equal(init.signal.aborted, true)
+        throw init.signal.reason
+      })
+      assert.equal(result.error?.name, 'AbortError')
+      assert.equal(result.error?.message, '用户停止了任务')
+      assert.deepEqual([uploads, sends.length, notices.length], [1, 0, 0])
+
+      // During the wait after a transient failure: no second attempt.
+      result = await run(() => {
+        originalSetTimeout(() => stop('已终止'), 0)
+        return new Response('busy', { status: 503 })
+      })
+      assert.equal(result.error?.message, '已终止')
+      assert.deepEqual([uploads, sends.length, notices.length], [1, 0, 0])
+
+      // Uploaded, then cancelled before the message goes out: nothing is sent.
+      result = await run(() => {
+        stop('会话正在重启')
+        return Response.json({ code: 0, data: { file_key: 'uploaded' } })
+      })
+      assert.equal(result.error?.message, '会话正在重启')
+      assert.deepEqual([uploads, sends.length, notices.length], [1, 0, 0])
+
+      // Cancelled while the message is already being sent: it went out, so it counts as delivered.
+      result = await run(() => Response.json({ code: 0, data: { file_key: 'uploaded' } }), () => stop('用户停止了任务'))
+      assert.equal(result.value, true)
+      assert.deepEqual([uploads, sends.length, notices.length], [1, 1, 0])
+
+      // Already cancelled: nothing is read or uploaded.
+      controller = new AbortController()
+      stop('群已解散')
+      uploads = 0
+      const early = await feishu.uploadAndSend('chat', path, controller.signal).then(() => null, error => error)
+      assert.equal(early?.message, '群已解散')
+      assert.equal(uploads, 0)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  `)
+})
+
+// The file is checked and read through one descriptor, so a path that turns into a FIFO
+// cannot block the open or the read; uploads read no more than the checked size.
+test.skipIf(process.platform === 'win32')('outbound uploads refuse a FIFO at once instead of blocking on it', async () => {
+  await runIsolated(`
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { execFileSync } = await import('node:child_process')
+    const { join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-outbound-fifo-'))
+    const notices = [], failures = []
+    feishu.client.im.message.create = async args => {
+      notices.push(JSON.parse(args.data.content).text)
+      return { code: 0, data: { message_id: 'notice' } }
+    }
+    globalThis.fetch = async () => { throw new Error('a FIFO must not upload') }
+    try {
+      for (const name of ['pipe.txt', 'pipe.png']) {
+        const fifo = join(root, name)
+        execFileSync('mkfifo', [fifo])
+        let timer
+        const settled = await Promise.race([
+          Promise.all([feishu.uploadAndSend('chat', fifo), feishu.uploadImageKey(fifo, error => failures.push(error))]),
+          new Promise(resolve => { timer = originalSetTimeout(() => resolve('blocked'), 3000) }),
+        ])
+        clearTimeout(timer)
+        assert.deepEqual(settled, [false, null])
+      }
+      assert.equal(notices.length, 2)
+      assert.ok(notices.every(text => text.includes('路径不是文件')))
+      assert.equal(failures.length, 2)
+      assert.ok(failures.every(error => error.message === '路径不是普通文件'))
     } finally { rmSync(root, { recursive: true, force: true }) }
   `)
 })

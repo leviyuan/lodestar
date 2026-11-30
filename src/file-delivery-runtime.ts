@@ -2,12 +2,12 @@ import { join } from 'node:path'
 import { readFileSync, readdirSync } from 'node:fs'
 import * as feishu from './feishu'
 import { feishuDrive } from './feishu-drive'
-import { FileDeliveryBatch } from './file-delivery'
+import { ChatAttachmentBatch, FileDeliveryBatch } from './file-delivery'
 import { fileDeliveryCard } from './cards/files'
 import { FILE_DELIVERIES_DIR, FILE_DELIVERY_GROUPS_FILE } from './paths'
 import { writeJsonStateAtomic } from './state-store'
 import { logError } from './log'
-import type { FileDeliveryContext, FileDeliveryHandle } from './file-delivery-types'
+import type { FileDeliveryHandle, FileDeliveryRequest } from './file-delivery-types'
 import { GroupFileDelivery } from './group-file-delivery'
 
 export const groupFileDelivery = new GroupFileDelivery({
@@ -24,7 +24,7 @@ export const groupFileDelivery = new GroupFileDelivery({
   grantFolderAccess: (folder, chatId, managerOpenId, signal) => feishuDrive.grantFolderAccess(folder, chatId, managerOpenId, signal),
 })
 
-export function createFileDelivery(context: FileDeliveryContext): FileDeliveryHandle {
+export function createFileDelivery(context: FileDeliveryRequest): FileDeliveryHandle {
   return new FileDeliveryBatch(context, {
     resolveFolder: (context, signal) => groupFileDelivery.resolveFolder(context, signal),
     uploadFile: (path, folder, onUploaded, signal) => feishuDrive.uploadFile(path, folder, onUploaded, signal),
@@ -34,6 +34,15 @@ export function createFileDelivery(context: FileDeliveryContext): FileDeliveryHa
       logError('file delivery: failed', message)
       if (!await feishu.sendText(context.chatId, message)) throw new Error(message)
     },
+  })
+}
+
+/** 一轮的聊天附件（不超过 30 MB）；`reportCancelled` 收到被取消、没有发出的文件名。 */
+export function createChatAttachmentDelivery(chatId: string, reportCancelled: (names: string[]) => void): FileDeliveryHandle {
+  return new ChatAttachmentBatch({
+    send: (path, signal) => feishu.uploadAndSend(chatId, path, signal),
+    reportCancelled,
+    logError,
   })
 }
 

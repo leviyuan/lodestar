@@ -9,6 +9,7 @@ import {
   agyModelUsageWindows,
   agyUsageSnapshot,
   agyWindowPeriod,
+  forgetAgyAccount,
   normalizeAgyModelName,
   readAgyCreditsData,
   readAgyQuota,
@@ -277,6 +278,21 @@ describe('reading agy quota from the CLI', () => {
     expect(fake.calls().filter(call => call.includes('/usage'))).toHaveLength(2)
     const zero = fakeAgy('paid-zero', { credits: { stdout: json({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: '0' } } }) } })
     expect(await readAgyCreditsData(zero.bin, env, root)).toEqual({ hasCredits: false, unlimited: false, balance: 0 })
+  })
+
+  test('signing out forgets the cached credits and the remembered tier of that command; another command keeps its own', async () => {
+    resetAgyTiers()
+    const fake = fakeAgy('signed-out', { usage: { stdout: json(usageResult()) },
+      credits: { stdout: json({ status: 'SUCCESS', command: { name: 'credits', data: { remaining_credits: 50 } } }) } })
+    rememberAgyTier(fake.bin, 'Google AI Ultra')
+    rememberAgyTier('/other/agy', 'Antigravity Starter Quota')
+    expect(await readAgyQuota(fake.bin, env, root)).toMatchObject({ tier: 'Google AI Ultra', credits: { balance: 50 } })
+    forgetAgyAccount(fake.bin)
+    const after = await readAgyQuota(fake.bin, env, root)
+    expect(after.tier).toBeUndefined()
+    expect(fake.calls().filter(call => call.includes('/credits'))).toHaveLength(2)
+    expect(rememberedAgyTier('/other/agy')).toBe('Antigravity Starter Quota')
+    resetAgyTiers()
   })
 
   test('an unexpected credits failure shows credits MISS, is retried next time, and never fails the quota', async () => {

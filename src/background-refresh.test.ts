@@ -32,6 +32,14 @@ test('background refresh owns cadence, coalescing, retry backoff and shutdown', 
     failure.retryAfterMs = 600000
     await assert.rejects(resource.refresh(), /upstream unavailable/)
     assert.equal([...timers.values()][0].delay, 600000)
+    // Epoch seconds as Retry-After wait one day: Node and Bun run a longer timer after 1 ms.
+    failure.retryAfterMs = 1796000000 * 1000
+    await assert.rejects(resource.refresh(), /upstream unavailable/)
+    assert.equal([...timers.values()][0].delay, 86400000)
+    const far = new BackgroundRefresh('test-catalog', 300000, async () => {}, now + 2 ** 40)
+    assert.ok([...timers.values()].some(timer => timer.delay === 2 ** 31 - 1))
+    assert.ok([...timers.values()].every(timer => timer.delay <= 2 ** 31 - 1))
+    far.dispose()
     failure = undefined
     await resource.refresh()
     assert.equal([...timers.values()][0].delay, 300000)

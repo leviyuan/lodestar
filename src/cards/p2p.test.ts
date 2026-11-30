@@ -46,12 +46,12 @@ function interactions(card: any): { buttons: any[]; callbacks: unknown[] } {
   return { buttons, callbacks }
 }
 
-/** The last row: the 1:1 hint on the left, the refresh button on the right, both vertically centred. */
+/** The last row: the 1:1 hint on the left, the refresh button on the right, both vertically centred, nothing else. */
 function expectFooter(card: any): void {
   const footer = card.body.elements.at(-1)
   expect(footer.tag).toBe('column_set')
-  const [hint, action] = footer.columns
   expect(footer.columns).toHaveLength(2)
+  const [hint, action] = footer.columns
   expect(hint).toMatchObject({ tag: 'column', width: 'weighted', weight: 3, vertical_align: 'center' })
   expect(hint.elements).toEqual([{ tag: 'markdown', text_size: 'notation', content: P2P_CONSOLE_HINT }])
   expect(action).toMatchObject({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center' })
@@ -118,6 +118,15 @@ describe('1:1 read-only panel card', () => {
     }
     // Refreshing patches the card that was sent, so it stays a shared, updatable card.
     expect(variants.every(card => card.config.update_multi === true)).toBe(true)
+  })
+
+  // The refresh result is a Feishu toast: written on the card it would look the same after every refresh.
+  test('the panel never carries a refresh result, and its refresh is bound to the 1:1 chat it is sent to', () => {
+    const bound = p2pConsoleCard({ peers, sysinfo, accountUsages, chatId: 'oc_p2p' }) as any
+    expect(JSON.stringify(bound)).not.toContain('刷新完成')
+    expect(bound.body.elements.at(-1).columns).toHaveLength(2)
+    expect(interactions(bound).callbacks).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    expect(interactions(bound).buttons).toHaveLength(1)
   })
 
   test('approvals and failed services are called out in the header, approvals in orange', () => {

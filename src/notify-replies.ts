@@ -7,7 +7,7 @@ import {
   type NotifyRegistration, type NotifyReplyState, type NotifyTextResponse, type DispatchResult,
 } from './notify-callbacks'
 import { buildNotifyCardFromReg, buildNotifyReplyCard, type NotifyResolution } from './notify'
-import { formatFeishuError } from './feishu-errors'
+import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 interface ReplyActionResult {
   ok: boolean
@@ -38,7 +38,7 @@ export function createNotifyReplyRuntime(deps: {
     if (!openId) return '无法识别回复人，操作未执行'
     if (chatId && chatId !== reg.chatId) return '通知不属于当前群，操作未执行'
     if (!reg.allowReply) return '此通知未开启文字回复'
-    if (reg.unknownAt) return `回复送达状态未知，禁止自动重试：${reg.unknownReason}`
+    if (reg.unknownAt) return `回复送达状态未知，禁止自动重试：${redactMemberIds(reg.unknownReason ?? 'MISS')}`
     if (reg.resolvedAt) return '此通知已处理'
     if (isDispatching(reg.notifyId)) return '通知正在处理中'
     return null
@@ -46,7 +46,8 @@ export function createNotifyReplyRuntime(deps: {
   const report = async (chatId: string, message: string) => {
     deps.logError('notify.reply.presentation_failed', new Error(message))
     let failure: unknown
-    if (!await deps.sendText(chatId, `❌ ${message}`, error => { failure = error })) {
+    // 群内提示可能引用飞书拒绝原文（卡片更新失败、回复未送达原因），去掉其中回显的成员 ID。
+    if (!await deps.sendText(chatId, `❌ ${redactMemberIds(message)}`, error => { failure = error })) {
       throw new Error(`通知回复错误提示发送失败: ${formatFeishuError(failure)}；原错误：${message}`)
     }
   }
@@ -116,7 +117,7 @@ export function createNotifyReplyRuntime(deps: {
         }
         let failure: unknown
         const messageId = await deps.sendCard(reg.chatId, buildNotifyReplyCard(reg, state), error => { failure = error })
-        if (!messageId) return { ok: false, message: `等待输入卡片发送失败，未开始接收回复，请重新点击「回复」\n${formatFeishuError(failure)}` }
+        if (!messageId) return { ok: false, message: `等待输入卡片发送失败，未开始接收回复，请重新点击「回复」\n${redactMemberIds(formatFeishuError(failure))}` }
         state.promptMessageId = messageId
         try { setReplyState(notifyId, state) }
         catch (error) {

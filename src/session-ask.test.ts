@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { resetFeishuMock, urgentPushes } from './feishu-test-mock'
+import { addedReactions, resetFeishuMock, sentRawTexts, urgentPushes } from './feishu-test-mock'
+import { AgyAnswerNotRepresentableError } from './agy-process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -125,6 +126,34 @@ describe('question presentation and backend handshakes', () => {
       } })
     })
   }
+
+  test('an answer Antigravity cannot carry declines the question: the panel says it was not delivered instead of ✅ and the chat is told why', async () => {
+    const h = harness('claude')
+    const responses: Array<[string, string, any]> = []
+    const reason = '「选哪个？」只能从选项中选择，没有自由回答：丙'
+    Object.assign(h.s, {
+      backendLabel: () => 'Antigravity',
+      proc: { provider: 'agy', sendPermissionResponse: (requestId: string, decision: string, options: any) => {
+        if (decision === 'allow') throw new AgyAnswerNotRepresentableError(reason)
+        responses.push([requestId, decision, options])
+      } },
+    })
+    h.add('only', '选哪个？')
+    await flushAnnouncements()
+    await onAskMessageAnswer(h.s, '丙', 'ou_owner', 'om_answer')
+    await flushAnnouncements()
+    const panel = panels.get(ELEMENTS.tool(0))
+    expect(panel.header.title.content).toBe('❌ 回答未送达 · 1/1')
+    expect(JSON.stringify(panel.elements)).toContain(`**未送达**：${reason}；已拒绝该提问`)
+    expect(JSON.stringify(panel.elements)).not.toContain('✅')
+    expect(responses).toEqual([['permission_only', 'deny', { denyMessage: `回答未送达：${reason}` }]])
+    expect(h.s.pendingAsks.size).toBe(0)
+    expect(h.s.pendingPermissions.size).toBe(0)
+    expect(h.s.currentTurn!.toolByUseId.get('only')).toMatchObject({ isError: true, output: `回答未送达：${reason}` })
+    expect(sentRawTexts).toEqual([`⚠️ Antigravity 回答未送达，已拒绝该提问：${reason}`])
+    // 没交给后端的回答不打 ✅ 表情。
+    expect(addedReactions).toEqual([])
+  })
 
   test('opening a reply suspends an already visible question and later restores it', async () => {
     const h = harness('codex')

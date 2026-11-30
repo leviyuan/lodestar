@@ -2,6 +2,15 @@ import { createHash } from 'node:crypto'
 
 export const USAGE_FRESH_MS = 60_000
 export const USAGE_MAX_COOLDOWN_MS = 5 * 60_000
+/** Longer upstream retry delays are honored up to one day. Node and Bun run a timer
+ * longer than 2^31-1 ms after 1 ms, so an epoch-second Retry-After must never reach one. */
+export const USAGE_MAX_RETRY_AFTER_MS = 24 * 60 * 60_000
+
+/** A finite non-negative retry delay, capped at one day; anything else counts as missing. */
+export function boundedRetryAfterMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.min(value, USAGE_MAX_RETRY_AFTER_MS) : undefined
+}
 
 interface UsageResult {
   state: string
@@ -51,11 +60,11 @@ export class UsageReadCache<T extends UsageResult> {
     entry ??= { failed: false, failures: 0, retryAt: 0 }
     this.entries.set(key, entry)
     const current = entry
-    const finish = (ok: boolean, retryAfterMs = 0) => {
+    const finish = (ok: boolean, retryAfterMs?: unknown) => {
       current.failures = ok ? 0 : current.failures + 1
       const delay = ok ? USAGE_FRESH_MS
         : Math.min(USAGE_MAX_COOLDOWN_MS, USAGE_FRESH_MS * 2 ** Math.min(current.failures - 1, 3))
-      current.retryAt = this.now() + Math.max(delay, Number.isFinite(retryAfterMs) ? retryAfterMs : 0)
+      current.retryAt = this.now() + Math.max(delay, boundedRetryAfterMs(retryAfterMs) ?? 0)
     }
     const pending = Promise.resolve().then(() => { assertCurrent(); return load() }).then(value => {
       assertCurrent()
@@ -76,7 +85,7 @@ export class UsageReadCache<T extends UsageResult> {
         if (isUsageAuthError(error)) current.successfulValue = undefined
         current.failed = true
         current.error = error
-        finish(false, Number((error as { retryAfterMs?: number })?.retryAfterMs))
+        finish(false, (error as { retryAfterMs?: unknown })?.retryAfterMs)
       }
       throw error
     }).finally(() => { if (current.pending === pending) current.pending = undefined })
@@ -123,13 +132,25 @@ export class UsageReadCache<T extends UsageResult> {
 
 function isUsageTransientError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
-  return /abort|timed? ?out|timeout|fetch failed|network|ECONNRESET|ETIMEDOUT|EAI_AGAIN|connection (?:reset|closed)|\b(?:408|429|500|502|503|504)\b/i.test(message)
+  // `error sending request` is the transport failure text of Codex's own HTTP client (also retried by the Codex control path).
+  return /abort|timed? ?out|timeout|fetch failed|network|error sending request|ECONNRESET|ETIMEDOUT|EAI_AGAIN|connection (?:reset|closed)|\b(?:408|429|500|502|503|504)\b/i.test(message)
 }
 
-/** Authentication loss invalidates both model and quota snapshots, regardless of error shape. */
+/** A transient network or server failure by the same rule as `readStale`, worth an early re-read. A real rate limit
+ * or an authentication loss is not: those wait for the normal interval. */
+export function isUsageNetworkFailure(error: unknown): boolean {
+  return isUsageTransientError(error) && !isUsageRateLimitError(error) && !isUsageAuthError(error)
+}
+
+/** A region block is a 403 too (Antigravity: `not currently available in your location`, as in agy.ts). */
+const REGION_RESTRICTION = /not (?:currently )?available in your (?:location|country|region)|unsupported (?:location|country|region)/i
+
+/** Authentication loss invalidates both model and quota snapshots, regardless of error shape.
+ * A bare 401/403 status does not count when the same failure reports a region block. */
 export function isUsageAuthError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '')
-  return /\b(?:401|403)\b|unauthori[sz]ed|authentication (?:failed|required)|not authenticated|not logged in|未登录|not (?:a )?first[- ]party|subscription (?:expired|missing)|(?:invalid|expired|revoked).*(?:key|token)|(?:key|token).*(?:invalid|expired|revoked)|认证(?:失败|失效|不是)|(?:不是|非).*(?:第一方|订阅)/i.test(message)
+  return /\b(?:401|403)\b/.test(message) && !REGION_RESTRICTION.test(message)
+    || /unauthori[sz]ed|authentication (?:failed|required)|not authenticated|not logged in|未登录|not (?:a )?first[- ]party|subscription (?:expired|missing)|(?:invalid|expired|revoked).*(?:key|token)|(?:key|token).*(?:invalid|expired|revoked)|认证(?:失败|失效|不是)|(?:不是|非).*(?:第一方|订阅)/i.test(message)
 }
 
 /** Only a credential hash becomes a cache key; protocol paths on the same service share quota. */
@@ -138,11 +159,10 @@ export function usageCredentialKey(service: string, endpoint: string, credential
 }
 
 export function usageRetryAfter(headers: Headers, now = Date.now()): number | undefined {
-  const raw = headers.get('retry-after')
+  const raw = headers.get('retry-after')?.trim()
   if (!raw) return undefined
   const seconds = Number(raw)
-  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(raw) - now
-  return Number.isFinite(delay) && delay >= 0 ? delay : undefined
+  return boundedRetryAfterMs(Number.isFinite(seconds) ? seconds * 1000 : Date.parse(raw) - now)
 }
 
 export function isUsageRateLimitError(error: unknown): boolean {

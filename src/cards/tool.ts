@@ -1392,10 +1392,8 @@ export function toolCallPermissionElement(
                               ? renderAgentBody({ prompt: exitPlanText(input) || '提交计划' }, null)
                               : isAgentTool(name)
                                 ? renderAgentBody(input, null)
-                                // agy 正文可能含 Markdown 原文（产物文档、提醒内容），外链图片
-                                // 会让整张审批卡发送失败，所以同 toolCallElement 一样先净化。
                                 : agy
-                                  ? sanitizeMarkdownForCardKit(agy.body(input, null))
+                                  ? agy.body(input, null)
                                   : fenceBlock(JSON.stringify(input ?? {}, null, 2).slice(0, 2000))
   return {
     tag: 'collapsible_panel',
@@ -1403,7 +1401,9 @@ export function toolCallPermissionElement(
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: true,
     elements: [
-      { tag: 'markdown', content: inputBlock },
+      // 工具参数来自模型（含 agy 产物文档、计划与提示词原文）：同 toolCallElement 一样
+      // 先净化，标签不能在审批面板里伪造提示或 @所有人，外链图片也不能让整张审批卡失败。
+      { tag: 'markdown', content: sanitizeMarkdownForCardKit(inputBlock) },
       {
         tag: 'column_set',
         columns: [

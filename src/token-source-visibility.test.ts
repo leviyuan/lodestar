@@ -105,3 +105,37 @@ test('MD can hide the currently selected catalog model without switching the ses
     Session.all.delete(session)
   `)
 })
+
+test('deleting a custom model is refused while any session selects it, without naming other groups', () => {
+  run(`
+    const mockFeishu = await import(${path('feishu-test-mock.ts')})
+    const { Session } = await import(${path('session.ts')})
+    const { registerCustomTokenSourceModel } = await import(${path('token-source-config.ts')})
+    await registerCustomTokenSourceModel('glm', 'GLM-custom')
+    const session = new Session('delete-test', 'chat-test')
+    session.selectedProvider = 'claude'; session.selectedTokenSourceId = 'glm'
+    session.selectedModel = 'GLM-5.2'; session.selectedEffort = 'max'
+    const panel = async () => {
+      session.modelPanels.set('panel', { models: [] })
+      assert.equal((await session.onProviderSelect('glm', 'panel')).ok, true)
+      return session.onModelListEdit('panel', 'glm', 'GLM-custom', 'delete')
+    }
+    // A group that is not loaded but saved this model would be left with a dangling selection.
+    mockFeishu.modelSelections.set('另一个项目', { provider: 'claude', model: 'GLM-custom', effort: 'max', tokenSourceId: 'glm' })
+    const other = new Session('另一个已加载项目', 'chat-other')
+    other.selectedProvider = 'claude'; other.selectedTokenSourceId = 'glm'; other.selectedModel = 'GLM-custom'
+    let refused = await panel()
+    assert.equal(refused.ok, false)
+    assert.equal(refused.message, '补录模型仍被其他 2 个会话选用，请先切换再删除')
+    session.selectedModel = 'GLM-custom'
+    refused = await panel()
+    assert.equal(refused.message, '补录模型仍被本群及其他 2 个会话选用，请先切换再删除')
+    Session.all.delete(other)
+    mockFeishu.modelSelections.delete('另一个项目')
+    assert.equal((await panel()).message, '补录模型仍被本群选用，请先切换再删除')
+    session.selectedModel = 'GLM-5.2'
+    assert.equal((await panel()).ok, true)
+    assert.ok(!source().models.some(m => m.model === 'GLM-custom'))
+    Session.all.delete(session)
+  `)
+})

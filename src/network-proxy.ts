@@ -28,6 +28,13 @@ export function isLoopback(url: URL): boolean {
     || /^::ffff:(?:127\.|7f[0-9a-f]{2}:)/.test(host)
 }
 
+/** Owner-only local traffic (capabilities, notify callbacks, the local server's Host check):
+ * loopback addresses and `localhost` itself. A `*.localhost` name is loopback only where the
+ * resolver implements RFC 6761; elsewhere it may be answered by DNS, so it proves nothing. */
+export function isLoopbackHost(url: URL): boolean {
+  return !url.hostname.toLowerCase().endsWith('.localhost') && isLoopback(url)
+}
+
 export function bypassProxy(url: URL, bypass = ''): boolean {
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
   const port = url.port || (url.protocol === 'https:' ? '443' : '80')

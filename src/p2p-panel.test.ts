@@ -15,11 +15,16 @@ import type { SysInfo } from './sysinfo'
 
 const feishu = await import('./feishu')
 const {
-  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY, P2P_REFRESH_TIMEOUT_TEXT,
-  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pSessionVisible, refreshP2pPanel, replyP2pPanel,
+  P2P_LOOKUP_FAILED_NOTE, P2P_MEMBERSHIP_CONCURRENCY, P2P_REFRESH_ANSWER_MS, P2P_REFRESH_DONE_TOAST, P2P_REFRESH_ELSEWHERE_TEXT,
+  P2P_REFRESH_SLOW_TOAST, P2P_REFRESH_TIMEOUT_TEXT, P2P_REFRESH_UNVERIFIED_TEXT,
+  anchoredOwnedGroups, buildP2pPanelCard, isDerivedSessionName, isP2pMessage, p2pRefreshRefusal, p2pRefreshResponse, p2pSessionVisible,
+  refreshP2pPanel, replyP2pPanel,
 } = await import('./p2p-panel')
+const { ActionDeduper, PerKeyActor, createCardActionAdmission } = await import('./card-action-runtime')
+const { drainDynamicWork, trackWork } = await import('./inflight-work')
 type P2pPanelDeps = import('./p2p-panel').P2pPanelDeps
 type P2pPanelSession = import('./p2p-panel').P2pPanelSession
+type P2pRefreshReply = import('./p2p-panel').P2pRefreshReply
 
 // Real open_id shape: ou_ + 32 lowercase hex characters.
 const REQUESTER = `ou_${'1a2b3c4d'.repeat(4)}`
@@ -78,6 +83,8 @@ function harness(opts: {
   /** A lookup is recorded when it is issued, then waits here before answering (a stalled request). */
   ownersGate?: Promise<unknown>
   memberGate?: Promise<unknown>
+  /** `chat_mode` of the chat a legacy refresh button was clicked in; an Error is thrown. */
+  chatMode?: string | null | Error
 }): Harness {
   const calls: string[] = []
   const memberChecks: Array<[string, string]> = []
@@ -108,6 +115,11 @@ function harness(opts: {
       calls.push('updateCard')
       updates.push([messageId, card])
       if (opts.updateError !== undefined) throw opts.updateError
+    },
+    chatMode: async chatId => {
+      calls.push(`chatMode:${chatId}`)
+      if (opts.chatMode instanceof Error) throw opts.chatMode
+      return opts.chatMode === undefined ? 'p2p' : opts.chatMode
     },
     ...(opts.deadlineMs === undefined ? {} : { deadlineMs: opts.deadlineMs }),
   }
@@ -192,6 +204,25 @@ describe('1:1 visibility rule', () => {
     expect(anchoredOwnedGroups(owners, REQUESTER, name => bindings[name] ?? null))
       .toEqual([{ chatId: 'oc_my_proj', sessionName: 'my_proj' }])
     expect(anchoredOwnedGroups(owners, '', name => bindings[name] ?? null)).toEqual([])
+  })
+
+  // daemon rebinds a project name to whichever same-name group spoke last, so a binding alone can
+  // be taken by posting once in a self-made copy of the group.
+  test('a same-name group owned by someone else stops owner anchoring for both owners', () => {
+    const original = { chatId: 'oc_original', name: 'foo', ownerOpenId: SOMEONE_ELSE }
+    const copy = { chatId: 'oc_copy', name: 'foo', ownerOpenId: REQUESTER }
+    const derived = [{ sessionName: 'foo*0917-1234', chatId: 'oc_temp' }, { sessionName: 'foo[secret]', chatId: 'oc_wt' }]
+    // The copy just took the binding by posting a message: its owner still sees nothing through it.
+    const taken = anchoredOwnedGroups([original, copy], REQUESTER, () => 'oc_copy')
+    expect(taken).toEqual([])
+    expect(derived.filter(session => p2pSessionVisible(session, taken, false))).toEqual([])
+    expect(anchoredOwnedGroups([original, copy], SOMEONE_ELSE, () => 'oc_original')).toEqual([])
+    // Membership still decides, and a lone group (rename, disband then recreate) anchors as before.
+    expect(p2pSessionVisible(derived[0]!, taken, true)).toBe(true)
+    expect(anchoredOwnedGroups([original], SOMEONE_ELSE, () => 'oc_original')).toEqual([{ chatId: 'oc_original', sessionName: 'foo' }])
+    // Recreating the group yourself while the old one still has the bot keeps your anchor.
+    const mine = [{ ...original, ownerOpenId: REQUESTER }, copy]
+    expect(anchoredOwnedGroups(mine, REQUESTER, () => 'oc_copy')).toEqual([{ chatId: 'oc_copy', sessionName: 'foo' }])
   })
 
   test('owning a temp group shows that group but not its parent project', () => {
@@ -549,6 +580,47 @@ function refreshValues(card: any): unknown[] {
   return values
 }
 
+/** The refresh result is a toast: a panel never says it, or consecutive refreshes would look the same. */
+function saysRefreshed(card: any): boolean {
+  return JSON.stringify(card).includes('刷新完成')
+}
+
+/** The daemon's wiring of a refresh click over the real admission: the ACK waits up to `answerMs` for the panel. */
+function refreshClicks(h: Harness, answerMs = P2P_REFRESH_ANSWER_MS) {
+  const actor = new PerKeyActor()
+  const work = new Set<Promise<unknown>>()
+  const admission = createCardActionAdmission<string, object>({
+    actor,
+    deduper: new ActionDeduper(),
+    scope: data => String(data.context.open_chat_id),
+    execute: (data, answer) => refreshP2pPanel(data.context.open_chat_id, data.context.open_message_id, data.operator.open_id, h.deps,
+      reply => answer(p2pRefreshResponse(reply))),
+    present: async () => {},
+    presentExecutionFailure: async () => {},
+    presentPresentationFailure: async () => {},
+    businessSucceeded: (_data, outcome) => outcome !== 'failed',
+    completion: () => null,
+    track: promise => { trackWork(work, promise) },
+    answerWithinMs: () => answerMs,
+    responses: {
+      accepted: () => ({ toast: { type: 'info', content: P2P_REFRESH_SLOW_TOAST } }),
+      inflight: () => ({ toast: { type: 'info', content: '相同操作正在处理…' } }),
+      completed: () => ({ toast: { type: 'info', content: 'completed' } }),
+      closed: () => ({ toast: { type: 'error', content: 'closed' } }),
+      invalid: (_data, message) => ({ toast: { type: 'error', content: message } }),
+    },
+  })
+  return {
+    click: (eventId: string): object | Promise<object> => admission.accept({
+      event_id: eventId,
+      context: { open_chat_id: 'oc_p2p', open_message_id: 'om_panel' },
+      operator: { open_id: REQUESTER },
+      action: { value: { kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' } },
+    }),
+    drain: () => drainDynamicWork(() => [...actor.pending(), ...work]),
+  }
+}
+
 describe('1:1 refresh', () => {
   test('rebuilds the panel for the clicker and updates the clicked card in place, touching nothing but reads', async () => {
     const unexpected: string[] = []
@@ -567,10 +639,127 @@ describe('1:1 refresh', () => {
     const [messageId, card] = h.updates[0]!
     expect(messageId).toBe('om_panel')
     expect(names(card)).toEqual(['foo'])
-    // The refreshed panel keeps its refresh button, so it can be refreshed again.
-    expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh' }])
+    // The refreshed panel keeps its refresh button, bound to this 1:1 chat, so it can be refreshed again here only.
+    expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    expect(saysRefreshed(card)).toBe(false)
     expect(h.cards).toEqual([])
     expect(unexpected).toEqual([])
+  })
+
+  // Feishu wants the click answered within about 3 s. A panel read by then is that answer: the refreshed card and
+  // the success toast land together, so every refresh visibly ends with the toast.
+  test('a click read within the budget is answered with the refreshed card and the success toast together', async () => {
+    const h = harness({ sessions: [fakeSession('foo', 'oc_foo')], members: { oc_foo: [REQUESTER] } })
+    const clicks = refreshClicks(h)
+    const ack = await clicks.click('refresh-fast') as any
+    expect(ack.toast).toEqual({ type: 'success', content: P2P_REFRESH_DONE_TOAST })
+    expect(P2P_REFRESH_DONE_TOAST).toBe('✅ 刷新完成')
+    expect(ack.card.type).toBe('raw')
+    expect(names(ack.card.data)).toEqual(['foo'])
+    expect(refreshValues(ack.card.data)).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    expect(saysRefreshed(ack.card.data)).toBe(false)
+    // Nothing is written over the clicked card before the answer is out: that is the rollback the ACK-first rule prevents.
+    expect(h.updates).toEqual([])
+    await clicks.drain()
+    // Feishu does not report whether the answered card replaced the old one, so the same card is then written over
+    // the clicked message; a refused write sends a new panel instead.
+    expect(h.updates).toEqual([['om_panel', ack.card.data]])
+    expect(p2pRefreshResponse({ card: h.updates[0]![1] })).toEqual(ack)
+    expect(h.cards).toEqual([])
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+  })
+
+  test('a slow read is answered at the budget with a short note, and the card is updated in place once read', async () => {
+    let release!: () => void
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo')], members: { oc_foo: [REQUESTER] },
+      ownersGate: new Promise<void>(resolve => { release = resolve }),
+    })
+    const clicks = refreshClicks(h, 20)
+    const ack = await clicks.click('refresh-slow')
+    // Never says it is "refreshing": only that the read is slow and the card follows.
+    expect(ack).toEqual({ toast: { type: 'info', content: P2P_REFRESH_SLOW_TOAST } })
+    expect(P2P_REFRESH_SLOW_TOAST).not.toContain('正在刷新')
+    // A double click while it is still reading is merged into the first.
+    expect(clicks.click('refresh-double')).toEqual({ toast: { type: 'info', content: '相同操作正在处理…' } })
+    expect(h.updates).toEqual([])
+    release()
+    await clicks.drain()
+    expect(h.updates).toHaveLength(1)
+    expect(h.updates[0]![0]).toBe('om_panel')
+    expect(names(h.updates[0]![1])).toEqual(['foo'])
+    expect(h.cards).toEqual([])
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+    expect(h.calls.filter(call => call === 'runningSessions')).toHaveLength(1)
+  })
+
+  test('a build failure within the budget is an error toast without member ids, and nothing is sent', async () => {
+    const leaked = `ou_${'5e6f7a8b'.repeat(4)}`
+    const broken = fakeSession('foo', 'oc_foo')
+    ;(broken as any).peerSnapshot = () => { throw new Error(`snapshot broke for ${leaked}`) }
+    const h = harness({ sessions: [broken], members: { oc_foo: [REQUESTER] } })
+    const clicks = refreshClicks(h)
+    expect(await clicks.click('refresh-broken')).toEqual({ toast: { type: 'error', content: '❌ 面板生成失败：snapshot broke for …' } })
+    await clicks.drain()
+    // The reason went out with the answer: the card stays as it was and no text follows.
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+    expect(h.updates).toEqual([])
+    expect(h.cards).toEqual([])
+  })
+
+  test('a card answered in place that cannot be written over still gets a new panel', async () => {
+    const replies: P2pRefreshReply[] = []
+    const h = harness({
+      sessions: [fakeSession('foo', 'oc_foo')], members: { oc_foo: [REQUESTER] },
+      updateError: sdkRejection(230031, 'the message is too old to update'),
+    })
+    const answer = async (reply: P2pRefreshReply) => { h.calls.push('answer'); replies.push(reply); return true }
+    expect(await refreshP2pPanel('oc_p2p', 'om_old_panel', REQUESTER, h.deps, answer)).toBe('sent')
+    expect(h.calls.slice(-3)).toEqual(['answer', 'updateCard', 'sendCard'])
+    expect(replies).toEqual([{ card: h.cards[0] }])
+    expect(h.calls.some(call => call.startsWith('sendTextRaw:'))).toBe(false)
+  })
+
+  test('a panel binds its refresh to the 1:1 chat it is sent to, including the timed-out reply', async () => {
+    const h = harness({ sessions: [] })
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(refreshValues(h.cards[0])).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    expect(saysRefreshed(h.cards[0])).toBe(false)
+
+    let release!: () => void
+    const stalled = harness({ sessions: [fakeSession('foo', 'oc_foo')], deadlineMs: 20, ownersGate: new Promise<void>(resolve => { release = resolve }) })
+    await replyP2pPanel('oc_p2p_other', REQUESTER, stalled.deps)
+    release()
+    expect(refreshValues(stalled.cards[0])).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p_other' }])
+    expect(saysRefreshed(stalled.cards[0])).toBe(false)
+  })
+
+  // Forwarding the panel into a group must not let a group member's click post that member's
+  // visible projects there: the click is refused before anything is read or sent.
+  test('a refresh is refused anywhere but the 1:1 chat the panel was sent to, failing closed for old panels', async () => {
+    const bound = { kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }
+    const legacy = { kind: 'p2p_panel_refresh' }
+    const quiet = harness({ sessions: [] })
+    expect(await p2pRefreshRefusal(bound, 'oc_p2p', quiet.deps)).toBeNull()
+    // Forwarded to a group (or any other chat): no lookup decides it, the binding does.
+    for (const chatId of ['oc_group_never_seen', 'oc_p2p_someone_else', '']) {
+      expect(await p2pRefreshRefusal(bound, chatId, quiet.deps)).toBe(P2P_REFRESH_ELSEWHERE_TEXT)
+    }
+    expect(await p2pRefreshRefusal({ ...legacy, chat_id: 42 }, 'oc_p2p', quiet.deps)).toBe(P2P_REFRESH_ELSEWHERE_TEXT)
+    expect(quiet.calls).toEqual([])
+
+    // A panel sent before the binding existed: only a chat Feishu reports as 1:1 may refresh.
+    expect(await p2pRefreshRefusal(legacy, 'oc_p2p', harness({ sessions: [], chatMode: 'p2p' }).deps)).toBeNull()
+    for (const mode of ['group', 'topic', null]) {
+      const h = harness({ sessions: [], chatMode: mode })
+      expect(await p2pRefreshRefusal(legacy, 'oc_unnamed_group', h.deps)).toBe(P2P_REFRESH_ELSEWHERE_TEXT)
+      expect(h.calls).toEqual(['chatMode:oc_unnamed_group'])
+    }
+    const failing = harness({ sessions: [], chatMode: new Error('chat.get failed') })
+    expect(await p2pRefreshRefusal(legacy, 'oc_new_group', failing.deps)).toBe(P2P_REFRESH_UNVERIFIED_TEXT)
+    expect(failing.calls).toEqual(['chatMode:oc_new_group'])
+    expect(failing.cards).toEqual([])
+    expect(failing.updates).toEqual([])
   })
 
   test('a card that cannot be updated is answered with a new panel right away', async () => {
@@ -686,6 +875,7 @@ describe('1:1 panel with the Feishu helpers', () => {
       sendCard: feishu.sendCard,
       sendTextRaw: feishu.sendTextRaw,
       updateCard: feishu.updateCardFailFast,
+      chatMode: async () => 'p2p',
     }
   }
 
@@ -737,7 +927,8 @@ describe('1:1 panel modules', () => {
 
   // Only types and pure helpers may be imported, so the panel cannot reach sessions, Feishu or state.
   test.each([
-    ['src/p2p-panel.ts', ['./cards/p2p', './feishu-errors', './log', './session-name']],
+    // `./card-action` only shapes the callback answer (`actionCardResponse`).
+    ['src/p2p-panel.ts', ['./card-action', './cards/p2p', './feishu-errors', './log', './session-name']],
     ['src/cards/p2p.ts', ['../session-name', './account-usage', './console', './elements', './task-kind']],
   ])('%s imports nothing stateful', (file, allowed) => {
     const text = readFileSync(join(root, file), 'utf8')
@@ -781,7 +972,7 @@ describe('daemon routing for 1:1 chats', () => {
     expect(first(/seenMessageIds\.has\(/)).toBeLessThan(route)
     expect(first(/isStaleAtReceipt\(/)).toBeLessThan(route)
     for (const pattern of [
-      /\[DEBUG\]/, /writeJsonStateAtomic\(/, /refreshChatList\(/, /fetchChatName\(/, /bindSessionToChat\(/,
+      /\[DEBUG\]/, /writeJsonStateAtomic\(/, /refreshChatList\(/, /fetchChatName\(/, /chatBinding\.admit\(/,
       /sessionFor\(/, /recordUserMessage\(/, /runCommand\(/, /downloadAttachment\(/,
     ]) {
       expect(first(pattern)).toBeGreaterThan(route)
@@ -810,11 +1001,13 @@ describe('daemon routing for 1:1 chats', () => {
       sendTextRaw: 'feishu.sendTextRaw',
       // 刷新用快速失败的更新：飞书明确拒绝时马上改发新面板，不等一分钟的输出宽限期。
       updateCard: 'feishu.updateCardFailFast',
+      // 只读的群模式查询，核对按钮还没绑定单聊的旧面板。
+      chatMode: 'feishu.fetchChatMode',
     })
   })
 
   // The refresh button has no Session behind it: it must be routed before the "会话不存在" guard,
-  // refuse chats that are known groups, and only re-read the panel for whoever clicked.
+  // refuse every chat but the 1:1 chat the panel was sent to, and only re-read the panel for whoever clicked.
   test('the refresh button is routed before the session guard and only re-reads the panel', () => {
     const handler = source.statements.find((statement): statement is ts.FunctionDeclaration =>
       ts.isFunctionDeclaration(statement) && statement.name?.text === 'handleCardAction')
@@ -824,15 +1017,63 @@ describe('daemon routing for 1:1 chats', () => {
     const sessionGuard = statements.findIndex(statement => /\bsessions\.get\(chatId\)/.test(statement.getText(source)))
     expect(route).toBeGreaterThan(-1)
     expect(sessionGuard).toBeGreaterThan(route)
-    const branch = ((statements[route] as ts.IfStatement).thenStatement as ts.Block).statements.map(statement => statement.getText(source))
-    expect(branch).toHaveLength(3)
-    expect(branch[0]).toStartWith('if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {')
-    expect(branch[0]).not.toMatch(/refreshP2pPanel|replyP2pPanel|sendCard|sendText/)
-    expect(branch[1]).toBe("const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)")
-    // The panel module presents every outcome itself (updated card, new card or text), so no generic receipt follows.
-    expect(branch[2]).toBe("return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')")
+    const branch = ((statements[route] as ts.IfStatement).thenStatement as ts.Block).statements
+      .map(statement => statement.getText(source).replace(/\s+/g, ' '))
+    expect(branch).toHaveLength(4)
+    // Fail closed: the check (bound 1:1 chat, or chat_mode for old panels) runs before anything is read or sent;
+    // a refusal is an error toast in the answer, or the generic receipt once the answer already went out.
+    expect(branch[0]).toBe('const refusal = await p2pRefreshRefusal(value, chatId, p2pPanelDeps)')
+    expect(branch[1]).toBe('if (refusal) { const response = p2pRefreshResponse({ error: refusal }) '
+      + 'return withBusinessOutcome(await answer(response) ? { __cardActionPresented: true } : response, false) }')
+    // The panel goes into the click's answer while it is open (card + toast, or the failure toast).
+    expect(branch[2]).toBe("const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps, "
+      + 'reply => answer(p2pRefreshResponse(reply)))')
+    // The panel module presents every outcome itself (answer, updated card, new card or text), so no generic receipt follows.
+    expect(branch[3]).toBe("return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')")
+    expect(handler!.parameters.map(parameter => parameter.getText(source)))
+      .toEqual(['data: any', 'answer: CardActionAnswer<object> = async () => false'])
     // The clicker is the callback's operator, never anything carried by the button.
     const userId = statements.find(statement => /^const userId = /.test(statement.getText(source)))
     expect(userId?.getText(source)).toBe("const userId = data?.operator?.open_id ?? ''")
+  })
+
+  // daemon.ts boots on import, so the admission wiring runs on its own here, with the real label table.
+  const admissionMember = (name: string, ...path: string[]): ts.Expression => {
+    const admission = source.statements
+      .flatMap(statement => ts.isVariableStatement(statement) ? [...statement.declarationList.declarations] : [])
+      .find(candidate => ts.isIdentifier(candidate.name) && candidate.name.text === 'cardActionAdmission')
+    const member = (object: ts.Node, key: string): ts.Expression => (object as ts.ObjectLiteralExpression).properties
+      .find((property): property is ts.PropertyAssignment => ts.isPropertyAssignment(property) && property.name.getText(source) === key)!
+      .initializer
+    return [...path, name].reduce<ts.Node>(member, (admission!.initializer as ts.CallExpression).arguments[0]!) as ts.Expression
+  }
+  const run = (expression: ts.Expression): (data: unknown) => unknown => {
+    const label = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'cardActionLabel')!
+    const js = ts.transpileModule(
+      `function make() {\n${label.getText(source)}\nreturn (${expression.getText(source)})\n}`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+    ).outputText
+    return (new Function('P2P_REFRESH_ANSWER_MS', 'P2P_REFRESH_SLOW_TOAST', `${js}\nreturn make`)(
+      P2P_REFRESH_ANSWER_MS, P2P_REFRESH_SLOW_TOAST,
+    ) as () => (data: unknown) => unknown)()
+  }
+
+  // Only the refresh waits for its handler's answer; when the wait runs out its ACK says the read is slow.
+  // Every other action keeps its immediate ACK text.
+  test('only the refresh click waits for its answer, and other actions keep their ACK', () => {
+    const waits = run(admissionMember('answerWithinMs'))
+    const click = (kind: string) => ({ action: { value: { kind } } })
+    expect(waits(click('p2p_panel_refresh'))).toBe(P2P_REFRESH_ANSWER_MS)
+    expect(P2P_REFRESH_ANSWER_MS).toBeLessThan(3_000)
+    for (const kind of ['model_page', 'notify_callback', 'menu', 'permission']) expect(waits(click(kind))).toBeNull()
+    expect(waits({})).toBeNull()
+    expect(admissionMember('execute').getText(source)).toContain('return handleCardAction(data, answer)')
+
+    const accepted = run(admissionMember('accepted', 'responses'))
+    expect(accepted(click('p2p_panel_refresh'))).toEqual({ toast: { type: 'info', content: P2P_REFRESH_SLOW_TOAST } })
+    expect(accepted(click('model_page'))).toEqual({ toast: { type: 'info', content: '⏳ 模型翻页已接收，后台处理中…' } })
+    expect(accepted(click('notify_callback'))).toEqual({ toast: { type: 'info', content: '⏳ 通知反馈已接收，后台处理中…' } })
+    expect(accepted({})).toEqual({ toast: { type: 'info', content: '⏳ unknown已接收，后台处理中…' } })
   })
 })

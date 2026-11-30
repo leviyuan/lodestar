@@ -30,7 +30,7 @@ export async function runRelayBalanceSetup(s: Session, args: string): Promise<vo
     return
   }
   try {
-    configureRelayBalance(parts[0]!, parts[1]!)
+    await configureRelayBalance(parts[0]!, parts[1]!)
     await feishu.sendText(s.chatId, `✅ 中转站「${parts[0]}」余额脚本已保存。`)
   } catch (error) {
     logError('relay balance setup failed', error)

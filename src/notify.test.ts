@@ -1,13 +1,19 @@
 import { describe, expect, test } from 'bun:test'
-import { request, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 // Register the shared ./feishu mock so importing ./notify doesn't drag
 // in real config.toml / tenant-token code (keeps this test hermetic).
 import './feishu-test-mock'
 
-import { buildNotifyCard, handleNotifyRequest, isCrossOriginBrowserRequest, parseButtons, parseCallbackUrl, startNotifyServer } from './notify'
+import { buildNotifyCard, handleNotifyRequest, isCrossOriginBrowserRequest, isLoopbackHostHeader, listenNotifyServer, notifyListenError, parseButtons, parseCallbackUrl, startNotifyServer } from './notify'
 import { FeishuRequestError } from './feishu-retry'
+import { ConfigError } from './config-error'
 
 describe('notification HTTP input', () => {
   async function invoke(chunks: Buffer[], path = '/notify', transport: Partial<NonNullable<Parameters<typeof handleNotifyRequest>[2]>> = {}) {
@@ -93,9 +99,10 @@ describe('notification HTTP input', () => {
   })
 
   test('upload diagnostics remain visible in the notification after an image upload fails', async () => {
-    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images: ['/abs/report.png'] }))], '/notify', {
+    const images = ['/abs/report.png', '/abs/<at id=all></at>.png']
+    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images }))], '/notify', {
       uploadImageKey: async (_path, onFailure) => {
-        onFailure?.({ code: 234001, msg: 'invalid image <at id=all>all</at>', log_id: 'upload-log-123' })
+        onFailure?.({ code: 234001, msg: 'invalid image <at id=all>all</at> user ids: [ou_0123456789abcdef0123456789abcdef]', log_id: 'upload-log-123' })
         return null
       },
     })
@@ -104,7 +111,38 @@ describe('notification HTTP input', () => {
     expect(content).toContain('图片上传失败: /abs/report.png')
     expect(content).toContain('code=234001 message=invalid image')
     expect(content).toContain('log_id=upload-log-123')
+    // Group-visible: member ids are removed, and neither the reason nor the path can inject markup.
+    expect(content).toContain('user ids: […]')
+    expect(content).not.toContain('ou_0123456789abcdef0123456789abcdef')
     expect(content).not.toContain('<at id=all>')
+  })
+
+  test('a sent card with failed image uploads still answers 200 and tells the caller which images failed', async () => {
+    const images = ['/Users/alice/alpha-team/shot.png', '', 'relative/ok.png', '/home/alice/missing.png']
+    const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images }))], '/notify', {
+      uploadImageKey: async (path, onFailure) => {
+        if (path === 'relative/ok.png') return 'img_ok'
+        if (path.startsWith('/Users/')) {
+          onFailure?.({ code: 234001, log_id: 'upload-log-1', msg: 'invalid image user ids: [ou_0123456789abcdef0123456789abcdef] '
+            + 'chat oc_0123456789abcdef0123 owner alice@corp.example at /Users/alice/alpha-team/shot.png' })
+        } else onFailure?.(new Error("ENOENT: no such file or directory, open '/home/alice/missing.png'"))
+        return null
+      },
+    })
+    // The card was delivered: a caller must not resend it, but learns from the response which images are missing.
+    expect(result.status).toBe(200)
+    const body = JSON.parse(result.body)
+    expect(body).toMatchObject({ ok: true, message_id: 'om_test' })
+    expect(body.image_errors).toEqual([
+      { index: 0, src: '<path>', error: 'code=234001 message=invalid image user ids: […] chat <id> owner <email> at <path> log_id=upload-log-1' },
+      { index: 3, src: '<path>', error: "code=MISS message=ENOENT: no such file or directory, open '<path>' log_id=MISS" },
+    ])
+    // The group card keeps showing each failed image's own path.
+    expect(JSON.stringify(result.sent)).toContain('图片上传失败: /home/alice/missing.png')
+    const clean = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images: ['relative/ok.png'] }))], '/notify', {
+      uploadImageKey: async () => 'img_ok',
+    })
+    expect(JSON.parse(clean.body).image_errors).toBeUndefined()
   })
 
   test('HTTP error boundary exposes known Feishu failures and keeps other internal errors private', async () => {
@@ -115,8 +153,7 @@ describe('notification HTTP input', () => {
       'code=230002 message=chat <id> user … mail <email> at <path> log_id=boundary-log'],
       [new Error('internal secret'), 'internal error'],
     ] as const) {
-      const server = startNotifyServer({ bind: '127.0.0.1', port: 0, extraHandler: async () => { throw error } })!
-      await once(server, 'listening')
+      const server = await startNotifyServer({ bind: '127.0.0.1', port: 0, extraHandler: async () => { throw error } })
       const address = server.address() as import('node:net').AddressInfo
       try {
         const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -146,10 +183,9 @@ describe('notification HTTP input', () => {
     expect(isCrossOriginBrowserRequest({ origin: 'http://localhost:3000', 'sec-fetch-site': 'same-site' })).toBe(false)
 
     let routed = 0
-    const server = startNotifyServer({ bind: '127.0.0.1', port: 0,
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
       extraHandler: async (_req, res) => { routed++; res.end('handled'); return true },
-    })!
-    await once(server, 'listening')
+    })
     const address = server.address() as import('node:net').AddressInfo
     const send = (headers: Record<string, string>) => new Promise<{ status: number; body: string }>((resolve, reject) => {
       const req = request({ host: '127.0.0.1', port: address.port, path: '/notify', method: 'POST', headers }, res => {
@@ -174,24 +210,179 @@ describe('notification HTTP input', () => {
   })
 
   test('a malformed Host cannot escape the listener error boundary', async () => {
-    const server = startNotifyServer({ bind: '127.0.0.1', port: 0,
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
       extraHandler: async (_req, res, url) => { res.end(url.pathname); return true },
-    })!
-    await once(server, 'listening')
+    })
     const address = server.address() as import('node:net').AddressInfo
-    try {
-      const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = request({ host: '127.0.0.1', port: address.port, path: '/health', headers: { host: '[' } }, res => {
-          let body = ''
-          res.setEncoding('utf8')
-          res.on('data', chunk => { body += chunk })
-          res.on('end', () => resolve({ status: res.statusCode!, body }))
-        })
-        req.on('error', reject)
-        req.end()
+    const get = (host: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: address.port, path: '/health', headers: { host } }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => resolve({ status: res.statusCode!, body }))
       })
-      expect(result).toEqual({ status: 200, body: '/health' })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      expect(await get('[')).toEqual({ status: 403, body: 'requests must address this server by a loopback host' })
+      // The listener is still serving.
+      expect(await get(`127.0.0.1:${address.port}`)).toEqual({ status: 200, body: '/health' })
     } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+  })
+
+  test('DNS rebinding: a request naming a non-loopback Host is rejected before any route runs', async () => {
+    for (const host of [undefined, 'localhost', 'LOCALHOST:9876', '127.0.0.1', '127.0.0.1:9876', '127.4.5.6:1', '[::1]:9876', '[::ffff:127.0.0.1]']) {
+      expect(isLoopbackHostHeader(host)).toBe(true)
+    }
+    for (const host of ['', 'evil.example:9876', 'localhost.evil.example', 'app.localhost:9876', '10.0.0.5:9876',
+      '[::2]:9876', 'user@127.0.0.1', '127.0.0.1/x', '127.0.0.1:9876 evil']) {
+      expect(isLoopbackHostHeader(host)).toBe(false)
+    }
+    let routed = 0
+    const server = await startNotifyServer({ bind: '127.0.0.1', port: 0,
+      extraHandler: async (_req, res) => { routed++; res.end('handled'); return true },
+    })
+    const address = server.address() as import('node:net').AddressInfo
+    // A rebound same-origin GET: the browser connects to 127.0.0.1 but names its own domain.
+    const get = (headers: Record<string, string>) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: address.port, path: '/notify/result/nf_x', headers }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => resolve({ status: res.statusCode!, body }))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      expect(await get({ host: `rebind.evil.example:${address.port}`, 'sec-fetch-site': 'same-origin' }))
+        .toEqual({ status: 403, body: 'requests must address this server by a loopback host' })
+      expect(routed).toBe(0)
+      expect(await get({ host: `localhost:${address.port}` })).toEqual({ status: 200, body: 'handled' })
+      expect(routed).toBe(1)
+    } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) }
+  })
+
+  test('a port held by another process fails the bind with a ConfigError naming only the address and error code', async () => {
+    const holder = createServer((_req, res) => { res.end('another process') })
+    holder.listen(0, '127.0.0.1')
+    await once(holder, 'listening')
+    const port = (holder.address() as import('node:net').AddressInfo).port
+    try {
+      const failure = await listenNotifyServer('127.0.0.1', port).then(() => undefined, error => error)
+      expect(failure).toBeInstanceOf(ConfigError)
+      expect(failure.message).toBe(`lodestar: [notify] 无法监听 127.0.0.1:${port}（EADDRINUSE，端口已被其他进程占用）；`
+        + '/notify 与 Agent API 依赖这个端口，daemon 不启动。释放该端口或修改 [notify].port 后重新启动')
+      expect(failure.cause.code).toBe('EADDRINUSE')
+    } finally { await new Promise<void>(resolve => holder.close(() => resolve())) }
+    expect(notifyListenError('::1', 9876, { code: 'EADDRNOTAVAIL' }).message).toContain('无法监听 [::1]:9876（EADDRNOTAVAIL，本机没有这个地址）')
+    // Only a system error code is copied; an unexpected message (paths, values) never reaches the text.
+    const odd = notifyListenError('127.0.0.1', 9876, new Error('listen failed at /Users/alice/private.sock'))
+    expect(odd.message).toContain('127.0.0.1:9876（MISS，监听失败）')
+    expect(odd.message).not.toContain('/Users/alice')
+  })
+
+  test('a request reaching the port before the routes are ready waits for them instead of failing', async () => {
+    const listener = await listenNotifyServer('127.0.0.1', 0)
+    const port = (listener.server.address() as import('node:net').AddressInfo).port
+    let arrived = false
+    listener.server.once('request', () => { arrived = true })
+    let answered = false
+    const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port, path: '/health' }, res => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { body += chunk })
+        res.on('end', () => { answered = true; resolve({ status: res.statusCode!, body }) })
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    try {
+      for (let i = 0; i < 200 && !arrived; i++) await new Promise(resolve => setTimeout(resolve, 5))
+      expect(arrived).toBe(true)
+      await new Promise(resolve => setTimeout(resolve, 30))
+      expect(answered).toBe(false)
+      listener.serve({ extraHandler: async (_req, res, url) => { res.end(`ready ${url.pathname}`); return true } })
+      expect(await response).toEqual({ status: 200, body: 'ready /health' })
+    } finally { await new Promise<void>((resolve, reject) => listener.server.close(error => error ? reject(error) : resolve())) }
+  })
+})
+
+describe('daemon startup with the [notify] port', () => {
+  const root = fileURLToPath(new URL('../', import.meta.url))
+
+  test('the daemon binds before any warmup, Agent or ingress, and routes only once their dependencies exist', () => {
+    const daemon = ts.createSourceFile('daemon.ts', readFileSync(join(root, 'daemon.ts'), 'utf8'), ts.ScriptTarget.Latest, true)
+    const boot = daemon.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'boot')!
+    const body = boot.body!.getText(daemon)
+    const at = (text: string) => {
+      const index = body.indexOf(text)
+      expect(index).toBeGreaterThanOrEqual(0)
+      return index
+    }
+    const START_WS = "startWs(ws, 'daemon.websocket.start_failed'"
+    const bind = at('await listenNotifyServer(config.notify.bind, config.notify.port)')
+    // The recovery list still loads before boot's first await; the bind is that first await.
+    expect(at('sessionRecovery.load()')).toBeLessThan(bind)
+    expect(body.indexOf('await ')).toBe(bind)
+    const serve = at('notifyListener.serve(')
+    for (const later of ["await import('./src/token-source-builtins')", 'await refreshAllTokenSourceModels()',
+      'createAgentProjectClient(', 'sessionRecovery.enqueue()', START_WS, 'startDebugSocket()', 'notifyReplies.recover(']) {
+      expect(at(later)).toBeGreaterThan(bind)
+    }
+    // Routes need the project capability and loaded callbacks; Agents and ingress start after them.
+    expect(at('createAgentProjectClient(')).toBeLessThan(serve)
+    expect(at('loadCallbacks()')).toBeLessThan(serve)
+    for (const later of ['sessionRecovery.enqueue()', START_WS, 'startDebugSocket()']) expect(at(later)).toBeGreaterThan(serve)
+    // A failed boot prints a ConfigError verbatim and exits non-zero through the staged shutdown.
+    const handler = daemon.statements.map(statement => statement.getText(daemon)).find(text => text.startsWith('boot().catch('))!
+    expect(handler.replace(/\s+/g, ' ')).toBe("boot().catch(e => { reportBootFailure(e) void requestShutdown('boot_fatal', 1) })")
+  })
+
+  test('a held port fails startup with that safe message on stderr and a non-zero exit; a free port listens', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'lodestar-notify-port-'))
+    const holder = createServer((_req, res) => { res.end('another process') })
+    holder.listen(0, '127.0.0.1')
+    await once(holder, 'listening')
+    const port = (holder.address() as import('node:net').AddressInfo).port
+    // The daemon's own failure path: the startup guard, the bind and reportBootFailure, never the daemon or an Agent.
+    const script = join(directory, 'startup.ts')
+    writeFileSync(script, `
+      import ${JSON.stringify(join(root, 'src/daemon-startup-logging.ts'))};
+      const { finishStartupLogging, reportBootFailure } = await import(${JSON.stringify(join(root, 'src/daemon-startup-logging.ts'))})
+      const { listenNotifyServer } = await import(${JSON.stringify(join(root, 'src/notify.ts'))})
+      finishStartupLogging()
+      await listenNotifyServer('127.0.0.1', ${port}).then(
+        listener => { process.stdout.write('listening'); listener.server.close(); process.exit(0) },
+        error => { reportBootFailure(error); process.exit(1) },
+      )
+    `)
+    writeFileSync(join(directory, 'private-owner.toml'), ['[feishu]', 'app_id = "cli_test"', 'app_secret = "private-app-secret"'].join('\n'))
+    const start = () => {
+      const result = Bun.spawnSync([process.execPath, script], {
+        env: { ...process.env, NODE_ENV: 'test', LODESTAR_DATA_DIR: directory, LODESTAR_CONFIG: join(directory, 'private-owner.toml') },
+        stdout: 'pipe', stderr: 'pipe',
+      })
+      return { exitCode: result.exitCode, stderr: result.stderr.toString(), stdout: result.stdout.toString() }
+    }
+    try {
+      const held = start()
+      expect(held.exitCode).toBe(1)
+      expect(held.stderr).toContain(`lodestar: [notify] 无法监听 127.0.0.1:${port}（EADDRINUSE，端口已被其他进程占用）`)
+      expect(held.stderr).toContain('daemon.boot.failed reason=EADDRINUSE')
+      for (const secret of [directory, root, 'private-owner', 'private-app-secret']) expect(held.stderr).not.toContain(secret)
+      expect(held.stdout).toBe('')
+      await new Promise<void>(resolve => holder.close(() => resolve()))
+      const free = start()
+      expect(free.exitCode).toBe(0)
+      expect(free.stdout).toBe('listening')
+    } finally {
+      if (holder.listening) await new Promise<void>(resolve => holder.close(() => resolve()))
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 

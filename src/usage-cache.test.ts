@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { UsageReadCache, UsageReadSupersededError, usageCredentialKey, usageRetryAfter, isUsageRateLimitError } from './usage-cache'
+import { UsageReadCache, UsageReadSupersededError, usageCredentialKey, usageRetryAfter, isUsageAuthError, isUsageNetworkFailure, isUsageRateLimitError } from './usage-cache'
 
 describe('shared quota freshness and cooldown', () => {
   test('coalesces concurrent callers, reuses a successful minute and refreshes at its boundary', async () => {
@@ -139,6 +139,23 @@ describe('shared quota freshness and cooldown', () => {
     expect(cache.peekSuccessful('account')).toBeUndefined()
   })
 
+  test('an early re-read is only for transient network or server failures, never a real rate limit or authentication loss', () => {
+    for (const reason of ['timeout', 'fetch failed', 'HTTP 503', 'ECONNRESET',
+      'Codex 额度查询失败（已尝试 3 次）：Connection failed: error sending request for url (https://chatgpt.example/usage)']) {
+      expect(isUsageNetworkFailure(reason)).toBe(true)
+    }
+    for (const reason of ['HTTP 429 Too Many Requests', 'rate limit exceeded', 'HTTP 401 token expired', 'not logged in',
+      'empty rate limit response', 'invalid response shape']) {
+      expect(isUsageNetworkFailure(reason)).toBe(false)
+    }
+  })
+
+  test('a region 403 is not authentication loss, unless the failure also says so', () => {
+    expect(isUsageAuthError('HTTP 403 Forbidden')).toBe(true)
+    expect(isUsageAuthError('Antigravity is not currently available in your location (403)')).toBe(false)
+    expect(isUsageAuthError('unsupported region (403): authentication required')).toBe(true)
+  })
+
   test('thrown authentication loss clears successful data before a later transport failure', async () => {
     let now = 0
     const cache = new UsageReadCache<{ state: string }>(() => now)
@@ -204,6 +221,23 @@ describe('shared quota freshness and cooldown', () => {
     expect(usageRetryAfter(new Headers({ 'Retry-After': '120' }))).toBe(120_000)
     expect(usageRetryAfter(new Headers({ 'Retry-After': 'Thu, 01 Jan 1970 00:02:00 GMT' }), 0)).toBe(120_000)
     expect(usageRetryAfter(new Headers({ 'Retry-After': 'invalid' }))).toBeUndefined()
+    expect(usageRetryAfter(new Headers({ 'Retry-After': ' ' }))).toBeUndefined()
+    // Epoch seconds or a far date are honored for one day, never as an overflowed 1 ms timer.
+    expect(usageRetryAfter(new Headers({ 'Retry-After': '1796000000' }))).toBe(86_400_000)
+    expect(usageRetryAfter(new Headers({ 'Retry-After': 'Fri, 31 Dec 2100 23:59:59 GMT' }), 0)).toBe(86_400_000)
+  })
+
+  test('an absurd Retry-After keeps a failure for at most one day', async () => {
+    let now = 0, calls = 0
+    const cache = new UsageReadCache<{ state: string; retryAfterMs?: number }>(() => now)
+    const read = async () => { calls++; return { state: 'rate_limited', retryAfterMs: 1_796_000_000_000 } }
+    await cache.read('account', read)
+    now = 86_399_999
+    await cache.read('account', read)
+    expect(calls).toBe(1)
+    now++
+    await cache.read('account', read)
+    expect(calls).toBe(2)
   })
 
   test('credential keys distinguish accounts without including the key itself', () => {

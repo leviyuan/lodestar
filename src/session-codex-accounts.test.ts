@@ -210,6 +210,51 @@ describe('bare Codex account commands', () => {
     expect(s.selectedProvider).toBe('claude')
   })
 
+  test('account list in a relay Codex session ranks subscription accounts by the subscription default model, never the relay model', async () => {
+    const relay: TokenSource = { ...source(), id: 'relay:site:codex', kind: 'relay-openai-codex', display: 'Site',
+      models: [{ model: 'relay-only-model', display: 'Relay', efforts: ['medium'], defaultEffort: 'medium' }], defaultModel: 'relay-only-model',
+      usageAccount: { id: 'relay:site', label: 'Site' },
+      codexApiProvider: { id: 'relay-site', name: 'Site', baseUrl: 'https://relay.example.test/v1', envKey: 'RELAY_KEY' } as any }
+    registerTokenSource(relay)
+    const s = session()
+    s.selectedTokenSourceId = relay.id; s.selectedModel = 'relay-only-model'; s.selectedEffort = 'medium'
+    const proc = new Proc() as any; procs.push(proc)
+    proc.tokenSourceId = relay.id; proc.lastModel = 'relay-only-model'; proc.lastEffort = 'medium'
+    s.proc = proc; s.wireProc(proc)
+    const choose = spyOn(codexAccountScheduler, 'choose').mockResolvedValue({ selected: null, candidates: [] })
+    spies.push(choose)
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    // What `hi 备注` would start with: the subscription account's own default model and effort.
+    expect(choose).toHaveBeenCalledWith({ model: 'shared-model', effort: undefined })
+    expect(cardViews.at(-1)?.phase).toBe('accounts')
+    // With the subscription itself selected, its selected model and effort rank the accounts as before.
+    s.selectedTokenSourceId = 'codex-sub'; s.selectedModel = 'shared-model'; s.selectedEffort = 'high'
+    choose.mockClear()
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(choose).toHaveBeenCalledWith({ model: 'shared-model', effort: 'high' })
+  })
+
+  test('switching a relay Codex session to a subscription account takes the subscription default model, never the relay model', async () => {
+    const relay: TokenSource = { ...source(), id: 'relay:site:codex', kind: 'relay-openai-codex', display: 'Site',
+      models: [{ model: 'relay-only-model', display: 'Relay', efforts: ['medium'], defaultEffort: 'medium' }], defaultModel: 'relay-only-model',
+      usageAccount: { id: 'relay:site', label: 'Site' },
+      codexApiProvider: { id: 'relay-site', name: 'Site', baseUrl: 'https://relay.example.test/v1', envKey: 'RELAY_KEY' } as any }
+    registerTokenSource(relay)
+    store.ensure('工作')
+    const s = session()
+    s.selectedTokenSourceId = relay.id; s.selectedModel = 'relay-only-model'; s.selectedEffort = 'medium'
+    await runAndSettle(s, 'codex-account 工作', 'owner')
+    expect(s.selectedTokenSourceId).toBe('codex-sub')
+    // null = the subscription source's own default model and effort at the next start.
+    expect(s.selectedModel).toBeNull()
+    expect(s.selectedEffort).toBeNull()
+    // Within the subscription, switching accounts keeps the chosen model and effort.
+    s.selectedModel = 'shared-model'; s.selectedEffort = 'high'
+    await runAndSettle(s, 'codex-account default', 'owner')
+    expect(s.selectedModel).toBe('shared-model')
+    expect(s.selectedEffort).toBe('high')
+  })
+
   test('account list reports cached catalog errors immediately without querying any upstream', async () => {
     const s = session(); s.selectedModel = null
     const native = getTokenSourceForAccount('codex-sub')!
@@ -684,6 +729,65 @@ describe('bare Codex account commands', () => {
     expect(s.peerSnapshot().codexAccountName).toBeUndefined()
   })
 
+  test('account cards name a running relay Codex process instead of claiming 默认, and hi default switches away from it', async () => {
+    const relay: TokenSource = { ...source(), id: 'relay:site:codex', kind: 'relay-openai-codex', display: 'Site',
+      usageAccount: { id: 'relay:site', label: 'Site' },
+      codexApiProvider: { id: 'relay-site', name: 'Site', baseUrl: 'https://relay.example.test/v1', envKey: 'RELAY_KEY' } as any }
+    registerTokenSource(relay)
+    const account = store.ensure('工作')
+    const s = session()
+    s.selectedTokenSourceId = relay.id
+    // A plain Codex API process: never bound to a subscription account.
+    const proc = new Proc() as any; procs.push(proc)
+    proc.tokenSourceId = relay.id
+    s.proc = proc; s.wireProc(proc)
+    store.select(s.sessionName, account.id)
+    expect(s.codexAccountId()).toBe(account.id)
+    await runAndSettle(s, 'codex-account', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'current', current: '中转站 · Site', selected: '工作' })
+    await runAndSettle(s, 'codex-auto', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'selected', current: '中转站 · Site' })
+    // `codex-account default` only switches the next start; the relay process keeps running.
+    await runAndSettle(s, 'codex-account default', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'selected', current: '中转站 · Site', selected: '默认' })
+    expect(s.selectedTokenSourceId).toBe('codex-sub')
+    expect(proc.killCalls).toBe(0)
+    // hi default must not report the relay process as 「默认」: it replaces the process.
+    let spawned: any = null
+    s.spawnAgent = () => { spawned = new Proc(); procs.push(spawned); bindProcessCodexAccount(spawned, 'default'); return spawned }
+    const statuses: string[] = []
+    expect(await s.startWithCodexAccount('default', { announce: false, onStatus: (status: string) => statuses.push(status) })).toBe(true)
+    expect(statuses.some(status => status.includes('正在使用'))).toBe(false)
+    expect(proc.killCalls).toBe(1)
+    expect(s.proc).toBe(spawned)
+    expect(s.codexAccountId()).toBe('default')
+    // The relay leaves the config while its process still runs: still not a subscription account.
+    const orphan = new Proc() as any; procs.push(orphan)
+    orphan.tokenSourceId = 'relay:gone:codex'
+    s.proc = orphan
+    await runAndSettle(s, 'codex-account', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'current', current: '中转站 · MISS' })
+  })
+
+  test('while the subscription process is still choosing its first account the cards say 选号中, as the start card does', async () => {
+    const next = store.ensure('下次账号')
+    const s = session()
+    store.select(s.sessionName, next.id)
+    // Started (or waiting for quota) but not yet bound to any account.
+    const proc = new Proc() as any; procs.push(proc)
+    s.proc = proc; s.wireProc(proc)
+    expect(s.accountAssignmentLabel()).toBe('Codex·选号中')
+    await runAndSettle(s, 'codex-account', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'current', current: '选号中', selected: '下次账号' })
+    await runAndSettle(s, 'codex-auto', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'selected', current: '选号中' })
+    // Once it settles on an account the cards name that account, not the next start's choice.
+    store.select(s.sessionName, next.id)
+    bindProcessCodexAccount(proc, 'default')
+    await runAndSettle(s, 'codex-account', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'current', current: '默认', selected: '下次账号' })
+  })
+
   test('group hi shows the cached quota of the account the live Codex process uses, not the next selection', async () => {
     const active = store.ensure('实际账号')
     const next = store.ensure('下次账号')
@@ -800,6 +904,20 @@ describe('bare Codex account commands', () => {
     proc.codexAccountSelectionMode = () => 'automatic'; proc.turnRetry = { reason: 'quota', phase: 'waiting' }
     await runAndSettle(s, 'codex-reset', 'owner', 'quota-wait')
     expect(consume).not.toHaveBeenCalled()
+  })
+
+  test('bare reset in a relay Codex session never spends the default account credit', async () => {
+    const s = session(); s.selectedTokenSourceId = 'relay-x'
+    const consume = spyOn(usageModule, 'consumeCodexResetCredit').mockResolvedValue({ outcome: 'reset',
+      usage: { state: 'ok', fiveHour: null, weekly: null, resetCredits: 0, fetchedAt: 1 } })
+    spies.push(consume)
+    // An API relay CodexProcess is never bound to a subscription account and has no selection mode.
+    const proc = new Proc() as any; procs.push(proc); proc.tokenSourceId = 'relay-x'; s.proc = proc
+    await runAndSettle(s, 'codex-reset', 'owner', 'relay-bare')
+    expect(consume).not.toHaveBeenCalled()
+    expect(JSON.stringify(sentCards.at(-1))).toContain('没有正在使用')
+    await runAndSettle(s, 'codex-reset default', 'owner', 'relay-explicit')
+    expect(consume.mock.calls.at(-1)?.[0]).toBe('default')
   })
 
   test('confirmed reset remains visible when quota refresh or connection cleanup fails', async () => {

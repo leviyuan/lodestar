@@ -201,4 +201,19 @@ describe('daemon wiring: only the current client drives the long connection', ()
     expect(steps.slice(swap, swap + 3)).toEqual(['const old = ws', 'ws = makeWs()', 'if (old) wsRetirement.retire(old)'])
     expect(statements(assigned('stopFeishuWs')).map(text)).toContain('wsRetirement.closeAll()')
   })
+
+  test('a direct rebuild that cancels a scheduled one still arms the verification that one owed', () => {
+    // onError and the state watchdog call rebuildWs directly; the scheduled rebuild they replace
+    // (post-reconnect precaution, ping timeout) may owe the connected-but-deaf check.
+    const steps = statements(assigned('rebuildWs'))
+    const pending = steps.find((node): node is ts.IfStatement => ts.isIfStatement(node) && text(node.expression) === 'scheduledRebuildTimer')
+    expect(pending && ts.isBlock(pending.thenStatement)).toBe(true)
+    const cancel = (pending!.thenStatement as ts.Block).statements.map(text)
+    const inherit = cancel.indexOf('verifyAfter ||= scheduledRebuildVerifyAfter')
+    expect(cancel.indexOf('clearTimeout(scheduledRebuildTimer)')).toBeGreaterThan(-1)
+    expect(inherit).toBeGreaterThan(-1)
+    expect(cancel.indexOf('scheduledRebuildVerifyAfter = false')).toBeGreaterThan(inherit)
+    const order = steps.map(text)
+    expect(order.indexOf('if (verifyAfter) armVerify()')).toBeGreaterThan(order.indexOf(text(pending!)))
+  })
 })

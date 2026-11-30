@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import type { AgentProcess } from './agent-process'
 import { CodexAccountProcess } from './codex-account-process'
-import type { CodexAccountCandidate, CodexAccountDecision } from './codex-account-scheduler'
+import type { CodexAccountCandidate, CodexAccountDecision, CodexSelectionOptions } from './codex-account-scheduler'
 import type { ConversationLaunch } from './conversation'
 import { bindProcessCodexAccount, codexAccountInUse, processCodexAccount } from './codex-accounts'
 import { invalidateCodexUsage } from './usage'
@@ -47,11 +47,12 @@ class Child extends EventEmitter {
   }
   success() { this.lastResult = { is_error: false, subtype: 'success' }; this.lastCompletedTurnId = 'done'; this.emit('result', { ...this.lastResult }) }
 }
-function harness(choices: Array<CodexAccountDecision | Promise<CodexAccountDecision>> = [decision('a'), decision('b'), decision('c')], wait?: (ms: number, signal: AbortSignal) => Promise<void>) {
+function harness(choices: Array<CodexAccountDecision | Promise<CodexAccountDecision>> | ((opts: CodexSelectionOptions) => CodexAccountDecision)
+  = [decision('a'), decision('b'), decision('c')], wait?: (ms: number, signal: AbortSignal) => Promise<void>) {
   const children: Child[] = []; const order: string[] = []; const results: any[] = []; const events: string[] = []
   const options: any[] = []
   const proc = new CodexAccountProcess({ model: 'model', effort: 'ultra', launch: { kind: 'fresh' }, workDir: '/repo', wait,
-    scheduler: { choose: async opts => { options.push({ ...opts }); const d = choices.shift(); if (!d) throw new Error('no decision'); return d },
+    scheduler: { choose: async opts => { options.push({ ...opts }); const d = typeof choices === 'function' ? choices(opts) : choices.shift(); if (!d) throw new Error('no decision'); return d },
       block: row => { order.push(`block:${row.account.id}`) },
       recordUsage: (id, model) => { order.push(`usage:${id}:${model}`) } },
     create: (id, launch) => { order.push(`spawn:${id}`); const child = new Child(launch, order, id); children.push(child);
@@ -270,10 +271,87 @@ describe('Codex account process ownership and recovery', () => {
     ], async ms => { now += ms })
     try {
       await h.proc.initializationPromise()
-      expect(h.options.map(opts => opts.refreshUsage)).toEqual([true, undefined, ['blocked'], undefined])
+      // The minute wake on the reset second still reads only the cache; the one confirmation follows just after.
+      expect(h.options.map(opts => opts.refreshUsage)).toEqual([true, undefined, undefined, ['blocked']])
       expect(h.children).toHaveLength(1)
       expect(h.children[0].id).toBe('recovered')
     } finally { clock.mockRestore() }
+  })
+  test('the one reset confirmation lands after the second-precision reset, not on its exact second', async () => {
+    const start = 1_900_000_000_000
+    let now = start
+    const clock = spyOn(Date, 'now').mockImplementation(() => now)
+    const reset = now + 10_000
+    const row = { ...candidate('blocked'), state: 'exhausted' as const, score: null, retryAt: reset }
+    const waits: number[] = []
+    const h = harness([{ selected: null, candidates: [row], retryAt: reset }, decision('recovered')],
+      async ms => { waits.push(ms); now += ms })
+    try {
+      await h.proc.initializationPromise()
+      expect(h.options.map(opts => opts.refreshUsage)).toEqual([true, ['blocked']])
+      // resetsAt has second precision and the server clock may trail ours: wait a few seconds past it, once.
+      expect(waits).toHaveLength(1)
+      expect(start + waits[0]).toBeGreaterThan(reset)
+      expect(start + waits[0]).toBeLessThanOrEqual(reset + 10_000)
+    } finally { clock.mockRestore() }
+  })
+  test('a confirmation read lost to the network is read again after 1, 2 and 4 minutes and stops at the first success', async () => {
+    const start = 1_900_000_000_000
+    let now = start
+    const clock = spyOn(Date, 'now').mockImplementation(() => now)
+    const reset = now + 10_000
+    const exhausted = { ...candidate('blocked'), state: 'exhausted' as const, score: null, retryAt: reset }
+    // Between reads the cache still holds the exhausted window whose reset has passed: no retryAt, a one-minute wakeup.
+    const stale = { ...candidate('blocked'), state: 'exhausted' as const, score: null }
+    const lost = { ...candidate('blocked'), state: 'miss' as const, score: null, reason: 'MISS', usage: { state: 'network' as const,
+      reason: 'Codex 额度查询失败（已尝试 3 次）：Connection failed: error sending request for url (https://chatgpt.example/usage)' } }
+    const reads: number[] = []
+    const h = harness(opts => {
+      if (!Array.isArray(opts.refreshUsage)) {
+        return reads.length ? { selected: null, candidates: [stale], retryAt: now + 60_000 } : { selected: null, candidates: [exhausted], retryAt: reset }
+      }
+      reads.push(now - start)
+      // The lone account's failed read leaves no ranked reset: the pending re-read alone keeps the task waiting.
+      return reads.length < 4 ? { selected: null, candidates: [lost] } : decision('blocked')
+    }, async ms => { now += ms })
+    try {
+      await h.proc.initializationPromise()
+      const first = reset + 5_000 - start
+      expect(reads).toEqual([first, first + 60_000, first + 180_000, first + 420_000])
+      expect(h.children.map(child => child.id)).toEqual(['blocked'])
+    } finally { clock.mockRestore() }
+  })
+  test('re-reads of one reset stop after the fourth; authentication, a real rate limit or a malformed answer are never re-read', async () => {
+    for (const [usage, expected] of [
+      [{ state: 'network', reason: 'Codex 额度查询失败（已尝试 3 次）：timeout' }, 5],
+      [{ state: 'auth_failed' }, 1],
+      [{ state: 'rate_limited' }, 1],
+      [{ state: 'network', reason: 'empty rate limit response' }, 1],
+    ] as const) {
+      const start = 1_900_000_000_000
+      let now = start
+      const clock = spyOn(Date, 'now').mockImplementation(() => now)
+      const reset = now + 10_000
+      const exhausted = { ...candidate('blocked'), state: 'exhausted' as const, score: null, retryAt: reset }
+      const stale = { ...candidate('blocked'), state: 'exhausted' as const, score: null }
+      const failed = { ...candidate('blocked'), state: 'miss' as const, score: null, reason: 'read failed', usage: usage as any }
+      const reads: number[] = []
+      const h = harness(opts => {
+        if (!Array.isArray(opts.refreshUsage)) {
+          return reads.length ? { selected: null, candidates: [stale], retryAt: now + 60_000 } : { selected: null, candidates: [exhausted], retryAt: reset }
+        }
+        reads.push(now - start)
+        return { selected: null, candidates: [failed] }
+      }, async ms => { now += ms })
+      try {
+        const failure = await h.proc.initializationPromise().then(() => undefined, error => error)
+        // Once no re-read is left the task ends with the visible read failure instead of waiting on stale data.
+        expect(String(failure)).toContain('Codex 账号检查失败，无法自动选账号（MISS）；blocked：read failed')
+        const first = reset + 5_000 - start
+        expect(reads).toEqual([first, first + 60_000, first + 180_000, first + 420_000, first + 720_000].slice(0, expected))
+        expect(h.children).toHaveLength(0)
+      } finally { clock.mockRestore() }
+    }
   })
   test('unknown reset times never turn repeated quota waits into cold queries', async () => {
     let now = 1_900_000_000_000

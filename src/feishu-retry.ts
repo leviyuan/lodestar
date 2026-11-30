@@ -27,6 +27,22 @@ export class FeishuRequestError extends Error {
 export interface FeishuRetryOptions {
   api?: 'cardkit'
   recovery?: FeishuRecoveryWindow
+  /** Caller cancellation: no further attempt or retry wait; the abort reason is thrown and not logged as a failure. */
+  signal?: AbortSignal
+}
+
+/** A retry wait that ends early when `signal` aborts. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve()
+    const done = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done, { once: true })
+  })
 }
 
 export function isTransientFeishuError(error: unknown, options: FeishuRetryOptions = {}): boolean {
@@ -85,10 +101,10 @@ export class FeishuRecoveryWindow {
     }
   }
 
-  async waitForRetry(_label: string, error: unknown, minimumDelayMs = 0): Promise<boolean> {
+  async waitForRetry(_label: string, error: unknown, minimumDelayMs = 0, signal?: AbortSignal): Promise<boolean> {
     this.lastFailure = error
     const remaining = this.remainingMs()
-    if (remaining <= 0 || this.retries >= this.maxRetries) return false
+    if (remaining <= 0 || this.retries >= this.maxRetries || signal?.aborted) return false
     const backoff = RECOVERY_DELAYS_MS[Math.min(this.retries++, RECOVERY_DELAYS_MS.length - 1)]!
     const delay = Math.max(backoff, minimumDelayMs, feishuRetryAfterMs(error))
     const retryAt = Date.now() + delay
@@ -96,10 +112,11 @@ export class FeishuRecoveryWindow {
     const wakeAt = Math.min(this.deadline, retryAt)
     // Recheck the clock after waking so an early timer cannot skip Retry-After
     // or cause a final failure notification before the shared deadline.
-    while (Date.now() < wakeAt) {
-      await new Promise(resolve => setTimeout(resolve, wakeAt - Date.now()))
+    // Caller cancellation ends the wait at once and never retries.
+    while (Date.now() < wakeAt && !signal?.aborted) {
+      await pause(wakeAt - Date.now(), signal)
     }
-    return retryFits && this.remainingMs() > 0
+    return retryFits && this.remainingMs() > 0 && !signal?.aborted
   }
 }
 
@@ -111,6 +128,7 @@ export async function withFeishuRetry<T>(
 ): Promise<T> {
   const startedAt = Date.now()
   for (let attempt = 0; ; attempt++) {
+    options.signal?.throwIfAborted()
     options.recovery?.timeoutMs(60_000)
     try {
       const result = await operation()
@@ -118,16 +136,19 @@ export async function withFeishuRetry<T>(
       return result
     }
     catch (error) {
+      // Cancelled by the caller (including a request aborted by its signal): stop without retrying.
+      options.signal?.throwIfAborted()
       const transient = isTransientFeishuError(error, options)
       if (options.recovery) {
-        if (transient && await options.recovery.waitForRetry(label, error)) continue
+        if (transient && await options.recovery.waitForRetry(label, error, 0, options.signal)) continue
+        options.signal?.throwIfAborted()
         logError('feishu request failed', error)
       } else {
         const delay = Math.max(RETRY_DELAYS_MS[attempt] ?? 0, feishuRetryAfterMs(error))
         const retry = transient && attempt < RETRY_DELAYS_MS.length && delay <= 60_000
         if (!retry) logError('feishu request failed', error)
         if (retry) {
-          await new Promise(resolve => setTimeout(resolve, delay))
+          await pause(delay, options.signal)
           continue
         }
       }

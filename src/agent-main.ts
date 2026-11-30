@@ -1,5 +1,5 @@
 import { localFetch } from './network'
-import { isLoopback } from './network-proxy'
+import { isLoopbackHost } from './network-proxy'
 import { requireAgentDescription, PROJECT_AGENT_INPUT_ERROR } from './agent-run-types'
 import { readAgentProjectClient } from './agent-project-client'
 import { HelpRequest, UsageError } from './cli-errors'
@@ -313,7 +313,7 @@ function dshDelegationContext(raw: string): CliContext {
   let local = false
   try {
     const url = new URL(baseUrl)
-    local = (url.protocol === 'http:' || url.protocol === 'https:') && isLoopback(url)
+    local = (url.protocol === 'http:' || url.protocol === 'https:') && isLoopbackHost(url)
   } catch {}
   if (!local || !capability) throw new Error('invalid DSH Lodestar delegation context')
   return { baseUrl, capability }

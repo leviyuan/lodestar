@@ -541,14 +541,27 @@ async function createLock(directory: string, path: string, mine: string, files: 
 
 /** Claims a lock judged stale for `mine`. `held`: the holder file is now this updater's;
  * `free`: the abandoned directory is gone and may be created again; `changed`: the lock
- * is no longer the one judged stale and the caller waits. */
-async function reclaimLock(path: string, observed: ObservedLock, mine: string): Promise<'held' | 'free' | 'changed'> {
+ * is no longer the one judged stale and the caller waits. `start` (the taker's own
+ * `start-<token>` record) is written before the rename, so the holder file never appears
+ * without it: a taker killed right after the rename whose PID is then reused would otherwise
+ * be a holder nobody can prove gone. Only this uniquely named file is written, and it is
+ * removed again when the rename finds the lock changed. */
+async function reclaimLock(path: string, observed: ObservedLock, mine: string,
+  start?: { name: string; content: string }): Promise<'held' | 'free' | 'changed'> {
   const source = observed.holder ?? (observed.legacy ? 'owner' : undefined)
   if (source) {
+    if (start) {
+      try { await retryAgentFileOperation(async () => writeStateFileAtomic(join(path, start.name), start.content, { createParent: false })) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'changed'
+        throw error
+      }
+    }
     try {
       await retryAgentFileOperation(() => rename(join(path, source), join(path, mine)))
       return 'held'
     } catch (error) {
+      if (start) await rm(join(path, start.name), { force: true }).catch(() => {})
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'changed'
       throw error
     }
@@ -625,7 +638,7 @@ async function lock(directory: string, signal?: AbortSignal): Promise<() => Prom
           : observed.pid !== undefined ? observed.pid === process.pid || !processAlive(observed.pid)
             : Date.now() - observed.mtimeMs >= LOCK_PID_GRACE_MS
         if (stale) {
-          const outcome = await reclaimLock(path, observed, mine)
+          const outcome = await reclaimLock(path, observed, mine, startId ? { name: `start-${token}`, content: startId } : undefined)
           if (outcome === 'held') return await publish()
           // A reclaim that finds another updater's lock in its place waits like any other waiter.
           if (outcome === 'free') continue

@@ -48,16 +48,20 @@ function linuxCommandLine(pid: number): string | null {
   }
 }
 
-function commandLine(pid: number): string | null {
+function commandLine(pid: number): { command: string; argv0?: string } | null {
   if (!processExists(pid)) return null
   try {
     let command: string
+    let argv0: string | undefined
     if (process.platform === 'linux') {
       const linux = linuxCommandLine(pid)
       if (linux === null) return null
       command = linux
     } else if (process.platform === 'darwin') {
       command = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 })
+      // `args` 用空格拼接 argv；`comm` 是完整的 argv[0]，运行时路径含空格（fnm 装在
+      // `~/Library/Application Support`，setup/update 用 execPath 启动 daemon）时靠它切出运行时。
+      argv0 = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8', timeout: 2000 }).trim()
     } else if (process.platform === 'win32') {
       command = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
         `$ErrorActionPreference='Stop'; (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CommandLine`],
@@ -66,7 +70,7 @@ function commandLine(pid: number): string | null {
       throw new Error(`不支持查询 ${process.platform} 平台的进程入口`)
     }
     if (!command.trim()) throw new Error(`PID ${pid} 的命令行为空，无法核对 daemon 身份`)
-    return command.trim()
+    return { command: command.trim(), argv0 }
   } catch (error) {
     // 查询期间正常退出可视为不存在；权限、工具缺失、超时等必须阻止继续操作。
     if (!processExists(pid)) return null
@@ -132,12 +136,16 @@ function processCwd(pid: number): string {
 /** 给定 pid 上是否确实运行保存的 daemon 入口；查询失败会抛错。 */
 export function isOurDaemon(pid: number, marker: string): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || !marker) return false
-  const command = commandLine(pid)
-  if (command === null) return false
+  const line = commandLine(pid)
+  if (line === null) return false
+  const { command, argv0 } = line
   // Linux 保留真正的 argv 边界。ps / Windows CommandLine 保留引号或空格形式。
+  const split = (text: string) => (text.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(arg => arg.replace(/^(?:"(.*)"|'(.*)')$/, '$1$2'))
   const args = process.platform === 'linux'
     ? command.split('\0').filter(Boolean)
-    : (command.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(arg => arg.replace(/^(?:"(.*)"|'(.*)')$/, '$1$2'))
+    : argv0 && (command === argv0 || command.startsWith(`${argv0} `))
+      ? [argv0, ...split(command.slice(argv0.length))]
+      : split(command)
   const offset = entryOffset(args)
   if (offset === null || !args[offset]) return false
   let entry = args[offset]!

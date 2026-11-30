@@ -108,12 +108,28 @@ class RateLimited(RuntimeError):
         super().__init__(f"公开接口限流，Retry-After={retry_after}")
 
 
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Public sources may only redirect to HTTPS on the same host and port."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if new.scheme != "https" or new.hostname != old.hostname or new.port != old.port:
+            fp.close()
+            raise ValueError("公开来源重定向到非预期地址，已拒绝")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Public sources keep the system/environment proxy (they may need it); the local
+# /notify endpoint never goes through a proxy.
+SOURCE_OPENER = urllib.request.build_opener(SameOriginRedirects())
+LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def get_bytes(url, accept):
     headers = {"User-Agent": "CodexResetMonitor/1.0 (public-feed-client)", "Accept": accept, "Cache-Control": "no-cache"}
     for attempt in range(3):
         try:
             request = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(request, timeout=15) as response:
+            with SOURCE_OPENER.open(request, timeout=15) as response:
                 if response.status != 200:
                     raise RuntimeError(f"接口返回非预期状态：{response.status}")
                 raw = response.read(2_000_001)
@@ -407,7 +423,7 @@ def fetch_telegram(previous_id=None):
 def notify(title, text, level="info"):
     payload = json.dumps({"project": PROJECT, "title": title, "text": text, "level": level}, ensure_ascii=False).encode()
     request = urllib.request.Request(NOTIFY_URL, data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with LOCAL_OPENER.open(request, timeout=20) as response:
         result = json.load(response)
     if result.get("ok") is not True or not result.get("message_id"):
         raise RuntimeError(f"通知接口未确认发送成功：{result}")

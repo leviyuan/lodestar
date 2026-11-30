@@ -17,7 +17,7 @@
  * Stop:  SIGTERM
  */
 
-import { finishStartupLogging } from './src/daemon-startup-logging'
+import { finishStartupLogging, reportBootFailure } from './src/daemon-startup-logging'
 import * as lark from '@larksuiteoapi/node-sdk'
 import { startBackgroundRefresh, stopBackgroundRefresh } from './src/background-refresh'
 import { startCodexLiveUsageRefresh, stopCodexLiveUsageRefresh } from './src/codex-live-usage'
@@ -48,7 +48,7 @@ import {
   type NotifyRegistration,
 } from './src/notify-callbacks'
 import { buildNotifyCardFromReg } from './src/notify'
-import { startNotifyServer } from './src/notify'
+import { listenNotifyServer } from './src/notify'
 import { ensureFeishuNotifySkill } from './src/notify-skill'
 import { createNotifyReplyRuntime } from './src/notify-replies'
 import { AgentService } from './src/agent-service'
@@ -80,22 +80,28 @@ import {
 } from './src/inbound-message'
 import { drainDynamicWork, trackWork } from './src/inflight-work'
 import { modelActionCompletion, type ModelActionResult } from './src/session-util'
-import { DaemonSessionRecovery } from './src/daemon-session-recovery'
+import { DaemonSessionRecovery, restartContinuationFailureText } from './src/daemon-session-recovery'
 import {
   ActionDeduper,
   PerKeyActor,
   createCardActionAdmission,
   createPerChatAdmission,
+  type CardActionAnswer,
 } from './src/card-action-runtime'
 import {
   createTempSessionRuntime,
   type CreateTempSessionOptions,
   type CreateTempSessionResult,
+  type DisbandTempSessionOptions,
   type DisbandTempSessionResult,
 } from './src/temp-session-runtime'
 import { chatWasDissolved, createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
+import { createChatBindingRuntime } from './src/chat-binding'
 import { cardActionRequesterTenant, messageRequesterTenant, shouldSeedDebugContext } from './src/requester-tenant'
-import { isP2pMessage, refreshP2pPanel, replyP2pPanel, type P2pPanelDeps } from './src/p2p-panel'
+import {
+  isP2pMessage, P2P_REFRESH_ANSWER_MS, P2P_REFRESH_SLOW_TOAST, p2pRefreshRefusal, p2pRefreshResponse, refreshP2pPanel, replyP2pPanel,
+  type P2pPanelDeps,
+} from './src/p2p-panel'
 import { readAllAccountUsage } from './src/account-usage'
 import { readSysInfo } from './src/sysinfo'
 
@@ -260,6 +266,10 @@ process.on('uncaughtException', e => {
 const sessions = new Map<string, Session>()  // key = chatId
 const agentService = new AgentService()
 const chatActor = new PerKeyActor()
+/** 从别的群进入某群 actor（wt 删除 WT 群与其临时群）的等待上限：持有本群 actor 再等别的群可能成环，超时就放弃、报错重试。 */
+const CROSS_CHAT_ACTOR_WAIT_MS = 30_000
+const runInChat = <T>(chatId: string, task: () => Promise<T>): Promise<T> =>
+  chatActor.enqueueWithin(chatId, task, CROSS_CHAT_ACTOR_WAIT_MS)
 // Local, opt-in exception for restart verification; no group is enabled by
 // default and the native recovery path still owns the conversation binding.
 const restartContinueChatId = process.env.LODESTAR_RESTART_CONTINUE_CHAT_ID?.trim()
@@ -278,7 +288,7 @@ const sessionRecovery = new DaemonSessionRecovery({
       if (!session || session !== restored) throw new Error('restart continuation session binding changed')
       try { await session.continueAfterDaemonRestart() }
       catch (error) {
-        await feishu.sendText(restartContinueChatId, `⚠️ 重启自动续接失败：${error instanceof Error ? error.message : error}`)
+        await feishu.sendText(restartContinueChatId, restartContinuationFailureText(error))
         throw error
       }
     },
@@ -342,6 +352,7 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
       onLifecycleChange: writeCurrentAliveMarker,
       onCreateTempSession: createTempSession,
       onDisbandTempSession: disbandTempSession,
+      runInChat,
       onCancelAgentRuns: (name, chatId, reason) => agentService.cancelSessionRuns(name, chatId, reason),
     })
     sessionRecovery.transferPending(session)
@@ -356,6 +367,7 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   hasTempSessionLease: feishu.hasTempSessionLease,
   replaceTurnAnchors: feishu.replaceTurnAnchors,
   runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
+  runInChat,
   log,
 })
 
@@ -367,8 +379,8 @@ async function createTempSession(opts: CreateTempSessionOptions): Promise<Create
   return await tempSessionRuntime.createTempSession(opts)
 }
 
-async function disbandTempSession(chatName: string, expectedChatId: string): Promise<DisbandTempSessionResult> {
-  return await tempSessionRuntime.disbandTempSession(chatName, expectedChatId)
+async function disbandTempSession(chatName: string, expectedChatId: string, opts?: DisbandTempSessionOptions): Promise<DisbandTempSessionResult> {
+  return await tempSessionRuntime.disbandTempSession(chatName, expectedChatId, opts)
 }
 
 // ── Feishu `post` (rich-text) → Markdown ────────────────────────────────
@@ -475,7 +487,23 @@ const p2pPanelDeps: P2pPanelDeps = {
   sendTextRaw: feishu.sendTextRaw,
   // 刷新按钮原地更新面板：飞书明确拒绝时立即失败，马上改发新面板，不等一分钟的输出宽限期。
   updateCard: feishu.updateCardFailFast,
+  // 只核对按钮还没绑定单聊的旧面板：回调所在的会话是不是单聊。
+  chatMode: feishu.fetchChatMode,
 }
+// 群名绑定不跟着最近发言的群走（src/chat-binding.ts）：原绑定群仍是活的同名群时不改绑、不执行本条并说明；
+// 原群已不在、已改名或机器人已退群才改绑，读取失败也拒绝；`bind` 让本群显式接管。
+const chatBinding = createChatBindingRuntime<Session>({
+  registry: sessions,
+  boundChatIdForSession: feishu.boundChatIdForSession,
+  bindSessionToChat: feishu.bindSessionToChat,
+  readChat: feishu.readBoundChat,
+  tempLeaseChatId: name => feishu.listTempSessionLeases().find(lease => lease.sessionName === name)?.chatId ?? null,
+  runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
+  sendText: feishu.sendText,
+  persistRecovery: () => sessionRecovery.persist(),
+  log,
+  logError,
+})
 
 async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> {
   const message = data?.message
@@ -563,7 +591,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
     return
   }
   const sessionName = feishu.sanitizeSessionName(groupName)
-  feishu.bindSessionToChat(sessionName, chatId)
+  // 改绑与 `bind` 都在建 Session、记活跃时间和执行命令之前：被拒的同名群不建会话、不接走恢复意图。
+  if (!await chatBinding.admit(chatId, sessionName, message.message_type === 'text' ? String(contentObjForDebug.text ?? '') : '')) return
   const session = sessionFor(chatId, sessionName)
   try { sessionActivity.recordUserMessage(chatId, createTime, receivedAt) }
   catch (error) {
@@ -773,7 +802,8 @@ async function publishCardActionResult(data: any, result: any): Promise<void> {
 
 async function publishCardActionFailure(data: any, error: unknown): Promise<void> {
   const kind = String(data?.action?.value?.kind ?? 'unknown')
-  const detail = error instanceof Error ? error.message : String(error)
+  // 回执留在群里：飞书拒绝原文可能回显成员 ID，同「消息处理出错」一样先去掉。
+  const detail = redactMemberIds(error instanceof Error ? error.message : String(error))
   await sendActionReceipt(
     String(data?.__cardActionChatId ?? data?.context?.open_chat_id ?? ''),
     `❌ ${cardActionLabel(kind)}失败: ${detail}`,
@@ -792,10 +822,12 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
     }
     return String(data?.context?.open_chat_id ?? '') || '__notify_global__'
   },
-  execute: data => {
+  execute: (data, answer) => {
     if (shutdownRequested) sessions.get(String(data?.context?.open_chat_id ?? ''))?.closeModelSettingsChanges()
-    return handleCardAction(data)
+    return handleCardAction(data, answer)
   },
+  // 单聊面板刷新的应答先等面板读完（飞书要求约 3 秒内应答）：读完了卡片与「✅ 刷新完成」随应答一起落地。
+  answerWithinMs: data => data?.action?.value?.kind === 'p2p_panel_refresh' ? P2P_REFRESH_ANSWER_MS : null,
   present: publishCardActionResult,
   presentExecutionFailure: async (data, error) => {
     logError('daemon.card_action.failed', error)
@@ -833,12 +865,12 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
     logError('daemon.card_action.background_failed', error)
   },
   responses: {
-    accepted: data => ({
-      toast: {
-        type: 'info',
-        content: `⏳ ${cardActionLabel(String(data?.action?.value?.kind ?? 'unknown'))}已接收，后台处理中…`,
-      },
-    }),
+    accepted: data => {
+      const kind = String(data?.action?.value?.kind ?? 'unknown')
+      // 单聊面板刷新的应答在等面板（answerWithinMs）：到期还没读完才回这句，读完后原卡自动更新。
+      if (kind === 'p2p_panel_refresh') return { toast: { type: 'info', content: P2P_REFRESH_SLOW_TOAST } }
+      return { toast: { type: 'info', content: `⏳ ${cardActionLabel(kind)}已接收，后台处理中…` } }
+    },
     inflight: () => ({ toast: { type: 'info', content: '相同操作正在处理…' } }),
     completed: () => ({
       toast: {
@@ -851,11 +883,11 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
   },
 })
 
-function acceptCardAction(data: any): object {
+function acceptCardAction(data: any): object | Promise<object> {
   return cardActionAdmission.accept(data)
 }
 
-async function handleCardAction(data: any): Promise<any> {
+async function handleCardAction(data: any, answer: CardActionAnswer<object> = async () => false): Promise<any> {
   const action = data?.action
   const value = action?.value
   if (!value?.kind) return
@@ -869,14 +901,19 @@ async function handleCardAction(data: any): Promise<any> {
     return withBusinessOutcome({ toast: { type: 'success', content: cancelled ? '项目任务已停止' : '项目任务已结束' } }, true)
   }
 
-  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，原卡能更新就原地更新，不能就发新的；
-  // 结果由面板模块自己呈现（更新、新卡或文字说明），不再发通用回执。只读：不建会话、不写状态。
+  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，期限内读完就随应答换卡并弹「✅ 刷新完成」，
+  // 否则读完后原地更新，不能就发新的；结果由面板模块自己呈现（应答、更新、新卡或文字说明），不再发通用回执。
+  // 只读：不建会话、不写状态。
   if (value.kind === 'p2p_panel_refresh') {
-    // 面板只发在单聊里；出现在群里的（例如转发后仍可点）不在群里重读谁的面板。
-    if (sessions.has(chatId) || feishu.chatNameCache.has(chatId)) {
-      return withBusinessOutcome({ toast: { type: 'error', content: '单聊面板只能在单聊里刷新' } }, false)
+    // 面板只发在单聊里，按钮绑定发出它的单聊：转发到群里或别处的卡不在那里重读谁的面板；
+    // 没绑定的旧面板实时核对是不是单聊，核对不了也拒绝。拒绝同样弹在应答里，应答已按期限发出才由通用回执发文字。
+    const refusal = await p2pRefreshRefusal(value, chatId, p2pPanelDeps)
+    if (refusal) {
+      const response = p2pRefreshResponse({ error: refusal })
+      return withBusinessOutcome(await answer(response) ? { __cardActionPresented: true } : response, false)
     }
-    const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps)
+    const outcome = await refreshP2pPanel(chatId, String(data?.context?.open_message_id ?? ''), userId, p2pPanelDeps,
+      reply => answer(p2pRefreshResponse(reply)))
     return withBusinessOutcome({ __cardActionPresented: true }, outcome !== 'failed')
   }
 
@@ -1245,7 +1282,7 @@ async function pushNotifyCallbackPhase2(
       try {
         await sendActionReceipt(
           reg.chatId,
-          `⚠️ 通知反馈${outcome === 'retry' ? '失败且结果卡更新失败，可重新点击' : outcome === 'unknown' ? '送达状态未知且结果卡更新失败，禁止自动重试' : '已执行，但结果卡更新失败'}: ${e instanceof Error ? e.message : e}`,
+          `⚠️ 通知反馈${outcome === 'retry' ? '失败且结果卡更新失败，可重新点击' : outcome === 'unknown' ? '送达状态未知且结果卡更新失败，禁止自动重试' : '已执行，但结果卡更新失败'}: ${redactMemberIds(e instanceof Error ? e.message : String(e))}`,
         )
       } catch (receiptError) {
         logError('daemon.notify_callback.fallback_receipt_failed', receiptError)
@@ -1437,6 +1474,11 @@ async function boot(): Promise<void> {
     try { unlinkSync(DEBUG_SOCK_FILE) } catch {}
   }
   sessionRecovery.load()
+  // /notify 与 Agent API 共用 [notify] 端口，Agent 拿到的就是这个地址：先于预热、恢复会话、开放 WS 与调试入口绑定。
+  // 端口被别的进程占着（或无法监听）就让启动失败、非零退出，由服务管理器重试，凭据与通知正文不会发给占着端口的进程，
+  // 每次重试也不先跑一遍目录与额度查询。已连上的请求等到下面接好路由才处理。
+  const notifyListener = await listenNotifyServer(config.notify.bind, config.notify.port)
+  if (shutdownRequested) return
   // token source registry 先于 session 构建填充:session 构造会查 registry 推导 tokenSourceId。
   // config.toml [token_source.*] 在此落地为可用的 TokenSource。
   const { buildTokenSourcesFromConfig } = await import('./src/token-source-builtins')
@@ -1587,6 +1629,8 @@ async function boot(): Promise<void> {
     'card.action.trigger': async (d: any) => {
       // Synchronous acceptance only: reserve the per-chat actor and dedupe
       // slots before returning, then let the queued handler start next task.
+      // The SDK awaits the result, so an action that answers its own ACK (the
+      // 1:1 panel refresh) returns a promise settled within its answer budget.
       return acceptCardAction(d)
     },
   })
@@ -1666,6 +1710,10 @@ async function boot(): Promise<void> {
       clearTimeout(scheduledRebuildTimer)
       scheduledRebuildTimer = null
       scheduledRebuildDueAt = 0
+      scheduledRebuildReason = ''
+      // A direct rebuild (sdk-error, watchdog) replaces the pending one but still owes its verification.
+      verifyAfter ||= scheduledRebuildVerifyAfter
+      scheduledRebuildVerifyAfter = false
     }
     rebuilding = true
     consecRebuilds++
@@ -1748,9 +1796,7 @@ async function boot(): Promise<void> {
   }
   const recoveredCallbacks = loadCallbacks()
   const projectClient = createAgentProjectClient(agentApiUrl(config.notify.bind, config.notify.port))
-  startNotifyServer({
-    bind: config.notify.bind,
-    port: config.notify.port,
+  notifyListener.serve({
     extraHandler: (req, res, url) => handleAgentRequest(req, res, url, {
       service: agentService,
       authorizeProject: (capability, project) => acceptsProjectCapability(projectClient, capability)
@@ -1803,6 +1849,6 @@ async function boot(): Promise<void> {
 // before this point must use the bootstrap handler instead of partial cleanup.
 finishStartupLogging()
 boot().catch(e => {
-  logError('daemon.boot.failed', e)
+  reportBootFailure(e)
   void requestShutdown('boot_fatal', 1)
 })

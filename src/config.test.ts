@@ -175,13 +175,27 @@ describe('TOML scalar parsing', () => {
     expect(JSON.parse(result.stdout).feishu.app_secret).toBe('sec#ret')
   })
 
+  test('a quoted table name with ] is a table of its own; its keys never land in the table above', () => {
+    const result = loadFreshConfig(`
+      [codex.env]
+      CODEX_FLAG = "1"
+      [projects."repo[wt]"] # worktree
+      cwd = "/abs/repo[wt]"
+    `)
+    expect(result.exitCode, result.stderr).toBe(0)
+    const parsed = JSON.parse(result.stdout)
+    expect(parsed.codex.env).toEqual({ CODEX_FLAG: '1' })
+    expect(Object.values(parsed.projects)).toEqual([{ cwd: '/abs/repo[wt]' }])
+  })
+
   test('accepts only loopback notify binds', () => {
     for (const [bind, expected] of [['127.0.0.1', '127.0.0.1'], ['::1', '::1'], ['[::1]', '::1'], ['localhost', 'localhost']] as const) {
       const result = loadFreshConfig(`[notify]\nbind = "${bind}"`)
       expect(result.exitCode, `${bind}: ${result.stderr}`).toBe(0)
       expect(JSON.parse(result.stdout).notify.bind).toBe(expected)
     }
-    for (const bind of ['0.0.0.0', '::', '192.168.1.10', 'example.com']) {
+    // A `*.localhost` name is loopback only for RFC 6761 resolvers; the Agent API URL would not be trusted.
+    for (const bind of ['0.0.0.0', '::', '192.168.1.10', 'example.com', 'notify.localhost']) {
       const result = loadFreshConfig(`[notify]\nbind = "${bind}"`)
       expect(result.exitCode, bind).not.toBe(0)
       expect(result.stderr).toContain('must be a loopback address')

@@ -35,6 +35,14 @@ export function validateCardActionAdmission(data: any): string | null {
   return null
 }
 
+/** `enqueueWithin` gave up its slot: the target key stayed busy past the bound and the task did not run. */
+export class ActorWaitTimeoutError extends Error {
+  constructor(readonly waitMs: number) {
+    super(`目标群还有正在处理的消息或操作，${Math.round(waitMs / 1000)} 秒内没有轮到；请稍后重试`)
+    this.name = 'ActorWaitTimeoutError'
+  }
+}
+
 /** Per-key actor used by both chat messages and card actions. Each key is
  * strictly FIFO while unrelated chats remain concurrent. */
 export class PerKeyActor {
@@ -63,6 +71,31 @@ export class PerKeyActor {
     return admitted.accepted
       ? admitted.completion
       : Promise.reject(new Error(`per-key actor ${admitted.reason}`))
+  }
+
+  /** Run `task` in this key's FIFO on behalf of another key's task (a wt deletion entering the groups it removes).
+   * Holding one key while waiting for another can form a cycle, so the wait is bounded: past `waitMs` the slot is
+   * given up — the task never runs — and the call rejects with ActorWaitTimeoutError. Once started it runs to the end. */
+  enqueueWithin<T>(keyRaw: string, task: () => Promise<T>, waitMs: number): Promise<T> {
+    let state: 'waiting' | 'running' | 'abandoned' = 'waiting'
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const completion = this.enqueue(keyRaw, async () => {
+      if (state === 'abandoned') return undefined as T
+      state = 'running'
+      clearTimeout(timer)
+      return task()
+    })
+    return new Promise<T>((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (state !== 'waiting') return
+        state = 'abandoned'
+        reject(new ActorWaitTimeoutError(waitMs))
+      }, waitMs)
+      completion.then(value => { if (state === 'running') resolve(value) }, error => {
+        clearTimeout(timer)
+        if (state !== 'abandoned') reject(error)
+      })
+    })
   }
 
   /** Stop accepting new roots synchronously. Already-admitted tails keep
@@ -248,9 +281,40 @@ export function cardActionDedupeKey(data: any): string {
 }
 
 /** Ensure the dispatcher can resolve and the SDK can send its toast ACK before
- * any queued handler is allowed to patch the original card. */
+ * any queued handler is allowed to patch the original card. An action whose ACK
+ * waits for its handler skips this wait (its ACK is still open); its `answer`
+ * resolves only after it instead. */
 export function afterCardActionAck(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 0))
+}
+
+/** Lets a handler whose ACK waits for it (`answerWithinMs`) answer the callback
+ * itself: a card swap and/or toast while the ACK is still open. Resolves true
+ * once that response is the ACK and has been handed to the dispatcher (one tick
+ * later, so the original card may be patched from then on); false when the ACK
+ * already went out (the wait ran out, or the action never waits) and the handler
+ * presents its result itself. */
+export type CardActionAnswer<TResponse> = (response: TResponse) => Promise<boolean>
+
+interface PendingAnswer<TResponse> {
+  readonly response: Promise<TResponse>
+  /** ACK with `response` if it is still open; false once it has been given. */
+  give(response: TResponse): boolean
+}
+
+function pendingAnswer<TResponse>(waitMs: number, fallback: () => TResponse): PendingAnswer<TResponse> {
+  let resolve!: (response: TResponse) => void
+  const response = new Promise<TResponse>(done => { resolve = done })
+  let open = true
+  const give = (value: TResponse): boolean => {
+    if (!open) return false
+    open = false
+    clearTimeout(timer)
+    resolve(value)
+    return true
+  }
+  const timer = setTimeout(() => { give(fallback()) }, waitMs)
+  return { response, give }
 }
 
 export interface CardActionAdmissionResponses<TResponse> {
@@ -267,7 +331,7 @@ export interface CardActionAdmissionDeps<TResult, TResponse> {
   /** Ordinary actions use chat_id; callback-only notifications may supply a
    * dedicated non-empty scope when Feishu omitted chat context. */
   scope(data: any): string
-  execute(data: any): Promise<TResult>
+  execute(data: any, answer: CardActionAnswer<TResponse>): Promise<TResult>
   present(data: any, result: TResult): Promise<void>
   presentExecutionFailure(data: any, error: unknown): Promise<void>
   presentPresentationFailure(data: any, error: unknown): Promise<void>
@@ -275,14 +339,20 @@ export interface CardActionAdmissionDeps<TResult, TResponse> {
   completion(data: any, result: TResult): Promise<ActionCompletion> | null
   track(work: Promise<unknown>): void
   afterAck?: () => Promise<void>
+  /** How long an accepted action's ACK may wait for its handler to `answer` it
+   * (Feishu wants the reply within about 3 s), or null to ACK at once. When the
+   * wait runs out, or the handler finishes without answering, the ACK is
+   * `responses.accepted`. */
+  answerWithinMs?(data: any): number | null
   onBackgroundError?: (error: unknown) => void
   responses: CardActionAdmissionResponses<TResponse>
 }
 
 export interface CardActionAdmission<TResponse> {
   /** Synchronous admission: validates, claims idempotency keys and registers
-   * the complete actor promise before returning the Feishu ACK. */
-  accept(data: any): TResponse
+   * the complete actor promise before returning the Feishu ACK — or, for an
+   * action that waits for its handler's answer, a promise of it. */
+  accept(data: any): TResponse | Promise<TResponse>
 }
 
 function settleAction(
@@ -310,7 +380,7 @@ export function createCardActionAdmission<TResult, TResponse>(
   }
 
   return {
-    accept(data: any): TResponse {
+    accept(data: any): TResponse | Promise<TResponse> {
       if (!deps.actor.isAccepting()) return deps.responses.closed(data)
       const admissionError = validateCardActionAdmission(data)
       if (admissionError) return deps.responses.invalid(data, admissionError)
@@ -323,25 +393,43 @@ export function createCardActionAdmission<TResult, TResponse>(
       if (claim === 'inflight') return deps.responses.inflight(data)
       if (claim === 'completed') return deps.responses.completed(data)
 
+      const waitMs = deps.answerWithinMs?.(data) ?? null
+      const early = waitMs === null ? null : pendingAnswer(waitMs, () => deps.responses.accepted(data))
+      const answer: CardActionAnswer<TResponse> = async response => {
+        const given = early?.give(response) ?? false
+        // Either way the ACK is out of the handler's hands now; patch the card only after the dispatcher sent it.
+        await afterAck().catch(report)
+        return given
+      }
+      // A handler that finished (or threw) without answering: ACK now, before anything is presented.
+      const closeAnswer = async (): Promise<void> => {
+        if (early?.give(deps.responses.accepted(data))) await afterAck().catch(report)
+      }
+
       const admitted = deps.actor.tryEnqueue(deps.scope(data), async () => {
-        try {
-          await afterAck()
-        } catch (error) {
-          deps.deduper.failAll(keys)
-          report(error)
-          return
+        // An ACK that waits for the handler is still open here; the handler answers it.
+        if (!early) {
+          try {
+            await afterAck()
+          } catch (error) {
+            deps.deduper.failAll(keys)
+            report(error)
+            return
+          }
         }
 
         let result: TResult
         try {
-          result = await deps.execute(data)
+          result = await deps.execute(data, answer)
         } catch (error) {
           // The handler may have thrown after an external side effect. Keep a
           // short tombstone for both keys rather than risking destructive replay.
           settleAction(deps.deduper, identity, true)
+          await closeAnswer()
           await bestEffort(() => deps.presentExecutionFailure(data, error))
           return
         }
+        await closeAnswer()
 
         await bestEffort(async () => {
           try {
@@ -375,12 +463,14 @@ export function createCardActionAdmission<TResult, TResponse>(
       })
 
       if (!admitted.accepted) {
+        const closed = deps.responses.closed(data)
+        early?.give(closed)
         deps.deduper.failAll(keys)
-        return deps.responses.closed(data)
+        return closed
       }
       deps.track(admitted.completion)
       void admitted.completion.catch(report)
-      return deps.responses.accepted(data)
+      return early ? early.response : deps.responses.accepted(data)
     },
   }
 }

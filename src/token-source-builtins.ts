@@ -13,7 +13,7 @@ import { readClaudeSettingsEnv } from './glm-usage'
 import { withModelVisibility } from './token-source-visibility'
 import { sharedTokenSourceConfigs } from './token-source-accounts'
 import { cachedTokenSource, disposeCachedTokenSource } from './token-source-cache'
-import { buildRelayTokenSource, relayAgentTargets } from './token-source-relay'
+import { buildRelayTokenSource, relayAgentTargets, relayCodexProviderConflicts } from './token-source-relay'
 
 // provider 模块 —— import 即登记到 factory registry(副作用)。
 import './token-source-codex'
@@ -50,17 +50,20 @@ export function buildTokenSourcesFromConfig(): number {
     }
     return { cfg, detected, create, initial: create() }
   })
+  // Codex views of sites sharing a provider id fail explicitly; their other views are unaffected.
+  const providerConflicts = relayCodexProviderConflicts(config.relays ?? {})
   const relayDefinitions = Object.entries(config.relays ?? {}).flatMap(([siteId, relay]) =>
     relayAgentTargets(relay).map(agent => {
+      const conflicts = agent === 'codex' ? providerConflicts.get(siteId) : undefined
       const create = () => {
-        const source = buildRelayTokenSource(siteId, relay, agent)
+        const source = buildRelayTokenSource(siteId, relay, agent, undefined, conflicts)
         source.spawnRevision = JSON.stringify([siteId, relay, agent])
         return source
       }
-      return { cfg: relay as unknown as TokenSourceConfig, detected: null, create, initial: create(), relay: true }
+      return { cfg: relay as unknown as TokenSourceConfig, detected: null, create, initial: create(), relay: true, conflicts }
     }))
-  const allDefinitions = [...definitions.map(item => ({ ...item, relay: false })), ...relayDefinitions]
-  const sources = allDefinitions.map(({ cfg, detected, create, initial }) => {
+  const allDefinitions = [...definitions.map(item => ({ ...item, relay: false, conflicts: undefined })), ...relayDefinitions]
+  const sources = allDefinitions.map(({ cfg, detected, create, initial, conflicts }) => {
     const routing = (value: Partial<TokenSourceConfig> | null) => {
       const { display, model, effort, models, hidden_models, shown_models, custom_models, slots, default: _default, ...identity } = value ?? {}
       return identity
@@ -68,9 +71,11 @@ export function buildTokenSourcesFromConfig(): number {
     const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value, (_key, item) =>
       item && typeof item === 'object' && !Array.isArray(item)
         ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b))) : item)).digest('hex')
+    // A collision that appears or goes away elsewhere in config rebuilds the view instead of reusing it.
+    const collision = conflicts ? [conflicts] : []
     return cachedTokenSource(create, cfg,
-      hash([initial.id, routing(cfg), routing(detected)]),
-      hash([cfg, detected]), previous.get(initial.id))
+      hash([initial.id, routing(cfg), routing(detected), ...collision]),
+      hash([cfg, detected, ...collision]), previous.get(initial.id))
   })
   resetTokenSourceRegistry()
   for (const s of sources) registerTokenSource(s)

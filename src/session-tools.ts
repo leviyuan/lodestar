@@ -476,8 +476,20 @@ export function rebuildToolsOnRotate(
     const ni = turn.toolCount++
     turn.toolByUseId.set(useId, { ...meta, i: ni })
     const status: '⏳' | '✅' | '❌' = !done ? '⏳' : (isError ? '❌' : '✅')
-    void cardkit.addElement(newCardId, cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
+    const interactive = done ? null : pendingInteractionElement(s, useId, meta.name, input, ni)
+    void cardkit.addElement(newCardId, interactive ?? cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
       type: 'insert_before', targetElementId: taskLiveAnchor(turn),
     })
   }
+}
+
+/** 换卡时还在等用户的提问与审批：新卡上照样重建按钮（回调只认 tool_use_id / request_id，新旧卡的按钮都有效）。
+ * 旧卡上这一项可能根本没写进去——换卡往往正是它撞上了容量上限——只搬一个普通工具面板，两张卡就都没有按钮可点。 */
+function pendingInteractionElement(s: Session, toolUseId: string, name: string, input: any, i: number): object | null {
+  const ask = name === 'AskUserQuestion' ? s.pendingAsks.get(toolUseId) : undefined
+  if (ask) return cards.askUserQuestionElement(i, toolUseId, ask.questions, ask.currentIdx === undefined ? '✅' : '🤔', askRenderState(s, toolUseId))
+  for (const [requestId, pending] of s.pendingPermissions) {
+    if (pending.toolUseId === toolUseId) return cards.toolCallPermissionElement(i, name, input, requestId)
+  }
+  return null
 }

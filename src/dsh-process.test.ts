@@ -657,6 +657,27 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(await result).toMatchObject({ is_error: false })
   }, 30_000)
 
+  test('an interrupt that reaches an idle session (before the first turn, after one ends) is accepted and leaves the process usable', async () => {
+    const f = await fixture(() => completion({ content: 'still usable' }))
+    const proc = f.processFor()
+    const errors: Error[] = []
+    proc.on('error', error => errors.push(error))
+    await proc.initializationPromise()
+    proc.sendInterrupt()
+    let done = nextResult(proc)
+    proc.sendUserText('first task')
+    expect(await done).toMatchObject({ is_error: false })
+    proc.sendInterrupt()
+    proc.sendInterrupt()
+    await Bun.sleep(200)
+    expect(errors).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+    done = nextResult(proc)
+    proc.sendUserText('second task')
+    expect(await done).toMatchObject({ is_error: false })
+    expect(f.requests).toHaveLength(2)
+  }, 30_000)
+
   test('steering is unavailable before startup and while idle without submitting a prompt', async () => {
     const f = await fixture(() => completion({ content: 'ordinary task completed' }))
     const proc = f.processFor()

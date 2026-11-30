@@ -24,7 +24,7 @@ import { fakeAgyCase, writeFakeAgy, type FakeAgyLogEntry } from './agy-test-fake
 import { agyFailureText, agyStderrTail } from './agy'
 import { AgyAcpConnection } from './agy-acp'
 import { rememberedAgyTier } from './agy-usage'
-import { NothingToCompactError } from './agent-process'
+import { AnswerNotRepresentableError, NothingToCompactError } from './agent-process'
 
 const root = mkdtempSync(join(tmpdir(), 'lodestar-agy-process-'))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
@@ -249,6 +249,9 @@ describe('AgyProcess launch and handshake', () => {
     proc.sendUserText('第一条')
     await waitFor(() => named(events, 'result').length === 1)
     expect(named(events, 'result')[0].error).toContain('切换模型 gemini-4-neon-xhigh 失败：Unknown model ID: gemini-4-neon-xhigh (code -32602)')
+    // 会话已在 agy 里建好，但 prompt 没发出：不公布为续接点，委派调用仍能据 openedSessionId 登记它。
+    expect(proc.sessionId).toBeNull()
+    expect(proc.openedSessionId).toBe('sess-1')
     await proc.setModelSettings('gemini-4-carbon', 'high')
     proc.sendUserText('第二条')
     await waitFor(() => named(events, 'result').length === 2)
@@ -295,6 +298,28 @@ describe('AgyProcess launch and handshake', () => {
     expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success' })
     await proc.kill(1_000)
   }, 15_000)
+
+  test('a session/new that fails only after its interrupted turn was settled still stops that agy; the next message starts a clean one', async () => {
+    // 第一轮按打断结算之后 session/new 才超时：没有回合在等它，失败的进程也不能留作当前进程（同首轮建会话失败）。
+    const { proc, fake, events } = launch({ spawns: [{ newDelayMs: 6_000 }, {}], prompts: [{ events: [text('新进程里建好了。')] }] },
+      { timing: { ...TIMING, handshakeTimeoutMs: 2_000 } })
+    proc.sendInitialize()
+    await proc.initializationPromise()
+    proc.sendUserText('第一条')
+    await waitFor(() => requestsOf(fake.log(), 'session/new').length === 1)
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1, 5_000)
+    expect(named(events, 'result')[0]).toMatchObject({ subtype: 'interrupted' })
+    await waitFor(() => fake.log().some(entry => entry.type === 'acp-stdin-closed' && entry.index === 0), 6_000)
+    proc.sendUserText('第二条')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    expect(named(events, 'result')[1]).toMatchObject({ subtype: 'success' })
+    const log = fake.log()
+    expect(spawnsOf(log)).toHaveLength(2)
+    expect(requestsOf(log, 'session/new')).toHaveLength(2)
+    expect(proc.sessionId).toBe('sess-2')
+    expect(named(events, 'exit')).toEqual([])
+  }, 20_000)
 
   test('a model chosen before the first message is applied once, right after the session is opened', async () => {
     const { proc, fake, events } = launch({ prompts: [{}] })
@@ -555,6 +580,23 @@ describe('AgyProcess turns', () => {
     expect(named(events, 'result')[0]).toMatchObject({ is_error: false, usage: turnUsage(1) })
   })
 
+  test('a rejected steer does not confirm the steer after it: when agy rejects that one too it is reported, not counted as consumed', async () => {
+    const { proc, events } = launch({ prompts: [
+      { events: [text('处理中'), { delayMs: 300 }, text('完成')] },
+      { reject: { code: -32602, message: 'invalid prompt content' } },
+      { reject: { code: -32602, message: 'invalid image' } },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'assistant_text').length === 1)
+    expect(await proc.steerUserText('补充一', [], 'input-1')).toBe(true)
+    expect(await proc.steerUserText('补充二', [], 'input-2')).toBe(true)
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'turn_input_error').map(event => event.inputId)).toEqual(['input-1', 'input-2'])
+    expect(named(events, 'user_input_consumed')).toEqual([])
+    expect(named(events, 'result')[0]).toMatchObject({ is_error: false, usage: turnUsage(1) })
+  })
+
   test('stop cancels the native turn with session/cancel; the process keeps running and the next prompt runs in it', async () => {
     const shell = { CommandLine: 'sleep 20' }
     const { proc, fake, events } = launch({ prompts: [
@@ -613,10 +655,11 @@ describe('AgyProcess turns', () => {
     expect(promptsOf(fake.log())).toEqual([])
   })
 
-  test('model changes: idle applies at once with session/set_model, busy waits for the next prompt, a rejected model keeps the current one', async () => {
+  test('model changes: idle applies at once with session/set_model, a busy custom model is sent and confirmed when the turn ends, a rejected one keeps the current model', async () => {
     const { proc, fake, events } = launch({ badModels: ['broken-high'], prompts: [
       {}, { events: [{ delayMs: 300 }, text('慢')] }, {},
-    ] }, { resolveModelSlug: (model, effort) => model === 'missing' ? undefined : effort === 'default' ? model : `${model}-${effort}` })
+    ] }, { resolveModelSlug: (model, effort) => model === 'missing' ? undefined : effort === 'default' ? model : `${model}-${effort}`,
+      isCatalogModel: () => false })
     proc.sendInitialize()
     proc.sendUserText('一')
     await waitFor(() => named(events, 'result').length === 1)
@@ -627,16 +670,23 @@ describe('AgyProcess turns', () => {
 
     proc.sendUserText('二')
     await waitFor(() => named(events, 'turn_started').length === 2)
-    await proc.setModelSettings('gemini-3.8-flash', 'high')
-    // 运行中的这一轮保持原模型。
+    // 运行中的这一轮保持原模型；本轮结束后才下发，agy 确认之前 setModelSettings 不返回（Session 据此不保存选择）。
+    let confirmed = false
+    const busy = proc.setModelSettings('gemini-3.8-flash', 'high').then(() => { confirmed = true })
+    await sleep(50)
+    expect(confirmed).toBe(false)
     expect(requestsOf(fake.log(), 'session/set_model')).toHaveLength(2)
     expect(proc.lastModel).toBe('gemini-4-carbon')
-    await waitFor(() => named(events, 'result').length === 2)
+    await busy
+    expect(named(events, 'result')).toHaveLength(2)
+    expect(requestsOf(fake.log(), 'session/set_model').at(-1).params.modelId).toBe('gemini-3.8-flash-high')
+    expect(proc.lastModel).toBe('gemini-3.8-flash')
     proc.sendUserText('三')
     await waitFor(() => named(events, 'result').length === 3)
     const log = fake.log()
-    expect(requestsOf(log, 'session/set_model').at(-1).params.modelId).toBe('gemini-3.8-flash-high')
-    // set_model 先于第三个 prompt。
+    // 本轮结束、第三个 prompt 之前已下发，下一轮不再重复。
+    expect(requestsOf(log, 'session/set_model').map(message => message.params.modelId))
+      .toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-low', 'gemini-3.8-flash-high'])
     const methods = messagesOf(log).map(message => message.params?.modelId === 'gemini-3.8-flash-high' ? 'set:new' : message.method)
     expect(methods.indexOf('set:new')).toBeLessThan(methods.lastIndexOf('session/prompt'))
     expect(proc.lastModel).toBe('gemini-3.8-flash')
@@ -650,6 +700,127 @@ describe('AgyProcess turns', () => {
     proc.sendUserText('四')
     await waitFor(() => named(events, 'result').length === 4)
     expect(requestsOf(fake.log(), 'session/set_model').filter(message => message.params.modelId === 'broken-high')).toHaveLength(1)
+  })
+
+  test('a custom model chosen mid-turn that agy rejects after the process was replaced fails only the model change; the session keeps the model it had', async () => {
+    const { proc, fake, events } = launch({ badModels: ['broken-high'], prompts: [
+      { events: [{ waitForCancel: true }], onCancel: 'ignore' }, { events: [text('照常。')] },
+    ] }, { isCatalogModel: () => false })
+    proc.sendInitialize()
+    proc.sendUserText('卡住的任务')
+    await waitFor(() => promptsOf(fake.log()).length === 1)
+    // 执行中只记下；打断超时换掉进程后立即在续接的新进程里下发，agy 拒绝即 setModelSettings 失败，不等下一条消息。
+    const change = settle(proc.setModelSettings('broken', 'high'))
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 1, 4_000)
+    expect(String(await change)).toContain('Unknown model ID: broken-high')
+    expect(named(events, 'exit')).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    // 新进程续接时先回到原来确认过的模型，记下的新模型随后另行下发并被拒。
+    expect(spawnsOf(fake.log())).toHaveLength(2)
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId))
+      .toEqual(['gemini-4-neon-xhigh', 'gemini-4-neon-xhigh', 'broken-high'])
+    // 下一条消息照常在原模型上执行，不再下发被拒的模型。
+    proc.sendUserText('下一条')
+    await waitFor(() => named(events, 'result').length === 2, 8_000)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    expect(requestsOf(fake.log(), 'session/set_model').filter(message => message.params.modelId === 'broken-high')).toHaveLength(1)
+    expect(promptsOf(fake.log())).toHaveLength(2)
+    expect(spawnsOf(fake.log())).toHaveLength(2)
+  }, 15_000)
+
+  test('a custom model chosen mid-turn is confirmed only when agy takes it after the turn: a rejected one fails the change, the next turn stays on the confirmed model', async () => {
+    const { proc, fake, events } = launch({ badModels: ['broken-high'], prompts: [
+      { events: [text('处理中'), { delayMs: 300 }, text('完成')] }, { events: [text('二')] }, { events: [{ delayMs: 1_000 }, text('三')] },
+    ] }, { isCatalogModel: () => false })
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'turn_started').length === 1)
+    const rejected = settle(proc.setModelSettings('broken', 'high'))
+    await sleep(50)
+    // 本轮还在执行：什么都没下发（新会话只在建会话时下发过启动模型）。
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-neon-xhigh'])
+    expect(String(await rejected)).toContain('切换模型 broken-high 失败：Unknown model ID: broken-high')
+    expect(named(events, 'result')[0].is_error).toBe(false)
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    expect(proc.lastEffort).toBe('xhigh')
+    // 下一轮在确认过的模型上执行，不再下发被拒的模型。
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(named(events, 'result')[1].is_error).toBe(false)
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-neon-xhigh', 'broken-high'])
+    // kill 之前还没下发的设置以「进程已关闭」结束，不会悬着。
+    proc.sendUserText('三')
+    await waitFor(() => named(events, 'turn_started').length === 3)
+    const pending = settle(proc.setModelSettings('gemini-4-carbon', 'low'))
+    await proc.kill(1_000)
+    expect(String(await pending)).toContain('进程已关闭')
+    expect(requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)).toEqual(['gemini-4-neon-xhigh', 'broken-high'])
+    expect(spawnsOf(fake.log())).toHaveLength(1)
+  })
+
+  test('a catalog model chosen mid-turn returns at once, does not wait for the turn and is sent right before the next prompt', async () => {
+    const { proc, fake, events } = launch({ prompts: [
+      { events: [text('处理中'), { delayMs: 400 }, text('完成')] }, { events: [text('二')] },
+    ] }, { isCatalogModel: model => model === 'gemini-4-carbon' })
+    const setModel = () => requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)
+    proc.sendInitialize()
+    proc.sendUserText('一')
+    await waitFor(() => named(events, 'turn_started').length === 1)
+    await proc.setModelSettings('gemini-4-carbon', 'low')
+    // Returned while the turn still runs (Session saves it and holds no message); the running turn keeps its model.
+    expect(named(events, 'result')).toHaveLength(0)
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    await waitFor(() => named(events, 'result').length === 1)
+    await sleep(50)
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
+    proc.sendUserText('二')
+    await waitFor(() => named(events, 'result').length === 2)
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-low'])
+    const methods = messagesOf(fake.log()).map(message => message.params?.modelId === 'gemini-4-carbon-low' ? 'set:new' : message.method)
+    expect(methods.indexOf('set:new')).toBeLessThan(methods.lastIndexOf('session/prompt'))
+    expect(proc.lastModel).toBe('gemini-4-carbon')
+    expect(named(events, 'result')[1].is_error).toBe(false)
+  })
+
+  test('the first resume handshake keeps the model it started with: a custom model chosen meanwhile follows it, and a rejection does not fail startup', async () => {
+    const fake = fakeCase({ resumeDelayMs: 300, badModels: ['broken-high'], prompts: [{ events: [text('照常。')] }] })
+    const { proc, events } = start(fake, { launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
+      isCatalogModel: model => model !== 'broken' })
+    const setModel = () => requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)
+    proc.sendInitialize()
+    await waitFor(() => requestsOf(fake.log(), 'session/resume').length === 1)
+    // Chosen while session/resume is still pending: a custom id agy does not know.
+    const rejected = settle(proc.setModelSettings('broken', 'high'))
+    await proc.initializationPromise()
+    expect(String(await rejected)).toContain('Unknown model ID: broken-high')
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'broken-high'])
+    expect(proc.isAlive()).toBe(true)
+    expect(proc.sessionId).toBe('conv-saved')
+    expect(proc.lastModel).toBe('gemini-4-neon')
+    proc.sendUserText('继续')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(named(events, 'result')[0].is_error).toBe(false)
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'broken-high'])
+  })
+
+  test('a catalog model chosen during the first resume handshake returns at once and goes out before the first prompt', async () => {
+    const fake = fakeCase({ resumeDelayMs: 300, prompts: [{ events: [text('继续。')] }] })
+    const { proc, events } = start(fake, { launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } },
+      isCatalogModel: () => true })
+    const setModel = () => requestsOf(fake.log(), 'session/set_model').map(message => message.params.modelId)
+    proc.sendInitialize()
+    await waitFor(() => requestsOf(fake.log(), 'session/resume').length === 1)
+    await proc.setModelSettings('gemini-4-carbon', 'low')
+    expect(setModel()).toEqual([])
+    await proc.initializationPromise()
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
+    proc.sendUserText('继续')
+    await waitFor(() => named(events, 'result').length === 1)
+    expect(setModel()).toEqual(['gemini-4-neon-xhigh', 'gemini-4-carbon-low'])
+    expect(proc.lastModel).toBe('gemini-4-carbon')
   })
 
   test('thoughts become thinking progress and close the text block; plan updates become the turn plan', async () => {
@@ -1275,20 +1446,31 @@ describe('AgyProcess questions (ask_question → elicitation)', () => {
     expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([{ action: 'decline' }])
   })
 
-  test('an answer the form cannot carry declines the question and says why instead of dropping part of it', async () => {
+  test('an answer the form cannot carry is refused on the spot without answering agy; the question stays open for another answer', async () => {
     const optionsOnly = { type: 'object', properties: { q1: { type: 'string', title: '选哪个？', oneOf: [{ const: '1', title: '甲' }, { const: '2', title: '乙' }] } } }
     const { proc, fake, events } = launch({ prompts: [{ events: [
       { request: { method: 'elicitation/create', params: { toolCallId: 'call_o', mode: 'form', message: 'q', requestedSchema: optionsOnly } } },
-      text('按拒绝处理'),
+      text('收到'),
     ] }] })
     proc.sendInitialize()
     proc.sendUserText('问')
     await waitFor(() => named(events, 'can_use_tool').length === 1)
-    proc.sendPermissionResponse(named(events, 'can_use_tool')[0].request_id, 'allow', { updatedInput: { answers: { '选哪个？': '丙' } } })
+    const requestId = named(events, 'can_use_tool')[0].request_id
+    let refused: unknown = null
+    try { proc.sendPermissionResponse(requestId, 'allow', { updatedInput: { answers: { '选哪个？': '丙' } } }) }
+    catch (error) { refused = error }
+    // 不丢掉一部分、也不替调用方拒绝：主会话据此拒绝该提问，委派调用的 answer 据此报错。
+    expect(refused).toBeInstanceOf(AgyAnswerNotRepresentableError)
+    expect(refused).toBeInstanceOf(AnswerNotRepresentableError)
+    expect((refused as Error).message).toBe('「选哪个？」只能从选项中选择，没有自由回答：丙')
+    await sleep(50)
+    expect(answersOf(fake.log())).toEqual([])
+    expect(named(events, 'tool_result')).toEqual([])
+    expect(named(events, 'turn_input_error')).toEqual([])
+    proc.sendPermissionResponse(requestId, 'allow', { updatedInput: { answers: { '选哪个？': '乙' } } })
     await waitFor(() => named(events, 'result').length === 1)
-    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([{ action: 'decline' }])
-    expect(named(events, 'turn_input_error')).toEqual([{ error: '回答没有交给 Antigravity：「选哪个？」只能从选项中选择，没有自由回答：丙' }])
-    expect(named(events, 'tool_result').at(-1)).toMatchObject({ tool_use_id: 'call_o', is_error: true })
+    expect(answersOf(fake.log()).map(answer => answer.result)).toEqual([{ action: 'accept', content: { q1: '2' } }])
+    expect(named(events, 'result')[0].is_error).toBe(false)
   })
 
   test('a permission request is approved only once; otherwise rejected once, cancelled only without one-time options, never "always allow"', async () => {
@@ -1332,6 +1514,11 @@ describe('AgyProcess questions (ask_question → elicitation)', () => {
     expect(() => agyElicitationContent(noOther, { '要哪些？': '苹果, 葡萄' })).toThrow(AgyAnswerNotRepresentableError)
     expect(() => agyElicitationContent(multi, { 城市: '广州' })).toThrow('「城市」只能从选项中选择，没有自由回答：广州')
     expect(agyElicitationContent(noOther, { '要哪些？': '香蕉' })).toEqual({ q1: ['香蕉'] })
+    // 选项名本身带逗号、顿号：先认出完整的选项名，其余才按分隔符切开。
+    const commas = agyQuestionsFromSchema({ properties: { q1: { type: 'array', title: '去哪些城市？', items: { anyOf: [
+      { const: 'x', title: '北京, 上海' }, { const: 'y', title: '广州、深圳' }, { const: 'z', title: '杭州' }] } }, q1_other: { type: 'string' } } })
+    expect(agyElicitationContent(commas, { '去哪些城市？': '北京, 上海，广州、深圳、杭州' })).toEqual({ q1: ['x', 'y', 'z'] })
+    expect(agyElicitationContent(commas, { '去哪些城市？': '杭州, 成都，北京, 上海' })).toEqual({ q1: ['z', 'x'], q1_other: '成都' })
     expect(agyQuestionsFromSchema(null)).toEqual([])
   })
 })
@@ -1527,6 +1714,21 @@ describe('agy acp connection', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(order).toEqual(['response', 'notification'])
     expect(await conn.stop({ stdinMs: 500, termMs: 500, killMs: 500 })).toBe(true)
+  })
+
+  test('stderr is decoded as a stream: a character split across two pipe reads stays intact', async () => {
+    const server = join(root, 'split-stderr.js')
+    const text = 'AGY_ERROR: {"short_error":"认证失败，请重新登录"}'
+    const cut = Buffer.from('AGY_ERROR: {"short_error":"认', 'utf8').length + 1
+    writeFileSync(server, [
+      `const bytes = Buffer.from(${JSON.stringify(text)}, 'utf8')`,
+      `process.stderr.write(bytes.subarray(0, ${cut}))`,
+      `setTimeout(() => process.stderr.write(bytes.subarray(${cut}), () => process.exit(1)), 150)`,
+    ].join('\n'))
+    const conn = new AgyAcpConnection({ command: process.execPath, args: [server], cwd: root, env: { PATH: process.env.PATH } })
+    await conn.done
+    expect(conn.stderr).toBe(text)
+    expect(agyStderrTail(conn.stderr)).toEqual(['认证失败，请重新登录'])
   })
 })
 

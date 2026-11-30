@@ -72,6 +72,8 @@ POST /agents/relays/configure
 }
 \`\`\`
 
+\`site_id\` 只能用小写字母、数字、\`_\`、\`-\`、\`.\`：它会生成 Codex provider id，Codex 不接受大写，含大写的请求直接被拒绝。\`.\` 与 \`-\` 生成同一个 provider id（如 \`foo.bar\` 与 \`foo-bar\`），超长标识会被截断；与已有其他站点撞名的请求同样被拒绝，错误写明撞名站点，请换一个标识。
+
 接口会校验模型目录、原子保存配置、重建 Token Source registry，并立即刷新该站点的 Claude/Codex/DSH 视图。成功返回 \`sources\` 及每个来源的模型状态。不要再发送 restart。
 
 只重新读取配置并刷新已保存的站点时，使用：

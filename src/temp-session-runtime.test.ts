@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ConversationLaunch, ConversationRouting } from './conversation'
+import { ActorWaitTimeoutError } from './card-action-runtime'
 import {
   createTempSessionRuntime,
   type CreateTempSessionOptions,
@@ -81,6 +82,7 @@ interface HarnessOverrides {
   disband?: (sessionName: string, chatId: string) => Promise<{ chatId: string | null; disbanded: boolean; left?: boolean }>
   leased?: boolean
   clearState?: (sessionName: string) => void
+  runInChat?: (chatId: string, task: () => Promise<any>, events: string[]) => Promise<any>
 }
 
 function harness(overrides: HarnessOverrides = {}) {
@@ -134,6 +136,7 @@ function harness(overrides: HarnessOverrides = {}) {
     hasTempSessionLease: () => overrides.leased ?? true,
     replaceTurnAnchors: (_sessionName, _anchors, base) => { events.push(`anchors:${base?.kind ?? 'unknown'}`) },
     runExclusive: async (_chatId, task) => await task(),
+    ...(overrides.runInChat ? { runInChat: (chatId: string, task: () => Promise<any>) => overrides.runInChat!(chatId, task, events) } : {}),
     log: message => logs.push(message),
   })
   return { runtime, session, sessions, events, logs, stateClears, modes, owners, externals, leases }
@@ -363,6 +366,45 @@ describe('temporary session creation transaction', () => {
 })
 
 describe('temporary session disband transaction', () => {
+  test('a disband started from another group checks, stops and deletes inside the target group\'s actor', async () => {
+    const h = harness({ runInChat: async (chatId, task, events) => {
+      events.push(`enter:${chatId}`)
+      const result = await task()
+      events.push(`leave:${chatId}`)
+      return result
+    } })
+    h.sessions.set('chat-1', h.session)
+
+    expect(await h.runtime.disbandTempSession('project*0821-1200', 'chat-1', { lockTarget: true })).toEqual({ ok: true })
+    expect(h.events).toEqual(['enter:chat-1', 'stop', 'delete', 'registry:delete:chat-1', 'dispose', 'state:clear', 'leave:chat-1'])
+  })
+
+  test('a session started in the target group before the locked check is refused; bye there still stops and disbands it', async () => {
+    const h = harness({ runInChat: async (chatId, task, events) => { events.push(`enter:${chatId}`); return await task() } })
+    h.sessions.set('chat-1', h.session)
+    // A message cold-started the group between the wt deletion's first check and its turn in this group's actor.
+    h.session.running = true
+
+    const result = await h.runtime.disbandTempSession('project*0821-1200', 'chat-1', { lockTarget: true })
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe('临时群 project*0821-1200 的会话正在运行，请先在群里 stop 或 kill；未执行停止或删群')
+    expect(h.events).toEqual(['enter:chat-1'])
+    expect(h.sessions.get('chat-1')).toBe(h.session)
+    // bye runs in that group's own actor already: no entry, and a running session is stopped as before.
+    expect(await h.runtime.disbandTempSession('project*0821-1200', 'chat-1')).toEqual({ ok: true })
+    expect(h.events).toEqual(['enter:chat-1', 'stop', 'delete', 'registry:delete:chat-1', 'dispose', 'state:clear'])
+  })
+
+  test('a target group that stays busy past the bound fails the disband with nothing stopped or deleted', async () => {
+    const h = harness({ runInChat: async () => { throw new ActorWaitTimeoutError(30_000) } })
+    h.sessions.set('chat-1', h.session)
+
+    const result = await h.runtime.disbandTempSession('project*0821-1200', 'chat-1', { lockTarget: true })
+    expect(result).toEqual({ ok: false, error: '目标群还有正在处理的消息或操作，30 秒内没有轮到；请稍后重试；未执行停止或删群' })
+    expect(h.events).toEqual([])
+    expect(h.sessions.get('chat-1')).toBe(h.session)
+  })
+
   test('commits in stop → delete → registry/state order', async () => {
     const h = harness()
     h.sessions.set('chat-1', h.session)

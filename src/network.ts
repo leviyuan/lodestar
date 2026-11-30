@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import nodeFetch from 'node-fetch'
 import { HttpProxyAgent } from 'http-proxy-agent'
 import { HttpsProxyAgent } from 'https-proxy-agent'
-import { isLoopback, proxyForUrl } from './network-proxy'
+import { isLoopbackHost, proxyForUrl } from './network-proxy'
 
 const directHttp = new HttpAgent({ keepAlive: true })
 const directHttps = new HttpsAgent({ keepAlive: true })
@@ -88,7 +88,7 @@ async function request(input: string | URL, init: RequestInit, local: boolean, r
   let options: RequestInit = { ...init }
   for (let redirects = 0; ; redirects++) {
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error(`network: unsupported URL protocol ${url.protocol}`)
-    if (local && !isLoopback(url)) throw new Error('network: local request must remain on loopback')
+    if (local && !isLoopbackHost(url)) throw new Error('network: local request must remain on loopback')
     options.signal?.throwIfAborted()
     const proxy = local ? undefined : await resolve(url)
     const response = await transport(url, options, proxy)

@@ -103,6 +103,40 @@ describe('findReclaude', () => {
   })
 })
 
+test('on Windows the status query runs a .cmd shim through cmd.exe instead of spawning it directly (spawn EINVAL)', () => {
+  // Platform double in a child process: Node refuses to spawn a .cmd without a shell (spawn EINVAL),
+  // so the direct execFile used before fails there; cross-spawn routes it through cmd.exe.
+  const script = `
+    import assert from 'node:assert/strict'
+    import { createRequire } from 'node:module'
+    import { EventEmitter } from 'node:events'
+    import { PassThrough } from 'node:stream'
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+    delete process.env.comspec
+    const calls = []
+    // cross-spawn calls spawn on the shared CommonJS exports at call time.
+    const cp = createRequire(import.meta.url)('child_process')
+    cp.spawn = (command, args, options) => {
+      calls.push({ command, args, options })
+      const child = Object.assign(new EventEmitter(), { pid: 4321, exitCode: null, signalCode: null,
+        stdout: new PassThrough(), stderr: new PassThrough(), kill() { return true } })
+      setTimeout(() => { child.stdout.end(${JSON.stringify(JSON.stringify(status()))}); child.stderr.end(); child.emit('exit', 0, null); child.emit('close', 0, null) }, 5)
+      return child
+    }
+    cp.execFile = file => { throw Object.assign(new Error('spawn EINVAL: ' + file), { code: 'EINVAL' }) }
+    const { readReclaudeStatus } = await import(${JSON.stringify(join(import.meta.dir, 'reclaude.ts'))})
+    const parsed = await readReclaudeStatus('C:\\\\Users\\\\u\\\\AppData\\\\Roaming\\\\npm\\\\reclaude.cmd', { PATH: 'C:\\\\Windows' })
+    assert.equal(parsed.current.orgId, '7')
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].command, 'cmd.exe')
+    assert.deepEqual(calls[0].args.slice(0, 3), ['/d', '/s', '/c'])
+    assert.match(calls[0].args[3], /reclaude\\.cmd.*status.*--check.*--json/)
+    assert.equal(calls[0].options.windowsVerbatimArguments, true)
+  `
+  const result = Bun.spawnSync({ cmd: [process.execPath, '--eval', script], stdout: 'pipe', stderr: 'pipe' })
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+})
+
 describe.skipIf(process.platform === 'win32')('readReclaudeStatus', () => {
   function fake(name: string, body: string): string {
     const path = join(root, name)

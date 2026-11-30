@@ -1,10 +1,13 @@
-/** 给配置向导、群命令与模型目录共用的错误说明；保留诊断，但不回显凭据。 */
+import { redactUrlCredentials } from './agent-visible-text'
+
+/** 给配置向导、群命令与模型目录共用的错误说明；保留诊断，但不回显凭据（含代理等 URL 里的账号密码）。 */
 export function tokenSourceErrorMessage(error: unknown, secrets: Array<string | undefined> = []): string {
   let detail = error instanceof Error ? error.message : String(error)
   if (error instanceof Error && error.cause instanceof Error && !detail.includes(error.cause.message)) {
     detail += `；${error.cause.message}`
   }
   for (const secret of secrets) if (secret) detail = detail.replaceAll(secret, '[redacted]')
+  detail = redactUrlCredentials(detail)
   let hint = ''
   if (/HTTP 401\b|code=(?:401|1000|1001|1003|1005)\b|authentication_error/i.test(detail)) {
     hint = '认证失败，请检查 API Key 是否完整、有效，并确认 Key 与接口所属平台一致'

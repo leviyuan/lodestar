@@ -59,6 +59,10 @@ jobs:
           node --check dist/lodestar.js
           node --check dist/dsh-bridge.js
           node -e "Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('@larksuiteoapi/node-sdk'), import('cross-spawn')])"
+          # desc: 在最低支持版本上实际运行 CLI 分发（--version/--help 不读写配置与数据目录）
+          smoke_home="$(mktemp -d)"
+          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" node dist/lodestar.js --version
+          HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/config" XDG_DATA_HOME="$smoke_home/data" node dist/lodestar.js --help > /dev/null
 
   dependency-audit:
     name: Production dependency audit

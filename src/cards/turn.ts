@@ -78,7 +78,8 @@ function goalStatusLabel(s: string): string {
     case 'usageLimited': return '额度受限'
     case 'budgetLimited': return '预算受限'
     case 'complete':     return '已完成'
-    default:             return s
+    // 认不出的新状态照写原值（markdown 里由调用方经 sanitizeMarkdownForCardKit 转义），缺失写 MISS。
+    default:             return typeof s === 'string' && s.trim() ? s : 'MISS'
   }
 }
 
@@ -181,17 +182,18 @@ export function contextCompactionElement(i: number, notice: ContextCompactionNot
   }
 }
 
+/** 计划说明、步骤与草稿都是模型原文，净化后再进 Markdown。 */
 function renderPlanContent(plan: TurnPlanStep[], explanation?: string | null, draftText = ''): string {
   const lines = ['**📋 当前计划**']
   const cleanExplanation = explanation?.trim()
   if (cleanExplanation) {
     lines.push('')
-    lines.push(cleanExplanation)
+    lines.push(sanitizeMarkdownForCardKit(cleanExplanation))
   }
   if (plan.length > 0) {
     lines.push('')
     for (const item of plan) {
-      lines.push(`- ${planStatusIcon(item.status)} ${item.step}`)
+      lines.push(`- ${planStatusIcon(item.status)} ${sanitizeMarkdownForCardKit(item.step)}`)
     }
   } else {
     const draft = draftText.trim()
@@ -199,7 +201,7 @@ function renderPlanContent(plan: TurnPlanStep[], explanation?: string | null, dr
     if (draft) {
       lines.push('正在生成计划草稿...')
       lines.push('')
-      lines.push(draft)
+      lines.push(sanitizeMarkdownForCardKit(draft))
     } else {
       lines.push('--')
     }
@@ -257,9 +259,9 @@ export function goalElement(goal: ThreadGoal, elementId: string): object {
       ? ` / ${goal.tokenBudget}`
       : ' / MISS'
   const lines = [
-    `**🎯 当前目标** · ${goalStatusLabel(goal.status)}`,
+    `**🎯 当前目标** · ${sanitizeMarkdownForCardKit(goalStatusLabel(goal.status))}`,
     '',
-    goal.objective,
+    sanitizeMarkdownForCardKit(goal.objective),
     '',
     `- 用量: ${tokensUsed}${tokenBudget} tokens`,
     `- 用时: ${formatDuration(goal.timeUsedSeconds)}`,
@@ -407,18 +409,24 @@ export interface AskState {
   currentIdx?: number
   answered: Map<number, AskAnswered>
   waitingFor?: 'notification' | 'question'
+  /** 答完了却没有交给后端（Antigravity 的选项题答了选项之外的内容）：提问已被拒绝，终态写明原因。 */
+  failure?: string
 }
 
+/** Fixed text with nothing `sanitizeMarkdownForCardKit` would change. */
+const ASK_MULTI_SELECT_HINT = '_多选题：可直接在群里回复，多个选项用逗号分隔_'
+
 function askQuestionTitle(q: AskQuestion, questionIdx: number, total: number): string {
-  const label = q.question.trim() || `问题 ${questionIdx + 1}`
+  const label = q.question.trim() ? sanitizeMarkdownForCardKit(q.question.trim()) : `问题 ${questionIdx + 1}`
   return `${questionIdx + 1}/${total} · ${label}`
 }
 
+/** 回答是用户回复原文或模型给的选项，与选项行一样净化后再进 Markdown。 */
 function askAnswerValue(q: AskQuestion, picked?: AskAnswered): string {
   if (!picked) return '?'
-  return picked.customText
+  const answer = picked.customText
     ?? (picked.optionIdx !== undefined ? q.options[picked.optionIdx]?.label : undefined)
-    ?? '?'
+  return answer === undefined ? '?' : sanitizeMarkdownForCardKit(answer)
 }
 
 /** Render only the current question's clickable option rows. Historical
@@ -459,6 +467,7 @@ function renderAskTimeline(
   toolUseId: string,
   currentIdx: number | undefined,
   answered: Map<number, AskAnswered>,
+  answeredMark = '✅',
 ): any | null {
   if (questions.length === 0) return null
   const total = questions.length
@@ -470,12 +479,13 @@ function renderAskTimeline(
     const picked = answered.get(idx)
     if (picked) {
       const answer = askAnswerValue(q, picked)
-      const lines = [`**✅ ${title}**`, `**回答**：${answer}`]
+      const lines = [`**${answeredMark} ${title}**`, `**回答**：${answer}`]
       body.push({ tag: 'markdown', content: lines.join('\n') })
       continue
     }
     if (idx === currentIdx) {
-      body.push({ tag: 'markdown', content: `**🤔 ${title}**` })
+      // 选项按钮一次只交一个选项：多选题提示可以在群里一次回复多个。
+      body.push({ tag: 'markdown', content: `**🤔 ${title}**${q.multiSelect && q.options.length > 0 ? `\n${ASK_MULTI_SELECT_HINT}` : ''}` })
       if (q.options.length > 0) {
         body.push(...renderAskQuestionOptions(q, toolUseId, idx))
       }
@@ -522,8 +532,10 @@ export function askUserQuestionElement(
       ? '请先完成或取消通知回复，再回答这个问题。'
       : '先回答当前问题，再显示这个提问。' })
   } else if (isTerminal) {
-    headerText = `${status} 已回答 · ${total}/${total}`
-    bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered) ?? []))
+    const failure = state?.failure
+    headerText = failure ? `❌ 回答未送达 · ${total}/${total}` : `${status} 已回答 · ${total}/${total}`
+    bodyElements.push(...(renderAskTimeline(questions, toolUseId, currentIdx, answered, failure ? '❌' : '✅') ?? []))
+    if (failure) bodyElements.push({ tag: 'markdown', content: `**未送达**：${sanitizeMarkdownForCardKit(failure)}；已拒绝该提问` })
     const lastUser = [...answered.values()].reverse().find(a => a.user)?.user
     if (lastUser) {
       bodyElements.push({

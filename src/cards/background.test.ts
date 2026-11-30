@@ -419,6 +419,32 @@ describe('任务面板：标题简洁，详情折叠', () => {
     expect(body).not.toContain('检查步骤 1')
     expect(body).toContain('检查步骤 4')
   })
+  test('结果与失败原因按卡片 JSON 字节截断，一行任务连同所在卡片都不超过 30 KB', () => {
+    const steps = [1, 2, 3].map(i => ({ toolUseId: String(i), tool: 'Bash', brief: `检查步骤 ${i} ${'说明'.repeat(150)}` }))
+    const card = (t: BgTaskEntry) => ({ schema: '2.0', config: { update_multi: true }, body: { elements: [backgroundTaskPanel(t)] } })
+    for (const summary of [
+      `${'中文结论段落，包含“引号”与换行。\n'.repeat(3_000)}结果尾`,
+      `${'English result line with "quotes" and <tags> & more.\n'.repeat(3_000)}结果尾`,
+    ]) {
+      for (const error of [undefined, `失败原因 ${'E'.repeat(30_000)}原因尾`]) {
+        const t = mk({ id: 'big', type: 'subagent', status: error ? 'failed' : 'completed', description: '审查', summary, error,
+          prompt: '任务说明'.repeat(200), steps })
+        const content = (backgroundTaskPanel(t) as any).elements[0].content as string
+        expect(Buffer.byteLength(JSON.stringify(card(t)))).toBeLessThan(30_000)
+        expect(content).not.toContain('结果尾')
+        expect(content).not.toContain('原因尾')
+        expect(content.match(/…\n\n_结果超过卡片安全上限，已截断。_/g)).toHaveLength(error ? 2 : 1)
+        // 结果仍用掉大半预算，不是按字数一刀切到很短。
+        expect(Buffer.byteLength(content)).toBeGreaterThan(18_000)
+        if (error) expect(Math.max(...content.match(/E{100,}/g)!.map(run => run.length))).toBeLessThanOrEqual(6_000)
+      }
+    }
+    // 没超预算的结果完整展示，进度摘要仍是短摘要。
+    const done = (backgroundTaskPanel(mk({ id: 'small', status: 'completed', summary: `${'完整'.repeat(2_000)}结果尾` })) as any).elements[0].content
+    expect(done).toContain('结果尾')
+    expect(done).not.toContain('已截断')
+  })
+
   test('标题只展示状态与短说明，类型放入详情', () => {
     const t = mk({ id: 't1', type: 'subagent', description: '搜索认证', status: 'running', startedAt: 0, subagentType: 'Explore' })
     const panel = backgroundTaskPanel(t) as any

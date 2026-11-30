@@ -82,6 +82,39 @@ describe('sanitizeMarkdownForCardKit', () => {
     expect(sanitizeMarkdownForCardKit(src)).toBe(src)
   })
 
+  test('行首 ```foo``` 是行内代码，后文与反引号长度不配对的内容仍被清洗', () => {
+    expect(sanitizeMarkdownForCardKit('```npm test``` 跑完了\n<at id=all></at> ![x](img_key)'))
+      .toBe('```npm test``` 跑完了\n&lt;at id=all&gt;&lt;/at&gt; 🖼️ x (img_key)')
+    expect(sanitizeMarkdownForCardKit('`<at id=all></at>`` x')).toBe('`&lt;at id=all&gt;&lt;/at&gt;`` x')
+  })
+
+  test('代码区里的 <at 提及标签插零宽空格拆开，看起来不变；其他标签与正文照旧', () => {
+    const zwsp = String.fromCodePoint(0x200b)
+    const code = [
+      '```html', '<at id=all></at> <AT user_id="all">x</at> <at>y</at> <at/> <at\tid=1>', '<attr> <atx> <font color=\'red\'>z</font> <b>w</b>', '<at', '```',
+    ].join('\n')
+    const fenced = sanitizeMarkdownForCardKit(code)
+    expect(fenced.replaceAll(zwsp, '')).toBe(code)
+    expect(fenced).not.toMatch(/<at(?:[\s/>]|$)/im)
+    expect(fenced.split(zwsp)).toHaveLength(7)
+    expect(fenced).toContain(`<${zwsp}at id=all></at> <${zwsp}AT user_id="all">x</at> <${zwsp}at>y</at> <${zwsp}at/>`)
+    expect(fenced).toContain('<attr> <atx> <font color=\'red\'>z</font> <b>w</b>')
+    // 行内代码同样处理；正文里的标签照旧整体转义，不插零宽空格。
+    expect(sanitizeMarkdownForCardKit('运行 `<at id=all></at> & <b>` 后 <at id=all></at>'))
+      .toBe(`运行 \`<${zwsp}at id=all></at> & <b>\` 后 &lt;at id=all&gt;&lt;/at&gt;`)
+    expect(sanitizeMarkdownForCardKit('~~~\n<at id=all></at>\n~~~')).toBe(`~~~\n<${zwsp}at id=all></at>\n~~~`)
+    // 已拆开的不再重复插入。
+    expect(sanitizeMarkdownForCardKit(fenced)).toBe(fenced)
+  })
+
+  test('大量未闭合的公式定界符线性扫描，降级结果不变', () => {
+    const started = performance.now()
+    const text = `${'\\( x '.repeat(20_000)}\\(y\\)`
+    expect(sanitizeMarkdownForCardKit(text)).toBe(`\`${text.slice(2, -2).trim()}\``)
+    expect(sanitizeMarkdownForCardKit('\\[ x '.repeat(20_000))).toBe('\\[ x '.repeat(20_000))
+    expect(performance.now() - started).toBeLessThan(500)
+  })
+
   test('图片 url 含空格时保留完整(不截断到空白)', () => {
     const out = sanitizeMarkdownForCardKit('![diagram](https://example.com/my architecture.png)')
     expect(out).not.toMatch(/!\[/)
@@ -119,6 +152,12 @@ describe('downgradeExternalImagesForCardKit', () => {
     const src = "```\n![](https://x/y.png)\n<font color='red'>x</font>\n```"
     expect(downgradeExternalImagesForCardKit(src)).toBe(src)
   })
+
+  test('正文里有意写的 <at id=…> 保留，代码区里的 <at 拆开', () => {
+    const zwsp = String.fromCodePoint(0x200b)
+    expect(downgradeExternalImagesForCardKit('<at id=ou_owner></at> 请在群里回复\n`<at id=all></at>`'))
+      .toBe(`<at id=ou_owner></at> 请在群里回复\n\`<${zwsp}at id=all></at>\``)
+  })
 })
 
 describe('neutralizeMarkdownImagesInCard', () => {
@@ -141,6 +180,23 @@ describe('neutralizeMarkdownImagesInCard', () => {
     expect(markdown).toContain('img_key')
     expect(card.body.elements[1]).toEqual({ tag: 'img', img_key: 'img_v2_uploaded' })
   })
+
+  test('模板用 inlineCodeSpan / fencedCodeBlock 包的字面量在出口同样拆开 <at，正文提及与净化结果不变', () => {
+    const zwsp = String.fromCodePoint(0x200b)
+    const sanitized = sanitizeMarkdownForCardKit('```\n<at id=all></at>\n```\n正文 <at id=all></at>')
+    const card = neutralizeMarkdownImagesInCard({ body: { elements: [
+      { tag: 'markdown', content: '选项：`a`&#96;` <at id=all></at> `&#96;`b`' },
+      { tag: 'markdown', content: '````\n```\n<at id=all></at>\n````' },
+      { tag: 'markdown', content: '<at id=ou_owner></at> 请在群里发送一条文字消息作为回复。' },
+      { tag: 'markdown', content: sanitized },
+    ] } }) as any
+    expect(card.body.elements.map((element: any) => element.content)).toEqual([
+      `选项：\`a\`&#96;\` <${zwsp}at id=all></at> \`&#96;\`b\``,
+      `\`\`\`\`\n\`\`\`\n<${zwsp}at id=all></at>\n\`\`\`\``,
+      '<at id=ou_owner></at> 请在群里发送一条文字消息作为回复。',
+      sanitized,
+    ])
+  })
 })
 
 describe('latex downgrade for cardkit markdown', () => {
@@ -156,5 +212,21 @@ describe('latex downgrade for cardkit markdown', () => {
   })
   test('plain dollar amounts are not mangled', () => {
     expect(sanitizeMarkdownForCardKit('价格 $5 和 $10')).toBe('价格 $5 和 $10')
+  })
+  test('code made from a formula shows its source: entities are not decoded in Feishu code', () => {
+    const zwsp = String.fromCodePoint(0x200b)
+    expect(sanitizeMarkdownForCardKit('\\(a<b\\)')).toBe('`a<b`')
+    expect(sanitizeMarkdownForCardKit('$x_1<y \\& z$')).toBe('`x_1<y \\& z`')
+    expect(sanitizeMarkdownForCardKit('\\[a < b\\]')).toBe('\n```\na < b\n```\n')
+    expect(sanitizeMarkdownForCardKit('$$x > 0 \\& y$$')).toBe('\n```\nx > 0 \\& y\n```\n')
+    // Text around the formula, and a $…$ without math features, are prose and still escaped.
+    expect(sanitizeMarkdownForCardKit('a<b \\(c<d\\) e>f & $a<b$')).toBe('a&lt;b `c<d` e&gt;f &amp; $a&lt;b$')
+    // The formula code is code like any other: <at is split, image syntax stays literal.
+    expect(sanitizeMarkdownForCardKit('\\(<at id=all></at>\\) ![x](img_key)')).toBe(`\`<${zwsp}at id=all></at>\` 🖼️ x (img_key)`)
+    expect(sanitizeMarkdownForCardKit('$$![x](img_key)$$')).toBe('\n```\n![x](img_key)\n```\n')
+    // A backtick inside the formula ends its code early: what falls outside is escaped, never a live tag.
+    expect(sanitizeMarkdownForCardKit('\\(x`<font color=red>y</font>\\)')).toBe('`x`&lt;font color=red&gt;y&lt;/font&gt;`')
+    // A fence line inside a display formula opens real fenced code first; that formula is not downgraded.
+    expect(sanitizeMarkdownForCardKit('\\[a\n```\n<b>bold</b>\\]')).toBe('\\[a\n```\n<b>bold</b>\\]')
   })
 })

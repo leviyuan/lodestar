@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { bypassProxy, createProxyResolver, isLoopback, parseGnomeProxy, parseKdeProxy, parseMacProxy, parseWindowsProxy, readSystemProxySettings, resolveProxy } from './network-proxy'
+import { bypassProxy, createProxyResolver, isLoopback, isLoopbackHost, parseGnomeProxy, parseKdeProxy, parseMacProxy, parseWindowsProxy, readSystemProxySettings, resolveProxy } from './network-proxy'
 
 const target = new URL('https://openrouter.ai/api/v1/credits')
 const proxy = 'http://127.0.0.1:7890/'
@@ -26,6 +26,13 @@ describe('shared outbound proxy policy', () => {
       expect(await resolve(url)).toBeUndefined()
     }
     for (const host of ['localhost.example.com', '127.example.com', '[::2]']) expect(isLoopback(new URL(`http://${host}/`))).toBe(false)
+    // Owner-only local traffic: addresses and `localhost` itself; a `*.localhost` name may go to DNS.
+    for (const host of ['localhost', 'LOCALHOST', '127.0.0.1', '127.12.34.56', '[::1]', '[::ffff:127.0.0.1]']) {
+      expect(isLoopbackHost(new URL(`http://${host}:9876/`))).toBe(true)
+    }
+    for (const host of ['service.localhost', 'a.b.localhost', 'localhost.example.com', '[::2]']) {
+      expect(isLoopbackHost(new URL(`http://${host}:9876/`))).toBe(false)
+    }
   })
 
   test('bypass handles domain boundaries, ports, IPv4/IPv6 ranges and platform exceptions', () => {

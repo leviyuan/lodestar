@@ -318,6 +318,42 @@ test('transport retry and explicit reconciliation share backoff, minimum delay a
   `)
 })
 
+// Real timers: a stop must not sit out the backoff, and a cancelled operation is never attempted again.
+test('caller cancellation ends a retry wait at once and makes no further attempt', async () => {
+  const { FeishuRecoveryWindow, withFeishuRetry } = await import('./feishu-retry')
+  const transient = () => Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' })
+  for (const recovery of [new FeishuRecoveryWindow(32 * 60_000, 5), undefined]) {
+    const controller = new AbortController()
+    let attempts = 0
+    const started = Date.now()
+    const error = await withFeishuRetry('upload', async () => {
+      attempts++
+      // Abort while the backoff before the next attempt (≥ 1 s) is pending.
+      setTimeout(() => controller.abort(new DOMException('用户停止了任务', 'AbortError')), 20)
+      throw transient()
+    }, { recovery, signal: controller.signal }).then(() => undefined, error => error)
+    expect(error?.name).toBe('AbortError')
+    expect(error?.message).toBe('用户停止了任务')
+    expect(attempts).toBe(1)
+    expect(Date.now() - started).toBeLessThan(900)
+  }
+  // An operation that fails because it was cancelled is not retried; an already cancelled one never starts.
+  const controller = new AbortController()
+  let attempts = 0
+  const error = await withFeishuRetry('upload', async () => {
+    attempts++
+    controller.abort(new DOMException('会话正在重启', 'AbortError'))
+    throw transient()
+  }, { recovery: new FeishuRecoveryWindow(), signal: controller.signal }).then(() => undefined, error => error)
+  expect(error?.message).toBe('会话正在重启')
+  expect(attempts).toBe(1)
+  const never = await withFeishuRetry('upload', async () => { attempts++ }, { signal: controller.signal })
+    .then(() => undefined, error => error)
+  expect(never?.message).toBe('会话正在重启')
+  expect(attempts).toBe(1)
+  expect(await new FeishuRecoveryWindow().waitForRetry('upload', transient(), 0, controller.signal)).toBe(false)
+})
+
 test('permanent rejections remain immediate and api classification alone does not enable a recovery window', async () => {
   await runRecoveryScript(`
     for (const [code, message, api] of [

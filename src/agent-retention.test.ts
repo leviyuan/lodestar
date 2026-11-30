@@ -88,6 +88,26 @@ describe('Agent run text retention', () => {
       expect(existsSync(join(dir, item.promptArtifact!))).toBe(false)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
+
+  test('an unreadable or malformed manifest is not read as empty: the round is skipped and the history is not overwritten', () => {
+    const dir = root()
+    try {
+      const now = Date.now()
+      const item = snapshot('agent_pending', new Date(now - RUN_TEXT_RETENTION_MS - 1).toISOString())
+      writeFileSync(join(dir, 'agent_pending.json'), JSON.stringify(item))
+      writeFileSync(join(dir, item.promptArtifact!), 'body')
+      for (const broken of ['{"version":1,"runs":["agent_hist', '{"version":1}']) {
+        writeFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), broken)
+        expect(() => pruneExpiredRunArtifacts(dir, now)).toThrow(PRUNED_ARTIFACT_MANIFEST)
+        expect(readFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), 'utf8')).toBe(broken)
+        expect(existsSync(join(dir, item.promptArtifact!))).toBe(true)
+      }
+      // Once it reads again, the next round adds to the recorded history.
+      writeFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), JSON.stringify({ version: 1, runs: ['agent_history'] }))
+      expect(pruneExpiredRunArtifacts(dir, now)).toBe(1)
+      expect(JSON.parse(readFileSync(join(dir, PRUNED_ARTIFACT_MANIFEST), 'utf8')).runs).toEqual(['agent_history', 'agent_pending'])
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
 })
 
 describe('Agent run loading at daemon boot', () => {
@@ -142,6 +162,23 @@ describe('Agent run loading at daemon boot', () => {
       const principal = service.rootPrincipal(session)
       expect(() => service.getRun(principal, 'agent_boot_missing')).toThrow('prompt for agent_boot_missing is unreadable')
       expect(service.getRun(principal, 'agent_boot_healthy').prompt).toBe('prompt')
+    } finally { await service.shutdown('test cleanup'); remove(files) }
+  })
+
+  test('while the daemon stays up, the daily sweep also drops the in-memory body of a run it cleans', async () => {
+    const recent = new Date(Date.now() - 60_000).toISOString()
+    const item = snapshot('agent_boot_expiring', recent)
+    const files = store(item, { [item.promptArtifact!]: 'prompt', [item.workers[0].outputArtifact!]: 'output' })
+    const service = boot()
+    try {
+      const principal = service.rootPrincipal(session)
+      expect(service.getRun(principal, 'agent_boot_expiring').prompt).toBe('prompt')
+      // More than 30 days later without a restart.
+      ;(service as any).sweepRunText(Date.now() + RUN_TEXT_RETENTION_MS + 60_000)
+      expect(existsSync(join(AGENT_RUNS_DIR, item.promptArtifact!))).toBe(false)
+      const run = service.getRun(principal, 'agent_boot_expiring')
+      expect(run.prompt).toBe(PRUNED_RUN_TEXT)
+      expect(run.workers[0]!.output).toBe(PRUNED_RUN_TEXT)
     } finally { await service.shutdown('test cleanup'); remove(files) }
   })
 

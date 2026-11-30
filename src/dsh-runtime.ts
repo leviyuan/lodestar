@@ -14,6 +14,7 @@ import { DSH_HOME_DIR } from './paths'
 import { DSH_PROTOCOL_VERSION, type DshNotification } from './dsh-protocol'
 import { agentRuntimeRoot } from './agent-updates'
 import { log, logError } from './log'
+import { terminateProcessTree } from './process-tree'
 
 export interface DshRuntimeOptions {
   cwd: string
@@ -271,10 +272,13 @@ export class DshRuntime extends EventEmitter {
       return this.exited
     }
     if (await waitExit(timeoutMs)) return
-    this.child.kill('SIGTERM')
+    // Windows 上 node 可能是 shim（.cmd 经 cmd.exe，或包管理器的 .exe 包装）：只结束直接子进程会留下真正的
+    // DSH 占着输出管道，与 Codex、agy 一样按进程树终止；其他平台直接发信号。
+    const taskkillFailed = (error: Error) => logError('dsh.taskkill.failed', error)
+    if (!terminateProcessTree(this.child, 'SIGTERM', taskkillFailed)) this.child.kill('SIGTERM')
     if (await waitExit(timeoutMs)) return
     log('dsh.shutdown.force_termination')
-    this.child.kill('SIGKILL')
+    if (!terminateProcessTree(this.child, 'SIGKILL', taskkillFailed)) this.child.kill('SIGKILL')
     if (!await waitExit(timeoutMs)) throw new Error(`DSH child exit not confirmed: pid=${this.pid}`)
   }
 }

@@ -52,7 +52,7 @@ Claude 订阅统一由 `claude-sub` 管理登录验证、模型目录和额度�
 
 各账号共享默认目录下的 `projects`、`tasks`、`file-history`、`plans`，凭据与账号设置各自独立。`claude-session-lease.ts` 按共享历史真实路径和原生 session ID 管理 daemon 内的写入互斥：新会话和分叉先分配原生 UUID，恢复沿用原 ID，分叉在原生初始化完成前还保护源会话。只有确认原生进程退出才释放写入权；纯账号/模型/额度控制查询不取得写入权，不允许提交用户任务。历史路径按实际 cwd 归一化，兼容长路径编码及原生项目目录名覆盖。
 
-`model` 按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Antigravity 经 `session/set_model` 不换进程即生效（执行中则在下一轮之前下发），Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
+`model` 按 Claude Code、Codex、DeepSeek Harness、Antigravity CLI 分组，组 ID 由 `ELEMENTS.modelAgentGroup` 生成。两个 Agent 下的 DeepSeek 来源都显示为 DeepSeek，协议 id 保持不变。选账号后进入模型列表；多个档位才展示 effort 卡，只有一个档位时直接应用，获取失败显示 `MISS`。同 provider/source 的切换调用 `setModelSettings`：Claude 和 DSH 从后续 turn 使用，Antigravity 经 `session/set_model` 不换进程即生效（执行中选 `agy models` 目录里的模型立即保存、下一轮之前下发；补录模型在本轮结束后下发，agy 确认后才保存选择），Codex 保存选择并在重启进程后应用。跨 provider/source 或需要变更项目启动配置时，只能在空闲状态更换进程。
 
 OpenRouter 保持自己的精选模型规则。通用中转站只按站点协议读取 `/v1/models`，每个站点按其协议生成可用 Agent 来源；`openai` 站点的 Codex 与 DSH 视图共享 Key 和地址，但分别使用 Responses 与 OpenAI Completions。
 
@@ -62,7 +62,7 @@ OpenRouter 保持自己的精选模型规则。通用中转站只按站点协议
 
 `md` 等待模型目录刷新完成后生成账号卡。刷新开始会清空能力数据，不能先取此时的空数组生成“0 个模型”卡片；失败状态显示 `MISS`，用户明确清空的就绪列表才显示零项。面板记录实际 `message_id`，在模型列表、添加目录和分页间保持一致。
 
-活跃、续卡和结束 footer 的模型标识共用 `footerModelLabel`，固定为 `agent · 模型名/effort`，Agent id 小写，模型名剥除 `claude:`、`[1m]`；模型或 effort 缺失时显示对应的 `MISS`。冷启动第 1 个 turn 和启动、重启、恢复状态行例外：模型行后追加本次账号分配结果（`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`），订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，开始回答后与后续 turn 的 footer 恢复上述固定格式。同一个账号也写在冷启动轮卡片顶部的「📥 收到 (N) 🚀」标题里（`🚀 · 账号 …`）：`openTurnCard` 用计划中的分配开卡，`startColdUserTurn` 在进程就绪后按实际绑定原地替换该 `user_input` 面板，普通 turn 的标题只写轮次。footer 的窗口额度保留原格式 `4.1h·7%·[6.9d·17%]`，即重置倒计时与已用百分比，周窗口放在方括号中；Claude 订阅账号没有 5h 窗口时省略该段，只显示 `[6.9d·17%]`，不补 `MISS`。不添加“额度 5h 已用”等标签或月度工具明细。结构化余额通过 `unifiedUsageSummary` 显示 `余额 $…` / `余额 ¥…`，控制台仍可展示完整窗口明细。失败明确显示 MISS。
+活跃、续卡和结束 footer 的模型标识共用 `footerModelLabel`，固定为 `agent · 模型名/effort`，Agent id 小写，模型名剥除 `claude:`、`[1m]`；模型或 effort 缺失时显示对应的 `MISS`。冷启动第 1 个 turn 和启动、重启、恢复状态行例外：模型行后追加本次账号分配结果（`· 账号 Claude·默认`、`· 账号 Codex·备注`、`· 账号 GLM`、`· 账号 <中转站名>`），订阅池尚未选出时写 `账号 Claude·选号中` / `账号 Codex·选号中`，开始回答后与后续 turn 的 footer 恢复上述固定格式。同一个账号也写在冷启动轮卡片顶部的「📥 收到 (N) 🚀」标题里（`🚀 · 账号 …`）：`openTurnCard` 用计划中的分配开卡，`startColdUserTurn` 在进程就绪后按实际绑定原地替换该 `user_input` 面板（Codex 启动时全部账号都在等额度的，改由首次 `codex_account_changed` 选出账号时替换；真正开轮时页脚的等额度提示换回 `Thinking...`），普通 turn 的标题只写轮次。footer 的窗口额度保留原格式 `4.1h·7%·[6.9d·17%]`，即重置倒计时与已用百分比，周窗口放在方括号中；Claude 订阅账号没有 5h 窗口时省略该段，只显示 `[6.9d·17%]`，不补 `MISS`。不添加“额度 5h 已用”等标签或月度工具明细。结构化余额通过 `unifiedUsageSummary` 显示 `余额 $…` / `余额 ¥…`，控制台仍可展示完整窗口明细。失败明确显示 MISS。
 
 `[claude.models.<name>].model` 保留旧 `claude:<name>` 路由的解析。账号、显示名和模型目录由 Token Source 管理；Claude 槽位映射使用账号的 `slots`。
 
@@ -147,13 +147,13 @@ Agent 运行依赖由 `src/agent-updates.ts` 独立安装，更新命令、自�
 | 定时任务 | `schedule`（一次性 `DurationSeconds` 或 cron `CronExpression`，`Prompt` 为到时提醒内容）立即返回，工具在 ACP 里保持 in_progress 直到触发。登记 1.5 秒后仍在运行即以「已登记：…」收尾（当场失败的仍显示失败）；非常驻的定时器让本轮开到它触发为止 |
 | 回合外唤醒 | 常驻命令结束、常驻 cron 触发或回合外启动的子 Agent 回报时，agy 在没有 prompt 的情况下自行唤醒，输出照常经 `session/update` 推来，没有结束信号（实测）。第一条看得见的输出（正文、新工具、计划；单独的思考不算，迟到的旧工具更新也不算）开一轮：先发 `scheduled_turn_input`，Session 开唤醒卡——刚有后台命令结束时为 `🔁 后台任务完成…`（说明写哪条命令），仍有登记中的定时任务时为 `⏰ 定时任务触发…`（说明写提醒内容）——卡片落地前到达的正文、工具与计划按顺序缓存、落地后回放。约 8 秒没有新输出、也没有在等的提问与前台工具即结束这一轮，用量为 `MISS`（ACP 不报）。唤醒期间用户发的消息并入这次唤醒：立即作为 prompt 发给 agy，卡片换到「📥 追加」，这一轮以该 prompt 返回为结束（实测 agy 先写完这次唤醒再处理新 prompt；若先结束唤醒、消息另起一轮，唤醒剩下的输出会与这一轮抢卡）；`stop` 发 `session/cancel`，短暂静默即按打断结算，10 秒内仍在输出、或刚打断后又继续输出就停掉进程，下一条消息续接会话 |
 | 子 Agent | `invoke_subagent`、`browser_subagent` 只是启动子 Agent（工具约 1 秒内完成），显示在任务卡的子 Agent 行（🤖）。ACP 不推子 Agent 的过程与结果，也不报它何时结束；有 prompt 的回合开到非守护的后台工作（含子 Agent）结束为止，所以这类回合结束时结算全部还没结算的子 Agent（打断为已停止）。回合外唤醒里启动的：之后一次没有别的已知来由的唤醒结束时按推断结算（子 Agent 结束会唤醒主 Agent，摘要写明是推断），否则留到下一个有 prompt 的回合结束 |
-| 交互提问 | agy 的 `ask_question` 经 `elicitation/create` 表单发来，显示为与 Claude 相同的提问卡；回答的选项转回原生取值，自由文字写进对应的「其他」字段；拒绝回 decline，`stop`/`kill` 时未答的提问回 cancel 并收起面板；表单装不下的回答（对不上任何选项、又没有自由回答字段）不截掉一部分，而是拒绝该提问并提示原因。独立服务调用不能等人回答，不声明提问能力 |
+| 交互提问 | agy 的 `ask_question` 经 `elicitation/create` 表单发来，显示为与 Claude 相同的提问卡；回答的选项转回原生取值，自由文字写进对应的「其他」字段；拒绝回 decline，`stop`/`kill` 时未答的提问回 cancel 并收起面板；表单装不下的回答（对不上任何选项、又没有自由回答字段）不截掉一部分：群里的提问卡改为「回答未送达」并说明原因、拒绝该提问；委派调用回答时直接报错，提问仍等待改答。独立服务调用不能等人回答，不声明提问能力 |
 | 用量 | 每个 `session/prompt` 的响应带这次请求的用量；一轮的用量是该轮各请求之和（含追加），缺任一个时显示 `MISS` 而不是 0；某一项只要有一个请求没报，这一项就显示 `MISS`，不做部分求和。input 不含缓存命中，「入 / 缓 / 出」直接取 input、cache read（及 cache write）、output |
 | 上下文 | `usage_update` 报告最近一次模型调用的上下文大小与容量，footer 的 🧠 按占用除以容量直接计算（与 Claude 相同，不扣 Codex 的固定基线）；`/compact` 之后的读数是压缩这次调用的，清空后等下一轮 |
 | 额度 | 不经 ACP：来源以只读的 `agy -p /usage --output-format json` 读取按模型组的 5h/周窗口，`agy -p /credits` 读取 G1 积分，见[账号与模型](models.md#antigravity-cli) |
 | 追加消息 | 回合中发来的消息作为另一个 `session/prompt` 立即送入（steer）。实测较早的请求随即返回，剩下的工作与回复归最新的请求：较早请求返回即确认追加已被接收，Session 按此切换到新卡、顶部列出追加内容；最后一个请求返回才结束本轮。请求的返回在读到该行时就同步处理，保证追加确认先于属于新请求的输出，新回复不会落在旧卡上。agy 当场拒绝的追加只提示一次「追加消息未送达，未自动重发」，不重发 |
 | 打断 | `stop` 发 `session/cancel`：本轮以 cancelled 结束，进行中的工具标为失败，进程不退出，下一条消息直接在同一进程继续。输入还排在宿主一侧（进程启动、续接或压缩中）时 `stop` 丢弃它并按打断结算。10 秒内本轮仍没结束才停掉进程（关 stdin→SIGTERM→SIGKILL），下一条消息新起进程以 `session/resume` 续接同一会话 |
-| 换模型 | `session/set_model` 不用换进程：空闲时立即下发，执行中则在下一轮开始前下发，正在运行的这一轮保持原模型；下发失败如实报错并保留原模型 |
+| 换模型 | `session/set_model` 不用换进程：空闲时立即下发。执行中正在运行的这一轮保持原模型：选的是 `agy models` 目录里的一档时 `setModelSettings` 立即返回、Session 照常保存，下一轮之前下发；补录模型则在本轮结束后下发（打断超时换了进程则在续接的新进程里下发），agy 确认后才返回，Session 在此之前按「确认中」处理、不保存选择。第一次续接的握手用握手开始时的模型，握手期间新选的模型握手完成后按同样规则下发，被拒不影响启动；下发失败如实报错并保留原模型 |
 | 失败 | 其他退出报告为异常退出，附 stderr 末尾几行；识别到 `authentication required` 时提示在本机运行一次 agy 登录或配置 API Key 模式，识别到地区不受支持时提示更换出口。stderr 只在内存中保留最后几行用于提示，不写日志 |
 | 宿主约定 | 飞书通道约定（委派时为 worker 约定）经 ACP 的 `_meta.antigravity.systemPrompt.append` 追加到系统提示，新建与每次续接（含 `rs` 就地续接、委派续跑）都带上，不占用第一条输入（agy 以第一条消息作会话标题，标题保持为用户的话） |
 | 历史会话（`rs`） | 进程已停时经官方 ACP 服务列出：启动 `agy acp`（换行分隔 JSON-RPC 2.0，命令、清洗后的环境与会话进程相同，工作目录为会话目录），`initialize` 后逐页 `session/list`（跟随 `nextCursor`），20 秒总时限，查完关闭 stdin 并结束进程（不退出则 SIGTERM，再 SIGKILL）。实测 agy 忽略 `cwd` 参数、返回本机全部会话，所以按目录过滤：两侧都取 realpath 后比较（macOS 报 `/private/var/...`），目录已不存在的尾段原样比较；agy 报出的目录是 URI 转义过的（WT 目录 `项目[分支]` 报成 `项目%5B分支%5D`，空格、中文同理），比较时也试解码后的路径；缺会话 ID、绝对 cwd 或可解析的 `updatedAt` 的行不展示，委派会话不列出。标题即第一条用户消息，以宿主约定块开头的（旧版 Lodestar 建的会话）显示为「（Lodestar 会话，开头为宿主约定）」。查询失败、超时、协议错误如实报错，不显示部分或编造的列表 |

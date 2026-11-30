@@ -283,6 +283,28 @@ describe('Claude named accounts share all non-login configuration', () => {
     expect(lstatSync(join(shared, 'rules')).isSymbolicLink()).toBe(true)
   })
 
+  test('a stray global link that cannot be followed (an editor lock file) is skipped without blocking the other entries', () => {
+    const { root, account, shared } = fixture()
+    put(join(shared, 'CLAUDE.md'), 'global instructions')
+    // Emacs marks an edited file with a dangling `.#name` link; a moved target leaves the same.
+    symlinkSync('user@host.12345:1700000000', join(shared, '.#CLAUDE.md'))
+    symlinkSync(join(root, 'moved-away'), join(shared, 'extension-data'), directoryLinkType)
+    put(join(account, 'extension-data', 'local.json'), 'account copy')
+    syncClaudeAccountConfig(account, shared)
+    expectShared(account, shared, 'CLAUDE.md')
+    expect(readFileSync(join(account, 'CLAUDE.md'), 'utf8')).toBe('global instructions')
+    expect(readdirSync(account)).not.toContain('.#CLAUDE.md')
+    expect(readFileSync(join(account, 'extension-data', 'local.json'), 'utf8')).toBe('account copy')
+    // Once the global target exists again, the next synchronization links it as usual.
+    put(join(root, 'moved-away', 'shared.json'), 'restored')
+    syncClaudeAccountConfig(account, shared)
+    expectShared(account, shared, 'extension-data')
+    // A known global resource that is broken stays an explicit failure.
+    rmSync(join(shared, 'commands'), { recursive: true })
+    symlinkSync(join(root, 'missing-commands'), join(shared, 'commands'), directoryLinkType)
+    expect(() => syncClaudeAccountConfig(account, shared)).toThrow('全局配置共享失败')
+  })
+
   test('rejects a global resource pointing into the named account before removing any named content', () => {
     const { account, shared } = fixture()
     put(join(account, 'settings.json'), 'keep until source validation passes')

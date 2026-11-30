@@ -187,8 +187,10 @@ export interface TurnState {
   /** 本 turn 已处理过的出站路径请求。包括合法绝对路径和被拒绝的非绝对路径,
    * 用来避免增量文本反复扫到同一个 [[send: ...]] 时重复上传或刷日志。 */
   outboundSeenPaths: Set<string>
-  /** 原生附件沿用排队计数；云空间文件在独立卡成功发送后计入。 */
+  /** 聊天附件发到群里后计入；云空间文件在独立卡成功发送后计入。 */
   outboundSentPaths: Set<string>
+  /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by stop/kill/restart. */
+  chatAttachments?: FileDeliveryHandle
   /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */
   fileDelivery?: FileDeliveryHandle
 }
@@ -220,8 +222,11 @@ export interface SessionOpts {
   }) => Promise<{ ok: boolean; chatId?: string; error?: string; join?: 'added' | 'present' }>
   /** Daemon hook:解散临时群 + 清掉它的 Session 对象(bye 用)。
    * 外部群不能解散:`left` 表示会话已停止、机器人已退群,群留给群主手动解散;
-   * `ok` 为 false 且 `left` 时机器人已不在群里,本地清理失败要报到别处。 */
-  onDisbandTempSession?: (chatName: string, chatId: string) => Promise<{ ok: boolean; error?: string; left?: boolean }>
+   * `ok` 为 false 且 `left` 时机器人已不在群里,本地清理失败要报到别处。
+   * `lockTarget`:从别的群发起(wt 删除)时在目标群 actor 里确认空闲再停止、解散;bye 本身就在该群 actor 里,不设。 */
+  onDisbandTempSession?: (chatName: string, chatId: string, opts?: { lockTarget?: boolean }) => Promise<{ ok: boolean; error?: string; left?: boolean }>
+  /** Daemon hook:从别的群进入目标群的消息/卡片 actor 执行(wt 删除 WT 群)。等待有上限,超时不执行并报错。 */
+  runInChat?: <T>(chatId: string, task: () => Promise<T>) => Promise<T>
   /** Daemon-owned delegated Agents are outside Session.proc but must be
    * cancelled by stop/kill/restart and staged daemon shutdown. */
   onCancelAgentRuns?: (sessionName: string, chatId: string, reason: string) => Promise<void>

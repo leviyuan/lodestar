@@ -95,6 +95,10 @@ export class NothingToCompactError extends Error {
   }
 }
 
+/** 提问的回答后端表达不了（Antigravity 的选项题答了选项之外的内容、又没有自由回答字段）：`sendPermissionResponse`
+ *  据此抛出，什么都不回，提问仍在等待。主会话随即拒绝该提问并以原因收起面板；委派调用的 answer 报错，可以改答。 */
+export class AnswerNotRepresentableError extends Error {}
+
 /** A multi-step backend update can acknowledge the model before effort fails.
  * Null means unconfirmed, never an instruction to use a default value. */
 export class ModelSettingsUpdateError extends Error {
@@ -150,6 +154,10 @@ export interface AgentProcess extends EventEmitter {
    * reports `sessionId` with its first native message, which needs a first input; until then this
    * identifies a resumed conversation. Absent/null for fresh starts, forks and other backends. */
   readonly resumedSessionId?: string | null
+  /** Antigravity only: the native conversation this process opened, published or not. A fresh conversation is created
+   * right before the first prompt and published as `sessionId` only once that prompt is sent; a run cancelled in
+   * between leaves an empty conversation in agy that delegated runs still register, so it stays out of the main rs list. */
+  readonly openedSessionId?: string | null
   isConversationResumable?(): boolean
   conversationMaterializationBarrier?(): Promise<void> | null
   conversationMaterializationFailure?(): Error | null

@@ -6,6 +6,7 @@ import { bindProcessCodexAccount } from './codex-accounts'
 import { codexAccountScheduler, type CodexAccountCandidate, type CodexAccountDecision, type CodexSelectionOptions } from './codex-account-scheduler'
 import type { CodexQuotaFailure } from './codex-quota'
 import { peekUsage } from './usage'
+import { isUsageNetworkFailure } from './usage-cache'
 
 const CONTINUE_TASK = '上一轮因当前账号额度耗尽而中断，现已切换账号。请基于本会话已有记录继续完成用户尚未完成的任务，保留已完成的修改和工具结果。执行有副作用的操作前先确认现状，不要重复已完成的操作。'
 const FORWARDED_EVENTS = ['error', 'conversation_materialized', 'conversation_materialization_failed',
@@ -17,6 +18,12 @@ const FORWARDED_EVENTS = ['error', 'conversation_materialized', 'conversation_ma
 
 const emptyResult = (): CodexResultMeta => ({ cost_usd: null, cost_delta_usd: null, duration_ms: null,
   num_turns: null, usage: null, subtype: null, is_error: false })
+/** `resetsAt` has second precision and the server clock may trail ours. The single confirmation
+ * read of an observed reset waits this long past it, so it does not see the window just before it rolls. */
+const RESET_CONFIRM_DELAY_MS = 5_000
+/** A confirmation read that failed transiently (network or server, not authentication or a real rate limit) is read
+ * again after the usage cache's own failure cooldowns and stops at the first success: at most four more reads per reset. */
+const RESET_CONFIRM_RETRY_MS = [60_000, 120_000, 240_000, 300_000]
 
 /** One AgentProcess owner, one native app-server at a time. Model/tools/permissions/host capability
  * stay identical; failover only replaces authentication and resumes the native thread. */
@@ -99,15 +106,16 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
   private async choose(preferred?: string | null, failedAccountId?: string): Promise<CodexAccountDecision & { selected: CodexAccountCandidate }> {
     const options: CodexSelectionOptions = { model: this.opts.model || this.lastModel || '', effort: this.opts.effort ?? this.lastEffort ?? undefined,
       preferred, failedAccountId, preferCachedUsage: true, refreshUsage: true, signal: this.lifetime.signal }
-    const observedResets = new Map<string, number>()
+    // Observed reset per account: when to confirm it, and how many transient re-reads that confirmation already used.
+    const observedResets = new Map<string, { reset: number; dueAt: number; retries: number }>()
     const checkedResets = new Set<string>()
     while (true) {
       const now = Date.now()
-      const due = [...observedResets].filter(([, reset]) => reset <= now)
+      const due = [...observedResets].filter(([, pending]) => pending.dueAt <= now)
       if (due.length) {
         options.refreshUsage = due.map(([id]) => id)
-        for (const [id, reset] of due) {
-          checkedResets.add(JSON.stringify([id, reset]))
+        for (const [id, pending] of due) {
+          checkedResets.add(JSON.stringify([id, pending.reset]))
           observedResets.delete(id)
         }
       }
@@ -117,6 +125,13 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
       this.lifetime.signal.throwIfAborted()
       if (decision.selected) return { ...decision, selected: decision.selected }
       options.preferCachedUsage = false
+      // A confirmation lost to a network blip is read again after the cache's failure cooldown, a bounded number of times.
+      for (const [id, pending] of due) {
+        const usage = decision.candidates.find(candidate => candidate.account.id === id)?.usage
+        if (pending.retries < RESET_CONFIRM_RETRY_MS.length && usage?.state === 'network' && isUsageNetworkFailure(usage.reason ?? '')) {
+          observedResets.set(id, { reset: pending.reset, dueAt: Date.now() + RESET_CONFIRM_RETRY_MS[pending.retries]!, retries: pending.retries + 1 })
+        }
+      }
       for (const candidate of decision.candidates) {
         // Only the per-account rank carries a real observed reset. The decision
         // may synthesize a one-minute wakeup; it never authorizes a cold read.
@@ -124,17 +139,21 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
         if (!candidate.duplicateOf && (candidate.state === 'exhausted' || candidate.state === 'waiting')
           && reset !== undefined && Number.isFinite(reset)
           && !checkedResets.has(JSON.stringify([candidate.account.id, reset]))) {
-          observedResets.set(candidate.account.id, reset)
+          observedResets.set(candidate.account.id, { reset, dueAt: reset + RESET_CONFIRM_DELAY_MS, retries: 0 })
         }
       }
       const detail = decision.candidates.map(c => `${c.account.name}：${c.reason ?? c.state}`).join('；')
-      if (decision.retryAt === undefined) {
+      // The failed confirmation itself is no reason to give up while its re-read is still pending.
+      if (decision.retryAt === undefined && ![...observedResets.values()].some(pending => pending.retries > 0)) {
         const missing = decision.candidates.some(c => c.state === 'miss' && !c.duplicateOf)
         const summary = missing ? 'Codex 账号检查失败，无法自动选账号（MISS）'
           : decision.candidates.length ? '没有符合条件的 Codex 账号' : '没有配置 Codex 账号'
         throw new Error(`${summary}${detail ? `；${detail}` : ''}`)
       }
-      const delay = Math.max(1000, Math.min(60_000, decision.retryAt - Date.now()))
+      // Wake for the earliest pending confirmation even after its reset already dropped out of the ranking.
+      const confirmAt = Math.min(decision.retryAt === undefined ? Infinity : decision.retryAt + RESET_CONFIRM_DELAY_MS,
+        ...[...observedResets.values()].map(pending => pending.dueAt))
+      const delay = Math.max(1000, Math.min(60_000, confirmAt - Date.now()))
       this.notice('暂无可用账号 · 自动等待恢复', delay)
       this.resolveQuotaWait()
       await (this.opts.wait ?? waitForQuota)(delay, this.lifetime.signal)
