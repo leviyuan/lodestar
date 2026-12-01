@@ -545,6 +545,29 @@ describe('Claude tool event de-duplication', () => {
     expect(uses).toHaveLength(5000)
     expect(results).toHaveLength(5000)
   })
+
+  test('forwards the SDK tool_use_result only when the message carries exactly one tool_result', () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    const results: any[] = []
+    proc.on('tool_result', (event: any) => results.push(event))
+    proc.handleMessage({ type: 'user', parent_tool_use_id: null,
+      tool_use_result: { tasks: [{ id: '1', subject: '读代码', status: 'pending', blockedBy: [] }] },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'list', content: '#1 [pending] 读代码' }] } })
+    proc.handleMessage({ type: 'user', parent_tool_use_id: null, tool_use_result: { stdout: 'shared', stderr: '' },
+      message: { content: [
+        { type: 'tool_result', tool_use_id: 'first', content: 'one' },
+        { type: 'tool_result', tool_use_id: 'second', content: 'two' },
+      ] } })
+    proc.handleMessage({ type: 'user', parent_tool_use_id: null,
+      message: { content: [{ type: 'tool_result', tool_use_id: 'plain', content: 'Task #1 created successfully: 甲' }] } })
+    expect(results).toEqual([
+      { tool_use_id: 'list', content: '#1 [pending] 读代码', is_error: false, parentToolUseId: null,
+        structured: { tasks: [{ id: '1', subject: '读代码', status: 'pending', blockedBy: [] }] } },
+      { tool_use_id: 'first', content: 'one', is_error: false, parentToolUseId: null },
+      { tool_use_id: 'second', content: 'two', is_error: false, parentToolUseId: null },
+      { tool_use_id: 'plain', content: 'Task #1 created successfully: 甲', is_error: false, parentToolUseId: null },
+    ])
+  })
 })
 
 describe('Claude model profiles', () => {

@@ -77,6 +77,11 @@ export const CLAUDE_ACCOUNTS_FILE = join(DATA_DIR, 'claude-accounts.json')
  *  original account; names always come from the live account registry, so
  *  deleted/re-added accounts never show a stale label. Bounded. */
 export const CLAUDE_SESSION_ACCOUNTS_FILE = join(DATA_DIR, 'claude-session-accounts.json')
+/** Native session id → that conversation's task-list mirror (shown tasks, the
+ *  highest cleared task id, when the list became all-completed). Claude Code keeps
+ *  its task list per session on disk; this lets the card's overview survive daemon
+ *  restarts that resume the same session. Display fields only, no task descriptions. Bounded. */
+export const CLAUDE_TASK_LISTS_FILE = join(DATA_DIR, 'claude-task-lists.json')
 /** Automatically updated, immutable Agent runtime installations and status. */
 export const AGENT_RUNTIMES_DIR = join(DATA_DIR, 'agent-runtimes')
 /** 真实窗口观测缓存:key = `<sourceId>:<model>`(如 `glm:GLM-5.3`),value = 窗口

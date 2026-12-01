@@ -106,18 +106,13 @@ export interface TurnState {
    * - taskUpdateI:连续 TaskUpdate/List/Get 合并成"进度快照"面板(复制任务列表
    *   + 标记进行中/完成),遇到非该类工具即定稿。形成 timeline:
    *   创建面板(全待办) → 进度快照1 → 进度快照2 → ...
-   *   null = 该类本 turn 还没活动槽。board 累积在 session 级(session.taskBoard)。 */
+   *   null = 该类本 turn 还没活动槽。列表累积在 session 级(session.taskList),跨 turn 延续。 */
   taskCreateI: number | null
   taskUpdateI: number | null
-  /** 2b 懒清空:本 turn 是否已因首次 TaskCreate 把 session.taskBoard 清空过。
-   *  首次 TaskCreate 清空(=换主题重建整张清单),同 turn 后续 TaskCreate 累积;
-   *  下个 turn 首次 TaskCreate 再清空。只 TaskUpdate/List/Get 不清空(同任务延续)。
-   *  per-turn,openTurnCard 初始化为 false。 */
-  taskBoardResetThisTurn: boolean
-  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。首个 Task 工具触发
-   *  建立(footer 正前),之后每次 Task 工具 add/complete 都 replace 内容。换卡时
-   *  rebuildToolsOnRotate 在新卡重建。建立后它成为插入锚点 —— 后续过程元素
-   *  insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
+  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。开卡时同一会话还有未完成
+   *  任务、或本 turn 的 Task 工具让列表有了任务就建立(footer 正前),之后列表有变化就
+   *  replace 内容。换卡时 startMidTurnRotate 在新卡重建。建立后它成为插入锚点 —— 后续
+   *  过程元素 insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
   taskLiveInserted: boolean
   /** 实时计划区(plan_live)是否已在本 turn 卡片建立。codex 首次 turn/plan/updated
    *  触发建立(任务总览正上、footer 正前),之后每次 plan 更新 replace 成最新快照,

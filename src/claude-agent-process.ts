@@ -1586,13 +1586,20 @@ export class ClaudeAgentProcess extends EventEmitter {
     return structuredInput
   }
 
-  private emitToolResultOnce(toolUseId: string, content: string, isError: boolean, parentToolUseId: string | null): void {
+  private emitToolResultOnce(
+    toolUseId: string,
+    content: string,
+    isError: boolean,
+    parentToolUseId: string | null,
+    structured?: unknown,
+  ): void {
     if (!rememberEmittedId(this.emittedToolResultIds, toolUseId)) return
     this.safeEmit('tool_result', {
       tool_use_id: toolUseId,
       content,
       is_error: isError,
       parentToolUseId,
+      ...(structured !== undefined ? { structured } : {}),
     })
   }
 
@@ -1614,9 +1621,9 @@ export class ClaudeAgentProcess extends EventEmitter {
       })
     }
     const content = Array.isArray(rawContent) ? rawContent : []
-    for (const block of content) {
-      if (!block || typeof block !== 'object') continue
-      if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue
+    const toolResultBlocks = content.filter((block: any) =>
+      block && typeof block === 'object' && block.type === 'tool_result' && typeof block.tool_use_id === 'string')
+    for (const block of toolResultBlocks) {
       const toolResult = raw.tool_use_result
       // 优先 block.content(tool_result 的标准结果文本 —— Claude Code 把 Task/
       // Read/WebSearch 等工具结果放这里);为空时才回退 tool_use_result.stdout/stderr
@@ -1630,7 +1637,13 @@ export class ClaudeAgentProcess extends EventEmitter {
           ].filter(Boolean).join('\n')
         : ''
       const output = contentText || stdoutStderr
-      this.emitToolResultOnce(block.tool_use_id, output, block.is_error === true || toolResult?.interrupted === true, raw.parent_tool_use_id ?? null)
+      // tool_use_result 是该工具的原生 Output 对象(Task 工具的 {task}/{tasks}/{success,…}),
+      // 整条消息只对应一个 tool_result 时才能确定归属;子 Agent 的结果原生不带它。
+      const structured = toolResultBlocks.length === 1 && toolResult !== undefined && toolResult !== null
+        ? toolResult
+        : undefined
+      this.emitToolResultOnce(block.tool_use_id, output, block.is_error === true || toolResult?.interrupted === true,
+        raw.parent_tool_use_id ?? null, structured)
     }
   }
 

@@ -583,13 +583,31 @@ export class Session {
   /** The pending `compact` was handed to the backend. Before that (its status card is still opening) a cancel only
    * marks it: the command then ends as cancelled without interrupting an idle backend. */
   manualContextCompactionDispatched = false
-  /** Claude Code Task 工具(TaskCreate/Update/List/Get)的累积任务板。codex
+  /** Claude Code Task 工具(TaskCreate/Update/List/Get)的任务列表镜像。codex
    * 的 TodoWrite 一次就带完整列表,直接渲染即可;但 Claude Code 把它拆成 4
    * 个单点工具,只有 TaskList 才有完整快照。这里跨 turn / rotate 累积一份
    * 以 task id 为 key 的 board(官方 todo-tracking 文档推荐的做法),每次 Task
-   * 工具完成时由 session-tools.ts 调 applyTaskTool 更新,渲染整个 board 而非
-   * 孤立的单条 —— 见 cards/task-board.ts。 */
-  taskBoard: cards.TaskBoardEntry[] = []
+   * 工具完成时由 session-tools.ts 应用原生结果,渲染整个 board 而非孤立的单条。
+   * 生命周期照原生 TasksV2:列表属于原生会话、跨 turn 延续,从不按 turn 清空,
+   * 全部完成满 5 秒才清空 —— 见 cards/task-board.ts。 */
+  taskList: cards.TaskListMirror = cards.newTaskListMirror()
+  /** 没进卡片面板的 Task 工具调用(开卡窗口、无卡续写轮、子 Agent 里的调用):原生任务列表
+   * 整个会话共用,结果到了照样记进 taskList。tool_use_id → 工具名与输入,有上限。 */
+  taskCallsOutsideCard = new Map<string, { name: cards.TaskToolName; input: any }>()
+
+  /** 当前任务板(镜像里的列表)。 */
+  get taskBoard(): cards.TaskBoardEntry[] {
+    return this.taskList.board
+  }
+
+  /** 当前进程的原生任务列表归属(Claude Code 按会话 id 存放任务列表)。只有活着的 Claude
+   * 进程才有;会话 id 在第一条输入后才到,之前只有原地续接能确定(续接目标),新建与 fork
+   * 的新会话 id 未知时返回 null。 */
+  taskListSessionId(): string | null {
+    const proc = this.proc
+    if (!proc || proc.provider !== 'claude' || !proc.isAlive()) return null
+    return proc.sessionId ?? proc.resumedSessionId ?? null
+  }
 
   constructor(
     public readonly sessionName: string,
@@ -4692,6 +4710,8 @@ export class Session {
           parentToolUseId, id, name, shownInput,
         ))
         this.onBackgroundTaskChanged()
+        // 子 Agent 写的任务也在会话共用的原生任务列表里。
+        sessionTools.rememberTaskCallOutsideCard(this, id, name, input)
         return
       }
       if (!parentToolUseId && (name === 'Task' || name === 'Agent'
@@ -4725,7 +4745,7 @@ export class Session {
       // 前台 task 的 settled 先于主线程下一个 tool_use 到达,pending 已空,不会误提。
       if (!parentToolUseId) this.onMainThreadAdvance()
     })
-    on('tool_result', ({ tool_use_id, content, is_error, parentToolUseId, input }: any) => {
+    on('tool_result', ({ tool_use_id, content, is_error, parentToolUseId, input, structured }: any) => {
       const shownContent = content
       // 子 agent 内的工具结果同 tool_use:只回填后台 task steps,不上主卡面板。
       if (parentToolUseId && this.bgTaskOwns(parentToolUseId)) {
@@ -4734,6 +4754,7 @@ export class Session {
           parentToolUseId, tool_use_id, shownContent, is_error,
         ))
         this.onBackgroundTaskChanged()
+        sessionTools.applyTaskResultOutsideCard(this, tool_use_id, content, is_error, structured)
         return
       }
       const nativeTool = !parentToolUseId && this.nativeAgentTools.get(tool_use_id)
@@ -4762,7 +4783,7 @@ export class Session {
         sessionTools.startThinkingIfNoToolsRunning(this)
         return
       }
-      sessionTools.completeTool(this, tool_use_id, content, is_error, input)
+      sessionTools.completeTool(this, tool_use_id, content, is_error, input, structured)
     })
     on('can_use_tool', (req: CanUseToolRequest) => {
       sessionPermission.renderPermission(this, req)
@@ -5477,7 +5498,6 @@ export class Session {
       openBatchI: null,
       taskCreateI: null,
       taskUpdateI: null,
-      taskBoardResetThisTurn: false,
       taskLiveInserted: false,
       planLiveInserted: false,
       assistantSegmentCount: 0,
@@ -5501,6 +5521,9 @@ export class Session {
       this.onCardWriteFailure(turnState, cardId, code, failure)
     })
     this.currentTurn = turnState
+    // 原生底部任务清单跨 turn 常驻：同一会话还有未完成任务时，新卡一开就带上实时任务总览，
+    // 之后的过程元素都插在它上方。
+    sessionTools.carryTaskListIntoTurn(this, turnState)
     if (opts.startThinking !== false) this.startThinkingFooter(turnState)
     if (owner.pendingCompactions.length > 0) {
       const buffered = owner.pendingCompactions.splice(0)
@@ -5755,12 +5778,9 @@ export class Session {
         // 先在新卡重建实时任务总览区(紧贴 footer)。必须在 assistant/tool 重建
         // 之前 —— 后者 insert_before taskLiveAnchor(turn),live 区没建就会指向
         // 不存在的 target 而写入失败。taskLiveInserted 是 turn 级 flag,swap 不重置,
-        // 新卡照搬本 turn 是否建过实时区,保证换卡后任务总览不丢。
-        if (turn.taskLiveInserted) {
-          void cardkit.addElement(turn.cardId, cards.taskBoardLiveElement(this.taskBoard), {
-            type: 'insert_before', targetElementId: cards.ELEMENTS.footer,
-          })
-        }
+        // 新卡照搬本 turn 是否建过实时区,保证换卡后任务总览不丢;列表已清空的不建
+        // 空总览,flag 随之复位。
+        sessionTools.rebuildTaskLiveOnNewCard(this, turn)
         // 实时计划区同样重建(任务总览正上、顺序与首建一致)。planLiveInserted
         // 同为 turn 级 flag,swap 不重置。
         if (turn.planLiveInserted) {

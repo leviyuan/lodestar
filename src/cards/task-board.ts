@@ -1,7 +1,17 @@
 /**
  * Claude TaskCreate/Update/List/Get 的累积状态与卡片渲染。
- * TaskCreate 结果兼容 JSON 和 "Task #N created successfully: ..." 文本；
- * TaskUpdate 兼容 taskId/id/task_id，缺失任务等待 Create/List 补齐。
+ *
+ * 结果优先读 SDK user 消息的 `tool_use_result`（原生 Output 对象，不是给模型看的文本）：
+ * TaskCreate `{task:{id,subject}}`、TaskUpdate `{success,taskId,updatedFields,statusChange}`、
+ * TaskList `{tasks:[{id,subject,status,owner,blockedBy}]}`、TaskGet `{task|null}`；缺失时退回
+ * tool_result 文本（"Task #N created successfully: …"、TaskList 的 "#N [status] subject" 行等）。
+ * TaskUpdate 兼容 taskId/id/task_id，缺失任务等待 Create/List/Get 补齐。
+ *
+ * 列表生命周期对齐 Claude Code（TasksV2，2.1.267 实读）：任务列表按原生会话 id 存放、跨 turn
+ * 延续（SDK 的 fork 换了新会话 id，列表从空开始；原生只在 TUI 的“转后台”分叉里复制列表）；底部
+ * 清单只在列表全部完成满 5 秒后清空（resetTaskList 删除任务并记下最大编号，之后的编号继续递增），
+ * 从不按 turn 清空。SDK 模式下原生不跑这个清空，磁盘上的已完成任务会一直留在 TaskList 里，这里按
+ * 记下的最大编号把它们当作已清空的旧列表。
  * session-tools.ts 在工具完成时应用更新，再渲染整个任务板。
  */
 
@@ -85,6 +95,52 @@ function parseOutput(output: string | null): any {
   }
 }
 
+/** SDK 的 `tool_use_result`：只认对象（工具的原生 Output），其余形状一律当缺失。 */
+function structuredOutput(structured: unknown): any {
+  return structured && typeof structured === 'object' && !Array.isArray(structured) ? structured : null
+}
+
+/** TaskList 的 tool_result 原文：空列表是 "No tasks found"，否则每行
+ * "#<id> [<status>] <subject>[ (<owner>)][ [blocked by #a, #b]]"。任一行认不出就返回 null
+ * （格式变了不猜，保留旧板）。owner 只在 agent teams 下出现，和主题里的括号分不开，原样留在主题里。 */
+function taskListFromText(output: string | null): any[] | null {
+  const text = output?.trim() ?? ''
+  if (text === 'No tasks found') return []
+  if (!text) return null
+  const tasks: any[] = []
+  for (const line of text.split('\n')) {
+    const m = line.match(/^#(\S+) \[(pending|in_progress|completed)\] (.*)$/)
+    if (!m) return null
+    tasks.push({ id: m[1], status: m[2], subject: m[3].replace(/ \[blocked by #[^\]]*\]$/, '') })
+  }
+  return tasks
+}
+
+/** TaskGet 的 tool_result 原文："Task #<id>: <subject>\nStatus: <status>\nDescription: …"。 */
+function taskFromGetText(output: string | null): any {
+  const lines = output?.split('\n') ?? []
+  const head = lines[0]?.match(/^Task #(\S+): (.*)$/)
+  const status = lines[1]?.match(/^Status: (pending|in_progress|completed)$/)
+  return head && status ? { id: head[1], subject: head[2], status: status[1] } : null
+}
+
+/** 原生 TaskList 与底部清单都不显示 `metadata._internal` 的任务。 */
+function isInternalTask(t: any): boolean {
+  const metadata = t?.metadata
+  return !!metadata && typeof metadata === 'object' && !!metadata._internal
+}
+
+/** 原生任务编号是递增的十进制串；别的 id（测试与旧文档里的 task_1）不参与清空编号比较。 */
+function taskNumber(id: string): number {
+  return /^\d+$/.test(id) ? Number(id) : Number.NaN
+}
+
+/** 编号不超过已清空最大编号的已完成任务：在原生里已随 resetTaskList 删除。 */
+function isClearedTask(entry: TaskBoardEntry, clearedThrough: number): boolean {
+  const n = taskNumber(entry.id)
+  return entry.status === 'completed' && !Number.isNaN(n) && n <= clearedThrough
+}
+
 /** task id 防御性读取:官方说 SDK 会把 id/task_id 修成 taskId,但修复不反映在
  * 流里,所以三种名都认。 */
 function taskIdOf(t: any): string {
@@ -132,14 +188,16 @@ function entryFromSnapshot(t: any): TaskBoardEntry | null {
 
 /**
  * 把一次 Task 工具调用累积到 board 上,返回**新** board(不可变更新)。
+ * `structured` 是 SDK 的 `tool_use_result`(原生 Output),有就以它为准,没有再读 output 文本。
  *
- * - TaskList → output 是完整快照(JSON {tasks:[...]},含空数组),全量替换;
- *   解析失败/非 JSON 保留旧 board。
- * - TaskCreate → 从 output 抓 id(JSON {task:{id}} 或纯文本 "Task #N ..."),
- *   按 id upsert;同 id 保留旧 status(不重置回 pending)。
- * - TaskUpdate → 按 id(input 的 taskId/id/task_id)改 status/subject;
- *   status='deleted' 移除;**找不到 id 不造假条目**(no-fallbacks)。
- * - TaskGet → output 单条详情,补全/刷新板上对应条目。
+ * - TaskList → 完整快照(结构化 {tasks}、JSON 或原生 "#N [status] subject" 文本,含空列表),全量替换;
+ *   快照不带 activeForm/description,沿用板上已有的;已清空的旧任务(见 clearedThrough)不再列出;
+ *   解析失败保留旧 board。
+ * - TaskCreate → 抓 id(结构化 {task:{id}}、JSON 或纯文本 "Task #N ..."),按 id upsert;
+ *   同 id 保留旧 status(不重置回 pending);`metadata._internal` 的任务不上板。
+ * - TaskUpdate → 按 id(input 的 taskId/id/task_id)改 status/subject;结构化结果 success=false
+ *   (找不到任务等)不改;status='deleted' 移除;**找不到 id 不造假条目**(no-fallbacks)。
+ * - TaskGet → 单条详情,补全/刷新板上对应条目;结构化结果 task=null(原生没有这条)从板上移除。
  *
  * addTool 阶段(output=null)调用各分支会安全 no-op 返回原 board。
  */
@@ -148,26 +206,43 @@ export function applyTaskTool(
   name: TaskToolName,
   input: any,
   output: string | null,
+  structured?: unknown,
+  clearedThrough = 0,
 ): TaskBoardEntry[] {
+  const result = structuredOutput(structured)
   // ── TaskList:全量快照,权威替换(校正之前所有漂移) ──
   if (name === 'TaskList') {
     const parsed = parseOutput(output)
-    const tasksArr: any[] | null = Array.isArray(parsed?.tasks)
-      ? parsed.tasks
-      : Array.isArray(parsed)
-        ? parsed
-        : null
-    if (tasksArr === null) return board  // 解析失败/非 JSON:数据缺失,保留旧 board
+    const tasksArr: any[] | null = Array.isArray(result?.tasks)
+      ? result.tasks
+      : Array.isArray(parsed?.tasks)
+        ? parsed.tasks
+        : Array.isArray(parsed)
+          ? parsed
+          : taskListFromText(output)
+    if (tasksArr === null) return board  // 解析失败:数据缺失,保留旧 board
     const next: TaskBoardEntry[] = []
     for (const t of tasksArr) {
+      if (isInternalTask(t)) continue
       const e = entryFromSnapshot(t)
-      if (e) next.push(e)
+      if (!e) continue
+      const known = board.find(b => b.id === e.id)
+      // 原生在 SDK 模式下不清空列表,早先清空过的已完成任务还在快照里;已在板上的(重新打开过)照常更新。
+      if (!known && isClearedTask(e, clearedThrough)) continue
+      next.push(known
+        ? {
+            ...e,
+            ...(e.activeForm === undefined && known.activeForm !== undefined ? { activeForm: known.activeForm } : {}),
+            ...(e.description === undefined && known.description !== undefined ? { description: known.description } : {}),
+          }
+        : e)
     }
     return next
   }
 
   // ── TaskCreate:从 output 抓 id(JSON 或纯文本),按 id upsert ──
   if (name === 'TaskCreate') {
+    if (isInternalTask(input)) return board
     // 批量创建:input.tasks 数组(schema 支持,实测未见但兼容)
     const inputTasks = Array.isArray(input?.tasks) ? input.tasks : null
     if (inputTasks) {
@@ -188,7 +263,7 @@ export function applyTaskTool(
     }
     // 单条
     const parsed = parseOutput(output)
-    const t = parsed?.task ?? parsed
+    const t = (result?.task && typeof result.task === 'object' ? result.task : null) ?? parsed?.task ?? parsed
     const id = taskIdOf(t) || idFromResultText(output ?? '')
     const subject = subjectOf(t) || subjectOf(input)
     if (!subject) return board
@@ -197,8 +272,10 @@ export function applyTaskTool(
 
   // ── TaskUpdate:按 id 改 status/subject;找不到 no-op(绝不拿 id 当内容) ──
   if (name === 'TaskUpdate') {
-    const id = taskIdOf(input)
+    const id = taskIdOf(input) || (typeof result?.taskId === 'string' ? result.taskId.trim() : '')
     if (!id) return board
+    // 原生没改成(任务不存在、删除失败):结果仍是普通 tool_result,不是错误,不能照 input 改板。
+    if (result?.success === false) return board
     const status = statusOf(input)
     if (status === 'deleted') return board.filter(e => e.id !== id)
     const newSubject = subjectOf(input)
@@ -219,13 +296,20 @@ export function applyTaskTool(
 
   // ── TaskGet:单条详情,补全/刷新 ──
   if (name === 'TaskGet') {
+    if (result && 'task' in result && result.task === null) {
+      // 原生说没有这条(删了或随列表清空了):板上的同号条目跟着去掉。
+      const missing = taskIdOf(input)
+      return missing ? board.filter(e => e.id !== missing) : board
+    }
     const parsed = parseOutput(output)
-    const t = parsed?.task ?? parsed
+    const t = (result?.task && typeof result.task === 'object' ? result.task : null)
+      ?? parsed?.task ?? parsed ?? taskFromGetText(output)
     const id = taskIdOf(t) || taskIdOf(input)
     if (!id) return board
     const existing = board.find(e => e.id === id)
     const subject = subjectOf(t) || existing?.subject || subjectOf(input)
     if (!subject) return board
+    if (!existing && isClearedTask({ id, subject, status: statusOf(t) ?? 'pending' }, clearedThrough)) return board
     const merged: TaskBoardEntry = {
       id,
       subject,
@@ -253,6 +337,110 @@ function upsertCreate(board: TaskBoardEntry[], id: string, subject: string, src:
     return board.map(e => e.id === key ? { ...e, id: key, subject, ...extra } : e)
   }
   return [...board, { id: key, subject, status: 'pending', ...extra }]
+}
+
+/** 原生 TUI(TasksV2 store)在列表全部完成后等多久清空:到点仍全部完成才 resetTaskList。 */
+export const TASK_LIST_RESET_DELAY_MS = 5_000
+
+/**
+ * 会话里的 Claude 任务列表镜像。对齐原生:列表属于一个原生会话、跨 turn 延续,只在全部完成满
+ * TASK_LIST_RESET_DELAY_MS 后清空;清空记下最大编号(原生 `.highwatermark`),编号不超过它的
+ * 已完成任务视为旧列表,不再列出。
+ */
+export interface TaskListMirror {
+  board: TaskBoardEntry[]
+  /** 列表所属的原生会话 id;null = 还没和进程对上(此时任何会话都可以认领它)。 */
+  listId: string | null
+  /** 已清空的最大任务编号。 */
+  clearedThrough: number
+  /** 列表非空且全部完成的起始时刻(ms);有未完成或为空时为 null。 */
+  allCompletedSince: number | null
+  /** 清空时移走的任务(最近 TASK_LIST_CLEARED_KEEP 条)。SDK 模式下原生没删它们,模型仍可能
+   * 把某条改回未完成;这时按原主题放回清单。只在内存里,不留存。 */
+  cleared: TaskBoardEntry[]
+}
+
+/** 清空归档最多留几条。 */
+export const TASK_LIST_CLEARED_KEEP = 50
+
+export function newTaskListMirror(listId: string | null = null): TaskListMirror {
+  return { board: [], listId, clearedThrough: 0, allCompletedSince: null, cleared: [] }
+}
+
+function visibleTasks(board: TaskBoardEntry[]): TaskBoardEntry[] {
+  return board.filter(t => t.status !== 'deleted')
+}
+
+/** 列表里还有没完成的任务(原生底部清单此时常驻,跨 turn 也一直显示)。 */
+export function taskListHasIncomplete(board: TaskBoardEntry[]): boolean {
+  return visibleTasks(board).some(t => t.status !== 'completed')
+}
+
+/** 列表有可显示的任务。 */
+export function taskListHasTasks(board: TaskBoardEntry[]): boolean {
+  return visibleTasks(board).length > 0
+}
+
+/**
+ * 和进程的原生会话对齐。原生任务列表按会话 id 存放:同一会话(续接、重启后 resume)沿用;
+ * 换成别的会话(新建、rs 续接别的会话、fk/bk 分叉出的新会话 id、进程内清空会话)就是另一份
+ * 列表:有留存(`stored`,daemon 重启前或换走之前记下的)就接着用,没有从空开始,内容等原生的
+ * TaskCreate/TaskList/TaskGet 结果补齐。还没认领的镜像:里面已有任务就直接归它,空的同样先看留存。
+ * 会话 id 未知(新进程还没收到第一条输入)时不动。
+ */
+export function bindTaskList(
+  mirror: TaskListMirror,
+  sessionId: string | null,
+  stored: (sessionId: string) => TaskListMirror | null = () => null,
+): TaskListMirror {
+  if (!sessionId || mirror.listId === sessionId) return mirror
+  if (mirror.listId === null && mirror.board.length > 0) return { ...mirror, listId: sessionId }
+  return stored(sessionId) ?? newTaskListMirror(sessionId)
+}
+
+/** 原生 resetTaskList:列表全部完成满 TASK_LIST_RESET_DELAY_MS 才清空,记下最大编号。没到点原样返回。 */
+export function settleTaskList(mirror: TaskListMirror, now: number): TaskListMirror {
+  if (mirror.allCompletedSince === null || now - mirror.allCompletedSince < TASK_LIST_RESET_DELAY_MS) return mirror
+  const visible = visibleTasks(mirror.board)
+  if (visible.length === 0 || visible.some(t => t.status !== 'completed')) return { ...mirror, allCompletedSince: null }
+  let highest = mirror.clearedThrough
+  for (const t of visible) {
+    const n = taskNumber(t.id)
+    if (!Number.isNaN(n) && n > highest) highest = n
+  }
+  const cleared = [...mirror.cleared.filter(old => !visible.some(t => t.id === old.id)), ...visible]
+    .slice(-TASK_LIST_CLEARED_KEEP)
+  return { ...mirror, board: [], clearedThrough: highest, allCompletedSince: null, cleared }
+}
+
+/** 原生确认把一条已清空的任务改回未完成(SDK 模式下原生没删它):按归档里的主题放回清单,
+ * 状态交给随后的 TaskUpdate 应用。只认结构化结果的 success,文本结果不足以确认。 */
+function reopenClearedTask(mirror: TaskListMirror, call: { name: TaskToolName; input: any; structured?: unknown }): TaskListMirror {
+  if (call.name !== 'TaskUpdate' || structuredOutput(call.structured)?.success !== true) return mirror
+  const status = statusOf(call.input)
+  if (status !== 'pending' && status !== 'in_progress') return mirror
+  const id = taskIdOf(call.input)
+  if (!id || mirror.board.some(t => t.id === id)) return mirror
+  const archived = mirror.cleared.find(t => t.id === id)
+  if (!archived) return mirror
+  return { ...mirror, board: [...mirror.board, archived], cleared: mirror.cleared.filter(t => t.id !== id) }
+}
+
+/** 一次 Task 工具结果落到镜像上:先按时间补做到期的清空,再应用结果(出错不改板),最后更新全部完成的起点。 */
+export function applyTaskToolToList(
+  mirror: TaskListMirror,
+  call: { name: TaskToolName; input: any; output: string | null; structured?: unknown; isError: boolean },
+  now: number,
+): TaskListMirror {
+  const settled = call.isError ? settleTaskList(mirror, now) : reopenClearedTask(settleTaskList(mirror, now), call)
+  const board = call.isError
+    ? settled.board
+    : applyTaskTool(settled.board, call.name, call.input, call.output, call.structured, settled.clearedThrough)
+  const visible = visibleTasks(board)
+  const allCompleted = visible.length > 0 && visible.every(t => t.status === 'completed')
+  const allCompletedSince = allCompleted ? settled.allCompletedSince ?? now : null
+  if (board === settled.board && allCompletedSince === settled.allCompletedSince) return settled
+  return { ...settled, board, allCompletedSince }
 }
 
 /** 渲染当前 board 的统计摘要,用作面板 header —— 与 codex TodoWrite 的

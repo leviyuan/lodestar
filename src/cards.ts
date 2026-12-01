@@ -106,12 +106,19 @@ export {
 export {
   type TaskBoardEntry,
   type TaskBoardOp,
+  type TaskListMirror,
   type TaskToolName,
   asTaskToolName,
   applyTaskTool,
+  applyTaskToolToList,
+  bindTaskList,
+  newTaskListMirror,
+  settleTaskList,
   summarizeTaskBoard,
   taskBoardElement,
   taskBoardLiveElement,
+  taskListHasIncomplete,
+  taskListHasTasks,
 } from './cards/task-board'
 export {
   type BgTaskEntry,
