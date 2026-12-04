@@ -188,10 +188,14 @@ export class CodexAccounts {
     return JSON.stringify([this.home(id), account.revision ?? null])
   }
 
-  /** Share native thread history and locks, but keep auth, model and plugin caches account-local. */
+  /** Share native thread history and locks, but keep auth, model and plugin caches account-local.
+   * Native Codex exits with code 1 when an explicit `CODEX_HOME` does not exist yet on disk. */
   prepareHome(id: string): string {
     const home = this.home(id)
-    if (id === DEFAULT_CODEX_ACCOUNT) return home
+    if (id === DEFAULT_CODEX_ACCOUNT) {
+      mkdirSync(home, { recursive: true, mode: 0o700 })
+      return home
+    }
     let existingHome
     try { existingHome = lstatSync(home) } catch (error: any) { if (error.code !== 'ENOENT') throw error }
     if (existingHome?.isSymbolicLink()) throw new Error('额外账号目录不能是软链接')

@@ -58,6 +58,15 @@ export async function onTokenSourceEnable(s: Session, sourceId: string): Promise
       ? `${ts.display} 当前不可用：${tokenSourceErrorMessage(ts.modelCatalogState.error ?? 'MISS')}\n` : ''
     await feishu.sendText(s.chatId, failure + def.setup.hint(ts.display))
   } else if (ts.kind === 'codex-subscription') {
+    if (config.token_sources['codex-sub']?.enabled === false) {
+      await feishu.sendText(s.chatId, 'Codex 订阅已在 Lodestar 中禁用；将 `[token_source.codex-sub]` 的 `enabled` 改为 `true` 或删除该行后重启生效。')
+      return
+    }
+    const error = ts.modelCatalogState?.error
+    if (error && !/未登录|not authenticated/i.test(error)) {
+      await feishu.sendText(s.chatId, `${ts.display} 当前不可用：${tokenSourceErrorMessage(error)}\n处理后等待后台刷新，或重启 Lodestar 后发送 \`md\` 查看状态。`)
+      return
+    }
     const sent = await feishu.sendCard(s.chatId, codexAccountCard({ phase: 'current', title: '添加账号',
       message: '通过设备码完成浏览器授权', hint: '默认：codex-login · 额外：codex-login 备注' }))
     if (!sent) throw new Error('Codex 登录引导卡片发送失败')

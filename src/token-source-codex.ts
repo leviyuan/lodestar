@@ -6,8 +6,9 @@
  * 模块加载时 registerTokenSourceFactory 声明式登记。
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { hasInstalledAgentRuntime } from './agent-updates'
 import { config, type TokenSourceConfig } from './config'
 import { logError } from './log'
 import {
@@ -17,7 +18,7 @@ import {
   scrubAnthropicEnv,
   registerTokenSourceFactory,
 } from './token-source'
-import { readUsage, type UsageSnapshot, type UsageWindow } from './usage'
+import { peekSuccessfulUsage, readUsage, type UsageSnapshot, type UsageWindow } from './usage'
 import { fetchCodexModels } from './token-source-models'
 import type { AgentReasoningEffort } from './agent-process'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
@@ -51,9 +52,40 @@ export function codexUsageToUnified(s: UsageSnapshot): UsageSnapshotUnified {
     resetCredits: s.resetCredits ?? null, credits: s.credits ?? null }
 }
 
-/** Default auth can live in an OS keyring or managed store. Only the native account/read is authoritative. */
-function canReadCodexAccount(accountId: string): boolean {
-  return accountId === DEFAULT_CODEX_ACCOUNT || existsSync(join(codexAccounts.home(accountId), 'auth.json'))
+const CODEX_DISABLED_REASON = 'Codex 订阅已在 Lodestar 中禁用；将 [token_source.codex-sub] 的 enabled 改为 true 或删除该行后启用'
+const CODEX_RUNTIME_MISSING_REASON = 'codex runtime 未安装，请运行 lodestar update --agents-only'
+const CODEX_AUTH_MISSING_REASON = 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权'
+let confirmedDefaultRevision: string | null = null
+
+function hasCodexAuthFile(accountId: string): boolean {
+  return existsSync(join(codexAccounts.home(accountId), 'auth.json'))
+}
+
+/** True only when `auth.json` holds ChatGPT subscription credentials (or is unreadable/corrupted so
+ * its failure stays visible). An API-key-only or empty `auth.json` is not a ChatGPT subscription. */
+function hasCodexSubscriptionAuthFile(accountId: string): boolean {
+  const file = join(codexAccounts.home(accountId), 'auth.json')
+  if (!existsSync(file)) return false
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+    if (parsed.auth_mode === 'apikey') return false
+    if ('tokens' in parsed) return Boolean(parsed.tokens && typeof parsed.tokens === 'object')
+    if ('OPENAI_API_KEY' in parsed) return false
+    return Object.keys(parsed).length > 0
+  } catch {
+    return true
+  }
+}
+
+/** Default auth can live in an OS keyring or managed store. When the Codex runtime is installed
+ * we probe native `account/read`; without an installed runtime (e.g. `lodestar setup` skipped Codex)
+ * there is nothing to probe and the source stays disabled. */
+function codexAccountUnavailableReason(accountId: string, cfg: TokenSourceConfig): string | null {
+  if (cfg.enabled === false) return CODEX_DISABLED_REASON
+  if (!hasInstalledAgentRuntime('codex')) return CODEX_RUNTIME_MISSING_REASON
+  if (accountId !== DEFAULT_CODEX_ACCOUNT && !hasCodexAuthFile(accountId)) return CODEX_AUTH_MISSING_REASON
+  return null
 }
 
 registerTokenSourceFactory({
@@ -64,7 +96,8 @@ registerTokenSourceFactory({
   build: (cfg: TokenSourceConfig): TokenSource => {
     const children = new Map<string, { revision: string; source: TokenSource }>()
     const make = (accountId: string): TokenSource => {
-      const enabled = canReadCodexAccount(accountId)
+      const unavailable = codexAccountUnavailableReason(accountId, cfg)
+      const enabled = unavailable === null
       const cfgDefaultModel = cfg.model?.trim() || undefined
       const cfgEffort = (cfg.effort?.trim() || undefined) as AgentReasoningEffort | undefined
       const ts: TokenSource = {
@@ -75,18 +108,21 @@ registerTokenSourceFactory({
         spawnRevision: JSON.stringify([cfg.model, cfg.effort, codexAccounts.revision(accountId)]),
         enabled,
         models: [],
-        modelCatalogState: { status: enabled ? 'idle' : 'disabled', updatedAt: Date.now() },
+        modelCatalogState: { status: enabled ? 'idle' : 'disabled', updatedAt: Date.now(), ...(unavailable ? { error: unavailable } : {}) },
         defaultModel: cfgDefaultModel ?? '',
         async refreshModels(): Promise<void> {
-          ts.enabled = canReadCodexAccount(accountId)
+          const reason = codexAccountUnavailableReason(accountId, cfg)
+          ts.enabled = reason === null
           if (!ts.enabled) {
             ts.models = []
-            ts.modelCatalogState = { status: 'disabled', updatedAt: Date.now() }
+            ts.modelCatalogState = { status: 'disabled', updatedAt: Date.now(), ...(reason ? { error: reason } : {}) }
             return
           }
+          const revision = codexAccounts.revision(accountId)
           ts.modelCatalogState = { status: 'loading', updatedAt: null }
           try {
             ts.models = await fetchCodexModels(accountId)
+            if (accountId === DEFAULT_CODEX_ACCOUNT) confirmedDefaultRevision = revision
             // config effort pin:把订阅默认 effort 覆盖为用户选择(per-model 仍可用)。
             if (cfgEffort) {
               for (const m of ts.models) m.defaultEffort = cfgEffort
@@ -97,9 +133,26 @@ registerTokenSourceFactory({
             ts.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
           } catch (e: any) {
             ts.models = []
+            if (accountId === DEFAULT_CODEX_ACCOUNT && e?.accountConfirmed === true) {
+              confirmedDefaultRevision = revision
+            }
             if (e?.code === 'CODEX_AUTH_MISSING') {
+              if (accountId === DEFAULT_CODEX_ACCOUNT && confirmedDefaultRevision === revision) confirmedDefaultRevision = null
               ts.enabled = false
               logError('codex model catalog authentication missing', e)
+            } else {
+              // Default account starts optimistically enabled so native `account/read` can discover OS keyring auth.
+              // If the probe failed before confirming a ChatGPT account on a device with no local subscription `auth.json`,
+              // no prior confirmed login for this revision, and no prior quota snapshot, mark disabled so
+              // unconfigured devices never display `Codex·默认　MISS`.
+              const noEstablishedDefault = accountId === DEFAULT_CODEX_ACCOUNT
+                && confirmedDefaultRevision !== revision
+                && !hasCodexSubscriptionAuthFile(accountId)
+                && peekSuccessfulUsage(accountId) === null
+              if (noEstablishedDefault && e?.accountConfirmed !== true) {
+                ts.enabled = false
+                logError('codex model catalog probe failed', e)
+              }
             }
             ts.modelCatalogState = { status: ts.enabled ? 'failed' : 'disabled', updatedAt: Date.now(), error: e?.message ?? String(e) }
           }
@@ -113,6 +166,9 @@ registerTokenSourceFactory({
           return model
         },
         async readUsage(): Promise<UsageSnapshotUnified> {
+          if (!ts.enabled) {
+            return { state: 'not_applicable', windows: [], ...(ts.modelCatalogState?.error ? { reason: ts.modelCatalogState.error } : {}) }
+          }
           return codexUsageToUnified(await readUsage(accountId))
         },
       }

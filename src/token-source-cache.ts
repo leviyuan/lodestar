@@ -183,7 +183,14 @@ export function cachedTokenSource(
   const identity = initialRevision === null ? baseIdentity : JSON.stringify([baseIdentity, selectedId, initialRevision])
   const currentIdentity = () => initialRevision === revision()
   if (old?.active() && old.configuration === configuration && old.identity === identity) return previous!
-  if (old?.identity === identity) restoreCatalog(committed, previous!, cfg)
+  if (old?.identity === identity) {
+    if (previous!.modelCatalogState?.status === 'ready') restoreCatalog(committed, previous!, cfg)
+    else if (committed.enabled && !previous!.enabled && previous!.modelCatalogState?.status === 'disabled'
+      && !/runtime 未安装|未检测到 /.test(previous!.modelCatalogState.error ?? '')) {
+      committed.enabled = false
+      committed.modelCatalogState = { ...previous!.modelCatalogState }
+    }
+  }
   const source: TokenSource = { ...committed }
   const codexSubscription = committed.kind === 'codex-subscription'
   const agy = committed.kind === 'agy'
@@ -192,6 +199,7 @@ export function cachedTokenSource(
   let active = true
   let usageSnapshot = old?.identity === identity ? old.snapshot() : undefined
   let usageStartedAt = old?.identity === identity ? old.usageStartedAt?.() ?? 0 : 0
+  let lastUsageReadEnabled = false
   const children: CachedSource['children'] = new Map()
 
   const publish = (next: TokenSource): void => {
@@ -233,9 +241,12 @@ export function cachedTokenSource(
         error: failure instanceof Error ? failure.message : String(failure) }
     }
     const authError = next.modelCatalogState?.error
-    if (authError && isUsageAuthError(authError)) {
+    if (!next.enabled) {
+      usageSnapshot = { state: 'no_credentials', windows: [], ...(authError ? { reason: authError } : {}) }
+      if (source.kind === 'codex-subscription') invalidateCodexUsage(selectedId)
+    } else if (authError && isUsageAuthError(authError)) {
       usageSnapshot = { state: 'no_credentials', windows: [], reason: authError }
-      if (source.kind === 'codex-subscription') invalidateCodexUsage(accountId ?? DEFAULT_CODEX_ACCOUNT)
+      if (source.kind === 'codex-subscription') invalidateCodexUsage(selectedId)
     }
     if (next.modelCatalogState?.status === 'failed' || failure) {
       const error = next.modelCatalogState?.error ?? (failure instanceof Error ? failure.message : String(failure))
@@ -244,10 +255,17 @@ export function cachedTokenSource(
       } else publish(next)
       throw failure ?? new Error(error)
     }
+    const becameEnabled = !committed.enabled && next.enabled
     publish(next)
+    if (becameEnabled && usageStartedAt > 0) {
+      void usage.refresh()
+        .then(() => !lastUsageReadEnabled && active && currentIdentity() && committed.enabled ? usage.refresh() : undefined)
+        .catch(() => {})
+    }
   }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0)
   const usage = new BackgroundRefresh('usage', usageRefreshMs, async () => {
     usageStartedAt = Date.now()
+    lastUsageReadEnabled = committed.enabled
     let snapshot: UsageSnapshotUnified
     try { snapshot = await committed.readUsage() }
     catch (error) {
@@ -273,7 +291,7 @@ export function cachedTokenSource(
   source.readUsage = async () => snapshot() ?? (!source.enabled
     ? { state: 'no_credentials', windows: [], reason: source.modelCatalogState?.error }
     : source.kind === 'codex-subscription'
-    ? codexUsageToUnified(peekUsage(accountId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' })
+    ? codexUsageToUnified(peekUsage(selectedId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' })
     : usageSnapshot ?? {
     state: source.enabled ? 'network' : 'no_credentials', windows: [], reason: '额度缓存尚未就绪，后台刷新中',
   })

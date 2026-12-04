@@ -21,6 +21,7 @@ import { basename, extname, isAbsolute, join } from 'node:path'
 import { config, type ProjectProfile } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
 import { isCodexReasoningEffort, resolveCodexBin } from './codex-process'
+import { buildCodexSpawnPath } from './codex-spawn-path'
 import {
   isClaudeReasoningEffort,
   providerFromModel,
@@ -2302,7 +2303,7 @@ export function provisionProject(workDir: string): void {
 export function isOpenAIChatGPTAuthenticated(accountId = DEFAULT_CODEX_ACCOUNT): boolean {
   const result = spawnSync(resolveCodexBin(), ['login', 'status', ...codexAccounts.cliArgs(accountId)], {
     timeout: 10_000, shell: false, encoding: 'utf8',
-    env: codexAccounts.env(accountId, scrubAgentHostEnv({ ...process.env, ...config.codex.env })),
+    env: codexAccounts.env(accountId, scrubAgentHostEnv({ ...process.env, PATH: buildCodexSpawnPath(), ...config.codex.env })),
   })
   if (result.error) logError('codex login status failed', result.error)
   return result.status === 0 && /Logged in using ChatGPT/i.test(`${result.stdout}\n${result.stderr}`)

@@ -88,6 +88,176 @@ test('native default auth works without auth.json while missing named credential
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })
 
+test('devices that never installed or never logged into Codex omit Codex·默认 from account usage while keeping configured failures visible', () => {
+  const script = `
+    import { mock } from 'bun:test'
+    import assert from 'node:assert/strict'
+    import { writeFileSync, unlinkSync } from 'node:fs'
+    import { join } from 'node:path'
+
+    const { sentTexts, sentCards } = await import('./src/feishu-test-mock')
+    let modelBehavior = 'auth_missing'
+    let modelCalls = 0
+    let usageCalls = 0
+    const actualUsage = await import('./src/usage')
+    mock.module('./src/usage', () => ({
+      ...actualUsage,
+      readUsage: async id => {
+        usageCalls++
+        if (modelBehavior === 'ok') {
+          const snap = { state: 'ok', subscriptionType: 'pro', fetchedAt: Date.now(),
+            fiveHour: { percent: 10, resetsAt: null }, weekly: { percent: 25, resetsAt: null }, resetCredits: 0 }
+          return snap
+        }
+        return { state: 'network', reason: 'unexpected cold usage probe for ' + id }
+      },
+    }))
+    const actualModels = await import('./src/token-source-models')
+    mock.module('./src/token-source-models', () => ({
+      ...actualModels,
+      fetchCodexModels: async () => {
+        modelCalls++
+        if (modelBehavior === 'auth_missing') {
+          throw Object.assign(new Error('Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权'), { code: 'CODEX_AUTH_MISSING', accountConfirmed: false })
+        }
+        if (modelBehavior === 'probe_crash') {
+          const err = new Error('codex app-server exited code=1 signal=null; pending initialize id=1')
+          Object.defineProperty(err, 'accountConfirmed', { value: false, configurable: true })
+          throw err
+        }
+        if (modelBehavior === 'catalog_503_after_auth') {
+          const err = new Error('Codex 模型查询失败（已尝试 3 次）：HTTP 503')
+          Object.defineProperty(err, 'accountConfirmed', { value: true, configurable: true })
+          throw err
+        }
+        return [{ model: 'gpt-5.6-sol', display: 'GPT-5.6', efforts: ['high'], defaultEffort: 'high' }]
+      },
+    }))
+
+    const { config } = await import('./src/config')
+    config.token_sources = {
+      glm: { auth_token: '', base_url: '' },
+      openrouter: { api_key: 'or-test-key' },
+      'claude-sub': { enabled: false },
+    }
+    globalThis.fetch = async url => {
+      if (String(url).includes('/credits')) {
+        return Response.json({ data: { total_credits: 10, total_usage: 2 } })
+      }
+      return Response.json({ data: [{
+        id: 'google/gemini-3.8-flash', name: 'Gemini 3.8 Flash',
+        architecture: { output_modalities: ['text'] }, supported_parameters: ['tools'],
+      }] })
+    }
+
+    const registry = await import('./src/token-source')
+    const { buildTokenSourcesFromConfig } = await import('./src/token-source-builtins')
+    const { refreshTokenSourceUsage } = await import('./src/token-source-cache')
+    const { readAllAccountUsage } = await import('./src/account-usage')
+    const { onTokenSourceEnable } = await import('./src/token-source-setup')
+    const { codexAccounts } = await import('./src/codex-accounts')
+
+    // 1. Fresh device where \`lodestar setup\` skipped Codex (no installed codex runtime).
+    const savedRuntime = process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    buildTokenSourcesFromConfig()
+    await registry.refreshAllTokenSourceModels()
+    await Promise.allSettled(registry.listTokenSourceAccounts().map(refreshTokenSourceUsage))
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    assert.equal(registry.getTokenSource('codex-sub').modelCatalogState.status, 'disabled')
+    assert.equal(modelCalls, 0)
+    assert.equal(usageCalls, 0)
+    assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
+    assert.deepEqual(await actualUsage.readUsageForDisplay('default'),
+      { state: 'network', reason: 'codex runtime 未安装，请运行 lodestar update --agents-only' })
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.match(sentTexts.at(-1), /codex runtime 未安装.*lodestar update --agents-only/)
+    assert.equal(sentCards.length, 0)
+
+    // 2. Device where \`lodestar update\` installed codex runtime, but user never logged into Codex.
+    process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = savedRuntime
+    buildTokenSourcesFromConfig()
+    await registry.refreshAllTokenSourceModels()
+    await Promise.allSettled(registry.listTokenSourceAccounts().map(refreshTokenSourceUsage))
+    assert.equal(modelCalls, 1)
+    assert.equal(usageCalls, 0)
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
+    assert.deepEqual(await actualUsage.readUsageForDisplay('default'), { state: 'no_credentials' })
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.equal(sentCards.length, 1)
+
+    // Non-credential config edits keep codex-sub disabled instead of resurrecting Codex·默认 MISS.
+    config.token_sources['codex-sub'] = { display: 'Codex' }
+    buildTokenSourcesFromConfig()
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
+
+    // 3. Unauthenticated machine where app-server probe fails before confirming an account still omits Codex·默认.
+    codexAccounts.recordLogin('default', {})
+    modelBehavior = 'probe_crash'
+    buildTokenSourcesFromConfig()
+    await registry.refreshAllTokenSourceModels()
+    await Promise.allSettled(registry.listTokenSourceAccounts().map(refreshTokenSourceUsage))
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    assert.equal(usageCalls, 0)
+    assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
+    assert.match((await actualUsage.readUsageForDisplay('default')).reason, /exited code=1/)
+
+    // 3b. When the user later logs in and a background catalog refresh transitions disabled -> ready,
+    //     quota refresh is triggered immediately without waiting another 2h cycle.
+    modelBehavior = 'ok'
+    await registry.refreshAllTokenSourceModels()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(registry.getTokenSource('codex-sub').enabled, true)
+    assert.equal(usageCalls, 1)
+
+    // 4. Keyring-authenticated user: once ready, a transient probe crash does not hide the source;
+    //    and if account/read confirmed ChatGPT before model/list 503s, Codex remains enabled as MISS.
+    modelBehavior = 'probe_crash'
+    await registry.refreshAllTokenSourceModels()
+    assert.equal(registry.getTokenSource('codex-sub').enabled, true)
+    assert.equal(registry.getTokenSource('codex-sub').modelCatalogState.status, 'ready')
+
+    codexAccounts.recordLogin('default', {})
+    modelBehavior = 'catalog_503_after_auth'
+    buildTokenSourcesFromConfig()
+    await registry.refreshAllTokenSourceModels()
+    assert.equal(registry.getTokenSource('codex-sub').enabled, true)
+    assert.equal(registry.getTokenSource('codex-sub').modelCatalogState.status, 'failed')
+
+    // 5. API-key-only or empty auth.json does NOT count as a ChatGPT subscription, whereas a real
+    //    subscription tokens file (or corrupted auth.json) keeps surfacing probe failures as Codex·默认 MISS.
+    const authPath = join(codexAccounts.home('default'), 'auth.json')
+    try {
+      for (const nonSub of ['{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}', '{"tokens":null}', '{}']) {
+        codexAccounts.recordLogin('default', {})
+        writeFileSync(authPath, nonSub)
+        modelBehavior = 'probe_crash'
+        buildTokenSourcesFromConfig()
+        await registry.refreshAllTokenSourceModels()
+        assert.equal(registry.getTokenSource('codex-sub').enabled, false, nonSub)
+        assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
+      }
+      for (const subOrBroken of ['{"tokens":{"account_id":"acct-1"}}', '{corrupt-json']) {
+        codexAccounts.recordLogin('default', {})
+        writeFileSync(authPath, subOrBroken)
+        modelBehavior = 'probe_crash'
+        buildTokenSourcesFromConfig()
+        await registry.refreshAllTokenSourceModels()
+        assert.equal(registry.getTokenSource('codex-sub').enabled, true, subOrBroken)
+        assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['Codex·默认', 'OpenRouter'])
+      }
+    } finally {
+      unlinkSync(authPath)
+    }
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
+
 test('native relogin retires the previous account catalog and cached email immediately', () => {
   const script = `
     import { mock } from 'bun:test'

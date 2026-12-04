@@ -303,6 +303,11 @@ describe('Codex native and named accounts', () => {
     expect(accounts.cliArgs(named.id)).toContain('cli_auth_credentials_store="file"')
     expect(accounts.cliArgs('default')).toEqual([])
     expect(accounts.env('default', { CODEX_ACCESS_TOKEN: 'native-token' }).CODEX_ACCESS_TOKEN).toBe('native-token')
+    const uninitializedHome = join(accounts.root, 'brand-new-codex-home')
+    const uninitialized = new CodexAccounts(uninitializedHome, join(accounts.root, 'sub'), accounts.stateFile)
+    expect(existsSync(uninitializedHome)).toBe(false)
+    expect(uninitialized.env('default', {}).CODEX_HOME).toBe(uninitializedHome)
+    expect(existsSync(uninitializedHome)).toBe(true)
   })
 
   test('quota deduplication uses stable user/workspace identity, never a token or remark', () => {

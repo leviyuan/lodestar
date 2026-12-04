@@ -65,7 +65,7 @@
     "@xmldom/xmldom": "0.9.12",
     "axios": "1.20.0",
     "body-parser": "2.4.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "7.1.2",
     "fast-uri": "3.1.9",
     "fflate": "0.8.3",
     "follow-redirects": "1.16.2",
@@ -78,7 +78,7 @@
     "protobufjs": "7.6.5",
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
-    "ws": "8.21.3",
+    "ws": "8.23.1",
     "zod": "4.6.6"
   },
   "bundleDependencies": [
@@ -89,6 +89,7 @@
     "@modelcontextprotocol/sdk": "1.32.1",
     "@xmldom/xmldom": "0.9.12",
     "axios": "1.20.0",
+    "cross-spawn": "7.1.2",
     "fast-uri": "3.1.9",
     "fflate": "0.8.3",
     "hono": "4.13.18",
@@ -96,7 +97,7 @@
     "protobufjs": "7.6.5",
     "proxy-addr": "2.0.8",
     "qs": "6.16.1",
-    "ws": "8.21.3",
+    "ws": "8.23.1",
     "follow-redirects": "1.16.2",
     "body-parser": "2.4.0",
     "zod": "4.6.6"
@@ -355,6 +356,7 @@
     "dsh": {
       "@modelcontextprotocol/client": "2.3.1",
       "@modelcontextprotocol/core": "2.3.1",
+      "@stablelib/ed25519": "2.1.1",
       "undici": "8.12.2"
     }
   }

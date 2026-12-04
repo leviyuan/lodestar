@@ -12,8 +12,7 @@
 
 import type { ChildProcessByStdio } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, statSync, writeFileSync, type Dirent } from 'node:fs'
-import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
@@ -23,6 +22,7 @@ import { config } from './config'
 import { scrubAgentHostEnv } from './agent-env'
 import { logError, logDiagnostic } from './log'
 import { agentBin } from './agent-updates'
+import { buildCodexSpawnPath } from './codex-spawn-path'
 import { prepareCodexInputPolicyCatalog, type CodexInputPolicyCatalog } from './codex-input-policy'
 import { assertCodexProviderIsolated, codexProjectTrustArgs } from './codex-config'
 import { terminateProcessTree } from './process-tree'
@@ -52,17 +52,6 @@ import type {
 
 export function resolveCodexBin(): string {
   return agentBin('codex', 'codex')
-}
-
-function buildSpawnPath(): string {
-  if (process.platform === 'win32') return process.env.PATH ?? ''
-  return [...new Set([
-    join(homedir(), '.local', 'npm-global', 'bin'),
-    join(homedir(), '.local', 'bin'),
-    join(homedir(), '.bun', 'bin'),
-    ...(process.env.PATH ?? '').split(delimiter),
-    '/usr/local/bin', '/usr/bin', '/bin',
-  ].filter(Boolean))].join(delimiter)
 }
 
 const CODEX_SESSIONS_DIR = join(codexAccounts.defaultHome, 'sessions')
@@ -492,13 +481,13 @@ export class CodexProcess extends EventEmitter {
     const baseEnv = scrubAgentHostEnv({
       ...(process.env as Record<string, string>),
       NPM_CONFIG_LOGLEVEL: 'error',
-      PATH: buildSpawnPath(),
+      PATH: buildCodexSpawnPath(),
       ...config.codex.env,
       ...(opts.hostEnv ?? {}),
     })
     const routedEnv = opts.transformEnv ? opts.transformEnv(baseEnv) : baseEnv
     const spawnEnv = opts.apiProvider
-      ? { ...routedEnv, CODEX_HOME: codexAccounts.defaultHome }
+      ? { ...routedEnv, CODEX_HOME: codexAccounts.prepareHome(DEFAULT_CODEX_ACCOUNT) }
       : codexAccounts.env(opts.codexAccountId ?? DEFAULT_CODEX_ACCOUNT, routedEnv)
     const start = (catalog?: CodexInputPolicyCatalog) => {
       if (this.expectedExit) throw new Error('Codex startup cancelled')

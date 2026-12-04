@@ -82,6 +82,10 @@ test('quota and account probes start Codex without the daemon secrets, like the 
     assert.equal(env.PROBE_KEEP, 'kept')
     assert.equal(env.LODESTAR_RELAY_PROBE, 'kept')
     assert.equal(env.CODEX_HOME, codexAccounts.defaultHome)
+    if (process.platform !== 'win32') {
+      assert.ok(env.PATH.split(':').includes('/usr/local/bin'))
+      assert.ok(env.PATH.split(':').includes('/opt/homebrew/bin'))
+    }
     process.exit(0)
   `
   const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {

@@ -35,14 +35,18 @@ async function scratch(): Promise<string> {
   temporary.push(root)
   return root
 }
-async function install(directory: string): Promise<void> {
+async function installWithPackages(directory: string, extra: Record<string, string> = {}): Promise<void> {
   const manifest = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8'))
-  const family = Object.fromEntries(Object.entries(manifest.overrides ?? {}).filter(([name]) => name.startsWith('@deepseek-ai/dsh')))
-  for (const [name, version] of Object.entries({ ...family, ...manifest.dependencies })) {
+  const family = Object.fromEntries(Object.entries(manifest.overrides ?? {}).filter(([name]) =>
+    typeof manifest.overrides[name] === 'string' && name.startsWith('@deepseek-ai/dsh')))
+  for (const [name, version] of Object.entries({ ...family, ...extra, ...manifest.dependencies })) {
     const target = join(directory, 'node_modules', name)
     await mkdir(target, { recursive: true })
     await writeFile(join(target, 'package.json'), JSON.stringify({ name, version }))
   }
+}
+async function install(directory: string): Promise<void> {
+  await installWithPackages(directory)
 }
 
 test('auto-update is disabled by default and never checks or schedules at startup', () => {
@@ -265,7 +269,7 @@ test('DSH optional platform packages may be absent while staying in the snapshot
       ...(name === '@deepseek-ai/dsh-cua-bundle' ? { optionalDependencies: { [optional]: version } } : {}),
       ...(name === optional ? { os: [ELSEWHERE] } : {}) }),
     install: async directory => {
-      await install(directory)
+      await installWithPackages(directory, { '@deepseek-ai/dsh-cua-bundle': version, [optional]: version })
       await rm(join(directory, 'node_modules', optional), { recursive: true, force: true })
     },
   })
@@ -283,7 +287,7 @@ test('a DSH package is excused only when nothing installed requires it', async (
     const result = await updateAgentRuntime('dsh', { root, runningCommands: async () => [],
       metadata: async name => ({ name, version, ...manifests[name] }),
       install: async directory => {
-        await install(directory)
+        await installWithPackages(directory, Object.fromEntries(Object.keys(manifests).map(name => [name, version])))
         for (const name of absent) await rm(join(directory, 'node_modules', name), { recursive: true, force: true })
       },
     }).then(state => state, (error: unknown) => error)
@@ -343,6 +347,8 @@ test('DSH preserves upstream peer placement while keeping the resolved plugin fa
   expect(manifest.dependencies).toEqual({ '@deepseek-ai/dsh': version,
     '@deepseek-ai/dsh-llm-pi-ai': version, '@deepseek-ai/dsh-tool-ask-user': version })
   expect(manifest.overrides['@deepseek-ai/dsh-cmdline']).toBe(version)
+  // Exact family edges are not duplicated into overrides, avoiding npm Arborist sibling OverrideSet conflicts on shared peers.
+  expect(manifest.overrides['@deepseek-ai/dsh-llm-pi-ai']).toBeUndefined()
   expect(manifest.overrides['@deepseek-ai/cordis']).toBeUndefined()
   expect(state.versions?.['@deepseek-ai/dsh-cmdline']).toBe(version)
   expect(JSON.parse(await readFile(join(state.directory!, 'node_modules/@deepseek-ai/dsh-cmdline/package.json'), 'utf8')).version).toBe(version)
@@ -444,6 +450,33 @@ test('a cached claude runtime without its native CLI binary cannot replace the c
   expect(JSON.parse(await readFile(join(root, 'claude/current.json'), 'utf8'))).toEqual(current)
   expect(reports.some(message => message.includes('已是 latest'))).toBe(false)
   expect(existsSync(join(root, 'claude/update.lock'))).toBe(false)
+})
+
+test('a cached codex runtime without its native CLI binary cannot replace the current installation', async () => {
+  const root = await scratch()
+  const native = `@openai/codex-${process.platform}-${process.arch}`
+  const triple = process.platform === 'linux'
+    ? (process.arch === 'x64' ? 'x86_64-unknown-linux-musl' : 'aarch64-unknown-linux-musl')
+    : process.platform === 'darwin'
+      ? (process.arch === 'x64' ? 'x86_64-apple-darwin' : 'aarch64-apple-darwin')
+      : (process.arch === 'x64' ? 'x86_64-pc-windows-msvc' : 'aarch64-pc-windows-msvc')
+  const binary = process.platform === 'win32' ? 'codex.exe' : 'codex'
+  const installWithNative = async (directory: string) => {
+    await install(directory)
+    await writeFile(join(directory, 'node_modules/@openai/codex/package.json'),
+      JSON.stringify({ name: '@openai/codex', version: '1.0.0', optionalDependencies: { [native]: '1.0.0' } }))
+    await mkdir(join(directory, 'node_modules', native, 'vendor', triple, 'bin'), { recursive: true })
+    await writeFile(join(directory, 'node_modules', native, 'vendor', triple, 'bin', binary), '')
+  }
+  const options = { root, install: installWithNative, metadata: async (name: string) => ({ name, version: '1.0.0' }) }
+  const current = await updateAgentRuntime('codex', options)
+  expect(existsSync(join(current.directory!, 'node_modules', native, 'vendor', triple, 'bin', binary))).toBe(true)
+  await rm(join(current.directory!, 'node_modules', native), { recursive: true })
+  const reports: string[] = []
+  expect((await rejection(updateAgentRuntime('codex', { ...options, report: message => reports.push(message) }))).message).toContain('native CLI binary')
+  expect(JSON.parse(await readFile(join(root, 'codex/current.json'), 'utf8'))).toEqual(current)
+  expect(reports.some(message => message.includes('已是 latest'))).toBe(false)
+  expect(existsSync(join(root, 'codex/update.lock'))).toBe(false)
 })
 
 test('successful updates keep only the newest three runtimes', async () => {

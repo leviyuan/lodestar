@@ -10,6 +10,7 @@ import type { ChildProcessByStdio } from 'node:child_process'
 import { spawn } from 'cross-spawn'
 import type { Readable, Writable } from 'node:stream'
 import { resolveCodexBin } from './codex-process'
+import { buildCodexSpawnPath } from './codex-spawn-path'
 import { scrubAgentHostEnv } from './agent-env'
 import { terminateProcessTree } from './process-tree'
 import { log, logError, logDiagnostic } from './log'
@@ -18,6 +19,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { createHash } from 'node:crypto'
 import { config } from './config'
 import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT, liveCodexQuotaReaders } from './codex-accounts'
+import { getTokenSourceForAccount } from './token-source'
 import { UsageReadCache, UsageReadSupersededError, isUsageAuthError, isUsageRateLimitError, type UsageReadOptions } from './usage-cache'
 import { observeCodexAccountEmail } from './codex-account-info'
 import { parseCodexCredits, type CodexCredits } from './codex-credits'
@@ -199,8 +201,12 @@ export class AppServerOnce extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       cwd: opts.cwd,
-      // Same host-variable scrub as the Codex task process; the account home is set afterwards.
-      env: opts.env ?? codexAccounts.env(accountId, scrubAgentHostEnv({ ...process.env, ...config.codex.env }), true, opts.login),
+      // Same host-variable scrub and Node PATH resolution as the Codex task process; the account home is set afterwards.
+      env: opts.env ?? codexAccounts.env(accountId, scrubAgentHostEnv({
+        ...process.env,
+        PATH: buildCodexSpawnPath(),
+        ...config.codex.env,
+      }), true, opts.login),
     }) as ChildProcessByStdio<Writable, Readable, Readable>
     this.exitPromise = new Promise(resolve => { this.resolveExit = resolve })
     this.proc.stdout.on('data', (chunk: Buffer) => this.onStdout(chunk))
@@ -524,7 +530,15 @@ export function readUsage(accountId = DEFAULT_CODEX_ACCOUNT, options: Pick<Usage
 
 /** Query for a user-visible panel while retaining the last successful quota on transient failure. */
 export async function readUsageForDisplay(accountId = DEFAULT_CODEX_ACCOUNT): Promise<UsageSnapshot> {
-  return peekUsage(accountId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }
+  const cached = peekUsage(accountId)
+  if (cached) return cached
+  const source = getTokenSourceForAccount('codex-sub', accountId)
+  if (source && !source.enabled) {
+    const error = source.modelCatalogState?.error
+    if (!error || /未登录|not authenticated/i.test(error) || isUsageAuthError(error)) return { state: 'no_credentials' }
+    return { state: 'network', reason: error }
+  }
+  return { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }
 }
 
 /** 用现有连接刷新额度；请求失败返回 null 并记录安全诊断。

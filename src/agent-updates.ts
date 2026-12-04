@@ -41,7 +41,11 @@ type PlatformConstraint = Pick<Manifest, 'os' | 'cpu' | 'libc'>
  * snapshot/overrides. */
 interface FamilyEdges { hard: ReadonlySet<string>; optional: ReadonlySet<string>; platform: PlatformConstraint }
 const FAMILY_EDGES = Symbol('familyEdges')
-type ResolvedAgentPackages = Record<string, string> & { [FAMILY_EDGES]?: ReadonlyMap<string, FamilyEdges> }
+const FAMILY_RANGE_OVERRIDES = Symbol('familyRangeOverrides')
+type ResolvedAgentPackages = Record<string, string> & {
+  [FAMILY_EDGES]?: ReadonlyMap<string, FamilyEdges>
+  [FAMILY_RANGE_OVERRIDES]?: Readonly<Record<string, string>>
+}
 export interface AgentRuntimeState {
   directory?: string
   versions?: Record<string, string>
@@ -87,6 +91,14 @@ function readState(agent: UpdatedAgent, root = AGENT_RUNTIMES_DIR): AgentRuntime
 }
 
 export function agentRuntimeState(agent: UpdatedAgent): AgentRuntimeState | null { return readState(agent) }
+
+/** True only when a local runtime installation has been recorded (`lodestar update` or setup).
+ * Never scans directories or guesses versions; damaged recorded installs remain surfaced by `agentBin`. */
+export function hasInstalledAgentRuntime(agent: UpdatedAgent): boolean {
+  if (process.env.NODE_ENV === 'test' && process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT) return true
+  try { return !!readState(agent)?.directory }
+  catch { return true }
+}
 
 /** Constructors only read the selected local install; they never query the registry. */
 export function agentRuntimeRoot(agent: UpdatedAgent): string {
@@ -144,6 +156,7 @@ export async function resolveAgentPackages(agent: UpdatedAgent, read: (name: str
   const pending = new Set(PACKAGES.dsh)
   const seen = new Set<string>()
   const edges = new Map<string, FamilyEdges>()
+  const rangeOverrides: Record<string, string> = {}
   const family = (name: string) => name.startsWith('@deepseek-ai/dsh')
   while (pending.size) {
     const batch = [...pending].slice(0, 12)
@@ -152,6 +165,9 @@ export async function resolveAgentPackages(agent: UpdatedAgent, read: (name: str
     for (const row of rows) {
       if (row.version !== main.version) throw new Error(`DSH release package mismatch: ${row.name}@${row.version}, expected ${main.version}`)
       dependencies[row.name] = row.version
+      for (const [dep, spec] of Object.entries({ ...row.dependencies, ...row.peerDependencies, ...row.optionalDependencies })) {
+        if (family(dep) && !PACKAGES.dsh.includes(dep) && spec !== main.version) rangeOverrides[dep] = main.version
+      }
       // npm lets an optionalDependencies entry override a same-named regular dependency.
       const optional = new Set(Object.keys(row.optionalDependencies ?? {}).filter(family))
       const hard = new Set(Object.keys({ ...row.dependencies, ...row.peerDependencies }).filter(name => family(name) && !optional.has(name)))
@@ -160,6 +176,7 @@ export async function resolveAgentPackages(agent: UpdatedAgent, read: (name: str
     }
   }
   Object.defineProperty(dependencies, FAMILY_EDGES, { value: edges, enumerable: false })
+  Object.defineProperty(dependencies, FAMILY_RANGE_OVERRIDES, { value: rangeOverrides, enumerable: false })
   return dependencies
 }
 
@@ -208,6 +225,28 @@ async function validateClaudeNativeBinary(directory: string): Promise<void> {
   const binary = process.platform === 'win32' ? 'claude.exe' : 'claude'
   if (candidates.some(name => existsSync(join(directory, 'node_modules', name, binary)))) return
   throw new Error(`Invalid Agent runtime at ${directory}: @anthropic-ai/claude-agent-sdk@${installed.version} is missing its ${process.platform}-${process.arch} native CLI binary; reinstall with optional dependencies`)
+}
+
+/** `@openai/codex` wraps a platform optional dependency too (`@openai/codex-<os>-<arch>`).
+ * Without it `bin/codex.js` exits with code 1 before answering `initialize`. */
+async function validateCodexNativeBinary(directory: string): Promise<void> {
+  const pkg = join(directory, 'node_modules', '@openai', 'codex')
+  const installed = JSON.parse(await readFile(join(pkg, 'package.json'), 'utf8')) as Manifest
+  const suffix = `-${process.platform}-${process.arch}`
+  const candidates = Object.keys(installed.optionalDependencies ?? {})
+    .filter(name => name.endsWith(suffix) || (process.platform === 'linux' && name.endsWith(`${suffix}-musl`)))
+  if (candidates.length === 0) return
+  const triple = process.platform === 'linux'
+    ? (process.arch === 'x64' ? 'x86_64-unknown-linux-musl' : process.arch === 'arm64' ? 'aarch64-unknown-linux-musl' : null)
+    : process.platform === 'darwin'
+      ? (process.arch === 'x64' ? 'x86_64-apple-darwin' : process.arch === 'arm64' ? 'aarch64-apple-darwin' : null)
+      : process.platform === 'win32'
+        ? (process.arch === 'x64' ? 'x86_64-pc-windows-msvc' : process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : null)
+        : null
+  if (!triple) return
+  const binary = process.platform === 'win32' ? 'codex.exe' : 'codex'
+  if (candidates.some(name => existsSync(join(directory, 'node_modules', name, 'vendor', triple, 'bin', binary)))) return
+  throw new Error(`Invalid Agent runtime at ${directory}: @openai/codex@${installed.version} is missing its ${process.platform}-${process.arch} native CLI binary; reinstall with optional dependencies`)
 }
 
 /** npm's os/cpu list rule (npm-install-checks): `!x` excludes x, and a list made only of
@@ -266,6 +305,7 @@ async function validateInstalledPackages(agent: UpdatedAgent, directory: string,
     }
   }
   if (agent === 'claude') await validateClaudeNativeBinary(directory)
+  if (agent === 'codex') await validateCodexNativeBinary(directory)
 }
 
 /** Windows has no portable process table here; guessing could delete a directory
@@ -692,10 +732,12 @@ export async function updateAgentRuntime(agent: UpdatedAgent, options: AgentUpda
       staging = await mkdtemp(join(directory, '.install-'))
       // Resolved versions are an installation snapshot, never a compatibility whitelist.
       // Keep internal DSH plugins transitive so npm can place their peers according
-      // to upstream dependencies; the overrides still keep its family on one release.
+      // to upstream dependencies; only non-exact family ranges are overridden because
+      // npm Arborist treats sibling per-package overrides as conflicting on shared peers
+      // (such as `@deepseek-ai/cordis`), while `validateInstalledPackages` verifies exact versions.
       await writeFile(join(staging, 'package.json'), JSON.stringify({ name: `lodestar-runtime-${agent}`, version: versions[PACKAGES[agent][0]], private: true, type: 'module',
         dependencies: Object.fromEntries(PACKAGES[agent].map(name => [name, versions[name]])),
-        overrides: { ...security, ...(agent === 'dsh' ? versions : {}) } }) + '\n', { mode: 0o600 })
+        overrides: { ...security, ...(agent === 'dsh' ? (versions as ResolvedAgentPackages)[FAMILY_RANGE_OVERRIDES] : {}) } }) + '\n', { mode: 0o600 })
       await (options.install ?? installAgentPackages)(staging, options.signal)
       await validateInstalledPackages(agent, staging, versions)
       options.signal?.throwIfAborted()

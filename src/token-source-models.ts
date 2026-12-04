@@ -67,20 +67,32 @@ export async function fetchNativeClaudeModels(options: NativeClaudeModelOptions 
   }
 }
 
+function withAccountConfirmed(error: unknown, accountConfirmed: boolean): Error {
+  const normalized = error instanceof Error ? error : new Error(String(error))
+  if (!('accountConfirmed' in normalized)) {
+    Object.defineProperty(normalized, 'accountConfirmed', { value: accountConfirmed, configurable: true })
+  }
+  return normalized
+}
+
 /** codex 订阅可用模型(app-server model/list),过滤 hidden,effort 用 per-model。 */
 export async function fetchCodexModels(accountId = 'default'): Promise<TokenSourceModel[]> {
-  const revision = codexAccounts.revision(accountId)
-  const app = new AppServerOnce({ accountId })
+  let accountConfirmed = false
+  let app: AppServerOnce | undefined
+  let primaryError: unknown
   try {
+    const revision = codexAccounts.revision(accountId)
+    app = new AppServerOnce({ accountId })
     await app.initialize('lodestar-models')
-    const account = await requestCodexControlWithRetry(() => app.request('account/read', { refreshToken: false }), '账号查询')
+    const account = await requestCodexControlWithRetry(() => app!.request('account/read', { refreshToken: false }), '账号查询')
     observeCodexAccountEmail(accountId, account?.account, revision)
     if (account?.account?.type !== 'chatgpt') throw Object.assign(new Error('Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权'), { code: 'CODEX_AUTH_MISSING' })
+    accountConfirmed = true
     const out: TokenSourceModel[] = []
     const seenCursors = new Set<string>()
     let cursor: string | null = null
     do {
-      const res = await requestCodexControlWithRetry(() => app.request('model/list', {
+      const res = await requestCodexControlWithRetry(() => app!.request('model/list', {
         cursor, limit: 100, includeHidden: false,
       }), '模型查询')
       if (!Array.isArray(res?.data)) throw new Error('Codex model/list 缺少 data 数组')
@@ -108,8 +120,18 @@ export async function fetchCodexModels(accountId = 'default'): Promise<TokenSour
     } while (cursor)
     if (!out.length) throw new Error('Codex model/list 未返回可用模型')
     return out
+  } catch (error) {
+    primaryError = withAccountConfirmed(error, accountConfirmed)
+    throw primaryError
   } finally {
-    await app.close()
+    if (app) {
+      try {
+        await app.close()
+      } catch (closeError) {
+        if (!primaryError) throw withAccountConfirmed(closeError, accountConfirmed)
+        logError('codex model catalog connection close failed', closeError)
+      }
+    }
   }
 }
 

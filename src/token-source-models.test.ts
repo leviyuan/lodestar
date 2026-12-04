@@ -103,8 +103,14 @@ test('Codex model discovery reads every page, retries the same account and expos
       supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'high' }
     let scenario, calls, clients, delays
     class FakeAppServer {
-      constructor(opts) { this.accountId = opts.accountId; this.closed = 0; clients.push(this) }
-      async initialize(name) { assert.equal(name, 'lodestar-models') }
+      constructor(opts) {
+        if (scenario.constructorError) throw scenario.constructorError
+        this.accountId = opts.accountId; this.closed = 0; clients.push(this)
+      }
+      async initialize(name) {
+        assert.equal(name, 'lodestar-models')
+        if (scenario.initError) throw scenario.initError
+      }
       async request(method, params) {
         calls.push({ accountId: this.accountId, method, params })
         const failures = method === 'account/read' ? scenario.accountFailures : scenario.modelFailures
@@ -121,7 +127,10 @@ test('Codex model discovery reads every page, retries the same account and expos
         assert.ok(params.cursor === null || typeof params.cursor === 'string')
         return scenario.pages?.[params.cursor ?? 'first'] ?? scenario.response ?? { data: [model], nextCursor: null }
       }
-      async close() { this.closed++ }
+      async close() {
+        this.closed++
+        if (scenario.closeError) throw scenario.closeError
+      }
     }
     mock.module('./src/usage', () => ({ AppServerOnce: FakeAppServer, requestCodexControlWithRetry }))
     const { codexAccounts } = await import('./src/codex-accounts')
@@ -190,16 +199,36 @@ test('Codex model discovery reads every page, retries the same account and expos
       })
       assert.equal(count('model/list'), 3); assert.deepEqual(delays, [1000, 4000]); assertClosed()
 
-      for (const [field, expectedModels] of [['accountFailures', 0], ['modelFailures', 1]]) {
+      for (const [field, expectedModels, confirmed] of [['accountFailures', 0, false], ['modelFailures', 1, true]]) {
         reset({ [field]: [new Error('HTTP 401 unauthorized')] })
-        await assert.rejects(fetchCodexModels('named-account'), /HTTP 401 unauthorized/)
+        await assert.rejects(fetchCodexModels('named-account'), error => {
+          assert.match(error.message, /HTTP 401 unauthorized/)
+          assert.equal(error.accountConfirmed, confirmed)
+          return true
+        })
         assert.equal(count('account/read'), 1); assert.equal(count('model/list'), expectedModels)
         assert.deepEqual(delays, []); assertClosed()
       }
 
       reset({ signedOut: true })
-      await assert.rejects(fetchCodexModels('named-account'), error => error.code === 'CODEX_AUTH_MISSING')
+      await assert.rejects(fetchCodexModels('named-account'), error => error.code === 'CODEX_AUTH_MISSING' && error.accountConfirmed === false)
       assert.equal(count('model/list'), 0); assert.deepEqual(delays, []); assertClosed()
+
+      // Synchronous spawn/constructor failures and secondary close() errors still preserve accountConfirmed=false.
+      reset({ constructorError: new Error('codex executable missing') })
+      await assert.rejects(fetchCodexModels('default'), error => error.message === 'codex executable missing' && error.accountConfirmed === false)
+      assert.equal(clients.length, 0)
+
+      reset({ initError: new Error('codex app-server exited code=1 signal=null; pending initialize id=1'),
+        closeError: new Error('codex app-server stdio did not close after exit') })
+      await assert.rejects(fetchCodexModels('default'), error =>
+        /exited code=1/.test(error.message) && error.accountConfirmed === false)
+      assert.equal(clients.length, 1); assert.equal(clients[0].closed, 1)
+
+      reset({ closeError: new Error('codex app-server did not exit after SIGKILL (2000ms)') })
+      await assert.rejects(fetchCodexModels('named-account'), error =>
+        /did not exit after SIGKILL/.test(error.message) && error.accountConfirmed === true)
+      assertClosed()
 
       for (const response of [{}, { data: [], nextCursor: null }, { data: [{ ...model, hidden: true }], nextCursor: null },
         { data: [{ ...model, supportedReasoningEfforts: [] }], nextCursor: null }]) {
