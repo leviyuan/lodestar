@@ -129,8 +129,8 @@ test('on Windows the status query runs a .cmd shim through cmd.exe instead of sp
     assert.equal(parsed.current.orgId, '7')
     assert.equal(calls.length, 1)
     assert.equal(calls[0].command, 'cmd.exe')
-    assert.deepEqual(calls[0].args.slice(0, 3), ['/d', '/s', '/c'])
-    assert.match(calls[0].args[3], /reclaude\\.cmd.*status.*--check.*--json/)
+    assert.deepEqual(calls[0].args.slice(0, 5), ['/d', '/e:on', '/v:off', '/s', '/c'])
+    assert.match(calls[0].args[5], /reclaude\\.cmd.*status.*--check.*--json/)
     assert.equal(calls[0].options.windowsVerbatimArguments, true)
   `
   const result = Bun.spawnSync({ cmd: [process.execPath, '--eval', script], stdout: 'pipe', stderr: 'pipe' })

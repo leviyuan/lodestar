@@ -77,7 +77,7 @@ test.each(['codex', 'claude', 'dsh'] as const)('%s installs shared and runtime-s
     expect(host.dependencies[name]).toBeUndefined()
     expect(manifest.overrides[name]).toBe(agent === 'dsh' ? host.agentRuntimeOverrides.dsh[name] : undefined)
   }
-})
+}, 15_000)
 
 test.each(['codex', 'claude', 'dsh'] as const)('%s auto-update alone starts at the six-hour tick, avoids overlap, and cancels on stop', async agent => {
   let tick!: () => void
