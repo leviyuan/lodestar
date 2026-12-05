@@ -11,11 +11,13 @@
 5. 触发工作流：`gh workflow run release.yml -f tag=v0.21.31`。
 6. 等待结果：`gh run watch`，或 `gh run list --workflow=release.yml --limit 1`。
    工作流依次做：校验标签/版本 → 探测两个仓库身份 → 安装锁定依赖并检查安全依赖声明 → `bun run ci` → `npm pack` → tarball 验收（`test-codex-plugin-upgrade`、`npm audit --omit=dev`、`check-installed-package`）→ 上传制品 → 发布 npm → 发布 GitHub Packages。
-7. 发布成功后建 GitHub Release（标题、功能说明和验证结果用中文）：
+7. 发布成功后建 GitHub Release（中文撰写，简洁直接）：
 
    ```bash
    gh release create v0.21.31 --title "v0.21.31 <中文摘要>" --notes-file /tmp/notes.md
    ```
+
+   正文只面向用户写可感知的功能变化、问题修复与升级注意事项（触发 Agent 审计临时豁免时一并注明）：普通版本控制在 2～4 条短句，开头不重复标题，不写内部函数名、源文件路径或常量名，不附验证命令、测试数量、代码审查或 CI 过程。
 
 同一版本必须同时发布 npm 与 GitHub Packages，并推送 `main` 与 tag。
 
