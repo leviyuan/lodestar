@@ -109,10 +109,10 @@ export interface TurnState {
    *   null = 该类本 turn 还没活动槽。列表累积在 session 级(session.taskList),跨 turn 延续。 */
   taskCreateI: number | null
   taskUpdateI: number | null
-  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。开卡时同一会话还有未完成
-   *  任务、或本 turn 的 Task 工具让列表有了任务就建立(footer 正前),之后列表有变化就
-   *  replace 内容。换卡时 startMidTurnRotate 在新卡重建。建立后它成为插入锚点 —— 后续
-   *  过程元素 insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
+  /** 实时任务总览区(task_board_live)是否已在本 turn 卡片建立。仅在本 turn 实际调用了
+   *  Task 工具(含开卡窗口内的 TaskCreate/TaskUpdate)且列表非空时建立(footer 正前),之后
+   *  列表有变化就 replace 内容。换卡时 startMidTurnRotate 在新卡重建。建立后它成为插入锚点 ——
+   *  后续过程元素 insert_before 它而非 footer(见 session-tools.taskLiveAnchor)。per-turn。 */
   taskLiveInserted: boolean
   /** 实时计划区(plan_live)是否已在本 turn 卡片建立。codex 首次 turn/plan/updated
    *  触发建立(任务总览正上、footer 正前),之后每次 plan 更新 replace 成最新快照,

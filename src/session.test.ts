@@ -7307,7 +7307,10 @@ describe('Session Claude task live panel (task_board_live)', () => {
   async function closeTurn(session: any, turn: any): Promise<void> {
     await cardkit.flush(turn.cardId)
     session.stopFooterStatus(turn)
-    if (session.currentTurn === turn) session.currentTurn = null
+    if (session.currentTurn === turn) {
+      session.currentTurn = null
+      sessionTools.finishTurnTaskList(session, turn.provider)
+    }
   }
 
   test('native SDK task calls render creation and every status update in one live panel', async () => {
@@ -7369,7 +7372,7 @@ describe('Session Claude task live panel (task_board_live)', () => {
     }
   })
 
-  test('任务清单跨 turn 延续：新一轮开卡就带上未完成任务，TaskCreate 接着追加而不是清空重建', async () => {
+  test('任务清单跨 turn 方案 B：无 Task 操作的卡片不预挂旧总览，往轮完成项自动归档隐藏，连续未推进满阈值自动过期', async () => {
     const session = new Session('claude-task-turns', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'task-carry-session')
     session.proc = proc
@@ -7383,32 +7386,55 @@ describe('Session Claude task live panel (task_board_live)', () => {
       task('TaskCreate', { subject: '改代码', description: '再改', activeForm: '正在改代码' }, created('2', '改代码'))
       task('TaskUpdate', { taskId: '1', status: 'completed' }, updated('1', 'pending', 'completed'))
       task('TaskUpdate', { taskId: '2', status: 'in_progress' }, updated('2', 'pending', 'in_progress'))
+      await cardkit.flush(first.cardId)
+      expect(latestLive(first.cardId).elements[0].content).toContain('- ✅ 读代码')
       await closeTurn(session, first)
+      // 回合结束时，本轮已完成的 #1 立即归档隐藏，仅剩未完成的 #2 留待后续轮次。
+      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['2'])
+      expect(session.taskList.clearedThrough).toBe(1)
 
+      // 第 2 轮开卡时不预先插入旧总览（普通对话卡不拖历史尾巴）。
       const second = await openTurn(session, proc)
       turns.push(second)
       await cardkit.flush(second.cardId)
-      // 开卡就有任务总览，紧贴 footer，带着上一轮的全部任务（原生底部清单不随 turn 清空）。
-      expect(liveAdds(second.cardId)).toHaveLength(1)
-      expect(liveAdds(second.cardId)[0].body.target_element_id).toBe('footer')
-      const carried = latestLive(second.cardId).elements[0].content
-      expect(carried).toContain('- ✅ 读代码')
-      expect(carried).toContain('- 🔄 正在改代码')
+      expect(liveAdds(second.cardId)).toHaveLength(0)
 
-      // 新一轮的 TaskCreate 是往同一份列表里追加（编号接着涨），旧任务不被清掉。
+      // 本轮实际调用 Task 工具后才挂载总览：新任务追加在未完成项后，往轮已完成的 #1 不再出现。
       task('TaskCreate', { subject: '补测试', description: '最后' }, created('3', '补测试'))
       task('TaskUpdate', { taskId: '2', status: 'completed' }, updated('2', 'in_progress', 'completed'))
       await cardkit.flush(second.cardId)
+      expect(liveAdds(second.cardId)).toHaveLength(1)
+      expect(liveAdds(second.cardId)[0].body.target_element_id).toBe('footer')
       const latest = latestLive(second.cardId)
-      expect(latest.header.title.content).toBe('📋 任务总览 · 3 项 · 待办 1 · 完成 2')
-      expect(latest.elements[0].content).toContain('- ✅ 读代码')
+      expect(latest.header.title.content).toBe('📋 任务总览 · 2 项 · 待办 1 · 完成 1')
+      expect(latest.elements[0].content).not.toContain('读代码')
       expect(latest.elements[0].content).toContain('- ✅ 改代码')
       expect(latest.elements[0].content).toContain('- ⬜ 补测试')
-      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['1', '2', '3'])
+      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['2', '3'])
       // 新卡上的过程面板插在总览上方，总览始终压在 footer 正前。
       const timeline = calls.find(call => call.method === 'POST' && call.path === `/cards/${second.cardId}/elements`
         && String(call.body?.elements).includes('"tool_0"'))
       expect(timeline?.body.target_element_id).toBe('task_board_live')
+      await closeTurn(session, second)
+      // 第 2 轮收尾后 #2 归档隐藏，只剩 #3（staleTurns = 1）。
+      expect(session.taskBoard).toEqual([{ id: '3', subject: '补测试', description: '最后', status: 'pending', staleTurns: 1 }])
+
+      // 未送入后端就被取消/拒绝的开卡不计入未推进轮次。
+      const rejected = await openTurn(session, proc)
+      turns.push(rejected)
+      await session.closeTurnCard('🛑 打断', { unsubmitted: true })
+      expect(session.taskBoard[0].staleTurns).toBe(1)
+
+      // 连续两轮普通对话未推进 #3（共满 3 轮未推进）：#3 自动过期清空，卡片上也始终不挂总览。
+      for (let k = 0; k < 2; k++) {
+        const qaTurn = await openTurn(session, proc)
+        turns.push(qaTurn)
+        await cardkit.flush(qaTurn.cardId)
+        expect(liveAdds(qaTurn.cardId)).toHaveLength(0)
+        await closeTurn(session, qaTurn)
+      }
+      expect(session.taskBoard).toEqual([])
+      expect(session.taskList.expiredIds).toEqual(['3'])
     } finally {
       for (const turn of turns) {
         session.stopFooterStatus(turn)
@@ -7417,7 +7443,7 @@ describe('Session Claude task live panel (task_board_live)', () => {
     }
   })
 
-  test('全部完成满 5 秒才清空：下一轮不带旧清单，新任务另起一份；5 秒内的新任务接在原清单后', async () => {
+  test('同轮全部完成满 5 秒后新建任务清空旧批次；跨轮收尾直接归档已完成项且不让 SDK TaskList 捞回', async () => {
     const session = new Session('claude-task-reset', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'task-reset-session')
     session.proc = proc
@@ -7429,35 +7455,43 @@ describe('Session Claude task live panel (task_board_live)', () => {
       turns.push(first)
       task('TaskCreate', { subject: '甲' }, created('1', '甲'))
       task('TaskUpdate', { taskId: '1', status: 'completed' }, updated('1', 'pending', 'completed'))
-      // 5 秒内又建任务：原生的清空计时被新任务取消，已完成的仍留在清单里。
+      // 5 秒内又建任务：同轮内清空计时被新任务取消，已完成的仍留在当前卡清单里。
       task('TaskCreate', { subject: '乙' }, created('2', '乙'))
       expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['1', '2'])
       task('TaskUpdate', { taskId: '2', status: 'completed' }, updated('2', 'pending', 'completed'))
       await cardkit.flush(first.cardId)
-      // 本卡的总览停在全部完成的状态，留作记录。
+      // 本卡的总览停在全部完成的状态，留作本轮历史记录。
       expect(latestLive(first.cardId).elements[0].content).toContain('- ✅ 乙')
-      await closeTurn(session, first)
+      // 同轮内满 5 秒后继续新建第 3 项：旧完成批次先清空。
       session.taskList = { ...session.taskList, allCompletedSince: Date.now() - 6_000 }
+      task('TaskCreate', { subject: '同轮新阶段' }, created('3', '同轮新阶段'))
+      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['3'])
+      expect(session.taskList.clearedThrough).toBe(2)
+      task('TaskUpdate', { taskId: '3', status: 'completed' }, updated('3', 'pending', 'completed'))
+      await closeTurn(session, first)
+      // 跨轮收尾直接归档 #3（无需再等 5 秒）。
+      expect(session.taskBoard).toEqual([])
+      expect(session.taskList.clearedThrough).toBe(3)
 
       const second = await openTurn(session, proc)
       turns.push(second)
       await cardkit.flush(second.cardId)
       expect(liveAdds(second.cardId)).toHaveLength(0)
-      expect(session.taskBoard).toEqual([])
-      expect(session.taskList.clearedThrough).toBe(2)
 
-      task('TaskCreate', { subject: '丙' }, created('3', '丙'))
-      // SDK 模式下原生不删已完成的任务，TaskList 仍会列出 #1 #2：它们属于已清空的旧清单。
-      task('TaskList', {}, { content: '#1 [completed] 甲\n#2 [completed] 乙\n#3 [pending] 丙', structured: { tasks: [
+      task('TaskCreate', { subject: '丁' }, created('4', '丁'))
+      // SDK 模式下原生不删已完成的任务，TaskList 仍会列出 #1 #2 #3：它们均已归档，不再上板。
+      task('TaskList', {}, { content: '#1 [completed] 甲\n#2 [completed] 乙\n#3 [completed] 同轮新阶段\n#4 [pending] 丁', structured: { tasks: [
         { id: '1', subject: '甲', status: 'completed', blockedBy: [] },
         { id: '2', subject: '乙', status: 'completed', blockedBy: [] },
-        { id: '3', subject: '丙', status: 'pending', blockedBy: [] },
+        { id: '3', subject: '同轮新阶段', status: 'completed', blockedBy: [] },
+        { id: '4', subject: '丁', status: 'pending', blockedBy: [] },
       ] } })
       await cardkit.flush(second.cardId)
-      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['3'])
+      expect(session.taskBoard.map((entry: any) => entry.id)).toEqual(['4'])
       const live = latestLive(second.cardId)
       expect(live.header.title.content).toBe('📋 任务总览 · 1 项 · 待办 1')
       expect(live.elements[0].content).not.toContain('甲')
+      expect(live.elements[0].content).not.toContain('同轮新阶段')
     } finally {
       for (const turn of turns) {
         session.stopFooterStatus(turn)
@@ -7466,7 +7500,7 @@ describe('Session Claude task live panel (task_board_live)', () => {
     }
   })
 
-  test('daemon 重启后原地续接同一会话：按会话留存的清单接着用，开卡就带上，已清空的旧任务不回来', async () => {
+  test('daemon 重启后原地续接同一会话：留存的未完成清单在调用 Task 工具时恢复显示，已归档旧任务不回来', async () => {
     const before = new Session('task-restart', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'task-restart-session')
     before.proc = proc
@@ -7479,8 +7513,6 @@ describe('Session Claude task live panel (task_board_live)', () => {
       task('TaskCreate', { subject: '旧批次' }, created('1', '旧批次'))
       task('TaskUpdate', { taskId: '1', status: 'completed' }, updated('1', 'pending', 'completed'))
       await closeTurn(before, t1)
-      // 旧批次全部完成满 5 秒：下一轮开卡时清空（编号记到 1），再开新批次。
-      before.taskList = { ...before.taskList, allCompletedSince: Date.now() - 6_000 }
       const t2 = await openTurn(before, proc)
       opened.push([before, t2])
       task('TaskCreate', { subject: '新批次一', activeForm: '正在做新批次一' }, created('2', '新批次一'))
@@ -7498,12 +7530,11 @@ describe('Session Claude task live panel (task_board_live)', () => {
       const t3 = await openTurn(after, resumed)
       opened.push([after, t3])
       await cardkit.flush(t3.cardId)
-      expect(liveAdds(t3.cardId)).toHaveLength(1)
-      const carried = latestLive(t3.cardId).elements[0].content
-      expect(carried).toContain('- 🔄 正在做新批次一')
-      expect(carried).toContain('- ⬜ 新批次二')
-      expect(carried).not.toContain('旧批次')
-      // SDK 模式下原生不删 #1，TaskList 还会列出它：已清空，不回到清单。
+      // 开卡时尚未调用 Task 工具，不预挂旧总览，但会话镜像已恢复对齐。
+      expect(liveAdds(t3.cardId)).toHaveLength(0)
+      expect(after.taskBoard.map((entry: any) => entry.id)).toEqual(['2', '3'])
+
+      // SDK 模式下原生不删 #1，本轮调用 TaskList 时恢复展示 #2/#3，#1 已归档不回到清单。
       resumed.sessionId = 'task-restart-session'
       taskDriver(resumed)('TaskList', {}, { content: '#1 [completed] 旧批次\n#2 [in_progress] 新批次一\n#3 [pending] 新批次二',
         structured: { tasks: [
@@ -7512,8 +7543,12 @@ describe('Session Claude task live panel (task_board_live)', () => {
           { id: '3', subject: '新批次二', status: 'pending', blockedBy: [] },
         ] } })
       await cardkit.flush(t3.cardId)
+      expect(liveAdds(t3.cardId)).toHaveLength(1)
       expect(after.taskBoard.map((entry: any) => entry.id)).toEqual(['2', '3'])
-      expect(latestLive(t3.cardId).elements[0].content).toContain('- 🔄 正在做新批次一')
+      const carried = latestLive(t3.cardId).elements[0].content
+      expect(carried).toContain('- 🔄 正在做新批次一')
+      expect(carried).toContain('- ⬜ 新批次二')
+      expect(carried).not.toContain('旧批次')
     } finally {
       for (const [session, turn] of opened) {
         session.stopFooterStatus(turn)
@@ -7603,13 +7638,18 @@ describe('Session Claude task live panel (task_board_live)', () => {
       await closeTurn(session, t1)
       expect(session.taskList.listId).toBe('task-owner-session')
 
-      // restart：新进程原地续接同一会话，会话 id 要等第一条输入才到，续接目标已能确定是同一份列表。
+      // restart：新进程原地续接同一会话，会话 id 要等第一条输入才到，续接目标已能确定是同一份列表；
+      // 开卡时不预挂总览，本轮调用 Task 工具后带上该清单。
       const resumed = new FakeAgentProc('claude', null)
       resumed.resumedSessionId = 'task-owner-session'
       session.proc = resumed
       session.wireProc(resumed)
       const t2 = await openTurn(session, resumed)
       turns.push(t2)
+      await cardkit.flush(t2.cardId)
+      expect(liveAdds(t2.cardId)).toHaveLength(0)
+      expect(session.taskBoard.map((entry: any) => entry.subject)).toEqual(['旧会话的任务'])
+      taskDriver(resumed)('TaskUpdate', { taskId: '1', status: 'in_progress' }, updated('1', 'pending', 'in_progress'))
       await cardkit.flush(t2.cardId)
       expect(liveAdds(t2.cardId)).toHaveLength(1)
       await closeTurn(session, t2)

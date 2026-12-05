@@ -588,12 +588,14 @@ export class Session {
    * 个单点工具,只有 TaskList 才有完整快照。这里跨 turn / rotate 累积一份
    * 以 task id 为 key 的 board(官方 todo-tracking 文档推荐的做法),每次 Task
    * 工具完成时由 session-tools.ts 应用原生结果,渲染整个 board 而非孤立的单条。
-   * 生命周期照原生 TasksV2:列表属于原生会话、跨 turn 延续,从不按 turn 清空,
-   * 全部完成满 5 秒才清空 —— 见 cards/task-board.ts。 */
+   * 未完成任务跨 turn 延续,往轮已完成项在回合结束时归档隐藏,连续多轮未推进的遗留项自动过期,
+   * 且仅在本轮实际调用 Task 工具时在卡上展示总览 —— 见 cards/task-board.ts。 */
   taskList: cards.TaskListMirror = cards.newTaskListMirror()
   /** 没进卡片面板的 Task 工具调用(开卡窗口、无卡续写轮、子 Agent 里的调用):原生任务列表
    * 整个会话共用,结果到了照样记进 taskList。tool_use_id → 工具名与输入,有上限。 */
   taskCallsOutsideCard = new Map<string, { name: cards.TaskToolName; input: any }>()
+  /** 开卡窗口内是否已有 TaskCreate/TaskUpdate 更新了任务列表(开卡落地时补建实时任务总览)。 */
+  taskTouchedBeforeCard = false
 
   /** 当前任务板(镜像里的列表)。 */
   get taskBoard(): cards.TaskBoardEntry[] {
@@ -1936,6 +1938,9 @@ export class Session {
     this.currentTurnUsageBaselineKnown = false
     this.lastTurnUsage = null
     this.usageTotalsSeedUnknown = false
+    this.taskList = cards.newTaskListMirror()
+    this.taskCallsOutsideCard.clear()
+    this.taskTouchedBeforeCard = false
   }
 
   async start(opts: LifecycleProgressOpts = {}): Promise<boolean> {
@@ -3497,7 +3502,7 @@ export class Session {
     if (blocked) {
       const message = `❌ ${blocked}。消息未送给 Agent，请启用后重发或通过 md 切换来源。`
       this.pendingTurnInputs = []
-      if (this.currentTurn) await this.closeTurnCard(message)
+      if (this.currentTurn) await this.closeTurnCard(message, { unsubmitted: true })
       else await feishu.sendText(this.chatId, message)
       this.status = 'idle'
       return false
@@ -3517,7 +3522,7 @@ export class Session {
   private async failUnsubmittedTurn(turn: TurnState, proc: AgentProcess, error: unknown, notify: boolean): Promise<void> {
     logError('session: sendUserText failed after card open', error)
     const backend = this.backendLabel(proc.provider)
-    if (this.currentTurn === turn) await this.closeTurnCard(`❌ ${backend} 接收消息失败`)
+    if (this.currentTurn === turn) await this.closeTurnCard(`❌ ${backend} 接收消息失败`, { unsubmitted: true })
     if (notify) await feishu.sendTextRaw(this.chatId, `❌ ${backend} 接收消息失败: ${messageOf(error)}。这条消息未开始处理，请重发。`)
     this.status = 'idle'
   }
@@ -3539,7 +3544,7 @@ export class Session {
         // 防御：群里的 stop 经同群队列排在这条消息之后，冷启动期间到不了这里；直接调用 Session 时
         // 卡片还没落地就被 stop，则卡片以「🛑 打断」收尾、这条消息不再送入，进程照常启动留给下一条
         // 消息。卡片已经收尾，启动失败改发文字说明。
-        await this.closeTurnCard('🛑 打断')
+        await this.closeTurnCard('🛑 打断', { unsubmitted: true })
         let lastStatus = ''
         const started = await this.startUnlocked({
           announce: false,
@@ -3760,7 +3765,7 @@ export class Session {
         if (openOwner.userStopped) {
           // 防御：群里的 stop 经同群队列排在这条消息之后，到不了这里；直接调用 Session 时卡片还没
           // 落地就被 stop，则这条消息不再送入，卡片以「🛑 打断」收尾。
-          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断')
+          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
           if (resumedProc) throw new Error('用户已停止，未发送自动续接请求')
           return
         }
@@ -3769,7 +3774,7 @@ export class Session {
           return
         }
         if (this.proc !== proc || this.procEpoch !== epoch || !proc.isAlive()) {
-          await this.closeTurnCard(`⚠️ ${this.backendLabel(proc.provider)} 已退出`)
+          await this.closeTurnCard(`⚠️ ${this.backendLabel(proc.provider)} 已退出`, { unsubmitted: true })
           if (resumedProc) throw new Error('原会话进程已退出，未发送自动续接请求')
           return
         }
@@ -4324,7 +4329,7 @@ export class Session {
         if (openOwner.userStopped) {
           openOwner.bufferedEvents = undefined
           // 卡片还没落地时用户已 stop：后端这一轮已中断（result 按打断丢弃），卡片落地就以「🛑 打断」收尾。
-          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断')
+          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
           return
         }
         if (!opened || this.currentTurn !== opened) {
@@ -4519,7 +4524,7 @@ export class Session {
           if (openOwner.userStopped) {
             // 卡片还没落地时用户已 stop：后端这一轮已中断（result 按打断丢弃），等待表情已由 stop
             // 撤掉，卡片落地就以「🛑 打断」收尾。
-            if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断')
+            if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
             return
           }
           if (!opened || this.currentTurn !== opened) {
@@ -4827,6 +4832,7 @@ export class Session {
       // 无卡续写的这一轮到此结束：复位续窗，欠下的推送这时才开始计时，不会早于这轮回复结束。
       if (this.bgResumeCardless && !this.currentTurn && !this.openingTurn) {
         this.bgResumeCardless = false
+        sessionTools.finishTurnTaskList(this, p.provider)
         this.armCompletionNotice()
       }
       const hasMidTurn = this.pendingMidTurnMsgs.length > 0
@@ -5294,7 +5300,7 @@ export class Session {
       const opened = await this.openTurnCard(openOwner, userOpenId, 'user_message')
       if (openOwner.userStopped) {
         // 卡片还没落地时用户已 stop：这批消息不再送入（等待表情已由 stop 撤掉），卡片以「🛑 打断」收尾。
-        if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断')
+        if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
         this.status = 'idle'
         return
       }
@@ -5309,7 +5315,7 @@ export class Session {
         return
       }
       if (this.proc !== proc || this.procEpoch !== epoch || !proc.isAlive()) {
-        await this.closeTurnCard(`⚠️ ${this.backendLabel(proc.provider)} 已退出`)
+        await this.closeTurnCard(`⚠️ ${this.backendLabel(proc.provider)} 已退出`, { unsubmitted: true })
         for (const msg of batch) {
           if (!msg.msgId) continue
           const rid = this.currentBatchReactionIds.get(msg.msgId)
@@ -5323,7 +5329,7 @@ export class Session {
         if (!await this.sendClaimedUserText(proc, merged)) return
       } catch (e) {
         logError('session: mid-turn sendUserText failed after card open', e)
-        await this.closeTurnCard(`❌ ${this.backendLabel(proc.provider)} 接收消息失败`)
+        await this.closeTurnCard(`❌ ${this.backendLabel(proc.provider)} 接收消息失败`, { unsubmitted: true })
         await feishu.sendTextRaw(
           this.chatId,
           `❌ ${this.backendLabel(proc.provider)} 接收消息失败: ${messageOf(e)}。这批消息未开始处理,请重发。`,
@@ -5521,8 +5527,7 @@ export class Session {
       this.onCardWriteFailure(turnState, cardId, code, failure)
     })
     this.currentTurn = turnState
-    // 原生底部任务清单跨 turn 常驻：同一会话还有未完成任务时，新卡一开就带上实时任务总览，
-    // 之后的过程元素都插在它上方。
+    // 同步当前会话的任务清单镜像；仅在开卡窗口内已收到 Task 工具更新时才建实时任务总览。
     sessionTools.carryTaskListIntoTurn(this, turnState)
     if (opts.startThinking !== false) this.startThinkingFooter(turnState)
     if (owner.pendingCompactions.length > 0) {
@@ -6861,6 +6866,7 @@ export class Session {
     const turn = this.currentTurn
     if (!turn) return
     this.currentTurn = null
+    sessionTools.finishTurnTaskList(this, turn.provider)
     this.stopFooterStatus(turn)
     if (turn.fileDelivery) this.fileDeliveries.delete(turn.fileDelivery)
     void cardkit.dispose(turn.cardId).catch(error => logError('session: gone chat card dispose failed', error))
@@ -6868,7 +6874,7 @@ export class Session {
 
   closeTurnCard(
     suffix?: string,
-    opts: { forcePush?: boolean; hasFreshResult?: boolean } = {},
+    opts: { forcePush?: boolean; hasFreshResult?: boolean; unsubmitted?: boolean } = {},
   ): Promise<void> {
     // CRITICAL: capture-and-null in a single synchronous block at entry
     // so a parallel `closeTurnCard` (e.g. result event firing while
@@ -6884,6 +6890,8 @@ export class Session {
     // and finish below; stop/restart cancel them through the session registry.
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
     this.currentTurn = null
+    if (!opts.unsubmitted) sessionTools.finishTurnTaskList(this, turn.provider)
+    else this.taskTouchedBeforeCard = false
     // The task-end push targets the message the user last saw for this work.
     if (turn.messageId) this.lastClosedTurnMessageId = turn.messageId
     this.stopFooterStatus(turn)

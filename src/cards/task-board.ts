@@ -7,12 +7,14 @@
  * tool_result 文本（"Task #N created successfully: …"、TaskList 的 "#N [status] subject" 行等）。
  * TaskUpdate 兼容 taskId/id/task_id，缺失任务等待 Create/List/Get 补齐。
  *
- * 列表生命周期对齐 Claude Code（TasksV2，2.1.267 实读）：任务列表按原生会话 id 存放、跨 turn
- * 延续（SDK 的 fork 换了新会话 id，列表从空开始；原生只在 TUI 的“转后台”分叉里复制列表）；底部
- * 清单只在列表全部完成满 5 秒后清空（resetTaskList 删除任务并记下最大编号，之后的编号继续递增），
- * 从不按 turn 清空。SDK 模式下原生不跑这个清空，磁盘上的已完成任务会一直留在 TaskList 里，这里按
- * 记下的最大编号把它们当作已清空的旧列表。
- * session-tools.ts 在工具完成时应用更新，再渲染整个任务板。
+ * 列表生命周期参考 Claude Code TasksV2 并适配飞书单轮消息卡：
+ * - 任务列表按原生会话 id 存放，未完成任务跨 turn 延续（SDK 的 fork 换了新会话 id，列表从空开始）；
+ * - 同一 turn 内全部完成满 5 秒后清空并记下最大编号（`clearedThrough`）；
+ * - 跨 turn 收尾时自动归档隐藏本轮已完成的任务（不再带入下一轮卡片），未完成任务若连续
+ *   `TASK_LIST_STALE_TURNS` 轮未被推进则自动过期清理（`expiredIds` 防止 SDK 磁盘旧快照捞回）；
+ * - 底部实时总览仅在本轮实际调用了 Task 工具时挂载，且超出 `TASK_LIVE_VISIBLE_LIMIT` 时按
+ *   进行中 → 待办 → 最近完成优先保留视口并折叠其余项。
+ * session-tools.ts 在工具完成与回合收尾时更新镜像。
  */
 
 import { closeOpenMarkdownFence, sliceWholeCharacters } from '../markdown-code'
@@ -22,6 +24,11 @@ import { ELEMENTS } from './elements'
  * 卡片元素数；上限按整卡约 30KB 的 JSON 预算与可读长度取值 —— 每条中文待办约 66
  * 字节，50 条约 3KB。Codex 的实时计划面板不做截断，这里也只在超长任务板上压缩。 */
 export const TASK_LIST_VISIBLE_LIMIT = 50
+
+/** 卡片底部常驻展开的「📋 任务总览」视口最多直接列出的条数（对齐 Claude Code TUI 紧凑视口）。
+ * 超出时优先保留进行中 → 待办 → 最近完成项，早期完成与溢出项折叠成底部一行统计摘要；
+ * 折叠在时间线里的 taskBoardElement 仍按 TASK_LIST_VISIBLE_LIMIT 保留完整快照。 */
+export const TASK_LIVE_VISIBLE_LIMIT = 8
 
 /** 单条待办最多显示的字符数，超出截断加省略号。不截断时 50 条各 200 字的面板就有约 30.6KB；
  * 按这个上限，50 条中文长待办的单个面板约 13KB，任务板快照与实时总览同在一张卡上也放得下。 */
@@ -42,6 +49,8 @@ export interface TaskBoardEntry {
   description?: string
   activeForm?: string
   status: 'pending' | 'in_progress' | 'completed' | 'deleted'
+  /** 已经历几个完整回合未被推进；新建或经 TaskUpdate 推进时清零，满 TASK_LIST_STALE_TURNS 自动过期。 */
+  staleTurns?: number
 }
 
 export type TaskToolName = 'TaskCreate' | 'TaskUpdate' | 'TaskList' | 'TaskGet'
@@ -208,8 +217,10 @@ export function applyTaskTool(
   output: string | null,
   structured?: unknown,
   clearedThrough = 0,
+  expiredIds?: readonly string[],
 ): TaskBoardEntry[] {
   const result = structuredOutput(structured)
+  const expiredSet = expiredIds?.length ? new Set(expiredIds) : null
   // ── TaskList:全量快照,权威替换(校正之前所有漂移) ──
   if (name === 'TaskList') {
     const parsed = parseOutput(output)
@@ -227,13 +238,14 @@ export function applyTaskTool(
       const e = entryFromSnapshot(t)
       if (!e) continue
       const known = board.find(b => b.id === e.id)
-      // 原生在 SDK 模式下不清空列表,早先清空过的已完成任务还在快照里;已在板上的(重新打开过)照常更新。
-      if (!known && isClearedTask(e, clearedThrough)) continue
+      // 原生在 SDK 模式下不清空列表,早先归档过的已完成任务或已过期清理的陈旧任务还在快照里;已在板上的照常更新。
+      if (!known && (isClearedTask(e, clearedThrough) || expiredSet?.has(e.id))) continue
       next.push(known
         ? {
             ...e,
             ...(e.activeForm === undefined && known.activeForm !== undefined ? { activeForm: known.activeForm } : {}),
             ...(e.description === undefined && known.description !== undefined ? { description: known.description } : {}),
+            ...(e.status === known.status && known.staleTurns ? { staleTurns: known.staleTurns } : {}),
           }
         : e)
     }
@@ -279,15 +291,26 @@ export function applyTaskTool(
     const status = statusOf(input)
     if (status === 'deleted') return board.filter(e => e.id !== id)
     const newSubject = subjectOf(input)
-    if (board.some(e => e.id === id)) {
-      return board.map(e => e.id === id
-        ? {
-            ...e,
+    const target = board.find(e => e.id === id)
+    if (target) {
+      // 推进了上一轮留下的任务,说明整份跨轮待办仍在继续执行,其余待办一并刷新保鲜计数。
+      const refreshCarried = (target.staleTurns ?? 0) > 0
+      return board.map(e => {
+        if (e.id === id) {
+          const { staleTurns: _clearedStale, ...fresh } = e
+          return {
+            ...fresh,
             ...(status ? { status } : {}),
             ...(newSubject ? { subject: newSubject } : {}),
             ...(typeof input?.activeForm === 'string' ? { activeForm: input.activeForm } : {}),
           }
-        : e)
+        }
+        if (refreshCarried && e.staleTurns) {
+          const { staleTurns: _clearedStale, ...fresh } = e
+          return fresh
+        }
+        return e
+      })
     }
     // board 里没这条:不造假条目(no-fallbacks)。TaskCreate 拿到正确 id 后自然对上;
     // 若顺序颠倒或 resume 后板空,等下一次 TaskList 全量校正。
@@ -309,13 +332,17 @@ export function applyTaskTool(
     const existing = board.find(e => e.id === id)
     const subject = subjectOf(t) || existing?.subject || subjectOf(input)
     if (!subject) return board
-    if (!existing && isClearedTask({ id, subject, status: statusOf(t) ?? 'pending' }, clearedThrough)) return board
+    const nextStatus = statusOf(t) ?? existing?.status ?? 'pending'
+    if (!existing && (isClearedTask({ id, subject, status: nextStatus }, clearedThrough) || expiredSet?.has(id))) {
+      return board
+    }
     const merged: TaskBoardEntry = {
       id,
       subject,
       description: typeof t?.description === 'string' ? t.description : existing?.description,
       activeForm: typeof t?.activeForm === 'string' ? t.activeForm : existing?.activeForm,
-      status: statusOf(t) ?? existing?.status ?? 'pending',
+      status: nextStatus,
+      ...(existing && existing.status === nextStatus && existing.staleTurns ? { staleTurns: existing.staleTurns } : {}),
     }
     return existing
       ? board.map(e => e.id === id ? merged : e)
@@ -334,7 +361,11 @@ function upsertCreate(board: TaskBoardEntry[], id: string, subject: string, src:
     ...(typeof src?.description === 'string' && src.description ? { description: src.description } : {}),
   }
   if (board.some(e => e.id === key)) {
-    return board.map(e => e.id === key ? { ...e, id: key, subject, ...extra } : e)
+    return board.map(e => {
+      if (e.id !== key) return e
+      const { staleTurns: _clearedStale, ...fresh } = e
+      return { ...fresh, id: key, subject, ...extra }
+    })
   }
   return [...board, { id: key, subject, status: 'pending', ...extra }]
 }
@@ -342,20 +373,27 @@ function upsertCreate(board: TaskBoardEntry[], id: string, subject: string, src:
 /** 原生 TUI(TasksV2 store)在列表全部完成后等多久清空:到点仍全部完成才 resetTaskList。 */
 export const TASK_LIST_RESET_DELAY_MS = 5_000
 
+/** 未完成的遗留任务连续经历几个完整回合仍未被推进时自动过期清理。 */
+export const TASK_LIST_STALE_TURNS = 3
+
+/** 过期未完成任务 id 最多记几条(防 SDK 磁盘快照在后续 TaskList/TaskGet 里捞回)。 */
+export const TASK_LIST_EXPIRED_KEEP = 100
+
 /**
- * 会话里的 Claude 任务列表镜像。对齐原生:列表属于一个原生会话、跨 turn 延续,只在全部完成满
- * TASK_LIST_RESET_DELAY_MS 后清空;清空记下最大编号(原生 `.highwatermark`),编号不超过它的
- * 已完成任务视为旧列表,不再列出。
+ * 会话里的 Claude 任务列表镜像。未完成任务跨 turn 延续;同轮全部完成满 TASK_LIST_RESET_DELAY_MS
+ * 清空,跨 turn 收尾时归档已完成项并对未推进的遗留项计轮过期。
  */
 export interface TaskListMirror {
   board: TaskBoardEntry[]
   /** 列表所属的原生会话 id;null = 还没和进程对上(此时任何会话都可以认领它)。 */
   listId: string | null
-  /** 已清空的最大任务编号。 */
+  /** 已归档/清空的最大已完成任务编号。 */
   clearedThrough: number
+  /** 因连续多轮未更新而过期移出的未完成任务 id(为空时省略)。 */
+  expiredIds?: string[]
   /** 列表非空且全部完成的起始时刻(ms);有未完成或为空时为 null。 */
   allCompletedSince: number | null
-  /** 清空时移走的任务(最近 TASK_LIST_CLEARED_KEEP 条)。SDK 模式下原生没删它们,模型仍可能
+  /** 归档移走的任务(最近 TASK_LIST_CLEARED_KEEP 条)。SDK 模式下原生没删它们,模型仍可能
    * 把某条改回未完成;这时按原主题放回清单。只在内存里,不留存。 */
   cleared: TaskBoardEntry[]
 }
@@ -381,12 +419,90 @@ export function taskListHasTasks(board: TaskBoardEntry[]): boolean {
   return visibleTasks(board).length > 0
 }
 
+function stripStaleTurns(entry: TaskBoardEntry): TaskBoardEntry {
+  if (entry.staleTurns === undefined) return entry
+  const { staleTurns: _ignored, ...rest } = entry
+  return rest
+}
+
+function archiveTasks(existing: TaskBoardEntry[], retired: TaskBoardEntry[]): TaskBoardEntry[] {
+  if (retired.length === 0) return existing
+  const cleaned = retired.map(stripStaleTurns)
+  return [...existing.filter(old => !cleaned.some(t => t.id === old.id)), ...cleaned]
+    .slice(-TASK_LIST_CLEARED_KEEP)
+}
+
+/** 归档并隐藏板上已完成的任务(用于从旧持久化快照恢复时清掉上一轮遗留的已完成项)。 */
+export function retireCompletedTasks(mirror: TaskListMirror): TaskListMirror {
+  const visible = visibleTasks(mirror.board)
+  const completed = visible.filter(t => t.status === 'completed')
+  if (completed.length === 0 && visible.length === mirror.board.length) return mirror
+  let highest = mirror.clearedThrough
+  for (const t of completed) {
+    const n = taskNumber(t.id)
+    if (!Number.isNaN(n) && n > highest) highest = n
+  }
+  const kept = visible.filter(t => t.status !== 'completed')
+  return {
+    ...mirror,
+    board: kept,
+    clearedThrough: highest,
+    allCompletedSince: null,
+    cleared: archiveTasks(mirror.cleared, completed),
+  }
+}
+
+/**
+ * 回合结束时的跨轮结算:
+ * 1. 本轮已完成的任务归档移出展示板(下一轮不再重复挂出旧完成项,编号记入 clearedThrough);
+ * 2. 未完成任务(pending/in_progress)递增 staleTurns,连续满 TASK_LIST_STALE_TURNS 轮未推进则过期移出。
+ */
+export function advanceTaskListTurn(mirror: TaskListMirror): TaskListMirror {
+  const visible = visibleTasks(mirror.board)
+  if (visible.length === 0) {
+    if (mirror.board.length === 0 && mirror.allCompletedSince === null) return mirror
+    return { ...mirror, board: [], allCompletedSince: null }
+  }
+  let highest = mirror.clearedThrough
+  const kept: TaskBoardEntry[] = []
+  const retired: TaskBoardEntry[] = []
+  const newlyExpiredIds: string[] = []
+  for (const entry of visible) {
+    if (entry.status === 'completed') {
+      const n = taskNumber(entry.id)
+      if (!Number.isNaN(n) && n > highest) highest = n
+      retired.push(entry)
+      continue
+    }
+    const nextStale = (entry.staleTurns ?? 0) + 1
+    if (nextStale >= TASK_LIST_STALE_TURNS) {
+      newlyExpiredIds.push(entry.id)
+      retired.push(entry)
+      continue
+    }
+    kept.push({ ...entry, staleTurns: nextStale })
+  }
+  const mergedExpired = newlyExpiredIds.length > 0
+    ? [...(mirror.expiredIds ?? []).filter(id => !newlyExpiredIds.includes(id)), ...newlyExpiredIds]
+        .slice(-TASK_LIST_EXPIRED_KEEP)
+    : mirror.expiredIds
+  const next: TaskListMirror = {
+    board: kept,
+    listId: mirror.listId,
+    clearedThrough: highest,
+    ...(mergedExpired?.length ? { expiredIds: mergedExpired } : {}),
+    allCompletedSince: null,
+    cleared: archiveTasks(mirror.cleared, retired),
+  }
+  return next
+}
+
 /**
  * 和进程的原生会话对齐。原生任务列表按会话 id 存放:同一会话(续接、重启后 resume)沿用;
  * 换成别的会话(新建、rs 续接别的会话、fk/bk 分叉出的新会话 id、进程内清空会话)就是另一份
- * 列表:有留存(`stored`,daemon 重启前或换走之前记下的)就接着用,没有从空开始,内容等原生的
- * TaskCreate/TaskList/TaskGet 结果补齐。还没认领的镜像:里面已有任务就直接归它,空的同样先看留存。
- * 会话 id 未知(新进程还没收到第一条输入)时不动。
+ * 列表:有留存(`stored`,daemon 重启前或换走之前记下的)就取回并清掉其中残留的往轮已完成项,
+ * 没有从空开始,内容等原生的 TaskCreate/TaskList/TaskGet 结果补齐。还没认领的镜像:里面已有
+ * 任务就直接归它,空的同样先看留存。会话 id 未知(新进程还没收到第一条输入)时不动。
  */
 export function bindTaskList(
   mirror: TaskListMirror,
@@ -395,7 +511,8 @@ export function bindTaskList(
 ): TaskListMirror {
   if (!sessionId || mirror.listId === sessionId) return mirror
   if (mirror.listId === null && mirror.board.length > 0) return { ...mirror, listId: sessionId }
-  return stored(sessionId) ?? newTaskListMirror(sessionId)
+  const loaded = stored(sessionId)
+  return loaded ? retireCompletedTasks(loaded) : newTaskListMirror(sessionId)
 }
 
 /** 原生 resetTaskList:列表全部完成满 TASK_LIST_RESET_DELAY_MS 才清空,记下最大编号。没到点原样返回。 */
@@ -408,22 +525,39 @@ export function settleTaskList(mirror: TaskListMirror, now: number): TaskListMir
     const n = taskNumber(t.id)
     if (!Number.isNaN(n) && n > highest) highest = n
   }
-  const cleared = [...mirror.cleared.filter(old => !visible.some(t => t.id === old.id)), ...visible]
-    .slice(-TASK_LIST_CLEARED_KEEP)
+  const cleared = archiveTasks(mirror.cleared, visible)
   return { ...mirror, board: [], clearedThrough: highest, allCompletedSince: null, cleared }
 }
 
-/** 原生确认把一条已清空的任务改回未完成(SDK 模式下原生没删它):按归档里的主题放回清单,
+/** 原生确认把一条已归档的任务改回未完成(SDK 模式下原生没删它):按归档里的主题放回清单,
  * 状态交给随后的 TaskUpdate 应用。只认结构化结果的 success,文本结果不足以确认。 */
-function reopenClearedTask(mirror: TaskListMirror, call: { name: TaskToolName; input: any; structured?: unknown }): TaskListMirror {
+function reopenClearedTask(
+  mirror: TaskListMirror,
+  call: { name: TaskToolName; input: any; structured?: unknown },
+): TaskListMirror {
   if (call.name !== 'TaskUpdate' || structuredOutput(call.structured)?.success !== true) return mirror
-  const status = statusOf(call.input)
-  if (status !== 'pending' && status !== 'in_progress') return mirror
   const id = taskIdOf(call.input)
-  if (!id || mirror.board.some(t => t.id === id)) return mirror
+  if (!id) return mirror
+  const status = statusOf(call.input)
+  if (status === 'deleted') {
+    if (!mirror.expiredIds?.includes(id)) return mirror
+    const nextExpired = mirror.expiredIds.filter(x => x !== id)
+    const { expiredIds: _removed, ...rest } = mirror
+    return nextExpired.length > 0 ? { ...rest, expiredIds: nextExpired } : rest
+  }
+  if (status !== 'pending' && status !== 'in_progress') return mirror
+  if (mirror.board.some(t => t.id === id)) return mirror
   const archived = mirror.cleared.find(t => t.id === id)
   if (!archived) return mirror
-  return { ...mirror, board: [...mirror.board, archived], cleared: mirror.cleared.filter(t => t.id !== id) }
+  const nextExpired = mirror.expiredIds?.filter(x => x !== id)
+  const { expiredIds: _removed, ...rest } = mirror
+  const refreshedBoard = mirror.board.map(stripStaleTurns)
+  return {
+    ...rest,
+    ...(nextExpired?.length ? { expiredIds: nextExpired } : {}),
+    board: [...refreshedBoard, stripStaleTurns(archived)],
+    cleared: mirror.cleared.filter(t => t.id !== id),
+  }
 }
 
 /** 一次 Task 工具结果落到镜像上:先按时间补做到期的清空,再应用结果(出错不改板),最后更新全部完成的起点。 */
@@ -435,12 +569,48 @@ export function applyTaskToolToList(
   const settled = call.isError ? settleTaskList(mirror, now) : reopenClearedTask(settleTaskList(mirror, now), call)
   const board = call.isError
     ? settled.board
-    : applyTaskTool(settled.board, call.name, call.input, call.output, call.structured, settled.clearedThrough)
+    : applyTaskTool(
+        settled.board,
+        call.name,
+        call.input,
+        call.output,
+        call.structured,
+        settled.clearedThrough,
+        settled.expiredIds,
+      )
+  let nextExpired = settled.expiredIds
+  if (!call.isError && nextExpired?.length && (call.name === 'TaskCreate' || call.name === 'TaskUpdate')) {
+    const activeIds = new Set(board.map(t => t.id))
+    const filtered = nextExpired.filter(id => !activeIds.has(id))
+    if (filtered.length !== nextExpired.length) nextExpired = filtered
+  }
   const visible = visibleTasks(board)
   const allCompleted = visible.length > 0 && visible.every(t => t.status === 'completed')
   const allCompletedSince = allCompleted ? settled.allCompletedSince ?? now : null
-  if (board === settled.board && allCompletedSince === settled.allCompletedSince) return settled
-  return { ...settled, board, allCompletedSince }
+  if (board === settled.board && allCompletedSince === settled.allCompletedSince && nextExpired === settled.expiredIds) {
+    return settled
+  }
+  const { expiredIds: _oldExpired, ...rest } = settled
+  return {
+    ...rest,
+    ...(nextExpired?.length ? { expiredIds: nextExpired } : {}),
+    board,
+    allCompletedSince,
+  }
+}
+
+function summarizeStatusCounts(entries: TaskBoardEntry[]): string {
+  const counts = new Map<string, number>()
+  for (const t of entries) {
+    const label = STATUS_LABEL[t.status]
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  // 固定顺序:进行中 → 待办 → 完成,让进度一眼可读。
+  const order = ['进行中', '待办', '完成']
+  return order
+    .map(label => counts.has(label) ? `${label} ${counts.get(label)}` : '')
+    .filter(Boolean)
+    .join(' · ')
 }
 
 /** 渲染当前 board 的统计摘要,用作面板 header —— 与 codex TodoWrite 的
@@ -448,37 +618,34 @@ export function applyTaskToolToList(
 export function summarizeTaskBoard(board: TaskBoardEntry[]): string {
   const visible = board.filter(t => t.status !== 'deleted')
   if (visible.length === 0) return '空'
-  const counts = new Map<string, number>()
-  for (const t of visible) {
-    const label = STATUS_LABEL[t.status]
-    counts.set(label, (counts.get(label) ?? 0) + 1)
-  }
-  // 固定顺序:进行中 → 待办 → 完成,让进度一眼可读。
-  const order = ['进行中', '待办', '完成']
-  const summary = order
-    .map(label => counts.has(label) ? `${label} ${counts.get(label)}` : '')
-    .filter(Boolean)
-    .join(' · ')
+  const summary = summarizeStatusCounts(visible)
   return `${visible.length} 项${summary ? ` · ${summary}` : ''}`
 }
 
-function renderTaskBoardBody(board: TaskBoardEntry[], resolvedNote?: string): string {
-  const visible = board.filter(t => t.status !== 'deleted')
-  const lines: string[] = [`**待办**: ${visible.length} 项`]
-  // 始终按 #N(创建顺序)排列 —— 不按状态重排,否则 #1 一旦完成就沉底,顺序乱。
+function sortTasksById(entries: TaskBoardEntry[]): TaskBoardEntry[] {
   const numId = (id: string): number => {
     const n = parseInt(id, 10)
     return Number.isNaN(n) ? Number.MAX_SAFE_INTEGER : n
   }
-  const ordered = [...visible].sort((a, b) => {
+  return [...entries].sort((a, b) => {
     const d = numId(a.id) - numId(b.id)
     return d !== 0 ? d : a.id.localeCompare(b.id)
   })
+}
+
+function formatTaskEntryLine(t: TaskBoardEntry): string {
+  const emoji = STATUS_EMOJI[t.status]
+  // 进行中时优先用 activeForm(更"正在进行"的语气),其余用 subject。
+  const content = (t.status === 'in_progress' && t.activeForm) ? t.activeForm : t.subject
+  return taskListLine(`- ${emoji} `, content || '(空)')
+}
+
+function renderTaskBoardBody(board: TaskBoardEntry[], resolvedNote?: string): string {
+  const ordered = sortTasksById(board.filter(t => t.status !== 'deleted'))
+  const lines: string[] = [`**待办**: ${ordered.length} 项`]
+  // 始终按 #N(创建顺序)排列 —— 不按状态重排,否则 #1 一旦完成就沉底,顺序乱。
   for (const t of ordered.slice(0, TASK_LIST_VISIBLE_LIMIT)) {
-    const emoji = STATUS_EMOJI[t.status]
-    // 进行中时优先用 activeForm(更"正在进行"的语气),其余用 subject。
-    const content = (t.status === 'in_progress' && t.activeForm) ? t.activeForm : t.subject
-    lines.push(taskListLine(`- ${emoji} `, content || '(空)'))
+    lines.push(formatTaskEntryLine(t))
   }
   if (ordered.length > TASK_LIST_VISIBLE_LIMIT) {
     lines.push(`- 还有 ${ordered.length - TASK_LIST_VISIBLE_LIMIT} 项未显示`)
@@ -487,6 +654,29 @@ function renderTaskBoardBody(board: TaskBoardEntry[], resolvedNote?: string): st
     lines.push('')
     lines.push(resolvedNote)
   }
+  return lines.join('\n')
+}
+
+/** 实时任务总览视口渲染:条目不超过 TASK_LIVE_VISIBLE_LIMIT 时完整按 #N 列出;
+ * 超出时仿 Claude Code TUI 视口折叠 —— 优先保留进行中 → 待办 → 最近完成项,选中项仍按
+ * #N 顺序展示,被挤出视口的早期完成项与溢出项在底部合并成一行「已折叠 N 项(…)」。 */
+function renderTaskLiveBody(board: TaskBoardEntry[]): string {
+  const ordered = sortTasksById(board.filter(t => t.status !== 'deleted'))
+  const lines: string[] = [`**待办**: ${ordered.length} 项`]
+  if (ordered.length <= TASK_LIVE_VISIBLE_LIMIT) {
+    for (const t of ordered) lines.push(formatTaskEntryLine(t))
+    return lines.join('\n')
+  }
+  const inProgress = ordered.filter(t => t.status === 'in_progress')
+  const pending = ordered.filter(t => t.status === 'pending')
+  const latestCompletedFirst = ordered.filter(t => t.status === 'completed').reverse()
+  const prioritized = [...inProgress, ...pending, ...latestCompletedFirst].slice(0, TASK_LIVE_VISIBLE_LIMIT)
+  const shownIds = new Set(prioritized.map(t => t.id))
+  const shown = ordered.filter(t => shownIds.has(t.id))
+  const folded = ordered.filter(t => !shownIds.has(t.id))
+  for (const t of shown) lines.push(formatTaskEntryLine(t))
+  const foldedSummary = summarizeStatusCounts(folded)
+  lines.push(`- 已折叠 ${folded.length} 项${foldedSummary ? `（${foldedSummary}）` : ''}`)
   return lines.join('\n')
 }
 
@@ -523,7 +713,7 @@ export function taskBoardElement(
  *
  * header 固定 "📋 任务总览 · 统计" —— 不挂操作名也不挂 ⏳/✅,因为它不代表某次
  * 工具调用,而是全局任务进度的持续视图。expanded=true 让用户不用点开就能看任务。
- * body 复用 renderTaskBoardBody,与 timeline 面板视觉一致(同 emoji/排序/截断)。 */
+ * 条目较多时按 TASK_LIVE_VISIBLE_LIMIT 折叠早期完成项与溢出项。 */
 export function taskBoardLiveElement(board: TaskBoardEntry[]): object {
   return {
     tag: 'collapsible_panel',
@@ -531,7 +721,7 @@ export function taskBoardLiveElement(board: TaskBoardEntry[]): object {
     header: { title: { tag: 'plain_text', content: `📋 任务总览 · ${summarizeTaskBoard(board)}` } },
     expanded: true,
     elements: [
-      { tag: 'markdown', content: renderTaskBoardBody(board) },
+      { tag: 'markdown', content: renderTaskLiveBody(board) },
     ],
   }
 }

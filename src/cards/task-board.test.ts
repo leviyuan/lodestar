@@ -3,12 +3,16 @@ import { describe, expect, test } from 'bun:test'
 import {
   TASK_ITEM_VISIBLE_CHARS,
   TASK_LIST_RESET_DELAY_MS,
+  TASK_LIST_STALE_TURNS,
   TASK_LIST_VISIBLE_LIMIT,
+  TASK_LIVE_VISIBLE_LIMIT,
+  advanceTaskListTurn,
   applyTaskTool,
   applyTaskToolToList,
   asTaskToolName,
   bindTaskList,
   newTaskListMirror,
+  retireCompletedTasks,
   settleTaskList,
   summarizeTaskBoard,
   taskBoardElement,
@@ -304,18 +308,94 @@ describe('任务列表生命周期 — 对齐原生 TasksV2', () => {
     expect(taskListHasIncomplete(list.board)).toBe(true)
   })
 
-  test('bindTaskList:同一会话沿用;没认领就认领;换会话(含 fork 出的新会话)取留存或从空开始;会话 id 未知不动', () => {
+  test('bindTaskList:同一会话沿用;没认领就认领;换会话(含 fork 出的新会话)取留存或从空开始;留存里残留的已完成项自动归档;会话 id 未知不动', () => {
     const list: TaskListMirror = { ...newTaskListMirror('s1'), board: [{ id: '1', subject: '甲', status: 'pending' }], clearedThrough: 4 }
     const stored: TaskListMirror = { ...newTaskListMirror('s3'), board: [{ id: '7', subject: '留存', status: 'in_progress' }], clearedThrough: 6 }
-    const load = (id: string) => id === 's3' ? stored : null
+    const storedWithDone: TaskListMirror = {
+      ...newTaskListMirror('s4'),
+      board: [
+        { id: '1', subject: '旧完成', status: 'completed' },
+        { id: '2', subject: '仍在进行', status: 'in_progress' },
+      ],
+      clearedThrough: 0,
+    }
+    const load = (id: string) => id === 's3' ? stored : id === 's4' ? storedWithDone : null
     expect(bindTaskList(list, 's1', load)).toBe(list)
     expect(bindTaskList(list, null, load)).toBe(list)
     expect(bindTaskList({ ...list, listId: null }, 's2', load)).toEqual({ ...list, listId: 's2' })
     expect(bindTaskList(list, 's2', load)).toEqual(newTaskListMirror('s2'))
     expect(bindTaskList(list, 's3', load)).toBe(stored)
+    // 旧版本或崩溃前留存中残留的已完成项在恢复时立即归档隐藏。
+    const hydrated = bindTaskList(newTaskListMirror(), 's4', load)
+    expect(hydrated.board).toEqual([{ id: '2', subject: '仍在进行', status: 'in_progress' }])
+    expect(hydrated.clearedThrough).toBe(1)
+    expect(retireCompletedTasks(stored)).toBe(stored)
     // 空的未认领镜像(daemon 刚重启)同样先看留存。
     expect(bindTaskList(newTaskListMirror(), 's3', load)).toBe(stored)
     expect(bindTaskList(newTaskListMirror(), 's2', load)).toEqual(newTaskListMirror('s2'))
+  })
+
+  test('跨轮结算 advanceTaskListTurn:往轮已完成项归档隐藏,未完成项连续未推进满阈值过期清理,推进旧项刷新整板保鲜', () => {
+    let list: TaskListMirror = newTaskListMirror('s1')
+    list = applyTaskToolToList(list, create('1', '步骤一'), 0)
+    list = applyTaskToolToList(list, create('2', '步骤二'), 0)
+    list = applyTaskToolToList(list, create('3', '步骤三'), 0)
+    list = applyTaskToolToList(list, complete('1'), 100)
+
+    // 第 1 轮收尾:#1(已完成)立即归档隐藏,#2/#3(未完成)计 1 轮。
+    list = advanceTaskListTurn(list)
+    expect(list.board.map(t => `${t.id}:${t.status}:${t.staleTurns}`)).toEqual([
+      '2:pending:1',
+      '3:pending:1',
+    ])
+    expect(list.clearedThrough).toBe(1)
+
+    // 第 2 轮推进了 #2(跨轮任务):整板跨轮待办保鲜计数清零,#3 不会在多步长流程里提前过期。
+    list = applyTaskToolToList(list, complete('2'), 200)
+    expect(list.board.find(t => t.id === '3')?.staleTurns).toBeUndefined()
+    list = advanceTaskListTurn(list)
+    expect(list.board).toEqual([{ id: '3', subject: '步骤三', status: 'pending', staleTurns: 1 }])
+    expect(list.clearedThrough).toBe(2)
+
+    // 之后只新建/完成无关新任务 #4,不再触碰 #3:#3 继续老化直至满 TASK_LIST_STALE_TURNS 过期。
+    for (let turn = 2; turn < TASK_LIST_STALE_TURNS; turn++) {
+      const newId = String(turn + 2)
+      list = applyTaskToolToList(list, create(newId, `新任务${newId}`), 300)
+      list = applyTaskToolToList(list, complete(newId), 350)
+      list = advanceTaskListTurn(list)
+      expect(list.board).toEqual([{ id: '3', subject: '步骤三', status: 'pending', staleTurns: turn }])
+    }
+    list = advanceTaskListTurn(list)
+    expect(list.board).toEqual([])
+    expect(list.expiredIds).toEqual(['3'])
+
+    // SDK 模式下磁盘仍留着 #1/#2(completed)与 #3(pending):TaskList/TaskGet 不把已归档或已过期项捞回板上。
+    const afterList = applyTaskToolToList(list, {
+      name: 'TaskList',
+      input: {},
+      output: '#1 [completed] 步骤一\n#2 [completed] 步骤二\n#3 [pending] 步骤三\n#6 [pending] 全新任务',
+      structured: {
+        tasks: [
+          { id: '1', subject: '步骤一', status: 'completed', blockedBy: [] },
+          { id: '2', subject: '步骤二', status: 'completed', blockedBy: [] },
+          { id: '3', subject: '步骤三', status: 'pending', blockedBy: [] },
+          { id: '6', subject: '全新任务', status: 'pending', blockedBy: [] },
+        ],
+      },
+      isError: false,
+    }, 500)
+    expect(afterList.board).toEqual([{ id: '6', subject: '全新任务', status: 'pending' }])
+
+    // 若模型显式用 TaskUpdate 重新激活已过期的 #3,仍按原主题放回并移出 expiredIds。
+    const reopened = applyTaskToolToList(afterList, {
+      name: 'TaskUpdate',
+      input: { taskId: '3', status: 'in_progress' },
+      output: 'Updated task #3 status',
+      structured: { success: true, taskId: '3', updatedFields: ['status'], statusChange: { from: 'pending', to: 'in_progress' } },
+      isError: false,
+    }, 600)
+    expect(reopened.expiredIds).toBeUndefined()
+    expect(reopened.board.map(t => `${t.id}:${t.status}`)).toEqual(['6:pending', '3:in_progress'])
   })
 })
 
@@ -341,14 +421,37 @@ describe('taskBoardLiveElement — 实时总览面板(footer 正前常驻)', () 
     expect(el.header.title.content).toBe('📋 任务总览 · 空')
   })
 
-  test('body 与 timeline 面板同源(同 renderTaskBoardBody)—— 按 #N 排序、进行中用 activeForm', () => {
-    const board: TaskBoardEntry[] = [
+  test('视口内条目与 timeline 面板一致;超过 TASK_LIVE_VISIBLE_LIMIT 时仿 TUI 优先保留进行中/待办/最近完成并折叠早期项', () => {
+    const small: TaskBoardEntry[] = [
       { id: '1', subject: '完成项', status: 'completed' },
       { id: '2', subject: '重构', activeForm: '正在重构', status: 'in_progress' },
     ]
-    const liveEl = taskBoardLiveElement(board) as any
-    const timelineEl = taskBoardElement(0, board, { name: 'TaskList', status: '✅' }) as any
-    expect(liveEl.elements[0].content).toBe(timelineEl.elements[0].content)
+    const liveSmall = taskBoardLiveElement(small) as any
+    const timelineSmall = taskBoardElement(0, small, { name: 'TaskList', status: '✅' }) as any
+    expect(liveSmall.elements[0].content).toBe(timelineSmall.elements[0].content)
+
+    // 12 项: #1..#7 已完成, #8 进行中, #9..#12 待办 → 视口 8 条保留 #8 + #9..#12 + 最近完成的 #5..#7, 折叠最早的 #1..#4
+    const large: TaskBoardEntry[] = [
+      ...Array.from({ length: 7 }, (_, idx) => ({ id: String(idx + 1), subject: `已完成${idx + 1}`, status: 'completed' as const })),
+      { id: '8', subject: '步骤8', activeForm: '正在执行步骤8', status: 'in_progress' as const },
+      ...Array.from({ length: 4 }, (_, idx) => ({ id: String(idx + 9), subject: `待办${idx + 9}`, status: 'pending' as const })),
+    ]
+    expect(TASK_LIVE_VISIBLE_LIMIT).toBe(8)
+    const liveLarge = taskBoardLiveElement(large) as any
+    expect(liveLarge.header.title.content).toBe('📋 任务总览 · 12 项 · 进行中 1 · 待办 4 · 完成 7')
+    const lines: string[] = liveLarge.elements[0].content.split('\n')
+    expect(lines).toEqual([
+      '**待办**: 12 项',
+      '- ✅ 已完成5',
+      '- ✅ 已完成6',
+      '- ✅ 已完成7',
+      '- 🔄 正在执行步骤8',
+      '- ⬜ 待办9',
+      '- ⬜ 待办10',
+      '- ⬜ 待办11',
+      '- ⬜ 待办12',
+      '- 已折叠 4 项（完成 4）',
+    ])
   })
 })
 

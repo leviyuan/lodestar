@@ -29,13 +29,32 @@ export function taskLiveAnchor(turn: TurnState | null | undefined): string {
   return turn?.taskLiveInserted ? cards.ELEMENTS.taskBoardLive : cards.ELEMENTS.footer
 }
 
-/** 任务列表镜像和当前进程的原生会话对齐(换了会话就取该会话留存的清单),并补做到期的
- * 清空(原生全部完成满 5 秒才清空);清空是镜像的变化,随即留存。 */
+/** 任务列表镜像和当前进程的原生会话对齐(换了会话就取该会话留存的清单,并清掉其中残留的往轮已完成项),
+ * 再补做到期的同轮 5 秒清空;镜像有变化就留存。 */
 function currentTaskList(s: Session, now: number): cards.TaskListMirror {
-  const bound = cards.bindTaskList(s.taskList, s.taskListSessionId(), loadClaudeTaskList)
+  let hydratedChanged = false
+  const bound = cards.bindTaskList(s.taskList, s.taskListSessionId(), sessionId => {
+    const stored = loadClaudeTaskList(sessionId)
+    if (!stored) return null
+    const cleaned = cards.retireCompletedTasks(stored)
+    if (cleaned !== stored) hydratedChanged = true
+    return cleaned
+  })
   const settled = cards.settleTaskList(bound, now)
-  if (settled !== bound) saveClaudeTaskList(settled)
+  if (hydratedChanged || settled !== bound) saveClaudeTaskList(settled)
   return settled
+}
+
+/** 回合收尾时推进跨轮任务状态:本轮已完成任务归档隐藏(不再带进后续卡片),未推进的未完成任务计轮并在
+ * 满 TASK_LIST_STALE_TURNS 轮后自动过期清理。 */
+export function finishTurnTaskList(s: Session, provider?: TurnState['provider']): void {
+  s.taskTouchedBeforeCard = false
+  if (provider && provider !== 'claude') return
+  const sessionId = s.taskListSessionId()
+  const base = sessionId ? currentTaskList(s, Date.now()) : s.taskList
+  const next = cards.advanceTaskListTurn(base)
+  if (next !== base) saveClaudeTaskList(next)
+  s.taskList = next
 }
 
 /** 应用一次 Task 工具结果到会话的任务列表,有变化就留存。不画任何面板。 */
@@ -83,6 +102,9 @@ export function applyTaskResultOutsideCard(
   applyTaskResult(s, { name: call.name, input: call.input, output: toolResultText(content), structured, isError })
   const turn = s.currentTurn
   if (turn) showTaskLive(s, turn, previousBoard)
+  else if (!isError && (call.name === 'TaskCreate' || call.name === 'TaskUpdate') && cards.taskListHasTasks(s.taskBoard)) {
+    s.taskTouchedBeforeCard = true
+  }
   return true
 }
 
@@ -117,16 +139,16 @@ function showTaskLive(s: Session, turn: TurnState, previousBoard: cards.TaskBoar
     cards.taskBoardLiveElement(s.taskBoard), { notifyCardFailure: false })
 }
 
-/** 开卡时带上跨 turn 的任务清单:原生底部清单在列表还有未完成任务时一直显示(新一轮
- * 不清空、不重建),所以同一会话上轮留下未完成任务时,新卡一开就建立实时任务总览;
- * 全部完成的旧列表不带(原生满 5 秒即清空),别的会话(新建、fork、续接别的会话)的不带。
- * 只在开卡后、任何过程元素写入前调用。 */
+/** 开卡时同步当前会话的任务清单镜像,仅当本轮开卡窗口内已经执行过 TaskCreate/TaskUpdate 时才挂上
+ * 实时任务总览;平时未调用 Task 工具的普通对话卡不预先挂出上一轮遗留清单(对齐 Claude Code TUI
+ * 默认隐藏、仅在调用 TaskCreate/TaskUpdate 时展开)。只在开卡后、任何过程元素写入前调用。 */
 export function carryTaskListIntoTurn(s: Session, turn: TurnState): void {
-  // 会话 id 未知(新建或 fork 的进程还没收到第一条输入)时不带:那是一份新的空列表。
+  const touchedBeforeCard = s.taskTouchedBeforeCard
+  s.taskTouchedBeforeCard = false
+  // 会话 id 未知(新建或 fork 的进程还没收到第一条输入)时不同步旧列表。
   if (turn.taskLiveInserted || !s.taskListSessionId()) return
-  // 对齐后镜像必然属于这个会话:换了会话的已在 bindTaskList 里换成空列表。
   s.taskList = currentTaskList(s, Date.now())
-  if (!cards.taskListHasIncomplete(s.taskBoard)) return
+  if (!touchedBeforeCard || !cards.taskListHasTasks(s.taskBoard)) return
   showTaskLive(s, turn, s.taskBoard)
 }
 
