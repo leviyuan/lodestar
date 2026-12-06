@@ -826,7 +826,7 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
     if (shutdownRequested) sessions.get(String(data?.context?.open_chat_id ?? ''))?.closeModelSettingsChanges()
     return handleCardAction(data, answer)
   },
-  // 单聊面板刷新的应答先等面板读完（飞书要求约 3 秒内应答）：读完了卡片与「✅ 刷新完成」随应答一起落地。
+  // 单聊面板刷新的应答先等面板读完（飞书要求约 3 秒内应答）：读完了卡片与「刷新完成」随应答一起落地。
   answerWithinMs: data => data?.action?.value?.kind === 'p2p_panel_refresh' ? P2P_REFRESH_ANSWER_MS : null,
   present: publishCardActionResult,
   presentExecutionFailure: async (data, error) => {
@@ -901,7 +901,7 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
     return withBusinessOutcome({ toast: { type: 'success', content: cancelled ? '项目任务已停止' : '项目任务已结束' } }, true)
   }
 
-  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，期限内读完就随应答换卡并弹「✅ 刷新完成」，
+  // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，期限内读完就随应答换卡并弹「刷新完成」，
   // 否则读完后原地更新，不能就发新的；结果由面板模块自己呈现（应答、更新、新卡或文字说明），不再发通用回执。
   // 只读：不建会话、不写状态。
   if (value.kind === 'p2p_panel_refresh') {

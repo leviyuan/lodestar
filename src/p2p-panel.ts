@@ -2,7 +2,7 @@
  * 单聊（1:1）只读面板。单聊不对应任何项目：不建 Session、不写状态、不启动进程，
  * 所有操作都留在项目群里，方便大家看到发生了什么。任何类型和内容的单聊消息都回同一张面板。
  * 面板唯一的按钮是结尾的「刷新」：按点击人重读同一张面板，结果用飞书 toast 提示、不写在卡上：期限内读完就随
- * 点击的应答换卡并弹「✅ 刷新完成」，读得慢先弹一句、读完后原地更新；原卡更新不了就发一张新的。
+ * 点击的应答换卡并弹「刷新完成」，读得慢先弹一句、读完后原地更新；原卡更新不了就发一张新的。
  * 面板生成失败时原卡保持上次的内容，原因弹错误提示（应答已发出时改发文字），整张超时另发文字说明。同样只读。
  * 按钮绑定发出面板的单聊，转发到群里或别处的卡不能刷新（`p2pRefreshRefusal`）。
  *
@@ -81,7 +81,7 @@ export const P2P_REFRESH_UNVERIFIED_TEXT = '无法确认这是单聊，未刷新
 /** 点刷新后应答最多等面板这么久：飞书要求约 3 秒内应答，留出往返余量。 */
 export const P2P_REFRESH_ANSWER_MS = 2_500
 /** 期限内读完时随应答换卡一起弹的成功提示（toast；写在卡上的话连续刷新看不出变化）。 */
-export const P2P_REFRESH_DONE_TOAST = '✅ 刷新完成'
+export const P2P_REFRESH_DONE_TOAST = '刷新完成'
 /** 期限内没读完时的应答提示（info toast）；读完后原卡自动更新。 */
 export const P2P_REFRESH_SLOW_TOAST = '面板读取较慢，读完后自动更新'
 /** 超时回复之后不会自动更新（只有点刷新才重读）：额度区明确写读取超时（MISS），不能停在「加载中…」；主机区没有数据即 MISS。 */
@@ -413,7 +413,7 @@ export async function replyP2pPanel(
   await sendPanelCard(chatId, panel.kind === 'card' ? panel.card : timedOutPanelCard(chatId), deps)
 }
 
-/** 点刷新那次回调的应答：读完的面板立即换卡并弹「✅ 刷新完成」，卡片与提示一起出现；失败原因弹错误提示。 */
+/** 点刷新那次回调的应答：读完的面板立即换卡并弹「刷新完成」，卡片与提示一起出现；失败原因弹错误提示。 */
 export function p2pRefreshResponse(reply: P2pRefreshReply): object {
   return 'card' in reply
     ? { toast: { type: 'success', content: P2P_REFRESH_DONE_TOAST }, ...actionCardResponse(reply.card) }
@@ -422,7 +422,7 @@ export function p2pRefreshResponse(reply: P2pRefreshReply): object {
 
 /**
  * 面板结尾的「刷新」：按点击人重新生成同一张面板（可见规则与期限都与回复消息相同）。点击的回调应答还开着时
- * （`answer`；daemon 最多等 `P2P_REFRESH_ANSWER_MS`），读完的面板随应答立即换卡并弹「✅ 刷新完成」，
+ * （`answer`；daemon 最多等 `P2P_REFRESH_ANSWER_MS`），读完的面板随应答立即换卡并弹「刷新完成」，
  * 生成失败的原因弹错误提示、不再另发文字。应答已按期限发出（读得慢）时，读完了原地更新被点的卡，
  * 生成失败或整张超时原卡保持上次的内容（不拿全是 MISS 的超时面板盖掉它），只发文字说明。
  * 读完后总要 patch 一次被点的卡：应答换卡之后这次写入的是同一张卡，飞书不回报应答里的卡是否换上，靠它确认；

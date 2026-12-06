@@ -653,7 +653,7 @@ describe('1:1 refresh', () => {
     const clicks = refreshClicks(h)
     const ack = await clicks.click('refresh-fast') as any
     expect(ack.toast).toEqual({ type: 'success', content: P2P_REFRESH_DONE_TOAST })
-    expect(P2P_REFRESH_DONE_TOAST).toBe('✅ 刷新完成')
+    expect(P2P_REFRESH_DONE_TOAST).toBe('刷新完成')
     expect(ack.card.type).toBe('raw')
     expect(names(ack.card.data)).toEqual(['foo'])
     expect(refreshValues(ack.card.data)).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
