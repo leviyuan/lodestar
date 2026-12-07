@@ -773,6 +773,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private wakeHint: AgyWakeHint | null = null
   /** 回合外唤醒被打断（stop）的时刻：宽限内 agy 还在输出，说明它没理会 session/cancel，停掉进程。 */
   private autonomousStoppedAt = 0
+  /** 纯唤醒轮启动的子 Agent 回报后，主 Agent 可能仅思考（thought/usage）而未输出可见正文：静默到期后按推断结算。 */
+  private subagentQuietTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private readonly opts: AgySpawnOptions) {
     super()
@@ -984,6 +986,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     this.closing = true
     this.alive = false
     this.pending.length = 0
+    this.clearSubagentQuiet()
     this.settleModelAck(null, new Error('Antigravity CLI 进程已关闭，模型设置未下发'))
     const turn = this.turn
     if (turn) {
@@ -1343,6 +1346,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (!this.alive) return
     this.alive = false
     this.pending.length = 0
+    this.clearSubagentQuiet()
     this.settleModelAck(null, new Error(reason))
     if (this.turn) this.finishTurn(this.turn, reason)
     this.cancelAsks(null)
@@ -1420,6 +1424,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     // 握手完成后 initialize 会再 pump 一次。
     if (!this.initialized) return
     const input = this.pending.shift()!
+    this.clearSubagentQuiet()
     const turn = this.newTurn(null, false)
     this.turn = turn
     void this.startTurn(turn, input)
@@ -1441,6 +1446,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
    * `turn_started`；一段时间没有新输出即结束（见 onAutonomousQuiet）。
    */
   private startAutonomousTurn(child: AgyChild): AgyTurn {
+    this.clearSubagentQuiet()
     const turn = this.newTurn(child, true)
     this.turn = turn
     this.lastResult = emptyResult()
@@ -1858,8 +1864,9 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const kind = update.sessionUpdate as string
     if (kind === 'usage_update') {
       this.onUsageUpdate(update)
-      // 一次模型调用结束：回合外唤醒还在活动，重新计时。
+      // 一次模型调用结束：回合外唤醒还在活动，重新计时；没有唤醒卡但有未结算的纯唤醒子 Agent 时，静默后按推断结算。
       if (this.turn?.autonomous) this.armQuiet(this.turn)
+      else if (!this.turn || this.turn.settled) this.armSubagentQuiet()
       return
     }
     if (kind === 'available_commands_update' || kind === 'config_option_update' || kind === 'current_mode_update'
@@ -1877,7 +1884,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       return
     }
     if (!turn) {
-      if (!this.isWakeOutput(kind, update)) return
+      if (!this.isWakeOutput(kind, update)) {
+        if (kind === 'agent_thought_chunk') this.armSubagentQuiet()
+        return
+      }
       if (this.compaction || !this.alive || this.closing) {
         // 压缩期间的输出属于 /compact；进程正在停止。
         logDiagnostic('agy-process: output outside a turn')
@@ -2021,8 +2031,13 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.backgroundCommands.set(tool.id, { description: detach.description })
       this.safeEmit('tool_result', { tool_use_id: tool.id, parentToolUseId: null, is_error: false,
         content: detach.daemon ? '已转入后台常驻运行，结束后在任务卡结算' : '已转入后台运行，结束后在任务卡结算' })
-      this.safeEmit('bg_task_started', { task_id: tool.id, tool_use_id: tool.id, task_type: 'local_bash', description: detach.description })
-      this.safeEmit('bg_task_updated', { task_id: tool.id, patch: { is_backgrounded: true } })
+      this.safeEmit('bg_task_started', {
+        task_id: tool.id, tool_use_id: tool.id, task_type: 'local_bash', description: detach.description,
+        ...(detach.daemon ? { daemon: true } : {}),
+      })
+      this.safeEmit('bg_task_updated', {
+        task_id: tool.id, patch: { is_backgrounded: true, ...(detach.daemon ? { daemon: true } : {}) },
+      })
       return
     }
     this.rememberTool(tool.id, 'schedule')
@@ -2041,6 +2056,27 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       if (!subagent.settled) this.safeEmit('bg_task_settled', { task_id: taskId, tool_use_id: taskId, status, summary })
       this.subagents.delete(taskId)
     }
+    if (![...this.subagents.values()].some(subagent => !subagent.settled && subagent.wakeSeq !== null)) {
+      this.clearSubagentQuiet()
+    }
+  }
+
+  private clearSubagentQuiet(): void {
+    if (this.subagentQuietTimer) clearTimeout(this.subagentQuietTimer)
+    this.subagentQuietTimer = null
+  }
+
+  /** 回合外出现了思考或用量更新（却没开唤醒卡）：若存在纯唤醒启动的子 Agent，静默后按已完成结算，避免永久悬在 running。 */
+  private armSubagentQuiet(): void {
+    if (this.compaction || !this.alive || this.closing || (this.turn && !this.turn.settled)) return
+    if (![...this.subagents.values()].some(subagent => !subagent.settled && subagent.wakeSeq !== null)) return
+    this.clearSubagentQuiet()
+    this.subagentQuietTimer = setTimeout(() => {
+      this.subagentQuietTimer = null
+      if (this.compaction || !this.alive || this.closing || (this.turn && !this.turn.settled)) return
+      this.settleSubagents('completed', this.turnSeq + 1, AGY_SUBAGENT_INFERRED_DONE)
+    }, this.timing.autonomousQuietMs)
+    this.subagentQuietTimer.unref?.()
   }
 
   /** agy 进程被换掉：它的后台命令、定时任务与子 Agent 随之结束。 */

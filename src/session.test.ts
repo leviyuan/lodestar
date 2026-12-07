@@ -11120,6 +11120,292 @@ describe('Session task-end notifications', () => {
     await cardkit.dispose('card_closing')
     session.dispose()
   })
+
+  test('rate-limit or turn error pushes immediately even with active background tasks and cleans up foreground Claude subagents', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-notify-err-'))
+    const file = join(dir, 'report.txt')
+    const fd = openSync(file, 'w')
+    ftruncateSync(fd, 16)
+    closeSync(fd)
+    const session = new Session('probe', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'claude-session-1' })
+    try {
+      // 第一轮启动了后台命令 + 前台子 Agent，随后撞限额直接返回 is_error result（无 task_notification）。
+      await session.onUserMessage('跑任务', [], 'ou_user', 'om_u1')
+      await waitUntil(() => session.currentTurn !== null)
+      const firstMsgId = session.currentTurn.messageId
+      proc.emit('bg_task_started', { task_id: 'bg-bash-1', description: '长耗时脚本', task_type: 'local_bash' })
+      proc.emit('bg_task_updated', { task_id: 'bg-bash-1', patch: { is_backgrounded: true } })
+      proc.emit('tool_use', { id: 'toolu_sub_1', name: 'Agent', input: { description: '前台排查' }, parentToolUseId: null })
+      proc.emit('bg_task_started', { task_id: 'sub-1', tool_use_id: 'toolu_sub_1', description: '前台排查', task_type: 'subagent' })
+      proc.lastResult = { is_error: true, subtype: 'error_during_execution' }
+      proc.emit('result', { is_error: true, error: "You've hit your limit · resets 3pm" })
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      // 撞限额立即推加急，不被后台任务吞成 skipped for a terminal turn；前台子 Agent 已随错误轮结算。
+      expect(urgentPushes).toEqual([[firstMsgId, ['ou_user']]])
+      expect(session.backgroundTasks.find((entry: any) => entry.id === 'sub-1')?.status).toBe('failed')
+
+      // 第二轮附带 [[send: ...]] 交付文件（上一轮的 bg-bash-1 仍在跨轮运行）：交付文件并立即发完成加急。
+      urgentPushes.length = 0
+      await session.onUserMessage('把文件发我', [], 'ou_user', 'om_u2')
+      await waitUntil(() => session.currentTurn !== null)
+      const secondMsgId = session.currentTurn.messageId
+      proc.emit('assistant_text', { text: `这是报告\n[[send: ${file}]]\n`, parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      proc.lastResult = { is_error: false, subtype: 'success' }
+      proc.emit('result', { is_error: false })
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      expect(sentLocalFiles).toContainEqual(['chat_id', file])
+      expect(urgentPushes).toEqual([[secondMsgId, ['ou_user']]])
+
+      // 稍后第一轮遗留的跨轮后台脚本结束且无恢复轮：仍能补发它的任务结束通知。
+      urgentPushes.length = 0
+      proc.emit('bg_task_settled', { task_id: 'bg-bash-1', status: 'completed' })
+      session.clearCompletionNoticeTimer()
+      await session.deliverCompletionNotice()
+      expect(urgentPushes).toEqual([[secondMsgId, ['ou_user']]])
+    } finally {
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('daemon tasks (IsDaemon / Monitor) and paused Codex subagents do not block completion pushes on file-delivery turns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-notify-daemon-'))
+    const file = join(dir, 'bundle.zip')
+    const fd = openSync(file, 'w')
+    ftruncateSync(fd, 32)
+    closeSync(fd)
+    const session = new Session('probe', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'claude-session-1' })
+    try {
+      await session.onUserMessage('启动常驻监听并交付文件', [], 'ou_user', 'om_u1')
+      await waitUntil(() => session.currentTurn !== null)
+      const turnMsgId = session.currentTurn.messageId
+      proc.emit('bg_task_started', { task_id: 'mon-1', description: 'Monitor build', task_type: 'monitor' })
+      proc.emit('bg_task_started', { task_id: 'daemon-1', description: 'Dev server', task_type: 'local_bash', daemon: true })
+      proc.emit('bg_task_updated', { task_id: 'daemon-1', patch: { is_backgrounded: true, daemon: true } })
+      proc.emit('bg_task_started', { task_id: 'sub-paused', description: '待命子 Agent', task_type: 'subagent' })
+      proc.emit('bg_task_updated', { task_id: 'sub-paused', patch: { status: 'paused' } })
+      proc.emit('assistant_text', { text: `产物已打包\n[[send: ${file}]]`, parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      proc.lastResult = { is_error: false, subtype: 'success' }
+      proc.emit('result', { is_error: false })
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      expect(sentLocalFiles).toContainEqual(['chat_id', file])
+      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
+      expect(session.completionPushPending).toBeNull()
+    } finally {
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('Claude bg_tasks_level reconciles disappeared background tasks and unlocks owed completion pushes', async () => {
+    const session = new Session('probe', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'claude-session-1' })
+    try {
+      await session.onUserMessage('后台编译', [], 'ou_user', 'om_u1')
+      await waitUntil(() => session.currentTurn !== null)
+      const turnMsgId = session.currentTurn.messageId
+      proc.emit('bg_task_started', { task_id: 'bg-compile', description: '编译', task_type: 'local_bash' })
+      proc.emit('bg_task_updated', { task_id: 'bg-compile', patch: { is_backgrounded: true } })
+      proc.lastResult = { is_error: false, subtype: 'success' }
+      proc.emit('result', { is_error: false })
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
+      // 本轮自己启动的非常驻后台任务仍在跑：先延后。
+      expect(urgentPushes).toEqual([])
+      expect(session.completionPushPending).toMatchObject({ messageId: turnMsgId, userOpenId: 'ou_user' })
+
+      // task_notification 未到达，但 background_tasks_changed 权威列表已清空：自动对账结算并触发补发。
+      proc.emit('bg_tasks_level', { activeTaskIds: [] })
+      expect(session.backgroundTasks.find((entry: any) => entry.id === 'bg-compile')?.status).toBe('completed')
+      session.clearCompletionNoticeTimer()
+      await session.deliverCompletionNotice()
+      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('Codex quota wait notifies once per wait cycle and resets after model progress resumes', async () => {
+    const session = new Session('probe', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'codex-thread-1') as any
+    session.proc = proc
+    session.selectedProvider = 'codex'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'codex-thread-1' })
+    try {
+      await session.onUserMessage('跑长任务', [], 'ou_user', 'om_u1')
+      await waitUntil(() => session.currentTurn !== null)
+      const turnMsgId = session.currentTurn.messageId
+      const waitingRetry = {
+        reason: 'quota' as const,
+        phase: 'waiting' as const,
+        attempt: 1,
+        delayMs: 60_000,
+        message: '暂无可用账号 · 自动等待恢复',
+      }
+      proc.turnRetry = waitingRetry
+      proc.emit('turn_retry', waitingRetry)
+      await waitUntil(() => urgentPushes.length === 1)
+      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
+
+      // 同一等待周期每分钟轮询再次发 turn_retry，不重复轰炸。
+      proc.emit('turn_retry', { ...waitingRetry, attempt: 2 })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(urgentPushes).toHaveLength(1)
+
+      // 账号恢复产出真实进度后复位；若同一长回合再次全部耗尽进入等待，会再次通知。
+      proc.turnRetry = null
+      proc.emit('assistant_text', { text: '已恢复继续执行', parentToolUseId: null })
+      expect(session.currentTurn.quotaWaitNotified).toBe(false)
+      proc.turnRetry = waitingRetry
+      proc.emit('turn_retry', waitingRetry)
+      await waitUntil(() => urgentPushes.length === 2)
+      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']], [turnMsgId, ['ou_user']]])
+    } finally {
+      if (session.currentTurn) {
+        session.stopFooterStatus(session.currentTurn)
+        await cardkit.dispose(session.currentTurn.cardId)
+      }
+      session.dispose()
+    }
+  })
+
+  test('unexpected process exit, cardless error result, cardRotationFailed, mid-turn error fallback, and senderless ask/permission all push urgent notifications', async () => {
+    // 1. 进程在回合进行中异常退出（含 userOpenId 为空的唤醒轮，依靠快照保留的 lastUserOpenId）
+    {
+      const session = new Session('probe-exit', 'chat_id') as any
+      const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+      session.proc = proc
+      session.selectedProvider = 'claude'
+      session.wireProc(proc)
+      session.lastUserOpenId = 'ou_user'
+      const turn = { ...turnState('card_crash'), messageId: 'om_crash_card', userOpenId: '', trigger: 'scheduled_wakeup' }
+      session.currentTurn = turn
+      cardkit.recordCardCreated(turn.cardId, 1)
+      try {
+        proc.alive = false
+        proc.emit('exit', { code: 1, signal: null, expected: false, reason: 'OOM' })
+        await waitUntil(() => urgentPushes.length === 1)
+        expect(urgentPushes).toEqual([['om_crash_card', ['ou_user']]])
+      } finally {
+        await cardkit.dispose(turn.cardId)
+        session.dispose()
+      }
+    }
+
+    // 2. 无卡回合撞限额（如首轮尚未发 init 即返回 is_error result）
+    urgentPushes.length = 0
+    sentRawTexts.length = 0
+    {
+      const session = new Session('probe-cardless-err', 'chat_id') as any
+      const proc = new FakeAgentProc('claude', null) as any
+      session.proc = proc
+      session.selectedProvider = 'claude'
+      session.wireProc(proc)
+      session.lastUserOpenId = 'ou_user'
+      try {
+        proc.lastResult = { is_error: true, subtype: 'error_during_execution' }
+        proc.emit('result', { is_error: true, error: 'Rate limit exceeded' })
+        await waitUntil(() => urgentPushes.length === 1)
+        expect(sentRawTexts.some(text => text.includes('Rate limit exceeded'))).toBe(true)
+        expect(urgentPushes).toEqual([['om_raw', ['ou_user']]])
+      } finally {
+        session.dispose()
+      }
+    }
+
+    // 3. 中途续卡失败（cardRotationFailed = true）不再屏蔽本轮完成加急
+    urgentPushes.length = 0
+    {
+      const session = new Session('probe-rot-failed', 'chat_id') as any
+      session.lastUserOpenId = 'ou_user'
+      const turn = { ...turnState('card_rot_failed'), messageId: 'om_rot_failed', cardRotationFailed: true }
+      const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+      try {
+        await closeWith(session, turn)
+        expect(urgentPushes).toEqual([['om_rot_failed', ['ou_user']]])
+      } finally {
+        sendSpy.mockRestore()
+        session.dispose()
+      }
+    }
+
+    // 4. 中途有排队消息时撞限额（「用户已介入」），若后续排队消息开卡失败，补推刚关闭的错误卡
+    urgentPushes.length = 0
+    {
+      const session = new Session('probe-midturn-err', 'chat_id') as any
+      const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+      session.proc = proc
+      session.selectedProvider = 'claude'
+      session.wireProc(proc)
+      proc.emit('init', { session_id: 'claude-session-1' })
+      try {
+        await session.onUserMessage('第一条', [], 'ou_user', 'om_1')
+        await waitUntil(() => session.currentTurn !== null)
+        const errCardMsgId = session.currentTurn.messageId
+        session.pendingMidTurnMsgs.push({ text: '第二条', wireText: '第二条', userOpenId: 'ou_user', msgId: 'om_2' })
+        const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+        try {
+          proc.lastResult = { is_error: true, subtype: 'error_during_execution' }
+          proc.emit('result', { is_error: true, error: 'Quota exceeded' })
+          await waitUntil(() => urgentPushes.length === 1)
+          expect(urgentPushes).toEqual([[errCardMsgId, ['ou_user']]])
+        } finally {
+          sendSpy.mockRestore()
+        }
+      } finally {
+        session.dispose()
+      }
+    }
+
+    // 5. 无发送者的唤醒轮触发提问（AskUserQuestion）与权限审批（can_use_tool）照常回退接收人发加急
+    urgentPushes.length = 0
+    {
+      const session = new Session('probe-wakeup-ask-perm', 'chat_id') as any
+      const proc = new FakeAgentProc('codex', 'codex-thread-1') as any
+      session.proc = proc
+      session.selectedProvider = 'codex'
+      session.wireProc(proc)
+      setLastUserMessageSender('ou_tail_user')
+      const turn = { ...turnState('card_wakeup_perm'), messageId: 'om_wakeup_perm', userOpenId: '', trigger: 'scheduled_wakeup' }
+      session.currentTurn = turn
+      cardkit.recordCardCreated(turn.cardId, 2)
+      try {
+        proc.emit('tool_use', {
+          id: 'ask_1',
+          name: 'AskUserQuestion',
+          input: { questions: [{ question: '是否继续部署？', header: '确认', options: [{ label: '继续', description: '立即部署' }] }] },
+          parentToolUseId: null,
+        })
+        await waitUntil(() => urgentPushes.length === 1)
+        expect(urgentPushes[0]).toEqual(['om_wakeup_perm', ['ou_tail_user']])
+
+        proc.emit('tool_use', { id: 'bash_perm_1', name: 'Bash', input: { command: 'rm -rf dist' }, parentToolUseId: null })
+        proc.emit('can_use_tool', { request_id: 'req_perm_1', tool_name: 'Bash', input: { command: 'rm -rf dist' }, tool_use_id: 'bash_perm_1' })
+        await waitUntil(() => urgentPushes.length === 2)
+        expect(urgentPushes[1]).toEqual(['om_wakeup_perm', ['ou_tail_user']])
+      } finally {
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(turn.cardId)
+        session.dispose()
+      }
+    }
+  })
 })
 
 describe('Claude safety refusal notices', () => {

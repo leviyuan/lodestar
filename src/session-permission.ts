@@ -141,7 +141,7 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
   // Phone push — Codex is blocked until the user approves/denies.
   // Set summary to "🔐 等审批: <tool>(<input summary>)" so the lock-
   // screen notification shows which tool needs approval.
-  if (turn.userOpenId && turn.messageId) {
+  if (turn.messageId) {
     const inputSummary = cards.summarizeToolInput(meta.name, meta.input)
     const toolName = cards.displayToolName(meta.name)
     const tail = inputSummary && inputSummary.length > 30
@@ -153,7 +153,9 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
     void (async () => {
       cardkit.cancelSummary(turn.cardId)
       await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })
-      await feishu.urgentApp(turn.messageId, [turn.userOpenId])
+      const recipient = turn.userOpenId || s.lastUserOpenId || (await s.resolveNotificationRecipient?.(turn.userOpenId)) || ''
+      if (!recipient || s.currentTurn !== turn || !s.pendingPermissions.has(req.request_id)) return
+      await feishu.urgentApp(turn.messageId, [recipient])
     })().catch(error => logError('session-permission: approval notification failed', error))
   }
 }

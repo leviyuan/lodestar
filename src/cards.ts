@@ -141,6 +141,7 @@ export {
   applySubagentStep,
   isBgTerminal,
   hasActiveBgTask,
+  isNoticeBlockingBgTask,
   backgroundTaskPanel,
   backgroundTaskSummary,
   backgroundTaskKind,

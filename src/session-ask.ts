@@ -41,7 +41,7 @@ export function announceAsk(s: Session, toolUseId: string): void {
   const pending = s.pendingAsks.get(toolUseId)
   const turn = s.currentTurn
   if (!pending || pending.currentIdx === undefined || pending.announced || askBlockReason(s, toolUseId)
-    || !turn?.userOpenId || !turn.messageId) return
+    || !turn?.messageId) return
   pending.announced = true
   const announcementVersion = (pending.announcementVersion ?? 0) + 1
   pending.announcementVersion = announcementVersion
@@ -53,10 +53,11 @@ export function announceAsk(s: Session, toolUseId: string): void {
   void (async () => {
     cardkit.cancelSummary(turn.cardId)
     await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })
-    if (s.currentTurn !== turn || s.pendingAsks.get(toolUseId) !== pending
+    const recipient = turn.userOpenId || s.lastUserOpenId || (await s.resolveNotificationRecipient?.(turn.userOpenId)) || ''
+    if (!recipient || s.currentTurn !== turn || s.pendingAsks.get(toolUseId) !== pending
       || pending.announcementVersion !== announcementVersion || pending.currentIdx === undefined
       || askBlockReason(s, toolUseId)) return
-    await feishu.urgentApp(turn.messageId, [turn.userOpenId])
+    await feishu.urgentApp(turn.messageId, [recipient])
   })().catch(error => logError('session-ask: question notification failed', error))
 }
 

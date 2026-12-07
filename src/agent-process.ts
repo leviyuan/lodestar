@@ -254,6 +254,8 @@ export type AgentProcessEventMap = {
   bg_task_progress: BgTaskProgressEvent
   bg_task_updated: BgTaskUpdatedEvent
   bg_task_settled: BgTaskSettledEvent
+  /** Claude SDK `background_tasks_changed` 电平快照（当前存活的全部后台任务 ID）：用于清理漏掉结算事件的僵尸后台项。 */
+  bg_tasks_level: { activeTaskIds: string[] }
   /** 子 agent 过程步骤(codex: 子线程 item 按 thread_id 归属;claude 走
    *  tool_use/tool_result 的 parentToolUseId 路径,不发此事件)。 */
   subagent_step: { thread_id: string; item_id: string; tool: string; phase: 'started' | 'completed'; brief: string }

@@ -998,8 +998,8 @@ describe('AgyProcess step lists, background commands, schedules and wake-ups', (
     // prompt 结束时（转入后台的计时还没到）命令仍在跑：常驻后台任务，不是失败，也不是「本轮结束时工具仍未完成」。
     expect(named(events, 'tool_result')).toEqual([{ tool_use_id: 'call_d', parentToolUseId: null, is_error: false,
       content: expect.stringContaining('已转入后台常驻运行') }])
-    expect(named(events, 'bg_task_started')).toEqual([{ task_id: 'call_d', tool_use_id: 'call_d', task_type: 'local_bash', description: 'Dev server' }])
-    expect(named(events, 'bg_task_updated')).toEqual([{ task_id: 'call_d', patch: { is_backgrounded: true } }])
+    expect(named(events, 'bg_task_started')).toEqual([{ task_id: 'call_d', tool_use_id: 'call_d', task_type: 'local_bash', description: 'Dev server', daemon: true }])
+    expect(named(events, 'bg_task_updated')).toEqual([{ task_id: 'call_d', patch: { is_backgrounded: true, daemon: true } }])
     expect(order(events, ([name]) => name === 'bg_task_updated')).toBeLessThan(order(events, ([name]) => name === 'result'))
     expect(named(events, 'result')[0]).toMatchObject({ subtype: 'success', is_error: false, usage: turnUsage(1) })
     expect(await proc.backgroundProcessCount()).toBe(1)
@@ -1250,6 +1250,24 @@ describe('AgyProcess step lists, background commands, schedules and wake-ups', (
     expect(named(events, 'scheduled_turn_input').map(input => input.promptId)).toEqual(['agy:2', 'agy:3'])
     const settled = named(events, 'bg_task_settled')
     expect(settled).toEqual([{ task_id: 'call_w', tool_use_id: 'call_w', status: 'completed', summary: expect.stringContaining('按已结束结算') }])
+  })
+
+  test('a subagent started in a pure wake-up is also settled when agy wakes silently with only thoughts and no visible output', async () => {
+    const args = { Role: '静默唤醒助手', Prompt: '后台检查状态', TypeName: 'self' }
+    const { proc, events } = launchBg({ prompts: [
+      { events: [text('好的。')],
+        after: [{ delayMs: 100 }, text('派一个子 Agent。'), tool('call_ws', 'invoke_subagent', args),
+          toolUpdate('call_ws', 'invoke_subagent', args, 'completed'), { delayMs: 700 }, thought('子 Agent 已完成，无需输出')] },
+    ] })
+    proc.sendInitialize()
+    proc.sendUserText('开始')
+    await waitFor(() => named(events, 'result').length === 2, 3_000)
+    expect(named(events, 'bg_task_settled')).toEqual([])
+    await waitFor(() => named(events, 'bg_task_settled').length === 1, 3_000)
+    expect(named(events, 'scheduled_turn_input')).toHaveLength(1)
+    expect(named(events, 'bg_task_settled')).toEqual([
+      { task_id: 'call_ws', tool_use_id: 'call_ws', status: 'completed', summary: expect.stringContaining('按已结束结算') },
+    ])
   })
 
   test('agy exiting by itself after a stop settles the background commands it was running', async () => {

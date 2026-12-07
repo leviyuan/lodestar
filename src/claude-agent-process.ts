@@ -596,6 +596,9 @@ export interface BgTaskStartedEvent {
   subagent_type?: string
   workflow_name?: string
   prompt?: string
+  is_backgrounded?: boolean
+  /** 常驻后台进程（如 Antigravity IsDaemon=true 命令）：不预期随本轮工作结束退出，不阻塞完成加急通知。 */
+  daemon?: boolean
 }
 
 export interface BgTaskProgressEvent {
@@ -619,6 +622,7 @@ export interface BgTaskUpdatedEvent {
     total_paused_ms?: number
     error?: string
     is_backgrounded?: boolean
+    daemon?: boolean
   }
 }
 
@@ -1091,6 +1095,7 @@ export class ClaudeAgentProcess extends EventEmitter {
       subagent: bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined) === 'subagent',
       ambient: task.ambient === true,
     }))
+    this.safeEmit('bg_tasks_level', { activeTaskIds: entries.map(task => task.task_id) })
   }
 
   async compactThread(): Promise<void> {

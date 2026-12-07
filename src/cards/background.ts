@@ -46,6 +46,10 @@ export interface BgTaskEntry {
   summary?: string
   error?: string
   isBackgrounded?: boolean
+  /** 常驻后台进程或监控器（不预期随当前任务结束自行退出，不阻塞完成加急通知）。 */
+  daemon?: boolean
+  /** 启动/激活该任务时的会话 turnNo，用于区分本轮新发起的子任务与跨轮遗留的旧后台进程。 */
+  originTurnNo?: number
   /** 终态时刻(ms);终态时长 = endTime - startedAt。 */
   endTime?: number
   /** 子 agent 逐步工具调用(按 parent_tool_use_id 归属),trim 到最近 ~1000 字。 */
@@ -138,6 +142,17 @@ export function hasActiveBgTask(tasks: BgTaskEntry[]): boolean {
   return tasks.some(t => !isBgTerminal(t))
 }
 
+/** 该后台任务是否仍应阻塞完成加急通知：
+ *  - 已终态、Codex 停泊待续输入（paused）不阻塞；
+ *  - 常驻任务（daemon=true 或 monitor）按设计持续运行、不预期退出，不阻塞；
+ *  - 给出当前收尾 turnNo 时，更早轮次遗留的跨轮后台进程不阻塞当前轮次的完成通知。 */
+export function isNoticeBlockingBgTask(t: BgTaskEntry, turnNo?: number): boolean {
+  if (isBgTerminal(t) || t.status === 'paused') return false
+  if (t.daemon === true || t.type === 'monitor') return false
+  if (turnNo !== undefined && t.originTurnNo !== undefined && t.originTurnNo < turnNo) return false
+  return true
+}
+
 // ── 累积器(纯函数,不可变更新;now 默认 Date.now()) ────────────────────
 
 export function applyBgTaskStarted(
@@ -146,6 +161,7 @@ export function applyBgTaskStarted(
   now: number = Date.now(),
 ): BgStore {
   const type = bgTaskTypeOf(e.task_type, e.subagent_type)
+  const daemon = e.daemon === true || type === 'monitor'
   // A native Agent/Task tool can precede the SDK's task id. Its tool_use_id
   // keeps that same panel and accumulated steps when the real id arrives.
   const matches = (t: BgTaskEntry): boolean => t.id === e.task_id
@@ -159,7 +175,12 @@ export function applyBgTaskStarted(
       ...(isBgTerminal(t) ? {
         status: 'running' as const, startedAt: now, endTime: undefined,
         summary: undefined, error: undefined, usage: undefined, steps: [],
-      } : {}),
+        ...(e.is_backgrounded === true || isInherentlyBackground(type) ? { isBackgrounded: true } : {}),
+        daemon: daemon || undefined, originTurnNo: undefined,
+      } : {
+        ...(e.is_backgrounded === true ? { isBackgrounded: true } : {}),
+        ...(e.daemon !== undefined ? { daemon: e.daemon } : daemon ? { daemon: true } : {}),
+      }),
       id: e.task_id,
       type: type === 'unknown' ? t.type : type,
       toolUseId: e.tool_use_id ?? t.toolUseId,
@@ -194,7 +215,8 @@ export function applyBgTaskStarted(
     status: 'running',
     startedAt: now,
     steps: [],
-    ...(isInherentlyBackground(type) ? { isBackgrounded: true } : {}),
+    ...(e.is_backgrounded === true || isInherentlyBackground(type) ? { isBackgrounded: true } : {}),
+    ...(daemon ? { daemon: true } : {}),
   }
   return type === 'subagent' || isInherentlyBackground(type)
     ? { active: [...store.active, entry], pending: store.pending }
@@ -233,6 +255,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
     const promoted: BgTaskEntry = {
       ...entry,
       isBackgrounded: true,
+      ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
       status: p.status ?? entry.status,
       description: p.description ?? entry.description,
       title: p.title ?? entry.title,
@@ -255,6 +278,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
       title: p.title ?? t.title,
       error: p.error ?? t.error,
       isBackgrounded: p.is_backgrounded ?? t.isBackgrounded,
+      ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
       endTime: p.end_time ?? t.endTime,
     })
     return {
