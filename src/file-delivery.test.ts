@@ -165,6 +165,48 @@ describe('cloud file delivery receipts', () => {
     expect(f.cards[0].files.map(item => item.status)).toEqual(['ready', 'failed', 'failed'])
     expect(f.cards[0].error).toContain('用户停止了任务')
   })
+
+  test('records multi-part split deliverables and preserves already uploaded sub-packages when a later part fails', async () => {
+    const ok = fixture({
+      uploadDeliverable: async (_path, _folder, onProgress) => {
+        const parts = [
+          { token: 't1', name: 'kit.part1.zip', bytes: 500_000_000, url: 'https://example.feishu.cn/file/p1' },
+          { token: 't2', name: 'kit.part2.zip', bytes: 612_863_084, url: 'https://example.feishu.cn/file/p2' },
+        ]
+        onProgress({ bytes: 1_112_863_084, parts, splitKind: 'zip', totalParts: 2 })
+        return { bytes: 1_112_863_084, parts, splitKind: 'zip', totalParts: 2 }
+      },
+    })
+    ok.batch.add('/tmp/kit.zip')
+    expect(await ok.batch.finish()).toEqual(['/tmp/kit.zip'])
+    expect(ok.cards[0].files[0]).toMatchObject({
+      status: 'ready',
+      bytes: 1_112_863_084,
+      splitKind: 'zip',
+      totalParts: 2,
+    })
+    expect(ok.cards[0].files[0].parts?.map(part => part.url)).toEqual([
+      'https://example.feishu.cn/file/p1',
+      'https://example.feishu.cn/file/p2',
+    ])
+
+    const partial = fixture({
+      uploadDeliverable: async (_path, _folder, onProgress) => {
+        onProgress({
+          bytes: 1_500_000_000,
+          parts: [{ token: 't1', name: 'movie.mp4.001', bytes: 900_000_000, url: 'https://example.feishu.cn/file/m1' }],
+          splitKind: 'raw',
+          totalParts: 2,
+        })
+        throw new Error('drive quota exhausted')
+      },
+    })
+    partial.batch.add('/tmp/movie.mp4')
+    expect(await partial.batch.finish()).toEqual([])
+    expect(partial.cards[0].files[0].status).toBe('failed')
+    expect(partial.cards[0].files[0].error).toContain('已上传 1/2 个分包，后续处理失败：drive quota exhausted')
+    expect(partial.saved.at(-1)?.files[0].parts?.[0].token).toBe('t1')
+  })
 })
 
 describe('chat attachments of a turn', () => {

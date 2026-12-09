@@ -2131,12 +2131,13 @@ export async function downloadAttachment(
 }
 
 // ── Outbound: upload + send file/image ────────────────────────────────
-// 聊天附件、图片和卡内图片的上限；更大的交付文件由 Session 路由到云空间。
+// 飞书图片接口（/im/v1/images）单图上限 10 MB；超过 10 MB、不超过 30 MB 的图片改走文件接口（/im/v1/files）；超过 30 MB 由 Session 路由到云空间。
+export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 const FILE_UPLOAD_TIMEOUT_MS = 5 * 60_000
 const FILE_UPLOAD_RECOVERY_MS = 32 * 60_000
 const FILE_UPLOAD_MAX_RETRIES = 5
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'])
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.ico'])
 
 function looksLikeImage(filePath: string): boolean {
   return IMAGE_EXTS.has(extname(filePath).toLowerCase())
@@ -2151,13 +2152,14 @@ class UploadFileRejected extends Error {
  * passed the checks is the one whose bytes are sent: O_NONBLOCK keeps a FIFO from
  * blocking the open, and reads stop at the checked size. Local errors surface
  * before upstream recovery; retries reuse these immutable bytes. */
-async function readUploadFile(filePath: string): Promise<Blob> {
+async function readUploadFile(filePath: string, maxBytes = MAX_UPLOAD_BYTES): Promise<Blob> {
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
     const initial = await handle.stat()
     if (!initial.isFile()) throw new UploadFileRejected('not a file', '路径不是普通文件')
-    if (initial.size > MAX_UPLOAD_BYTES) {
-      throw new UploadFileRejected('size limit', `${basename(filePath)} 超过 30 MB (${(initial.size / 1024 / 1024).toFixed(1)} MB)`)
+    if (initial.size > maxBytes) {
+      const limitMb = Math.round(maxBytes / 1024 / 1024)
+      throw new UploadFileRejected('size limit', `${basename(filePath)} 超过 ${limitMb} MB (${(initial.size / 1024 / 1024).toFixed(1)} MB)`)
     }
     const bytes = new Uint8Array(initial.size)
     let read = 0
@@ -2218,7 +2220,7 @@ async function uploadMultipart(filePath: string, type: 'image' | 'file', file: B
 export async function uploadImageKey(filePath: string, onFailure?: (error: unknown) => void): Promise<string | null> {
   let file: Blob
   try {
-    file = await readUploadFile(filePath)
+    file = await readUploadFile(filePath, MAX_IMAGE_UPLOAD_BYTES)
   } catch (e) {
     if (!(e instanceof UploadFileRejected)) logError('feishu image validation failed', e)
     else log(e.reason === 'size limit' ? 'feishu image upload rejected: size limit' : 'feishu image upload rejected: not a file')
@@ -2265,7 +2267,7 @@ export async function uploadAndSend(chatId: string, filePath: string, signal?: A
     }
     return false
   }
-  const type = looksLikeImage(filePath) ? 'image' : 'file'
+  const type = looksLikeImage(filePath) && file.size <= MAX_IMAGE_UPLOAD_BYTES ? 'image' : 'file'
   const label = type === 'image' ? '出站图片' : '出站文件'
   try {
     signal?.throwIfAborted()

@@ -198,6 +198,9 @@ const ANONYMOUS_COMPACTION_DEDUPE_MS = 10_000
  * settlement gets this long to open the SDK's automatic resume turn before the
  * session owes the user an explicit task-end push. */
 const BACKGROUND_END_NOTICE_GRACE_MS = 10_000
+/** Claude 在大型会话（数十 MB 以上 transcript）收到 task_notification 后，持久化历史并启动恢复轮可能超过 10 秒。 */
+const CLAUDE_BG_RESUME_NOTICE_GRACE_MS = 45_000
+const MONITOR_TOOL_ID_LIMIT = 256
 /** A turn closed with messages queued behind it: the batch continues on a new
  * card, which owns the normal completion states, not an interruption. */
 const MID_TURN_HANDOFF_SUFFIX = '📨 转交新卡'
@@ -374,6 +377,10 @@ export class Session {
    *  据此开 bg_task_resume 卡承接输出;任何 turn 开卡即消费(结算通知会被
    *  并入那一轮),避免陈旧标记把无关的空 init 误判成恢复轮。 */
   private bgResumePending = false
+  /** Claude 无用户批次也无 bgResumePending 的 init（如 <agent-message>、<cross-session-message>、Monitor 事件或前轮进行中结算的连续通知轮）：
+   * 裸 init 本身不开卡，收到主线程首条真实活动（思考、正文、工具或提问）时立即开恢复卡并回放该活动。 */
+  private unclaimedClaudeInit = false
+  private readonly monitorToolUseIds = new Set<string>()
   /** 无 currentTurn 时到达的 assistant 正文(恢复轮开卡前的窗口期 / 开卡
    *  失败)。openTurnCard 落地时并入新卡;result/exit 时纯文本兜底推送。
    *  决不静默丢弃(2026-07-04 etmmo 终报告事故:恢复轮 6.6KB 合并终报告
@@ -1718,6 +1725,7 @@ export class Session {
     // is dropped: the owed push itself survives, so a turn that closes without
     // pushing re-arms it instead of leaving the user unannounced.
     this.clearCompletionNoticeTimer()
+    this.unclaimedClaudeInit = false
     let resolveDone!: () => void
     const done = new Promise<void>(resolve => { resolveDone = resolve })
     const owner: TurnOpenOwner = {
@@ -1749,6 +1757,7 @@ export class Session {
   stopOpeningTurn(): boolean {
     const owner = this.openingTurnOwner
     if (this.currentTurn || !owner || owner.sawResult) return false
+    this.unclaimedClaudeInit = false
     if (owner.userStopped) return true
     owner.userStopped = true
     if (owner.backendTurnStarted) {
@@ -1762,6 +1771,7 @@ export class Session {
    * 正在执行的 turn」。没有卡可收尾：续窗立即结束，孤儿缓冲随打断作废、不兜底（同 kill），result 按打断丢弃。 */
   stopCardlessTurn(): boolean {
     if (!this.bgResumeCardless || this.currentTurn || this.openingTurn) return false
+    this.unclaimedClaudeInit = false
     this.discardOrphanAssistant()
     this.userInterrupted = true
     this.interrupt()
@@ -1817,6 +1827,8 @@ export class Session {
     this.modelSettingsChange?.cancel('原进程已更换')
     this.modelSettingsChange = null
     this.invalidateTurnOpen()
+    this.unclaimedClaudeInit = false
+    this.monitorToolUseIds.clear()
     this.stoppingProc = null
     this.blockedProc = null
     this.blockedProcReason = null
@@ -1833,6 +1845,8 @@ export class Session {
     this.modelSettingsChange?.cancel('原进程已退出')
     this.modelSettingsChange = null
     this.invalidateTurnOpen()
+    this.unclaimedClaudeInit = false
+    this.monitorToolUseIds.clear()
     this.proc = null
     this.agentCapability = null
     if (this.stoppingProc === proc) this.stoppingProc = null
@@ -2392,6 +2406,8 @@ export class Session {
     this.initCount = 0
     this.invalidateTurnOpen()
     this.bgResumePending = false
+    this.unclaimedClaudeInit = false
+    this.monitorToolUseIds.clear()
     // 用户主动停止:孤儿缓冲随轮作废,不兜底推送。
     this.discardOrphanAssistant()
     this.pendingAsks.clear()
@@ -3508,6 +3524,7 @@ export class Session {
       this.status = 'idle'
       return false
     }
+    this.unclaimedClaudeInit = false
     this.pendingUserMessageCount++
     try {
       proc.sendUserText(text, [])
@@ -4177,10 +4194,13 @@ export class Session {
   private markCompletionPending(messageId?: string, userOpenId?: string, taskEndGeneration?: number, turnNo?: number): void {
     const owed = this.completionPushPending
     const card = messageId || this.lastClosedTurnMessageId
-    const recipient = userOpenId || this.lastUserOpenId || owed?.userOpenId
-    if (!card || !recipient) {
-      logDiagnostic('session: completion push missing recipient')
+    const recipient = userOpenId || this.lastUserOpenId || owed?.userOpenId || ''
+    if (!card) {
+      logDiagnostic('session: completion push missing card')
       return
+    }
+    if (!recipient) {
+      logDiagnostic('session: completion push missing recipient')
     }
     const generation = taskEndGeneration ?? owed?.taskEndGeneration
     const resolvedTurnNo = turnNo ?? owed?.turnNo
@@ -4202,10 +4222,11 @@ export class Session {
     // 无卡续写的恢复轮/⏰ 轮（`bgResumeCardless`）同样算这一轮还在跑：等它的 result 到达再计时。
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.turnCloseInflight.size > 0) return
     if (this.completionNoticeTimer) return
+    const graceMs = this.bgResumePending ? CLAUDE_BG_RESUME_NOTICE_GRACE_MS : BACKGROUND_END_NOTICE_GRACE_MS
     this.completionNoticeTimer = setTimeout(() => {
       this.completionNoticeTimer = null
       void this.deliverCompletionNotice().catch(error => logError('session: completion notice failed', error))
-    }, BACKGROUND_END_NOTICE_GRACE_MS)
+    }, graceMs)
   }
 
   /** Claude normally opens its resume turn inside the grace window, and that
@@ -4221,6 +4242,16 @@ export class Session {
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.turnCloseInflight.size > 0) return
     // 进程正在停止（kill/restart/clear）：被停止的工作不补发，欠账随这次停止清掉。
     if (this.stoppingProc || this.blockedProc) return
+    const recipient = await this.resolveNotificationRecipient(pending.userOpenId)
+    if (this.completionPushPending !== pending) return
+    if (this.hasNoticeBlockingBackgroundWork(pending.turnNo)) return
+    if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.turnCloseInflight.size > 0) return
+    if (this.stoppingProc || this.blockedProc) return
+    if (!recipient) {
+      logDiagnostic('session: completion push missing recipient')
+      this.completionPushPending = null
+      return
+    }
     if (pending.taskEndGeneration === this.backgroundWorkGeneration) {
       this.taskEndNoticeGeneration = pending.taskEndGeneration
     }
@@ -4228,7 +4259,7 @@ export class Session {
       this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
     }
     this.completionPushPending = null
-    await feishu.urgentApp(pending.messageId, [pending.userOpenId])
+    await feishu.urgentApp(pending.messageId, [recipient])
   }
 
   private clearCompletionNoticeTimer(): void {
@@ -4312,6 +4343,7 @@ export class Session {
     this.backgroundOwner = randomBytes(16).toString('hex')
     this.backgroundTasks = []
     this.nativeAgentTools.clear()
+    this.monitorToolUseIds.clear()
     this.lastMainTaskToolUseId = null
   }
 
@@ -4325,6 +4357,7 @@ export class Session {
     text: string,
     _promptId: string | null,
     trigger: 'scheduled_wakeup' | 'bg_task_resume' = 'scheduled_wakeup',
+    initialBufferedEvent?: () => void,
   ): void {
     if (this.proc !== p || this.procEpoch !== epoch || !p.isAlive()) return
     // If another visible owner already exists, the SDK has folded this prompt
@@ -4344,9 +4377,12 @@ export class Session {
       logError('session: scheduled turn-open ownership conflict', error)
       return
     }
-    // Antigravity 以第一条输出开卡，后续输出紧跟着到：开卡窗口内的事件由 beginTurnOpen 设好的缓冲先攒着。
+    if (initialBufferedEvent) openOwner.bufferedEvents = [initialBufferedEvent]
+    // Antigravity 与 Claude 自主消息轮以第一条输出开卡，开卡窗口内的事件由 bufferedEvents 先攒着。
     const preview = text.replace(/\s+/g, ' ').trim()
-    this.lastTurnUserPreview = `${trigger === 'bg_task_resume' ? '🔁' : '⏰'} ${preview.slice(0, 78)}`
+    if (preview) {
+      this.lastTurnUserPreview = `${trigger === 'bg_task_resume' ? '🔁' : '⏰'} ${preview.slice(0, 78)}`
+    }
 
     void (async () => {
       try {
@@ -4465,6 +4501,24 @@ export class Session {
             opening.bufferedEvents.push(dispatch)
             return
           }
+          if (
+            this.unclaimedClaudeInit
+            && p.provider === 'claude'
+            && !this.currentTurn
+            && !this.openingTurn
+            && !this.bgResumeCardless
+            && !this.manualContextCompactionPending
+            && (
+              event === 'thinking_progress'
+              || event === 'can_use_tool'
+              || ((event === 'assistant_text' || event === 'tool_use')
+                && !(payload as { parentToolUseId?: string | null } | undefined)?.parentToolUseId)
+            )
+          ) {
+            this.unclaimedClaudeInit = false
+            this.startScheduledTurnCard(p, epoch, '', null, 'bg_task_resume', dispatch)
+            return
+          }
           handler(payload, snapshot)
         }
         dispatch()
@@ -4519,7 +4573,12 @@ export class Session {
       // bg_task_settled 落在无活跃 turn 时置位,保证 probe/模型切换等
       // 无关的空 init 不受影响。
       const isBgResume = !isUserBatch && this.bgResumePending
-      if (!isUserBatch && !isBgResume) return
+      if (!isUserBatch && !isBgResume) {
+        if (p.provider === 'claude' && !this.manualContextCompactionPending && !this.bgResumeCardless) {
+          this.unclaimedClaudeInit = true
+        }
+        return
+      }
       const userOpenId = this.lastUserOpenId
       let openOwner: TurnOpenOwner
       try {
@@ -4626,6 +4685,7 @@ export class Session {
     })
     on('scheduled_turn_input', ({ text, promptId, trigger }) => {
       if (p.provider !== 'claude' && p.provider !== 'dsh' && p.provider !== 'agy') return
+      this.unclaimedClaudeInit = false
       this.startScheduledTurnCard(p, epoch, text, promptId, trigger ?? 'scheduled_wakeup')
     })
     on('conversation_materialized', ({ session_id: sessionId }) => {
@@ -4668,6 +4728,7 @@ export class Session {
       if ((this.currentTurn || this.openingTurn) && this.pendingUserMessageCount > 0) {
         this.pendingUserMessageCount = 0
       }
+      if (this.bgResumePending) this.clearCompletionNoticeTimer()
       this.persistResumableSessionId()
       this.steerPendingInputs()
       // A turn that really started ends the quota/retry wait its footer may still show (a cold start
@@ -4796,6 +4857,14 @@ export class Session {
         }
         return
       }
+      if (!parentToolUseId && p.provider === 'claude' && name === 'Monitor') {
+        this.monitorToolUseIds.delete(id)
+        this.monitorToolUseIds.add(id)
+        if (this.monitorToolUseIds.size > MONITOR_TOOL_ID_LIMIT) {
+          const oldest = this.monitorToolUseIds.values().next().value
+          if (oldest !== undefined) this.monitorToolUseIds.delete(oldest)
+        }
+      }
       sessionTools.addTool(this, id, name, input)
       // 主线程发起新 tool_use = 主 agent 没在等 pending 里的 task → 它们是后台,提升入卡。
       // 前台 task 的 settled 先于主线程下一个 tool_use 到达,pending 已空,不会误提。
@@ -4849,6 +4918,7 @@ export class Session {
       this.proc?.sendHookResponse(req.request_id, {})
     })
     on('result', (result: any, snapshot) => {
+      this.unclaimedClaudeInit = false
       this.releaseUnconsumedSteering(p)
       const resumePersistenceError = this.persistResumableSessionId()
       const pendingPersistenceError = resumePersistenceError
@@ -4960,7 +5030,12 @@ export class Session {
       const toolUseId = e.tool_use_id ?? (p.provider === 'claude' ? this.lastMainTaskToolUseId : null) ?? undefined
       const nativeTool = toolUseId ? this.nativeAgentTools.get(toolUseId) : undefined
       if (nativeTool) nativeTool.confirmed = true
-      this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), { ...e, tool_use_id: toolUseId }))
+      const isMonitorTool = !!(toolUseId && this.monitorToolUseIds.has(toolUseId))
+      this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
+        ...e,
+        tool_use_id: toolUseId,
+        ...(isMonitorTool ? { task_type: 'monitor', daemon: true } : {}),
+      }))
       this.onBackgroundTaskChanged(true)
     })
     on('bg_task_progress', (e: BgTaskProgressEvent) => {
@@ -4972,14 +5047,25 @@ export class Session {
       this.onBackgroundTaskChanged(!!e.patch.status || e.patch.is_backgrounded === true)
     })
     on('bg_task_settled', (e: BgTaskSettledEvent) => {
+      const wasPendingForeground = this.pendingBgTasks.some(t => t.id === e.task_id)
+      const trackedActive = this.backgroundTasks.find(t => t.id === e.task_id)
       this.applyBgStore(cards.applyBgTaskSettled(this.bgStore(), { ...e }))
-      this.onBackgroundTaskChanged(true)
-      // turn 已收尾后才结算的任务:Claude SDK 会自发开一轮恢复轮合并结果,
-      // 标记给下一个无用户批次的 init 开卡。Codex 的 collab 子 agent 结果由
-      // 主 turn 内的 wait 收编,app-server 不会自发开轮 —— 不置位。
-      if (p.provider === 'claude' && !this.currentTurn && !this.openingTurn && this.initCount >= 1) {
+      // turn 已收尾后才结算的后台任务:Claude SDK 会自发开一轮恢复轮合并结果,
+      // 标记给下一个无用户批次的 init 开卡。先置位再调 onBackgroundTaskChanged，
+      // 让空闲补发定时器采用恢复轮宽限期，不在大型会话加载历史期间过早抢发。
+      const canTriggerClaudeResume = !wasPendingForeground
+        && e.no_resume_turn !== true
+        && (!trackedActive || trackedActive.isBackgrounded === true || trackedActive.type === 'subagent')
+      if (
+        p.provider === 'claude'
+        && canTriggerClaudeResume
+        && !this.currentTurn
+        && !this.openingTurn
+        && (this.initCount >= 1 || Boolean(p.sessionId || p.resumedSessionId))
+      ) {
         this.bgResumePending = true
       }
+      this.onBackgroundTaskChanged(true)
     })
     on('bg_tasks_level', ({ activeTaskIds }) => {
       if (p.provider !== 'claude') return
@@ -5062,6 +5148,8 @@ export class Session {
       // 早退不到这里)。
       void this.flushOrphanAssistantToChat('process exit')
       this.bgResumePending = false
+      this.unclaimedClaudeInit = false
+      this.monitorToolUseIds.clear()
       this.bgResumeCardless = false
       this.clearMultiMsgBuffer('process exit')
       this.pendingUserMessageCount = 0
@@ -5610,6 +5698,7 @@ export class Session {
     // 任何 turn 开卡都消费掉 pending 的恢复轮标记 —— 若用户消息抢在恢复轮
     // init 前开了卡,SDK 会把结算通知并入该轮,标记留着只会误伤后续空 init。
     this.bgResumePending = false
+    this.unclaimedClaudeInit = false
     const turn = ++this.turnCounter
     // Snapshot+clear pendingTurnInputs synchronously here so concurrent
     // pushes between snapshot and the await don't sneak into THIS turn's
@@ -7342,6 +7431,7 @@ export class Session {
     // Skipped once, and only for that report: ⏰ wake-ups, DSH “继续执行” and
     // later resume turns bring new results and push like any other turn.
     const announcedByTaskEnd = !opts.forcePush && turn.trigger === 'bg_task_resume'
+      && turn.outboundSentPaths.size === 0
       && this.taskEndNoticeGeneration === this.backgroundWorkGeneration
     if (turn.trigger === 'bg_task_resume' && this.taskEndNoticeGeneration === this.backgroundWorkGeneration) {
       this.taskEndNoticeGeneration = -1

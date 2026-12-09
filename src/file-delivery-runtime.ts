@@ -28,6 +28,7 @@ export function createFileDelivery(context: FileDeliveryRequest): FileDeliveryHa
   return new FileDeliveryBatch(context, {
     resolveFolder: (context, signal) => groupFileDelivery.resolveFolder(context, signal),
     uploadFile: (path, folder, onUploaded, signal) => feishuDrive.uploadFile(path, folder, onUploaded, signal),
+    uploadDeliverable: (path, folder, onProgress, signal) => feishuDrive.uploadDeliverable(path, folder, onProgress, signal),
     sendCard: (snapshot, onFailure) => feishu.sendCard(context.chatId, fileDeliveryCard(snapshot), onFailure),
     persist: snapshot => writeJsonStateAtomic(join(FILE_DELIVERIES_DIR, `${snapshot.id}.json`), snapshot),
     reportError: async message => {

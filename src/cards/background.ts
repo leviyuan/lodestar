@@ -46,6 +46,8 @@ export interface BgTaskEntry {
   summary?: string
   error?: string
   isBackgrounded?: boolean
+  /** SDK 明确声明为前台阻塞执行（is_backgrounded: false），主线程推进时不误提升为后台，仅允许 task_updated 显式后台化。 */
+  explicitForeground?: boolean
   /** 常驻后台进程或监控器（不预期随当前任务结束自行退出，不阻塞完成加急通知）。 */
   daemon?: boolean
   /** 启动/激活该任务时的会话 turnNo，用于区分本轮新发起的子任务与跨轮遗留的旧后台进程。 */
@@ -118,9 +120,9 @@ export function backgroundMigratedElement(): object {
 export function bgTaskTypeOf(taskType?: string, subagentType?: string): BgTaskType {
   // SDK 实测 task_type 带 local_ 前缀:local_agent / local_bash / local_workflow。
   const t = taskType ?? ''
-  if (t === 'agent' || t === 'subagent' || t === 'local_agent') return 'subagent'
+  if (t === 'agent' || t === 'subagent' || t === 'local_agent' || t === 'in_process_teammate' || t === 'remote_agent') return 'subagent'
   if (t === 'shell' || t === 'local_bash' || t === 'local_shell') return 'shell'
-  if (t === 'monitor' || t === 'local_monitor') return 'monitor'
+  if (t === 'monitor' || t === 'local_monitor' || t === 'monitor_mcp' || t === 'monitor_ws') return 'monitor'
   if (t === 'workflow' || t === 'local_workflow') return 'workflow'
   if (subagentType) return 'subagent'
   return 'unknown'
@@ -162,23 +164,30 @@ export function applyBgTaskStarted(
 ): BgStore {
   const type = bgTaskTypeOf(e.task_type, e.subagent_type)
   const daemon = e.daemon === true || type === 'monitor'
+  const confirmedBackground = e.is_backgrounded === true || isInherentlyBackground(type)
+  const explicitForeground = e.is_backgrounded === false && !isInherentlyBackground(type)
   // A native Agent/Task tool can precede the SDK's task id. Its tool_use_id
   // keeps that same panel and accumulated steps when the real id arrives.
   const matches = (t: BgTaskEntry): boolean => t.id === e.task_id
     || !!e.tool_use_id && t.toolUseId === e.tool_use_id
   const inActive = store.active.some(matches)
   const inPending = store.pending.some(matches)
-  // 已知 task 补全字段；新确认的子 Agent 直接展示。
+  // 已知 task 补全字段；新确认的子 Agent 或显式后台任务直接展示。
   if (inActive || inPending) {
     const patchField = (t: BgTaskEntry): BgTaskEntry => ({
       ...t,
       ...(isBgTerminal(t) ? {
         status: 'running' as const, startedAt: now, endTime: undefined,
         summary: undefined, error: undefined, usage: undefined, steps: [],
-        ...(e.is_backgrounded === true || isInherentlyBackground(type) ? { isBackgrounded: true } : {}),
+        isBackgrounded: confirmedBackground ? true : undefined,
+        explicitForeground: explicitForeground ? true : undefined,
         daemon: daemon || undefined, originTurnNo: undefined,
       } : {
-        ...(e.is_backgrounded === true ? { isBackgrounded: true } : {}),
+        ...(confirmedBackground
+          ? { isBackgrounded: true, explicitForeground: undefined }
+          : explicitForeground
+            ? { explicitForeground: true }
+            : {}),
         ...(e.daemon !== undefined ? { daemon: e.daemon } : daemon ? { daemon: true } : {}),
       }),
       id: e.task_id,
@@ -192,7 +201,7 @@ export function applyBgTaskStarted(
       workflowName: e.workflow_name ?? t.workflowName,
       prompt: e.prompt ?? t.prompt,
     })
-    if (inPending && type === 'subagent') return {
+    if (inPending && (type === 'subagent' || confirmedBackground)) return {
       active: [...store.active, ...store.pending.filter(matches).map(patchField)],
       pending: store.pending.filter(t => !matches(t)),
     }
@@ -201,7 +210,7 @@ export function applyBgTaskStarted(
       pending: inPending ? store.pending.map(t => matches(t) ? patchField(t) : t) : store.pending,
     }
   }
-  // 子 Agent、workflow、monitor 直接展示；普通前台命令先观察。
+  // 子 Agent、workflow、monitor 与显式后台任务直接展示；普通前台命令先观察。
   const entry: BgTaskEntry = {
     id: e.task_id,
     displayId: e.tool_use_id ?? e.task_id,
@@ -215,10 +224,10 @@ export function applyBgTaskStarted(
     status: 'running',
     startedAt: now,
     steps: [],
-    ...(e.is_backgrounded === true || isInherentlyBackground(type) ? { isBackgrounded: true } : {}),
+    ...(confirmedBackground ? { isBackgrounded: true } : explicitForeground ? { explicitForeground: true } : {}),
     ...(daemon ? { daemon: true } : {}),
   }
-  return type === 'subagent' || isInherentlyBackground(type)
+  return type === 'subagent' || confirmedBackground
     ? { active: [...store.active, entry], pending: store.pending }
     : { active: store.active, pending: [...store.pending, entry] }
 }
@@ -255,6 +264,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
     const promoted: BgTaskEntry = {
       ...entry,
       isBackgrounded: true,
+      explicitForeground: undefined,
       ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
       status: p.status ?? entry.status,
       description: p.description ?? entry.description,
@@ -278,6 +288,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
       title: p.title ?? t.title,
       error: p.error ?? t.error,
       isBackgrounded: p.is_backgrounded ?? t.isBackgrounded,
+      ...(p.is_backgrounded === true ? { explicitForeground: undefined } : {}),
       ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
       endTime: p.end_time ?? t.endTime,
     })
@@ -297,9 +308,11 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
  *  下一个动作到达,pending 已清空。 */
 export function promotePendingOnAdvance(store: BgStore): BgStore {
   if (store.pending.length === 0) return store
+  const toPromote = store.pending.filter(t => t.explicitForeground !== true)
+  if (toPromote.length === 0) return store
   return {
-    active: [...store.active, ...store.pending.map(t => ({ ...t, isBackgrounded: true }))],
-    pending: [],
+    active: [...store.active, ...toPromote.map(t => ({ ...t, isBackgrounded: true, explicitForeground: undefined }))],
+    pending: store.pending.filter(t => t.explicitForeground === true),
   }
 }
 

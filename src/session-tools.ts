@@ -411,13 +411,16 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
   byCard.set(cardId, tasks)
   const failures: string[] = []
   const task = (async () => {
+    const overImageApiLimit = bytes !== undefined && bytes > feishu.MAX_IMAGE_UPLOAD_BYTES
     let imageKey: string | null = null
-    try {
-      imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatFeishuError(error)}`) })
-    }
-    catch (error) {
-      failures.push(`图片上传：${formatFeishuError(error)}`)
-      logError('session-tools: generated image upload failed', error)
+    if (!overImageApiLimit) {
+      try {
+        imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatFeishuError(error)}`) })
+      }
+      catch (error) {
+        failures.push(`图片上传：${formatFeishuError(error)}`)
+        logError('session-tools: generated image upload failed', error)
+      }
     }
     if (imageKey) {
       let landed = false
@@ -436,7 +439,8 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       }
       logDiagnostic('session-tools: generated image requires separate delivery')
     }
-    // The user explicitly prefers a separate image when embedding is unavailable.
+    // The user explicitly prefers a separate image when embedding is unavailable;
+    // images above Feishu's 10 MiB image-API cap (up to 30 MiB) go through uploadAndSend's file endpoint.
     let sendFailure: unknown
     const sent = imageKey
       ? await feishu.sendImage(s.chatId, imageKey, error => { sendFailure = error }) !== null
@@ -444,7 +448,10 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
     if (sent) turn.outboundSentPaths.add(path)
     else logDiagnostic('session-tools: generated image delivery failed')
     if (!sent && imageKey) failures.push(`图片发送：${formatFeishuError(sendFailure)}`)
-    meta.resolvedNote = [sent ? '图片已单独发送。' : '图片发送失败。', ...failures].join('\n')
+    const statusHeadline = overImageApiLimit
+      ? (sent ? '图片超过 10 MB，已改用文件消息发送。' : '图片超过 10 MB，文件发送失败。')
+      : (sent ? '图片已单独发送。' : '图片发送失败。')
+    meta.resolvedNote = [statusHeadline, ...failures].join('\n')
     let noteFailure: unknown
     let noteLanded = false
     try {

@@ -1,5 +1,5 @@
-import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { constants, type Stats } from 'node:fs'
+import { open, type FileHandle } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { networkFetch } from './network'
 import { getTenantToken } from './feishu'
@@ -7,10 +7,15 @@ import { config } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
 import { logDiagnostic } from './log'
 import { FeishuRequestError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
-import type { DeliveredFile, DeliveryFolder, GroupDeliveryFolder } from './file-delivery-types'
+import type { DeliveredFile, DeliveredFileOutcome, DeliveryFolder, GroupDeliveryFolder } from './file-delivery-types'
+import { planDeliverySplitParts, readVirtualPartRange, type VirtualSplitPart } from './zip-split'
 
 const DRIVE_SINGLE_UPLOAD_BYTES = 20 * 1024 * 1024
 const MAX_CHUNK_BYTES = 20 * 1024 * 1024
+/** 飞书云空间单文件上传上限 1 GB（1 GiB）；超出时自动分包后再逐包上传。 */
+export const DRIVE_MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024
+/** 自动分包的单包目标上限（900 MiB，留足余量并对齐 4 MiB / 20 MiB 分片粒度）。 */
+export const DRIVE_SPLIT_PART_BYTES = 900 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 60_000
 /** A folder is created once per project; a lost request body must not end the delivery. */
 const CREATE_FOLDER_ATTEMPTS = 3
@@ -40,6 +45,8 @@ export interface FeishuDriveDeps {
   retry<T>(label: string, operation: () => Promise<T>): Promise<T>
   wait(ms: number): Promise<void>
   intervalMs: number
+  maxSingleFileBytes?: number
+  splitPartBytes?: number
 }
 
 /** Requests are serialized because Drive upload/folder APIs disallow concurrent calls. */
@@ -168,6 +175,81 @@ export class FeishuDriveClient {
     }
   }
 
+  private async uploadVirtualPart(
+    handle: FileHandle,
+    initial: Stats,
+    part: VirtualSplitPart,
+    folder: DeliveryFolder,
+    onUploaded: (file: DeliveredFile) => void,
+    signal?: AbortSignal,
+  ): Promise<DeliveredFile> {
+    signal?.throwIfAborted()
+    const name = part.name
+    const metadata = { file_name: name, parent_type: 'explorer', parent_node: folder.token, size: part.totalBytes }
+    let result: any
+    if (part.totalBytes <= DRIVE_SINGLE_UPLOAD_BYTES) {
+      const bytes = await readVirtualPartRange(handle, part, 0, part.totalBytes, '交付文件在读取时发生变化')
+      const current = await handle.stat()
+      if (current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
+        throw new Error('交付文件在读取时发生变化')
+      }
+      result = await this.request('上传交付文件', '/drive/v1/files/upload_all', 'POST', () => {
+        const form = new FormData()
+        for (const [key, value] of Object.entries(metadata)) form.append(key, String(value))
+        form.append('file', new Blob([Uint8Array.from(bytes)]), name)
+        return form
+      }, signal)
+    } else {
+      const prepared = await this.request('准备上传交付文件', '/drive/v1/files/upload_prepare', 'POST', () => metadata, signal)
+      const uploadId = requiredString(prepared?.upload_id, '分片上传事务')
+      const blockSize = prepared?.block_size
+      const blockCount = prepared?.block_num
+      if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || blockSize > MAX_CHUNK_BYTES
+        || !Number.isSafeInteger(blockCount) || blockCount !== Math.ceil(part.totalBytes / blockSize)) {
+        throw new Error('云空间返回的分片策略无效')
+      }
+      for (let seq = 0; seq < blockCount; seq++) {
+        signal?.throwIfAborted()
+        const size = Math.min(blockSize, part.totalBytes - seq * blockSize)
+        const bytes = await readVirtualPartRange(handle, part, seq * blockSize, size)
+        await this.request('上传交付文件分片', '/drive/v1/files/upload_part', 'POST', () => {
+          const form = new FormData()
+          form.append('upload_id', uploadId); form.append('seq', String(seq)); form.append('size', String(size))
+          form.append('file', new Blob([Uint8Array.from(bytes)]), name)
+          return form
+        }, signal)
+      }
+      const current = await handle.stat()
+      if (current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
+        throw new Error('交付文件在上传期间被修改，未完成上传')
+      }
+      result = await this.request('完成交付文件上传', '/drive/v1/files/upload_finish', 'POST', () => ({ upload_id: uploadId, block_num: blockCount }), signal)
+    }
+    const fileToken = requiredString(result?.file_token, '已上传文件')
+    // Retain the identity before permission/URL checks so any failure remains manageable.
+    const uploaded = { token: fileToken, url: '', name, bytes: part.totalBytes }
+    const completionErrors: unknown[] = []
+    try { onUploaded(uploaded) } catch (error) { completionErrors.push(error) }
+    // Uploads can initially be tenant-readable. Once Feishu has created the
+    // file, closing that access is mandatory cleanup even if cancellation or
+    // receipt persistence failed. Keep the bounded request deadlines/retries,
+    // and surface every failure before looking up or publishing its URL.
+    try { await this.closeFileLinkSharing(fileToken) } catch (error) { completionErrors.push(error) }
+    if (completionErrors.length === 1) throw completionErrors[0]
+    if (completionErrors.length > 1) {
+      throw new AggregateError(completionErrors, completionErrors.map(error => error instanceof Error ? error.message : String(error)).join('；'))
+    }
+    signal?.throwIfAborted()
+    const meta = await this.request('读取交付文件链接', '/drive/v1/metas/batch_query', 'POST', () => ({
+      request_docs: [{ doc_token: fileToken, doc_type: 'file' }], with_url: true,
+    }), signal)
+    const entry = meta?.metas?.find((item: any) => item.doc_token === fileToken && item.doc_type === 'file')
+    if (meta?.failed_list?.length || !entry) throw new Error('已上传文件的元数据 MISS')
+    const file = { ...uploaded, url: requireDriveUrl(entry.url) }
+    onUploaded(file)
+    return file
+  }
+
   async uploadFile(filePath: string, folder: DeliveryFolder, onUploaded: (file: DeliveredFile) => void, signal?: AbortSignal): Promise<DeliveredFile> {
     signal?.throwIfAborted()
     // The caller checked the path earlier; check and read through this one descriptor.
@@ -178,82 +260,94 @@ export class FeishuDriveClient {
       const initial = await handle.stat()
       if (!initial.isFile()) throw new Error('交付路径不是普通文件')
       if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('不能上传空文件或无效大小的文件')
-      const name = basename(filePath)
-      const metadata = { file_name: name, parent_type: 'explorer', parent_node: folder.token, size: initial.size }
-      let result: any
-      if (initial.size <= DRIVE_SINGLE_UPLOAD_BYTES) {
-        const bytes = Buffer.alloc(initial.size)
-        let read = 0
-        while (read < bytes.length) {
-          const chunk = await handle.read(bytes, read, bytes.length - read, read)
-          if (!chunk.bytesRead) break
-          read += chunk.bytesRead
-        }
-        const current = await handle.stat()
-        if (read !== initial.size || current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
-          throw new Error('交付文件在读取时发生变化')
-        }
-        result = await this.request('上传交付文件', '/drive/v1/files/upload_all', 'POST', () => {
-          const form = new FormData()
-          for (const [key, value] of Object.entries(metadata)) form.append(key, String(value))
-          form.append('file', new Blob([Uint8Array.from(bytes)]), name)
-          return form
-        }, signal)
-      } else {
-        const prepared = await this.request('准备上传交付文件', '/drive/v1/files/upload_prepare', 'POST', () => metadata, signal)
-        const uploadId = requiredString(prepared?.upload_id, '分片上传事务')
-        const blockSize = prepared?.block_size
-        const blockCount = prepared?.block_num
-        if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || blockSize > MAX_CHUNK_BYTES
-          || !Number.isSafeInteger(blockCount) || blockCount !== Math.ceil(initial.size / blockSize)) {
-          throw new Error('云空间返回的分片策略无效')
-        }
-        for (let seq = 0; seq < blockCount; seq++) {
-          signal?.throwIfAborted()
-          const size = Math.min(blockSize, initial.size - seq * blockSize)
-          const bytes = Buffer.alloc(size)
-          let read = 0
-          while (read < size) {
-            const chunk = await handle.read(bytes, read, size - read, seq * blockSize + read)
-            if (!chunk.bytesRead) throw new Error('交付文件在分片读取时发生变化')
-            read += chunk.bytesRead
-          }
-          await this.request('上传交付文件分片', '/drive/v1/files/upload_part', 'POST', () => {
-            const form = new FormData()
-            form.append('upload_id', uploadId); form.append('seq', String(seq)); form.append('size', String(size))
-            form.append('file', new Blob([Uint8Array.from(bytes)]), name)
-            return form
-          }, signal)
-        }
-        const current = await handle.stat()
-        if (current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
-          throw new Error('交付文件在上传期间被修改，未完成上传')
-        }
-        result = await this.request('完成交付文件上传', '/drive/v1/files/upload_finish', 'POST', () => ({ upload_id: uploadId, block_num: blockCount }), signal)
+      const part: VirtualSplitPart = {
+        name: basename(filePath),
+        sliceOffset: 0,
+        sliceLength: initial.size,
+        tail: new Uint8Array(0),
+        totalBytes: initial.size,
       }
-      const fileToken = requiredString(result?.file_token, '已上传文件')
-      // Retain the identity before permission/URL checks so any failure remains manageable.
-      const uploaded = { token: fileToken, url: '', name, bytes: initial.size }
-      const completionErrors: unknown[] = []
-      try { onUploaded(uploaded) } catch (error) { completionErrors.push(error) }
-      // Uploads can initially be tenant-readable. Once Feishu has created the
-      // file, closing that access is mandatory cleanup even if cancellation or
-      // receipt persistence failed. Keep the bounded request deadlines/retries,
-      // and surface every failure before looking up or publishing its URL.
-      try { await this.closeFileLinkSharing(fileToken) } catch (error) { completionErrors.push(error) }
-      if (completionErrors.length === 1) throw completionErrors[0]
-      if (completionErrors.length > 1) {
-        throw new AggregateError(completionErrors, completionErrors.map(error => error instanceof Error ? error.message : String(error)).join('；'))
+      return await this.uploadVirtualPart(handle, initial, part, folder, onUploaded, signal)
+    } finally { await handle.close() }
+  }
+
+  /**
+   * 云空间文件交付统一入口：单文件不超过 1 GB 原样上传；超过 1 GB 自动分包后逐包上传
+   * （标准单卷 .zip 且单条目不超上限时拆为可各自独立解压的 .part1.zip / .part2.zip，其余文件按 .001 / .002 分卷）。
+   */
+  async uploadDeliverable(
+    filePath: string,
+    folder: DeliveryFolder,
+    onProgress: (progress: DeliveredFileOutcome) => void,
+    signal?: AbortSignal,
+  ): Promise<DeliveredFileOutcome> {
+    signal?.throwIfAborted()
+    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+    try {
+      const initial = await handle.stat()
+      if (!initial.isFile()) throw new Error('交付路径不是普通文件')
+      if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('不能上传空文件或无效大小的文件')
+      const maxSingle = this.deps.maxSingleFileBytes ?? DRIVE_MAX_SINGLE_FILE_BYTES
+      if (initial.size <= maxSingle) {
+        const part: VirtualSplitPart = {
+          name: basename(filePath),
+          sliceOffset: 0,
+          sliceLength: initial.size,
+          tail: new Uint8Array(0),
+          totalBytes: initial.size,
+        }
+        const file = await this.uploadVirtualPart(
+          handle,
+          initial,
+          part,
+          folder,
+          uploaded => onProgress({ bytes: uploaded.bytes, file: uploaded }),
+          signal,
+        )
+        return { bytes: file.bytes, file }
       }
-      signal?.throwIfAborted()
-      const meta = await this.request('读取交付文件链接', '/drive/v1/metas/batch_query', 'POST', () => ({
-        request_docs: [{ doc_token: fileToken, doc_type: 'file' }], with_url: true,
-      }), signal)
-      const entry = meta?.metas?.find((item: any) => item.doc_token === fileToken && item.doc_type === 'file')
-      if (meta?.failed_list?.length || !entry) throw new Error('已上传文件的元数据 MISS')
-      const file = { ...uploaded, url: requireDriveUrl(entry.url) }
-      onUploaded(file)
-      return file
+      const splitPartBytes = this.deps.splitPartBytes ?? DRIVE_SPLIT_PART_BYTES
+      if (!Number.isSafeInteger(splitPartBytes) || splitPartBytes <= 0 || splitPartBytes > maxSingle) {
+        throw new Error('云空间自动分包大小配置无效')
+      }
+      const planned = await planDeliverySplitParts(handle, filePath, initial.size, splitPartBytes)
+      const afterPlan = await handle.stat()
+      if (afterPlan.size !== initial.size || afterPlan.mtimeMs !== initial.mtimeMs || afterPlan.ctimeMs !== initial.ctimeMs) {
+        throw new Error('交付文件在读取时发生变化')
+      }
+      const uploadedParts: DeliveredFile[] = []
+      onProgress({
+        bytes: initial.size,
+        parts: [],
+        splitKind: planned.splitKind,
+        totalParts: planned.parts.length,
+      })
+      for (let i = 0; i < planned.parts.length; i++) {
+        signal?.throwIfAborted()
+        const file = await this.uploadVirtualPart(
+          handle,
+          initial,
+          planned.parts[i],
+          folder,
+          partState => {
+            uploadedParts[i] = { ...partState }
+            onProgress({
+              bytes: initial.size,
+              parts: uploadedParts.map(item => ({ ...item })),
+              splitKind: planned.splitKind,
+              totalParts: planned.parts.length,
+            })
+          },
+          signal,
+        )
+        uploadedParts[i] = file
+      }
+      return {
+        bytes: initial.size,
+        parts: uploadedParts,
+        splitKind: planned.splitKind,
+        totalParts: planned.parts.length,
+      }
     } finally { await handle.close() }
   }
 }

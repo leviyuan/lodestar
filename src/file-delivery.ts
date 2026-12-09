@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
-import type { DeliveredFile, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
+import type { DeliveredFile, DeliveredFileOutcome, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 export interface FileDeliveryDeps {
   resolveFolder(context: FileDeliveryContext, signal: AbortSignal): Promise<DeliveryFolder>
   uploadFile(path: string, folder: DeliveryFolder, onUploaded: (file: DeliveredFile) => void, signal: AbortSignal): Promise<DeliveredFile>
+  uploadDeliverable?(path: string, folder: DeliveryFolder, onProgress: (progress: DeliveredFileOutcome) => void, signal: AbortSignal): Promise<DeliveredFileOutcome>
   sendCard(snapshot: FileDeliverySnapshot, onFailure?: (error: unknown) => void): Promise<string | null>
   persist(snapshot: FileDeliverySnapshot): void
   reportError(message: string): Promise<void>
@@ -47,19 +48,34 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
         this.abort.signal.throwIfAborted()
         if (this.persistenceError) throw new Error(this.persistenceError)
         const folder = await this.getFolder()
-        const file = await this.deps.uploadFile(path, folder, uploaded => {
-          entry.file = { ...uploaded }
-          entry.bytes = uploaded.bytes
-          this.save()
-        }, this.abort.signal)
-        entry.file = file
-        entry.bytes = file.bytes
+        const applyOutcome = (outcome: DeliveredFileOutcome): void => {
+          entry.bytes = outcome.bytes
+          if (outcome.file !== undefined) entry.file = { ...outcome.file }
+          if (outcome.parts !== undefined) entry.parts = outcome.parts.map(item => ({ ...item }))
+          if (outcome.splitKind !== undefined) entry.splitKind = outcome.splitKind
+          if (outcome.totalParts !== undefined) entry.totalParts = outcome.totalParts
+        }
+        const outcome = this.deps.uploadDeliverable
+          ? await this.deps.uploadDeliverable(path, folder, progress => {
+              applyOutcome(progress)
+              this.save()
+            }, this.abort.signal)
+          : await this.deps.uploadFile(path, folder, uploaded => {
+              applyOutcome({ bytes: uploaded.bytes, file: uploaded })
+              this.save()
+            }, this.abort.signal).then(file => ({ bytes: file.bytes, file }))
+        applyOutcome(outcome)
         entry.status = 'ready'
         this.save()
       } catch (error) {
         entry.status = 'failed'
         // Persisted in the receipt and posted to the chat: Feishu rejections can echo member ids.
-        entry.error = `${entry.file ? '文件已上传，后续处理失败：' : ''}${redactMemberIds(error instanceof Error ? error.message : String(error))}`
+        const uploadedPrefix = entry.file
+          ? '文件已上传，后续处理失败：'
+          : entry.parts?.length
+            ? `已上传 ${entry.parts.length}/${entry.totalParts ?? entry.parts.length} 个分包，后续处理失败：`
+            : ''
+        entry.error = `${uploadedPrefix}${redactMemberIds(error instanceof Error ? error.message : String(error))}`
         try { this.save() } catch (persistError) {
           this.snapshot.error = persistError instanceof Error ? persistError.message : String(persistError)
         }

@@ -2370,3 +2370,91 @@ describe.skipIf(process.platform === 'win32')('Claude launcher', () => {
     }
   })
 })
+
+describe('Claude SDK background task filtering and metadata forwarding', () => {
+  test('filters ambient/housekeeping and subagent-owned foreground shells while forwarding is_backgrounded and no_resume_turn', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+    const started: any[] = []
+    const progress: any[] = []
+    const updated: any[] = []
+    const settled: any[] = []
+    const levels: string[][] = []
+    proc.on('bg_task_started', (e: any) => started.push(e))
+    proc.on('bg_task_progress', (e: any) => progress.push(e))
+    proc.on('bg_task_updated', (e: any) => updated.push(e))
+    proc.on('bg_task_settled', (e: any) => settled.push(e))
+    proc.on('bg_tasks_level', (e: any) => levels.push(e.activeTaskIds))
+
+    // 1. Auto-started ambient UDS watcher & post_turn_memory & subagent foreground Bash -> ignored completely
+    proc.handleMessage({
+      type: 'system', subtype: 'task_started', task_id: 'amb-ws', task_type: 'monitor_ws',
+      description: 'Unix socket watcher', ambient: true, is_backgrounded: true,
+    })
+    proc.handleMessage({
+      type: 'system', subtype: 'task_started', task_id: 'mem-1', task_type: 'post_turn_memory',
+      description: 'saving memories', skip_transcript: true, ambient: true,
+    })
+    proc.handleMessage({
+      type: 'system', subtype: 'task_started', task_id: 'sub-fg-bash', task_type: 'local_bash',
+      description: 'ls', parent_task_id: 'agent-bg', is_backgrounded: false,
+    })
+    proc.handleMessage({ type: 'system', subtype: 'task_progress', task_id: 'amb-ws', description: 'tick' })
+    proc.handleMessage({ type: 'system', subtype: 'task_updated', task_id: 'amb-ws', patch: { status: 'running' } })
+    proc.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'mem-1', status: 'completed', summary: 'saved' })
+    proc.handleMessage({ type: 'system', subtype: 'task_notification', task_id: 'sub-fg-bash', status: 'completed', summary: 'ok' })
+
+    // 2. Real custom background subagent + foreground main-thread Bash -> forwarded with is_backgrounded
+    proc.handleMessage({
+      type: 'system', subtype: 'task_started', task_id: 'agent-bg', task_type: 'local_agent',
+      subagent_type: 'monster-worker', description: '制作野猪怪', is_backgrounded: true,
+    })
+    proc.handleMessage({
+      type: 'system', subtype: 'task_started', task_id: 'main-fg-bash', task_type: 'local_bash',
+      description: 'git status', is_backgrounded: false,
+    })
+
+    // 3. background_tasks_changed excludes ambient/housekeeping tasks from both activeTaskIds and workload count
+    proc.handleMessage({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [
+        { task_id: 'amb-ws', task_type: 'monitor_ws', description: 'watcher', ambient: true },
+        { task_id: 'mem-2', task_type: 'post_turn_memory', description: 'saving', ambient: false },
+        { task_id: 'agent-bg', task_type: 'local_agent', subagent_type: 'monster-worker', description: '制作野猪怪' },
+        { task_id: 'bg-sh', task_type: 'local_bash', description: 'blender render' },
+      ],
+    })
+
+    // 4. Orphan cleanup notification (unfinished_at_resume) carries no_resume_turn: true
+    proc.handleMessage({
+      type: 'system', subtype: 'task_notification', task_id: 'orphan-1',
+      status: 'stopped', reason: 'unfinished_at_resume', summary: 'orphaned',
+    })
+    proc.handleMessage({
+      type: 'system', subtype: 'task_notification', task_id: 'agent-bg',
+      status: 'completed', summary: '完成',
+    })
+
+    expect(started).toEqual([
+      {
+        task_id: 'agent-bg', tool_use_id: undefined, task_type: 'local_agent',
+        description: '制作野猪怪', subagent_type: 'monster-worker', workflow_name: undefined,
+        prompt: undefined, is_backgrounded: true,
+      },
+      {
+        task_id: 'main-fg-bash', tool_use_id: undefined, task_type: 'local_bash',
+        description: 'git status', subagent_type: undefined, workflow_name: undefined,
+        prompt: undefined, is_backgrounded: false,
+      },
+    ])
+    expect(progress).toEqual([])
+    expect(updated).toEqual([])
+    expect(levels).toEqual([['agent-bg', 'bg-sh']])
+    expect(await proc.backgroundProcessCount()).toBe(1)
+    expect(settled).toEqual([
+      { task_id: 'orphan-1', tool_use_id: undefined, status: 'stopped', summary: 'orphaned', usage: undefined, no_resume_turn: true },
+      { task_id: 'agent-bg', tool_use_id: undefined, status: 'completed', summary: '完成', usage: undefined },
+    ])
+    await proc.kill()
+  })
+})

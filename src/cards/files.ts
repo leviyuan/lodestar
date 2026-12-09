@@ -2,6 +2,7 @@ import type { FileDeliverySnapshot, FileDeliveryEntry } from '../file-delivery-t
 import { ELEMENTS } from './elements'
 
 export const FILE_DELIVERY_CARD_ROWS = 12
+export const FILE_DELIVERY_INLINE_PARTS = 6
 
 export function fileSizeLabel(bytes: number | undefined): string {
   if (bytes === undefined) return '—'
@@ -32,10 +33,35 @@ function icon(name: string): string {
 
 function fileRow(file: FileDeliveryEntry): object {
   const name = escapeText(file.name)
+  if (file.status === 'ready' && file.parts && file.parts.length > 0) {
+    const splitNote = file.splitKind === 'zip'
+      ? `超过 1 GB，已自动拆为 ${file.parts.length} 个独立压缩包（可分别直接解压）`
+      : `超过 1 GB，已自动分 ${file.parts.length} 卷上传（7-Zip / Keka 打开 .001 或按序合并）`
+    const shownParts = file.parts.slice(0, FILE_DELIVERY_INLINE_PARTS)
+    const partLines = shownParts.map(part =>
+      `· [${escapeText(part.name)}](${linkUrl(part.url)}) <font color='grey'>(${fileSizeLabel(part.bytes)})</font>`,
+    )
+    if (file.parts.length > shownParts.length) {
+      partLines.push(`<font color='grey'>· 其余 ${file.parts.length - shownParts.length} 个分包请打开文件夹查看</font>`)
+    }
+    const description = `<font color='grey'>${fileSizeLabel(file.bytes)} · ${splitNote}</font>\n${partLines.join('\n')}`
+    return {
+      tag: 'column_set', flex_mode: 'none', horizontal_spacing: '12px',
+      columns: [
+        { tag: 'column', width: '32px', vertical_align: 'center', elements: [{ tag: 'markdown', content: icon(file.name) }] },
+        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `${name}\n${description}` }] },
+      ],
+    }
+  }
   const title = file.status === 'ready' && file.file?.url ? `[${name}](${linkUrl(file.file.url)})` : name
+  const pendingLabel = file.status === 'pending'
+    ? (file.totalParts && file.totalParts > 1
+        ? ` · 分包上传中 (${file.parts?.filter(part => part.url).length ?? 0}/${file.totalParts})`
+        : ' · 上传中')
+    : ''
   const description = file.status === 'failed'
     ? `<font color='red'>${escapeText(file.error ?? '交付失败')}</font>`
-    : `<font color='grey'>${fileSizeLabel(file.bytes)}${file.status === 'pending' ? ' · 上传中' : ''}</font>`
+    : `<font color='grey'>${fileSizeLabel(file.bytes)}${pendingLabel}</font>`
   return {
     tag: 'column_set', flex_mode: 'none', horizontal_spacing: '12px',
     columns: [

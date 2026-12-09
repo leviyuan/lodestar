@@ -632,6 +632,24 @@ export interface BgTaskSettledEvent {
   status: 'completed' | 'failed' | 'stopped'
   summary?: string
   usage?: BgTaskUsage
+  /** 恢复会话时由 CLI 清扫遗留任务产生的终态记录（worker_restart / unfinished_at_resume），不会触发恢复轮。 */
+  no_resume_turn?: boolean
+}
+
+function isIgnoredSdkTask(raw: any): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  if (raw.ambient === true || raw.skip_transcript === true || raw.owned_by_subagent === true) return true
+  const taskType = typeof raw.task_type === 'string' ? raw.task_type : ''
+  if (taskType === 'post_turn_memory' || taskType === 'dream' || taskType === 'auto_mode_scan') return true
+  if (
+    typeof raw.parent_task_id === 'string'
+    && raw.parent_task_id.length > 0
+    && raw.is_backgrounded === false
+    && bgTaskTypeOf(taskType, typeof raw.subagent_type === 'string' ? raw.subagent_type : undefined) === 'shell'
+  ) {
+    return true
+  }
+  return false
 }
 
 /** Tool ids are deduplicated only against recent ones: a days-long process must not grow without bound. */
@@ -684,6 +702,7 @@ export class ClaudeAgentProcess extends EventEmitter {
   private deferredSteeringResult: { raw: any; subtype: string; error: string | null } | null = null
   private emittedToolUseIds = new Set<string>()
   private emittedToolResultIds = new Set<string>()
+  private ignoredTaskIds = new Set<string>()
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
   private pendingServerToolInputs: PendingServerToolInput[] = []
@@ -1093,9 +1112,13 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     this.backgroundTaskLevel = entries.map(task => ({
       subagent: bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined) === 'subagent',
-      ambient: task.ambient === true,
+      ambient: task.ambient === true || isIgnoredSdkTask(task) || this.ignoredTaskIds.has(task.task_id),
     }))
-    this.safeEmit('bg_tasks_level', { activeTaskIds: entries.map(task => task.task_id) })
+    this.safeEmit('bg_tasks_level', {
+      activeTaskIds: entries
+        .filter(task => task.ambient !== true && !isIgnoredSdkTask(task) && !this.ignoredTaskIds.has(task.task_id))
+        .map(task => task.task_id),
+    })
   }
 
   async compactThread(): Promise<void> {
@@ -1424,20 +1447,30 @@ export class ClaudeAgentProcess extends EventEmitter {
       // ── 后台任务 / 子 agent 生命周期(SDK 的 task_* 消息族,统一 type:'system')
       // 全部 emit 出去给 session 维护 backgroundTasks 状态 + 驱动后台游标卡。
       // 之前落 default 静默丢,子 agent 启动后全程黑盒直到 tool_result 回来。
-      case 'task_started':
+      case 'task_started': {
+        const taskId = String(raw.task_id ?? '')
+        if (isIgnoredSdkTask(raw)) {
+          if (taskId) rememberEmittedId(this.ignoredTaskIds, taskId)
+          return
+        }
+        if (taskId) this.ignoredTaskIds.delete(taskId)
         this.safeEmit('bg_task_started', {
-          task_id: String(raw.task_id ?? ''),
+          task_id: taskId,
           tool_use_id: typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined,
           task_type: typeof raw.task_type === 'string' ? raw.task_type : undefined,
           description: String(raw.description ?? ''),
           subagent_type: typeof raw.subagent_type === 'string' ? raw.subagent_type : undefined,
           workflow_name: typeof raw.workflow_name === 'string' ? raw.workflow_name : undefined,
           prompt: typeof raw.prompt === 'string' ? raw.prompt : undefined,
+          ...(typeof raw.is_backgrounded === 'boolean' ? { is_backgrounded: raw.is_backgrounded } : {}),
         })
         return
-      case 'task_progress':
+      }
+      case 'task_progress': {
+        const taskId = String(raw.task_id ?? '')
+        if (this.ignoredTaskIds.has(taskId)) return
         this.safeEmit('bg_task_progress', {
-          task_id: String(raw.task_id ?? ''),
+          task_id: taskId,
           description: typeof raw.description === 'string' ? raw.description : undefined,
           subagent_type: typeof raw.subagent_type === 'string' ? raw.subagent_type : undefined,
           usage: raw.usage,
@@ -1445,16 +1478,24 @@ export class ClaudeAgentProcess extends EventEmitter {
           summary: typeof raw.summary === 'string' ? raw.summary : undefined,
         })
         return
-      case 'task_updated':
+      }
+      case 'task_updated': {
+        const taskId = String(raw.task_id ?? '')
+        if (this.ignoredTaskIds.has(taskId)) return
         this.safeEmit('bg_task_updated', {
-          task_id: String(raw.task_id ?? ''),
+          task_id: taskId,
           patch: raw.patch && typeof raw.patch === 'object' ? raw.patch : {},
         })
         return
+      }
       case 'task_notification':
         // task_notification 是任务结算的权威信号:带终态 status + 最终 usage。
         if (typeof raw.task_id !== 'string' || !raw.task_id) {
           logDiagnostic('claude-agent-process: malformed task notification')
+          return
+        }
+        if (this.ignoredTaskIds.has(raw.task_id) || isIgnoredSdkTask(raw)) {
+          this.ignoredTaskIds.delete(raw.task_id)
           return
         }
         if (raw.status !== 'completed' && raw.status !== 'failed' && raw.status !== 'stopped') {
@@ -1467,6 +1508,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           status: raw.status,
           summary: typeof raw.summary === 'string' ? raw.summary : undefined,
           usage: raw.usage,
+          ...(raw.reason === 'worker_restart' || raw.reason === 'unfinished_at_resume' ? { no_resume_turn: true } : {}),
         })
         return
       default:

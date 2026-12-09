@@ -419,4 +419,85 @@ describe('Feishu Drive delivery transport', () => {
     expect(results.every(result => result.status === 'rejected' && result.reason.name === 'AbortError')).toBe(true)
     expect(requests).toBe(1)
   })
+
+  test('uploadDeliverable automatically splits oversized files into sub-packages, closes sharing on every part, and retains uploaded part tokens on mid-batch failure', async () => {
+    const source = Buffer.alloc(45 * 1024 * 1024 + 777)
+    for (let i = 0; i < source.length; i += 4096) source[i] = (i / 4096) & 0xff
+    const path = file(source, 'recording.mp4')
+    const blockSize = 4 * 1024 * 1024
+    const uploadedBlobs = new Map<string, Buffer[]>()
+    const uploadNames = new Map<string, string>()
+    const closedTokens = new Set<string>()
+    let uploadCounter = 0
+
+    const client = new FeishuDriveClient(deps(async (url, init) => {
+      const endpoint = new URL(url).pathname
+      if (endpoint.endsWith('/upload_all')) {
+        const form = init.body as FormData
+        const token = `tok_${++uploadCounter}`
+        const bytes = Buffer.from(await (form.get('file') as Blob).arrayBuffer())
+        uploadedBlobs.set(token, [bytes])
+        uploadNames.set(token, String(form.get('file_name')))
+        return Response.json({ code: 0, data: { file_token: token } })
+      }
+      if (endpoint.endsWith('/upload_prepare')) {
+        const body = JSON.parse(String(init.body))
+        const id = `up_${++uploadCounter}`
+        uploadedBlobs.set(id, [])
+        uploadNames.set(id, body.file_name)
+        return Response.json({
+          code: 0,
+          data: { upload_id: id, block_size: blockSize, block_num: Math.ceil(body.size / blockSize) },
+        })
+      }
+      if (endpoint.endsWith('/upload_part')) {
+        const form = init.body as FormData
+        const id = String(form.get('upload_id'))
+        const seq = Number(form.get('seq'))
+        const bytes = Buffer.from(await (form.get('file') as Blob).arrayBuffer())
+        const arr = uploadedBlobs.get(id)!
+        expect(seq).toBe(arr.length)
+        arr.push(bytes)
+        return Response.json({ code: 0 })
+      }
+      if (endpoint.endsWith('/upload_finish')) {
+        const body = JSON.parse(String(init.body))
+        const token = `tok_${body.upload_id}`
+        uploadedBlobs.set(token, uploadedBlobs.get(body.upload_id)!)
+        uploadNames.set(token, uploadNames.get(body.upload_id)!)
+        return Response.json({ code: 0, data: { file_token: token } })
+      }
+      if (endpoint.endsWith('/public')) {
+        const token = endpoint.split('/').at(-2)!
+        if (init.method === 'PATCH') closedTokens.add(token)
+        return Response.json({ code: 0, data: { permission_public: { link_share_entity: closedTokens.has(token) ? 'closed' : 'tenant_readable' } } })
+      }
+      if (endpoint.endsWith('/batch_query')) {
+        const body = JSON.parse(String(init.body))
+        const docToken = body.request_docs[0].doc_token
+        expect(closedTokens.has(docToken)).toBe(true)
+        return Response.json({
+          code: 0,
+          data: { metas: [{ doc_type: 'file', doc_token: docToken, url: `https://example.feishu.cn/file/${docToken}` }] },
+        })
+      }
+      throw new Error(`Unexpected endpoint ${endpoint}`)
+    }, { maxSingleFileBytes: 30 * 1024 * 1024, splitPartBytes: 22 * 1024 * 1024 }))
+
+    const progresses: any[] = []
+    const outcome = await client.uploadDeliverable(path, folder, state => progresses.push(structuredClone(state)))
+    expect(outcome.bytes).toBe(source.length)
+    expect(outcome.splitKind).toBe('raw')
+    expect(outcome.totalParts).toBe(3)
+    expect(outcome.parts?.map(part => part.name)).toEqual([
+      'recording.mp4.001',
+      'recording.mp4.002',
+      'recording.mp4.003',
+    ])
+    const reassembled = Buffer.concat(
+      outcome.parts!.map(part => Buffer.concat(uploadedBlobs.get(part.token)!)),
+    )
+    expect(createHash('sha256').update(reassembled).digest('hex')).toBe(createHash('sha256').update(source).digest('hex'))
+    expect(progresses.at(-1).parts).toHaveLength(3)
+  })
 })

@@ -15,6 +15,16 @@ export interface DeliveredFile {
   bytes: number
 }
 
+export type FileDeliverySplitKind = 'zip' | 'raw'
+
+export interface DeliveredFileOutcome {
+  bytes: number
+  file?: DeliveredFile
+  parts?: DeliveredFile[]
+  splitKind?: FileDeliverySplitKind
+  totalParts?: number
+}
+
 export interface FileDeliveryEntry {
   id: string
   path: string
@@ -22,6 +32,9 @@ export interface FileDeliveryEntry {
   bytes?: number
   status: 'pending' | 'ready' | 'failed'
   file?: DeliveredFile
+  parts?: DeliveredFile[]
+  splitKind?: FileDeliverySplitKind
+  totalParts?: number
   error?: string
 }
 

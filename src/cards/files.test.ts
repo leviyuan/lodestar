@@ -58,4 +58,30 @@ describe('independent file cards', () => {
     expect(result).toContain(state.folder!.url)
     expect(result.length).toBeLessThan(12000)
   })
+
+  test('renders multi-part split deliverables with direct package links and bounds inline part rows', () => {
+    const state = snapshot()
+    state.files = [{
+      id: 'split-zip',
+      path: '/private/kit.zip',
+      name: '视频素材.zip',
+      bytes: 1_200_000_000,
+      status: 'ready',
+      splitKind: 'zip',
+      totalParts: 8,
+      parts: Array.from({ length: 8 }, (_, idx) => ({
+        token: `tok-${idx + 1}`,
+        name: `视频素材.part${idx + 1}.zip`,
+        bytes: 150_000_000,
+        url: `https://example.feishu.cn/file/part-${idx + 1}`,
+      })),
+    }]
+    const result = JSON.stringify(fileDeliveryCard(state))
+    expect(result).toContain('已自动拆为 8 个独立压缩包')
+    expect(result).toContain('[视频素材.part1.zip](https://example.feishu.cn/file/part-1)')
+    expect(result).toContain('[视频素材.part6.zip](https://example.feishu.cn/file/part-6)')
+    expect(result).toContain('其余 2 个分包请打开文件夹查看')
+    expect(result).not.toContain('/private/kit.zip')
+    expect(result.length).toBeLessThan(12000)
+  })
 })

@@ -568,6 +568,41 @@ describe('promotePendingOnAdvance — 主线程推进判后台', () => {
     const r = promotePendingOnAdvance(s)
     expect(r.active).toHaveLength(0)
   })
+
+  test('SDK 显式标记 is_backgrounded:false 的并发前台 Bash 在主线程推进时不误提升，除非收到 task_updated 后台化', () => {
+    let s = applyBgTaskStarted(emptyBgStore(), {
+      task_id: 'fg-1', task_type: 'local_bash', description: 'git status', is_backgrounded: false,
+    })
+    expect(s.active).toHaveLength(0)
+    expect(s.pending[0].explicitForeground).toBe(true)
+    // 同一轮并行第 2 个工具触发 onMainThreadAdvance，不能把明确的前台命令误提升入 active
+    s = promotePendingOnAdvance(s)
+    expect(s.active).toHaveLength(0)
+    expect(s.pending).toHaveLength(1)
+    // 用户按 Ctrl+B 或 SDK 后台化时仍正常提升
+    s = applyBgTaskUpdated(s, { task_id: 'fg-1', patch: { is_backgrounded: true } })
+    expect(s.pending).toHaveLength(0)
+    expect(s.active[0]).toMatchObject({ id: 'fg-1', isBackgrounded: true })
+    expect(s.active[0].explicitForeground).toBeUndefined()
+  })
+
+  test('SDK 显式标记 is_backgrounded:true 的后台 Bash 直接入 active，无需等后续主线程推进', () => {
+    const s = applyBgTaskStarted(emptyBgStore(), {
+      task_id: 'bg-1', task_type: 'local_bash', description: 'long render', is_backgrounded: true,
+    })
+    expect(s.pending).toHaveLength(0)
+    expect(s.active).toHaveLength(1)
+    expect(s.active[0]).toMatchObject({ id: 'bg-1', type: 'shell', isBackgrounded: true })
+  })
+
+  test('monitor_mcp、monitor_ws、in_process_teammate 归一化到正确任务类型', () => {
+    const m1 = applyBgTaskStarted(emptyBgStore(), { task_id: 'm1', task_type: 'monitor_mcp', description: 'mcp watch' })
+    expect(m1.active[0]).toMatchObject({ type: 'monitor', daemon: true, isBackgrounded: true })
+    const m2 = applyBgTaskStarted(emptyBgStore(), { task_id: 'm2', task_type: 'monitor_ws', description: 'ws watch' })
+    expect(m2.active[0]).toMatchObject({ type: 'monitor', daemon: true, isBackgrounded: true })
+    const mate = applyBgTaskStarted(emptyBgStore(), { task_id: 'tm1', task_type: 'in_process_teammate', description: 'worker' })
+    expect(mate.active[0]).toMatchObject({ type: 'subagent' })
+  })
 })
 
 describe('background element ids for UUID task ids', () => {
