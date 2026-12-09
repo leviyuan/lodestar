@@ -944,6 +944,60 @@ describe('AgyProcess step lists, background commands, schedules and wake-ups', (
     expect(named(events, 'scheduled_turn_input')).toEqual([])
   })
 
+  test('an interim agent message while a non-daemon background command keeps the prompt open closes at usage_update (or idle fallback) before the command finishes', async () => {
+    const watch = { CommandLine: 'interest-card-cli review status --watch', WaitMsBeforeAsync: 500, toolSummary: 'Watch review status' }
+    // 1) 实测（agy 1.5.27）每步模型调用结束即发 usage_update：过渡回复当即发 assistant_block_stop 上卡，不等后台命令结束；
+    //    2) 若某模型/网关未发 usage_update，后台等待期间正文停止增量满 backgroundTextFlushMs 同样兜底收尾，且不拆连续增量。
+    const { proc, events } = launchBg({ prompts: [
+      { events: [
+        usageUpdate(14_900),
+        tool('call_watch', 'run_command', watch),
+        { delayMs: 600 },
+        text('已在后台挂好审核监听，'), text('过审后立即通知你。'),
+        usageUpdate(15_145),
+        { delayMs: 500 },
+        toolUpdate('call_watch', 'run_command', watch, 'completed', exited(0, '{"status":"online"}')),
+        text('\n\n审核已通过，正在处理后续步骤。'),
+        usageUpdate(15_430),
+      ] },
+      { events: [
+        tool('call_watch_nou', 'run_command', watch),
+        { delayMs: 600 },
+        text('未报 usage '), { delayMs: 40 }, text('也照常收尾。'),
+        { waitForCancel: true },
+      ] },
+    ] }, { backgroundTextFlushMs: 120 })
+    proc.sendInitialize()
+    proc.sendUserText('盯着审核')
+    // 后台命令仍在运行（result 尚未到达），过渡回复已经收尾成第一段，Session 可立即把它写入飞书卡片。
+    await waitFor(() => named(events, 'assistant_block_stop').length === 1)
+    expect(named(events, 'result')).toEqual([])
+    expect(await proc.backgroundProcessCount()).toBe(1)
+    expect(named(events, 'assistant_block_stop')).toEqual([{ index: 'agy:1:text1', parentToolUseId: null }])
+
+    await waitFor(() => named(events, 'result').length === 1)
+    const interimStop = order(events, ([name, payload]) => name === 'assistant_block_stop' && payload.index === 'agy:1:text1')
+    const bgSettled = order(events, ([name]) => name === 'bg_task_settled')
+    const finalStart = order(events, ([name, payload]) => name === 'assistant_text' && payload.uuid === 'agy:1:text2')
+    expect(interimStop).toBeLessThan(bgSettled)
+    expect(bgSettled).toBeLessThan(finalStart)
+    expect(named(events, 'assistant_block_stop')).toEqual([
+      { index: 'agy:1:text1', parentToolUseId: null },
+      { index: 'agy:1:text2', parentToolUseId: null },
+    ])
+
+    proc.sendUserText('无 usage 兜底')
+    await waitFor(() => named(events, 'assistant_block_stop').some(stop => stop.index === 'agy:2:text1'))
+    expect(named(events, 'result')).toHaveLength(1)
+    expect(named(events, 'assistant_text').filter(entry => entry.uuid.startsWith('agy:2:')))
+      .toEqual([
+        { uuid: 'agy:2:text1', text: '未报 usage ', parentToolUseId: null },
+        { uuid: 'agy:2:text1', text: '也照常收尾。', parentToolUseId: null },
+      ])
+    proc.sendInterrupt()
+    await waitFor(() => named(events, 'result').length === 2)
+  })
+
   test('background endings: a non-zero exit fails, a kill without output is stopped; a quick command and one without a valid wait stay ordinary tools', async () => {
     const cmd = (summary: string) => ({ CommandLine: `run ${summary}`, WaitMsBeforeAsync: 500, toolSummary: summary })
     const noWait = { CommandLine: 'make' }

@@ -64,6 +64,11 @@ const TIMING = {
    * 即视为已在后台（agy 不为此另发事件）；当场失败的调用（参数无效等）在这之前就会返回。
    */
   detachGraceMs: 1_500,
+  /**
+   * 后台等待期间正文静默兜底收尾：实测（agy 1.5.27）单次模型调用结束即发 `usage_update`（据此立即收尾当前正文段），
+   * 若某些模型或网关未发 `usage_update`，只要仍有后台命令、定时任务、子 Agent 或未收尾工具占着回合，正文停止增量这么久也收尾上卡。
+   */
+  backgroundTextFlushMs: 1_500,
   /** 回合外的自行唤醒（没有 prompt，也就没有结束信号）：这么久没有新输出、也没有在等的提问与前台工具即视为本轮结束。 */
   autonomousQuietMs: 8_000,
 }
@@ -179,6 +184,7 @@ interface AgyTurn {
   settled: boolean
   cancelTimer: ReturnType<typeof setTimeout> | null
   quietTimer: ReturnType<typeof setTimeout> | null
+  textFlushTimer: ReturnType<typeof setTimeout> | null
   textBlock: string | null
   blockSeq: number
   thinking: boolean
@@ -1435,7 +1441,8 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       seq: ++this.turnSeq, child, startedAt: Date.now(), native: autonomous, autonomous, absorbing: 0, absorbedSteer: null,
       inferSubagentsDone: false,
       prompts: [], interrupted: false,
-      settled: false, cancelTimer: null, quietTimer: null, textBlock: null, blockSeq: 0, thinking: false, thoughtChars: 0,
+      settled: false, cancelTimer: null, quietTimer: null, textFlushTimer: null, textBlock: null, blockSeq: 0,
+      thinking: false, thoughtChars: 0,
       batchEndPending: false, itemSeq: 0, tools: new Map(),
     }
   }
@@ -1502,6 +1509,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     turn.cancelTimer = null
     if (turn.quietTimer) clearTimeout(turn.quietTimer)
     turn.quietTimer = null
+    this.clearTextFlush(turn)
     for (const tool of turn.tools.values()) this.clearDetach(tool)
   }
 
@@ -1864,9 +1872,15 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     const kind = update.sessionUpdate as string
     if (kind === 'usage_update') {
       this.onUsageUpdate(update)
-      // 一次模型调用结束：回合外唤醒还在活动，重新计时；没有唤醒卡但有未结算的纯唤醒子 Agent 时，静默后按推断结算。
-      if (this.turn?.autonomous) this.armQuiet(this.turn)
-      else if (!this.turn || this.turn.settled) this.armSubagentQuiet()
+      const active = this.turn && !this.turn.settled && (this.turn.child === null || this.turn.child === child) ? this.turn : null
+      // 一次模型调用结束（实测 agy 在每步正文流式输出结束后发 usage_update）：立即收尾当前正文段，使后台命令、定时任务或子 Agent
+      // 继续占着 prompt 等待时过渡回复马上写入卡片，不等整轮结束；回合外唤醒同时重新计时；回合外若有纯唤醒子 Agent 则静默后推断结算。
+      if (active) {
+        this.closeText(active)
+        if (active.autonomous) this.armQuiet(active)
+      } else if (!this.turn || this.turn.settled) {
+        this.armSubagentQuiet()
+      }
       return
     }
     if (kind === 'available_commands_update' || kind === 'config_option_update' || kind === 'current_mode_update'
@@ -1959,6 +1973,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     this.rememberTool(id, 'done')
     // 只有回合之外的结束才会紧接着一次自行唤醒；回合里的由这一轮自己处理（finishTurn 也会清掉来由）。
     const outside = !this.turn || this.turn.settled
+    if (!outside && this.turn) this.closeText(this.turn)
     if (state === 'command') {
       const entry = this.backgroundCommands.get(id)
       this.backgroundCommands.delete(id)
@@ -2038,12 +2053,14 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.safeEmit('bg_task_updated', {
         task_id: tool.id, patch: { is_backgrounded: true, ...(detach.daemon ? { daemon: true } : {}) },
       })
+      if (this.turn && !this.turn.settled) this.armTextFlush(this.turn)
       return
     }
     this.rememberTool(tool.id, 'schedule')
     this.activeSchedules.set(tool.id, { description: detach.description, prompt: detach.prompt })
     this.safeEmit('tool_result', { tool_use_id: tool.id, parentToolUseId: null, is_error: false,
       content: `已登记：${detach.description}，到时 Antigravity 会自行继续` })
+    if (this.turn && !this.turn.settled) this.armTextFlush(this.turn)
   }
 
   /**
@@ -2115,9 +2132,34 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       turn.textBlock = `agy:${turn.seq}:text${++turn.blockSeq}`
     }
     this.safeEmit('assistant_text', { uuid: turn.textBlock, text, parentToolUseId: null })
+    this.armTextFlush(turn)
+  }
+
+  /** 当前仍有后台命令、定时任务、子 Agent 或未收尾工具占着回合：模型说完过渡回复后 prompt 不会立即返回。 */
+  private hasInFlightWork(turn: AgyTurn): boolean {
+    if (this.backgroundCommands.size > 0 || this.activeSchedules.size > 0) return true
+    if ([...this.subagents.values()].some(subagent => !subagent.settled)) return true
+    return [...turn.tools.values()].some(tool => !tool.closed && !tool.hidden)
+  }
+
+  private clearTextFlush(turn: AgyTurn): void {
+    if (turn.textFlushTimer) clearTimeout(turn.textFlushTimer)
+    turn.textFlushTimer = null
+  }
+
+  private armTextFlush(turn: AgyTurn): void {
+    this.clearTextFlush(turn)
+    if (turn.settled || !turn.textBlock || !this.hasInFlightWork(turn)) return
+    turn.textFlushTimer = setTimeout(() => {
+      turn.textFlushTimer = null
+      if (turn.settled || this.turn !== turn) return
+      this.closeText(turn)
+    }, this.timing.backgroundTextFlushMs)
+    turn.textFlushTimer.unref?.()
   }
 
   private closeText(turn: AgyTurn): void {
+    this.clearTextFlush(turn)
     if (!turn.textBlock) return
     const index = turn.textBlock
     turn.textBlock = null

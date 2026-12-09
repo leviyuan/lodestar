@@ -12495,6 +12495,48 @@ describe('Session with Antigravity CLI', () => {
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
+  test('an Antigravity interim reply after launching a non-daemon background command lands on the Feishu card immediately without waiting for stop or command exit', async () => {
+    const watch = {
+      CommandLine: '# desc: 后台静默监听审核状态直至出结果\ninterest-card-cli review status --watch',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Watch review status in background',
+    }
+    const { session, prompts, idle } = await realAgySession('agy-bg-interim-msg', () => ({ acp: { prompts: [{
+      events: [
+        { sessionUpdate: 'usage_update', used: 14_916, size: 1_048_576 },
+        acpTool('call_watch', 'run_command', watch),
+        { delayMs: 650 },
+        acpText('我已在后台挂好 12 小时静默监听，'),
+        acpText('过审后第一时间通知你！'),
+        { sessionUpdate: 'usage_update', used: 15_145, size: 1_048_576 },
+        { waitForCancel: true },
+      ],
+    }] } }), { detachGraceMs: 40 })
+    try {
+      await session.onUserMessage('现在啥状态？', [], 'ou_user', 'om_agy_bg_interim')
+      await waitUntil(() => {
+        const cardId = session.currentTurn?.cardId
+        return !!cardId && insertedInto(cardId).some(el => el.includes('我已在后台挂好 12 小时静默监听，过审后第一时间通知你！'))
+      }, 10_000)
+      const cardId = session.currentTurn.cardId as string
+      // 此时后台监听命令仍在运行、本轮并未结束，但过渡回复已经先插入飞书卡片（排在命令面板之后）。
+      expect(idle()).toBe(false)
+      expect(prompts()).toEqual(['现在啥状态？'])
+      const beforeStop = insertedInto(cardId)
+      const toolIdx = beforeStop.findIndex(el => el.includes('"element_id":"tool_0"'))
+      const msgIdx = beforeStop.findIndex(el => el.includes('"element_id":"assistant_0"'))
+      expect(toolIdx).toBeGreaterThanOrEqual(0)
+      expect(toolIdx).toBeLessThan(msgIdx)
+
+      // 之后用户发送 stop 打断本轮：卡片正常以「🛑 打断」收尾，不会重复插入同一段回复。
+      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0, 10_000)
+      await cardkit.flush(cardId)
+      expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_0"'))).toHaveLength(1)
+      expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_1"'))).toHaveLength(0)
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
   test('a message sent while an Antigravity wake-up card is open joins that wake-up: the reply lands on a 📥 追加 card and nothing closes early or is dropped', async () => {
     // 实测 agy 收到新 prompt 后先写完正在进行的这次唤醒（WAKE-TAIL），再回答（REPLY 稍后才到）。
     const { session, prompts, idle } = await realAgySession('agy-wake-steer', () => ({ acp: { prompts: [
