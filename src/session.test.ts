@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { closeSync, ftruncateSync, mkdtempSync, openSync, realpathSync, rmSync } from 'node:fs'
+import { closeSync, ftruncateSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { channelInstructions } from './instructions'
@@ -986,6 +986,106 @@ describe('Session automatic file delivery', () => {
     expect(sentLocalFiles).toEqual([['chat', report]])
     expect(turn.fileDelivery).toBeUndefined()
     expect(sentTexts).toHaveLength(0)
+  })
+
+  test('dispatches [[send: ...]] immediately upon closing ]] and re-sends the same path across segments, tool regeneration, and mid-turn steering while background work keeps the turn open', async () => {
+    const session = new Session('immediate-send-open-turn', 'chat_id') as any
+    const proc = new FakeAgentProc('agy', 'agy-vlog-card') as any
+    session.selectedProvider = 'agy'
+    session.proc = proc
+    session.wireProc(proc)
+    const turn = turnState('card_open_bg_turn')
+    turn.provider = 'agy'
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const qr = localFile('card-share-qr.png', 1024)
+    try {
+      // 1. Streamed marker: must NOT fire before closing `]]`, and MUST fire immediately when `]]` arrives
+      // even though the turn remains open (simulating a long-running background watcher task).
+      proc.emit('assistant_text', { text: `新版 V46 正式上线：\n\n[[send: ${qr}]`, parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([])
+      proc.emit('assistant_text', { text: ']', parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([['chat_id', qr]])
+      // Trailing deltas in the same segment must not re-fire the already completed marker.
+      proc.emit('assistant_text', { text: '\n后台客服工单静默巡检仍在运行中。', parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([['chat_id', qr]])
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+
+      // 2. While the same turn is still open waiting on the background task, user steers a follow-up request
+      // ("我们自己的兴趣卡码也给我发一个"), agent refreshes the same file path and outputs [[send: qr]] again.
+      session.submittedSteering.set('steer-1', {
+        proc,
+        epoch: session.procEpoch,
+        generation: session.steeringGeneration,
+        turn,
+        consumed: false,
+        settled: true,
+        turnClosed: false,
+        batch: [{ text: '我们自己的兴趣卡码也给我发一个', wireText: '我们自己的兴趣卡码也给我发一个', userOpenId: 'ou_user', msgId: 'om_steer_1' }],
+        reactions: new Map(),
+      })
+      proc.emit('user_input_consumed', { inputId: 'steer-1' })
+      proc.emit('input_batch_end', { itemId: 'agy:1:item1' })
+      await waitUntil(() => session.steeringBoundary === null && !turn.rotating)
+
+      proc.emit('tool_use', { id: 'tu_refresh_qr', name: 'Bash', input: { command: '# desc: 刷新分享码\ninterest-card-cli publish share' }, parentToolUseId: null })
+      proc.emit('tool_result', { tool_use_id: 'tu_refresh_qr', content: 'ok', is_error: false, parentToolUseId: null })
+      proc.emit('assistant_text', { text: `这是官方分享码：\n\n[[send: ${qr}]]`, parentToolUseId: null })
+      // Immediately sent while the turn is STILL open!
+      expect(session.currentTurn).toBe(turn)
+      expect(sentLocalFiles).toEqual([['chat_id', qr], ['chat_id', qr]])
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+
+      // 3. Even without user steering, a later step in the same open turn (e.g. tool fix or background wake)
+      // outputting a complete [[send: qr]] marker sends immediately again.
+      proc.emit('assistant_text', { text: `再次确认补白边后的分享码：\n[[send: ${qr}]]`, parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([['chat_id', qr], ['chat_id', qr], ['chat_id', qr]])
+
+      // 4. Capacity card rotation mid-segment preserves the scan cursor: an already-sent marker in carryText
+      // is not re-sent after swap, while an incomplete marker carried across swap fires immediately on `]]`.
+      const secondQr = localFile('group-qr.png', 1024)
+      proc.emit('assistant_text', { text: `\n群二维码：[[send: ${secondQr}`, parentToolUseId: null })
+      const beforeRotateCardId = turn.cardId
+      session.startMidTurnRotate(turn)
+      await waitUntil(() => turn.cardId !== beforeRotateCardId && !turn.rotating)
+      expect(sentLocalFiles).toHaveLength(3)
+      proc.emit('assistant_text', { text: ']]', parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([
+        ['chat_id', qr],
+        ['chat_id', qr],
+        ['chat_id', qr],
+        ['chat_id', secondQr],
+      ])
+    } finally {
+      if (turn.rotating) await turn.rotating
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+      session.dispose()
+    }
+  })
+
+  test('cardless background fallback turn dispatches complete [[send: ...]] immediately without waiting for turn result', async () => {
+    const session = new Session('cardless-immediate-send', 'chat_id') as any
+    const proc = new FakeAgentProc('agy', 'agy-cardless') as any
+    session.selectedProvider = 'agy'
+    session.proc = proc
+    session.wireProc(proc)
+    session.bgResumeCardless = true
+    const qr = localFile('cardless-qr.png', 1024)
+    try {
+      proc.emit('assistant_text', { text: `后台产出二维码：\n[[send: ${qr}`, parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([])
+      proc.emit('assistant_text', { text: ']]\n仍在继续等待后续后台任务', parentToolUseId: null })
+      // Sent immediately before `result` arrives!
+      expect(sentLocalFiles).toEqual([['chat_id', qr]])
+
+      // When `result` eventually arrives, flushOrphanAssistantToChat posts the fallback text without double-sending qr.
+      proc.emit('result', {})
+      await waitUntil(() => sentTexts.some(text => text.includes('后台产出二维码')))
+      expect(sentLocalFiles).toEqual([['chat_id', qr]])
+    } finally {
+      session.dispose()
+    }
   })
 
   test('reports missing files and directories without sending or creating a cloud batch', () => {
@@ -12535,6 +12635,61 @@ describe('Session with Antigravity CLI', () => {
       expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_0"'))).toHaveLength(1)
       expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_1"'))).toHaveLength(0)
     } finally { await session.stop('测试收尾', { announce: false }) }
+  })
+
+  test('an Antigravity turn held open by a non-daemon background watcher sends complete file markers immediately, including the same QR path re-requested via mid-turn steering', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-agy-qr-'))
+    const qr = join(dir, 'vlog-card-share-qr.png')
+    writeFileSync(qr, Buffer.alloc(1024))
+    const watch = {
+      CommandLine: '# desc: 后台静默巡检客服工单变更\npython watch_cs_on_change.py',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Start silent CS watcher',
+    }
+    const refresh = {
+      CommandLine: '# desc: 刷新线上最新版分享码\ninterest-card-cli publish share --json',
+      WaitMsBeforeAsync: 500,
+      toolSummary: 'Refresh online share QR',
+    }
+    const { session, prompts, idle } = await realAgySession('agy-bg-repeat-send', () => ({ acp: { prompts: [
+      {
+        events: [
+          acpTool('call_watch', 'run_command', watch),
+          { delayMs: 600 },
+          acpText('V46 已全场景上线，分享码如下：\n\n'),
+          acpText(`[[send: ${qr}]`),
+          acpText(']'),
+          { sessionUpdate: 'usage_update', used: 18_000, size: 1_048_576 },
+          { waitForSteer: true },
+        ],
+      },
+      {
+        events: [
+          acpTool('call_refresh', 'run_command', refresh),
+          acpToolDone('call_refresh', 'run_command', refresh, '{"ok":true}\n'),
+          acpText('这是最新官方分享码：\n\n'),
+          acpText(`[[send: ${qr}]]`),
+          { sessionUpdate: 'usage_update', used: 19_000, size: 1_048_576 },
+          { waitForCancel: true },
+        ],
+      },
+    ] } }), { detachGraceMs: 40 })
+    try {
+      await session.onUserMessage('上线后把码发我并继续盯工单', [], 'ou_user', 'om_agy_qr_1')
+      await waitUntil(() => sentLocalFiles.length === 1, 10_000)
+      expect(sentLocalFiles).toEqual([['chat_id', qr]])
+      expect(idle()).toBe(false)
+
+      // 后台工单巡检仍占着回合未结束，用户追加请求再次发送同一路径二维码：必须在新卡输出完整标记后立刻再次发出。
+      await session.onUserMessage('我们自己的兴趣卡码也给我发一个', [], 'ou_user', 'om_agy_qr_2')
+      await waitUntil(() => sentLocalFiles.length === 2, 10_000)
+      expect(sentLocalFiles).toEqual([['chat_id', qr], ['chat_id', qr]])
+      expect(idle()).toBe(false)
+      expect(prompts()).toEqual(['上线后把码发我并继续盯工单', '我们自己的兴趣卡码也给我发一个'])
+    } finally {
+      await session.stop('测试收尾', { announce: false })
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test('a message sent while an Antigravity wake-up card is open joins that wake-up: the reply lands on a 📥 追加 card and nothing closes early or is dropped', async () => {

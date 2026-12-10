@@ -94,7 +94,7 @@ import {
   contextLimitFromAppServer,
   contextTokensFromUsage,
 } from './context-window'
-import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath } from './outbound-markers'
+import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths } from './outbound-markers'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
 import type { TurnState, Status, SessionOpts, LastTurnDelta, CumStats } from './session-types'
@@ -389,7 +389,10 @@ export class Session {
    *  开卡失败续窗);其余无卡场景(被打断的轮尾、kill 窗口残字)一律丢弃,
    *  否则会被错误推送或并入下一张不相干的卡。 */
   private orphanAssistantSegments: string[] = []
+  private orphanOutboundScannedCount = 0
   private orphanAssistantCurrent = ''
+  private orphanAssistantOutboundOffset = 0
+  private readonly orphanOutboundSeenPaths = new Set<string>()
   /** 恢复轮 openTurnCard 失败后置位:该轮此后再无卡,正文继续进孤儿缓冲直到
    *  result 纯文本兜底。区别于 openingTurn(仅开卡 await 窗口)。后端这一轮仍在跑:
    *  新消息排队、stop 打断它(stopCardlessTurn)、cm 拒绝,与有卡的轮次一致。 */
@@ -4423,6 +4426,7 @@ export class Session {
             this.bgResumeCardless = false
             await this.notifyCardlessTurnClose(openOwner.terminalSuffix, openOwner.terminalForcePush, fallbackMsgId, true)
           } else {
+            this.scanOrphanOutboundMarkers()
             logDiagnostic('session: scheduled open failed')
           }
         } else if (openOwner.sawResult) {
@@ -4660,6 +4664,7 @@ export class Session {
                 this.bgResumeCardless = false
                 await this.notifyCardlessTurnClose(openOwner.terminalSuffix, openOwner.terminalForcePush, fallbackMsgId, true, userOpenId)
               } else {
+                this.scanOrphanOutboundMarkers()
                 logDiagnostic('session: bg-resume openTurnCard failed')
               }
             }
@@ -4814,7 +4819,10 @@ export class Session {
       this.onMainThreadAdvance()
     })
     on('tool_use', ({ id, name, input, parentToolUseId }) => {
-      if (!parentToolUseId && this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
+      if (!parentToolUseId) {
+        if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
+        this.currentTurn?.outboundSeenPaths.clear()
+      }
       const shownInput = input
       // 子 agent 内的工具调用(parentToolUseId 非空)不上主卡 —— 只累积进对应后台
       // task 的 steps[](共享任务面板展开可见)。与 codex 侧 isSubagentThread 分流同构:
@@ -5047,6 +5055,7 @@ export class Session {
       this.onBackgroundTaskChanged(!!e.patch.status || e.patch.is_backgrounded === true)
     })
     on('bg_task_settled', (e: BgTaskSettledEvent) => {
+      this.currentTurn?.outboundSeenPaths.clear()
       const wasPendingForeground = this.pendingBgTasks.some(t => t.id === e.task_id)
       const trackedActive = this.backgroundTasks.find(t => t.id === e.task_id)
       this.applyBgStore(cards.applyBgTaskSettled(this.bgStore(), { ...e }))
@@ -5480,6 +5489,8 @@ export class Session {
     // Finish the old segment before any following native delta can arrive.
     // An existing capacity rotation is allowed to finish first; its incoming
     // events are now fenced too, so this text still belongs before the input.
+    // 新一批用户追加已进入原生执行流：旧回复段里的去重路径到此为止，后续再次输出同路径文件（例如后台任务占着 turn 时重发/重生成文件）必须立即发送。
+    turn.outboundSeenPaths.clear()
     if (!turn.rotating) this.finalizeCurrentAssistantSegment()
     const operation = Promise.resolve().then(async () => {
       await batchEnd
@@ -5816,6 +5827,7 @@ export class Session {
       assistantSegmentCount: 0,
       currentAssistantSegmentId: null,
       currentAssistantText: '',
+      currentAssistantOutboundOffset: 0,
       segmentTexts: new Map(),
       startedAt: Date.now(),
       footerStatusHandle: null,
@@ -5955,6 +5967,7 @@ export class Session {
   private startMidTurnRotate(turn: TurnState, opts: { userInputs?: string[]; onCardSent?: () => void } = {}): void {
     if (turn.rotating) return
     const forSteering = opts.userInputs !== undefined
+    if (forSteering) turn.outboundSeenPaths.clear()
     turn.rotateCount++
     const oldCardId = turn.cardId
     // 同步快照 tool 簿子 —— swap 会把这俩 Map 换成新的空 Map,旧对象仍被这俩
@@ -6068,10 +6081,12 @@ export class Session {
         // onFailure 在 rotating 期间不 reset,所以这段一直累积到这里)。先读后清。
         const carrySegId = turn.currentAssistantSegmentId
         const carryText = turn.currentAssistantText ?? ''
+        const carryOutboundOffset = turn.currentAssistantOutboundOffset ?? 0
         const oldSegmentTexts = turn.segmentTexts
         turn.assistantSegmentCount = 0
         turn.currentAssistantSegmentId = null
         turn.currentAssistantText = ''
+        turn.currentAssistantOutboundOffset = 0
         turn.segmentTexts = new Map()
         // Restore the live buffer in the same synchronous swap. Migration
         // awaits below may receive more deltas; those must append to this
@@ -6080,6 +6095,7 @@ export class Session {
           const reSegId = cards.ELEMENTS.assistant(turn.assistantSegmentCount++)
           turn.currentAssistantSegmentId = reSegId
           turn.currentAssistantText = carryText
+          turn.currentAssistantOutboundOffset = carryOutboundOffset
           turn.segmentTexts.set(reSegId, carryText)
         }
         // 渲染状态按卡隔离(review #2):旧卡的 rendered/inflight 条目原样
@@ -6720,7 +6736,10 @@ export class Session {
       // 的续窗(bgResumeCardless)。其余无卡场景(被打断的轮尾、进程 kill
       // 窗口的残字、轮间游离 delta)一律丢弃 —— 缓冲下来只会被错误推送或
       // 并入下一张不相干的卡(旧代码此处直接 return 丢弃,行为一致)。
-      if (this.openingTurn || this.bgResumeCardless) this.orphanAssistantCurrent += delta
+      if (this.openingTurn || this.bgResumeCardless) {
+        this.orphanAssistantCurrent += delta
+        if (this.bgResumeCardless) this.scanOrphanOutboundMarkers()
+      }
       return
     }
     const turn = this.currentTurn
@@ -6744,12 +6763,13 @@ export class Session {
       const segId = cards.ELEMENTS.assistant(i)
       turn.currentAssistantSegmentId = segId
       turn.currentAssistantText = ''
+      turn.currentAssistantOutboundOffset = 0
     }
     turn.currentAssistantText += delta
     const segId = turn.currentAssistantSegmentId
     if (!segId) return
     turn.segmentTexts.set(segId, turn.currentAssistantText)
-    this.processOutboundMarkers(turn.currentAssistantText)
+    this.processIncrementalOutboundMarkers(turn)
     // Chat-list preview: head of the latest assistant text (~40 chars —
     // 开头即主题,流式期间稳定不闪;尾部截断会把 markdown 语法尾巴糊进列表行)。
     // Feishu truncates anyway. patchSummaryThrottled is rate-limited on its own.
@@ -6764,7 +6784,10 @@ export class Session {
     const parts = [...this.orphanAssistantSegments]
     if (this.orphanAssistantCurrent.trim()) parts.push(this.orphanAssistantCurrent)
     this.orphanAssistantSegments = []
+    this.orphanOutboundScannedCount = 0
     this.orphanAssistantCurrent = ''
+    this.orphanAssistantOutboundOffset = 0
+    this.orphanOutboundSeenPaths.clear()
     return parts.join('\n\n').trim()
   }
 
@@ -6772,17 +6795,38 @@ export class Session {
    *  或进程被替换时调用,内容随轮作废不兜底。 */
   private discardOrphanAssistant(): void {
     this.orphanAssistantSegments = []
+    this.orphanOutboundScannedCount = 0
     this.orphanAssistantCurrent = ''
+    this.orphanAssistantOutboundOffset = 0
+    this.orphanOutboundSeenPaths.clear()
     this.bgResumeCardless = false
+  }
+
+  /** 无卡续窗或纯文本兜底收尾时，按增量游标立即触发孤儿缓冲里新闭合的 [[send: ...]]。 */
+  private scanOrphanOutboundMarkers(): void {
+    while (this.orphanOutboundScannedCount < this.orphanAssistantSegments.length) {
+      const seg = this.orphanAssistantSegments[this.orphanOutboundScannedCount++]!
+      for (const path of new Set(extractSendMarkerPaths(seg))) {
+        this.sendOutboundPath(path, 'send marker')
+      }
+      this.orphanOutboundSeenPaths.clear()
+    }
+    if (!this.orphanAssistantCurrent) return
+    const { paths, nextOffset } = scanSendMarkerPaths(this.orphanAssistantCurrent, this.orphanAssistantOutboundOffset)
+    this.orphanAssistantOutboundOffset = nextOffset
+    for (const path of paths) {
+      const normalized = normalizeOutboundPath(path.trim())
+      if (!normalized || this.orphanOutboundSeenPaths.has(normalized)) continue
+      this.orphanOutboundSeenPaths.add(normalized)
+      this.sendOutboundPath(path, 'send marker')
+    }
   }
 
   /** 无卡兜底:孤儿正文以纯文本消息推进聊天 —— 宁可丢排版,不可丢内容。 */
   private flushOrphanAssistantToChat(_reason: string): Promise<string | null> {
+    this.scanOrphanOutboundMarkers()
     const text = this.takeOrphanAssistantText()
     if (!text) return Promise.resolve(null)
-    for (const path of new Set(extractSendMarkerPaths(text))) {
-      this.sendOutboundPath(path, 'send marker')
-    }
     const display = this.cleanAssistantTextForDisplay(text).trim()
     if (!display) return Promise.resolve(null)
     return feishu.sendText(this.chatId, `📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`)
@@ -6892,10 +6936,19 @@ export class Session {
     const turn = this.currentTurn
     if (!turn) {
       // 无卡窗口的段边界:当前孤儿段定稿进列表,flush 时段间以空行分隔。
-      if (this.orphanAssistantCurrent.trim()) this.orphanAssistantSegments.push(this.orphanAssistantCurrent)
+      if (this.bgResumeCardless) this.scanOrphanOutboundMarkers()
+      if (this.orphanAssistantCurrent.trim()) {
+        this.orphanAssistantSegments.push(this.orphanAssistantCurrent)
+        if (this.bgResumeCardless) this.orphanOutboundScannedCount++
+      }
       this.orphanAssistantCurrent = ''
+      this.orphanAssistantOutboundOffset = 0
+      this.orphanOutboundSeenPaths.clear()
       return
     }
+    // 本段已由增量游标扫完：即便下方因 rotating 暂缓落卡，也要在段边界清掉同段去重集，
+    // 让后续段落（如后台任务继续占着回合、工具重生成或追加问答后再次输出同一路径）的新标记立即发送。
+    turn.outboundSeenPaths.clear()
     // 正在切卡:别动当前段 —— rotate 会在 swap 时读 currentAssistantText carry
     // 到新卡续写。这里若定稿/reset,过渡窗口里的当前段文字会被清空、carry 落空
     // (跟 appendAssistant onFailure 在 rotating 期间不 reset 同一个道理)。代价是
@@ -6910,12 +6963,18 @@ export class Session {
     }
     turn.currentAssistantSegmentId = null
     turn.currentAssistantText = ''
+    turn.currentAssistantOutboundOffset = 0
   }
 
-  /** 从一段文字里找完整 [[send: /abs/path]] 标记,一看到就立即发。正文保留
-   * 原标记不改,让用户知道触发了哪个文件路径。 */
-  private processOutboundMarkers(text: string): void {
-    for (const path of extractSendMarkerPaths(text)) {
+  /** 按段内增量游标扫描新闭合的 [[send: /abs/path]] 标记，一旦输出完整的闭合标记即刻触发发送，
+   * 不必等待当前回合或后台等待任务结束。正文保留原标记不改，让用户知道触发了哪个文件路径。 */
+  private processIncrementalOutboundMarkers(turn: TurnState): void {
+    const { paths, nextOffset } = scanSendMarkerPaths(
+      turn.currentAssistantText,
+      turn.currentAssistantOutboundOffset ?? 0,
+    )
+    turn.currentAssistantOutboundOffset = nextOffset
+    for (const path of paths) {
       this.sendOutboundPath(path, 'send marker')
     }
   }

@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath } from './outbound-markers'
+import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths } from './outbound-markers'
 import { CONFIG_FILE } from './paths'
 
 describe('outbound send markers', () => {
@@ -63,6 +63,53 @@ describe('outbound send markers', () => {
       const text = Array.from({ length: 1 + Math.floor(random() * 14) }, () => tokens[Math.floor(random() * tokens.length)]).join('')
       const expected = [...text.matchAll(/\[\[send:([^\n]*?)\]\]/g)].map(match => match[1]!.trim()).filter(Boolean)
       expect(extractSendMarkerPaths(text)).toEqual(expected)
+    }
+  })
+
+  test('incrementally scans streamed deltas, firing immediately on closing ]] without re-emitting earlier markers', () => {
+    const chunks = [
+      'Here is your code:\n[[send: /tmp/card-share-qr',
+      '.png]',
+      ']',
+      '\nBackground watcher still running...\n[[send: /tmp/unclosed',
+      '\nNext file: [[send: /tmp/out[2].png]] trailing',
+    ]
+    let acc = ''
+    let offset = 0
+    const seenPerChunk: string[][] = []
+    for (const chunk of chunks) {
+      acc += chunk
+      const res = scanSendMarkerPaths(acc, offset)
+      offset = res.nextOffset
+      seenPerChunk.push(res.paths)
+    }
+    expect(seenPerChunk).toEqual([
+      [],
+      [],
+      ['/tmp/card-share-qr.png'],
+      [],
+      ['/tmp/out[2].png'],
+    ])
+  })
+
+  test('incremental chunk scanning matches full extraction across arbitrary chunk splits', () => {
+    let seed = 42
+    const random = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31
+    const tokens = ['[[send:', ']]', ']', '[', '\n', ' ', 'a', '/tmp/q.png', '[[', 'send:', '\t']
+    for (let i = 0; i < 5_000; i++) {
+      const full = Array.from({ length: 1 + Math.floor(random() * 16) }, () => tokens[Math.floor(random() * tokens.length)]).join('')
+      let acc = ''
+      let offset = 0
+      const incremental: string[] = []
+      for (let pos = 0; pos < full.length;) {
+        const step = 1 + Math.floor(random() * 5)
+        acc += full.slice(pos, pos + step)
+        pos += step
+        const res = scanSendMarkerPaths(acc, offset)
+        offset = res.nextOffset
+        incremental.push(...res.paths)
+      }
+      expect(incremental).toEqual(extractSendMarkerPaths(full))
     }
   })
 })

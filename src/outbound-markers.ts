@@ -3,16 +3,23 @@ import { CONFIG_FILE } from './paths'
 
 const SEND_MARKER = '[[send:'
 
-/** Paths of `[[send: …]]` markers, matched exactly as `/\[\[send:([^\n]*?)\]\]/g` and trimmed.
- * This runs on the whole accumulated reply for every streamed delta, so it scans linearly: the
- * lazy regex rescanned the rest of the line for every unterminated marker (quadratic per delta). */
-export function extractSendMarkerPaths(text: string): string[] {
+export interface SendMarkerScan {
+  paths: string[]
+  nextOffset: number
+}
+
+/** Incrementally scans `text` from `startOffset` for complete single-line `[[send: …]]` markers,
+ * matching `/\[\[send:([^\n]*?)\]\]/g` linearly. Returns newly completed marker paths and the safe
+ * resume offset so streamed deltas trigger each complete marker once, immediately upon `]]`. */
+export function scanSendMarkerPaths(text: string, startOffset = 0): SendMarkerScan {
+  const offset = Math.max(0, Math.min(startOffset, text.length))
   const paths: string[] = []
   // Next `]]` and line break after the current marker; markers only move forward, so each of
   // these is searched past its last answer and the text is scanned once.
   let close = -2
   let lineEnd = -2
-  for (let start = text.indexOf(SEND_MARKER); start >= 0;) {
+  let lastEnd = offset
+  for (let start = text.indexOf(SEND_MARKER, offset); start >= 0;) {
     const body = start + SEND_MARKER.length
     if (close !== -1 && close < body) close = text.indexOf(']]', body)
     if (close === -1) break
@@ -26,9 +33,17 @@ export function extractSendMarkerPaths(text: string): string[] {
     }
     const path = text.slice(body, close).trim()
     if (path) paths.push(path)
-    start = text.indexOf(SEND_MARKER, close + 2)
+    lastEnd = close + 2
+    start = text.indexOf(SEND_MARKER, lastEnd)
   }
-  return paths
+  // Single-line markers never cross `\n`; any unclosed prefix before the last `\n` can never match.
+  const lastLineStart = text.lastIndexOf('\n') + 1
+  return { paths, nextOffset: Math.max(lastEnd, lastLineStart) }
+}
+
+/** Paths of `[[send: …]]` markers, matched exactly as `/\[\[send:([^\n]*?)\]\]/g` and trimmed. */
+export function extractSendMarkerPaths(text: string): string[] {
+  return scanSendMarkerPaths(text, 0).paths
 }
 
 const MSYS_DRIVE_PREFIX_RE = /^\/([a-zA-Z])\//

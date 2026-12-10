@@ -122,6 +122,8 @@ export interface TurnState {
   assistantSegmentCount: number
   currentAssistantSegmentId: string | null
   currentAssistantText: string
+  /** 当前流式段已扫描 [[send: ...]] 标记的安全字节游标，确保完整标记一闭合即触发一次，不重扫已发标记。 */
+  currentAssistantOutboundOffset?: number
   // Per-segment raw text. File markers are admitted during delta handling;
   // turn close finalizes the prose and publishes the independent file receipt.
   segmentTexts: Map<string, string>
@@ -181,8 +183,8 @@ export interface TurnState {
   cardRotationFailed: boolean
   /** Codex 订阅进入「暂无可用账号 · 自动等待恢复」后本轮已发过一次加急通知；选出可用账号恢复后清零。 */
   quotaWaitNotified?: boolean
-  /** 本 turn 已处理过的出站路径请求。包括合法绝对路径和被拒绝的非绝对路径,
-   * 用来避免增量文本反复扫到同一个 [[send: ...]] 时重复上传或刷日志。 */
+  /** 当前回复段（及紧邻的前置生图工具）内已处理过的出站路径，用于同段重复标记与生图后重复回显去重；
+   * 段落收尾、主线程新工具、后台任务结算及回合中用户追加消息时清空，后续新输出的完整 [[send: ...]] 立即再次发送。 */
   outboundSeenPaths: Set<string>
   /** 聊天附件发到群里后计入；云空间文件在独立卡成功发送后计入。 */
   outboundSentPaths: Set<string>
