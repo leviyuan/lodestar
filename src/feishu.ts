@@ -1,5 +1,5 @@
 import { networkFetch } from './network'
-import { FeishuRecoveryWindow, FeishuRequestError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
+import { FeishuRecoveryWindow, FeishuRequestError, feishuRetryAfterMs, isTransientFeishuError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { withChatMessageOrder } from './chat-message-order'
 import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort } from './agent-process'
@@ -2050,16 +2050,23 @@ function isFeishuPathId(value: string): boolean {
   return /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
 }
 
-/** Copy a response body into a file chunk by chunk: memory stays bounded whatever the
- * size, and a broken transfer rejects. (Bun's `Readable.fromWeb` pipeline instead hangs
- * on an errored body and leaks the error as an unhandled rejection.) */
-async function writeBodyToFile(body: ReadableStream<Uint8Array>, file: FileHandle): Promise<void> {
+/** Copy a response body into a file chunk by chunk at an explicit byte offset: memory
+ * stays bounded whatever the size, retried chunks overwrite in place, and a broken
+ * transfer rejects. (Bun's `Readable.fromWeb` pipeline instead hangs on an errored body
+ * and leaks the error as an unhandled rejection.) */
+async function writeBodyToFileAt(body: ReadableStream<Uint8Array>, file: FileHandle, startOffset = 0): Promise<number> {
   const reader = body.getReader()
+  let written = 0
   try {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
-      for (let offset = 0; offset < value.length;) offset += (await file.write(value, offset, value.length - offset)).bytesWritten
+      if (done) return written
+      for (let offset = 0; offset < value.length;) {
+        const { bytesWritten } = await file.write(value, offset, value.length - offset, startOffset + written)
+        if (bytesWritten <= 0) throw new Error('附件写入提前结束')
+        offset += bytesWritten
+        written += bytesWritten
+      }
     }
   } catch (error) {
     // Stop the transfer on a local write failure; an already failed body has nothing to cancel.
@@ -2069,6 +2076,11 @@ async function writeBodyToFile(body: ReadableStream<Uint8Array>, file: FileHandl
 }
 
 const MAX_ERROR_BODY_BYTES = 64 * 1024
+/** 飞书消息资源接口单次 Range 分片上限为 32 MB（超限返回 234046）；取 16 MiB 留足边界余量，单分片重试开销也小。 */
+export const ATTACHMENT_RANGE_CHUNK_BYTES = 16 * 1024 * 1024
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
+const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000
+const DOWNLOAD_RETRY_DELAYS_MS = [1000, 4000]
 
 /** A failed download's body is read only for its diagnostics (code/message/log_id): keep
  * at most 64 KB and cancel the rest instead of buffering it. A cut JSON body still fails
@@ -2091,21 +2103,89 @@ async function boundedErrorResponse(response: Response): Promise<Response> {
   return new Response(Buffer.concat(chunks), { status: response.status, statusText: response.statusText, headers: response.headers })
 }
 
+function isFeishuRangeRequiredError(error: unknown): boolean {
+  const { code } = feishuErrorDetails(error)
+  return code === 234037 || code === '234037'
+}
+
+function isFeishuRangeNotSatisfiableError(error: unknown): boolean {
+  const { code, status } = feishuErrorDetails(error)
+  return status === 416 || code === 234046 || code === '234046'
+}
+
+interface ParsedContentRange {
+  start: number
+  end: number
+  total?: number
+}
+
+function parseContentRange(header: string | null): ParsedContentRange | null {
+  if (!header || !header.trim()) return null
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim())
+  if (!match) throw new Error(`附件分片 Content-Range 格式无效: ${header.slice(0, 100)}`)
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const total = match[3] === '*' ? undefined : Number(match[3])
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    throw new Error(`附件分片 Content-Range 范围无效: ${header.slice(0, 100)}`)
+  }
+  if (total !== undefined && (!Number.isSafeInteger(total) || total <= end)) {
+    throw new Error(`附件分片 Content-Range 总长度无效: ${header.slice(0, 100)}`)
+  }
+  return { start, end, ...(total !== undefined ? { total } : {}) }
+}
+
+function expectedUnencodedContentLength(headers: Headers): number | undefined {
+  const encoding = headers.get('content-encoding')?.trim().toLowerCase()
+  if (encoding && encoding !== 'identity') return undefined
+  const raw = headers.get('content-length')?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return undefined
+  const length = Number(raw)
+  return Number.isSafeInteger(length) ? length : undefined
+}
+
+async function withDownloadTimeout<T>(timeoutMs: number, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const signal = AbortSignal.timeout(timeoutMs)
+  try {
+    return await operation(signal)
+  } catch (error) {
+    // node-fetch surfaces a timed-out request or body stream as AbortError; preserve TimeoutError for retry classification.
+    if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
+    throw error
+  }
+}
+
+async function retryDownloadStep<T>(operation: () => Promise<T>): Promise<T> {
+  const startedAt = Date.now()
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await operation()
+      if (attempt > 0) logDiagnostic('feishu request recovered', { attempt: attempt + 1, durationMs: Date.now() - startedAt })
+      return result
+    } catch (error) {
+      const delay = Math.max(DOWNLOAD_RETRY_DELAYS_MS[attempt] ?? 0, feishuRetryAfterMs(error))
+      if (!isTransientFeishuError(error) || attempt >= DOWNLOAD_RETRY_DELAYS_MS.length || delay > 60_000) {
+        throw error
+      }
+      await new Promise(resolve => setTimeout(resolve, delay))
+    }
+  }
+}
+
 // ── Attachment download (image/file) ───────────────────────────────────
 export async function downloadAttachment(
-  messageId: string, key: string, type: 'image' | 'file', name?: string,
+  messageId: string,
+  key: string,
+  type: 'image' | 'file',
+  name?: string,
+  onError?: (error: unknown) => void,
 ): Promise<string | undefined> {
   let path: string | undefined
   let created = false
-  try {
-    if (!isFeishuPathId(messageId) || !isFeishuPathId(key)) throw new Error('附件的消息 ID 或资源 key 格式无效')
-    const token = await getTenantToken()
-    const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${type}`
-    const res = await rawFetch(url, { headers: { Authorization: `Bearer ${token}` } })
-    if (!res.ok) {
-      await readFeishuResponse(await boundedErrorResponse(res), `download ${type}`)
-    }
-    if (!res.body) throw new Error('附件响应正文 MISS')
+  let file: FileHandle | undefined
+  const timeoutMs = type === 'file' ? FILE_DOWNLOAD_TIMEOUT_MS : IMAGE_DOWNLOAD_TIMEOUT_MS
+  const ensureFile = async (): Promise<FileHandle> => {
+    if (file) return file
     const dir = attachmentDir()
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const safeName = name
@@ -2116,16 +2196,155 @@ export async function downloadAttachment(
     // never overwrite a previous message's bytes (including a pre-existing
     // symlink), and keep new files private to the owner.
     path = join(dir, `${Date.now()}-${randomUUID()}-${safeName}`)
-    const file = await open(path, 'wx', 0o600)
+    file = await open(path, 'wx', 0o600)
     created = true
-    try { await writeBodyToFile(res.body, file) } finally { await file.close() }
+    return file
+  }
+  const closeFile = async (): Promise<void> => {
+    if (!file) return
+    const openFile = file
+    file = undefined
+    await openFile.close()
+  }
+
+  try {
+    if (!isFeishuPathId(messageId) || !isFeishuPathId(key)) throw new Error('附件的消息 ID 或资源 key 格式无效')
+    const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=${type}`
+
+    const downloadFull = async (): Promise<number> => retryDownloadStep(() =>
+      withDownloadTimeout(timeoutMs, async signal => {
+        const token = await getTenantToken()
+        const res = await rawFetch(url, { headers: { Authorization: `Bearer ${token}` }, signal })
+        if (!res.ok) {
+          await readFeishuResponse(await boundedErrorResponse(res), `download ${type}`)
+        }
+        if (!res.body) throw new Error('附件响应正文 MISS')
+        const handle = await ensureFile()
+        await handle.truncate(0)
+        const written = await writeBodyToFileAt(res.body, handle, 0)
+        const expectedLength = expectedUnencodedContentLength(res.headers)
+        if (expectedLength !== undefined && written !== expectedLength) {
+          throw Object.assign(new Error(`附件下载连接中断 (${written}/${expectedLength} bytes)`), { code: 'ECONNRESET' })
+        }
+        return written
+      }),
+    )
+
+    const downloadByRanges = async (): Promise<number> => {
+      let start = 0
+      let totalBytes: number | undefined
+      let openEndedTail = false
+      for (;;) {
+        const end = openEndedTail
+          ? undefined
+          : totalBytes !== undefined
+            ? Math.min(start + ATTACHMENT_RANGE_CHUNK_BYTES - 1, totalBytes - 1)
+            : start + ATTACHMENT_RANGE_CHUNK_BYTES - 1
+        const rangeHeader = end === undefined ? `bytes=${start}-` : `bytes=${start}-${end}`
+        const requestedBytes = end === undefined ? undefined : end - start + 1
+        let step: {
+          wholeFile?: boolean
+          contentRange: ParsedContentRange | null
+          written: number
+        }
+        try {
+          step = await retryDownloadStep(() =>
+            withDownloadTimeout(timeoutMs, async signal => {
+              const token = await getTenantToken()
+              const res = await rawFetch(url, {
+                headers: { Authorization: `Bearer ${token}`, Range: rangeHeader },
+                signal,
+              })
+              if (!res.ok) {
+                await readFeishuResponse(await boundedErrorResponse(res), `download ${type}`)
+              }
+              if (!res.body) throw new Error('附件响应正文 MISS')
+              if (res.status === 200) {
+                if (start > 0) {
+                  await res.body.cancel().catch(() => {})
+                  throw new Error('附件分片响应未按 Range 返回 206')
+                }
+                const handle = await ensureFile()
+                await handle.truncate(0)
+                const written = await writeBodyToFileAt(res.body, handle, 0)
+                const expectedLength = expectedUnencodedContentLength(res.headers)
+                if (expectedLength !== undefined && written !== expectedLength) {
+                  throw Object.assign(new Error(`附件下载连接中断 (${written}/${expectedLength} bytes)`), { code: 'ECONNRESET' })
+                }
+                return { wholeFile: true, contentRange: null, written }
+              }
+              if (res.status !== 206) {
+                await res.body.cancel().catch(() => {})
+                throw new Error(`附件分片响应状态异常 (HTTP ${res.status})`)
+              }
+              let contentRange: ParsedContentRange | null
+              try {
+                contentRange = parseContentRange(res.headers.get('content-range'))
+                if (contentRange) {
+                  if (contentRange.start !== start) {
+                    throw new Error(`附件分片起始偏移不匹配 (${contentRange.start} !== ${start})`)
+                  }
+                  if (end !== undefined && contentRange.end > end) {
+                    throw new Error(`附件分片超出请求范围 (${contentRange.end} > ${end})`)
+                  }
+                  if (contentRange.total !== undefined && totalBytes !== undefined && contentRange.total !== totalBytes) {
+                    throw new Error('附件分片总大小不一致')
+                  }
+                }
+              } catch (rangeError) {
+                await res.body.cancel().catch(() => {})
+                throw rangeError
+              }
+              const handle = await ensureFile()
+              const written = await writeBodyToFileAt(res.body, handle, start)
+              const expectedChunkBytes = contentRange
+                ? contentRange.end - contentRange.start + 1
+                : expectedUnencodedContentLength(res.headers)
+              if (expectedChunkBytes !== undefined && written !== expectedChunkBytes) {
+                throw Object.assign(new Error(`附件分片连接中断 (${written}/${expectedChunkBytes} bytes)`), { code: 'ECONNRESET' })
+              }
+              return { contentRange, written }
+            }),
+          )
+        } catch (chunkError) {
+          // 若上游未在 Content-Range 暴露总大小且末尾固定区间因越界返回 234046/416，退回 bytes=<start>- 拉取剩余尾部（< 16 MiB）。
+          if (totalBytes === undefined && start > 0 && !openEndedTail && isFeishuRangeNotSatisfiableError(chunkError)) {
+            openEndedTail = true
+            continue
+          }
+          throw chunkError
+        }
+
+        if (step.wholeFile) return step.written
+        if (step.contentRange?.total !== undefined) totalBytes = step.contentRange.total
+        start += step.written
+        if (totalBytes !== undefined && start >= totalBytes) break
+        if (openEndedTail) break
+        if (!step.contentRange && requestedBytes !== undefined && step.written < requestedBytes) break
+        if (step.written <= 0) throw new Error('附件分片返回空数据')
+      }
+      return start
+    }
+
+    let finalSize: number
+    try {
+      finalSize = await downloadFull()
+    } catch (fullError) {
+      if (type !== 'file' || !isFeishuRangeRequiredError(fullError)) throw fullError
+      finalSize = await downloadByRanges()
+    }
+    const handle = await ensureFile()
+    await handle.truncate(finalSize)
+    await closeFile()
     return path
   } catch (e) {
+    await closeFile().catch(() => {})
     // Remove only a partial file this download created, never a pre-existing path.
     if (path && created) {
       try { rmSync(path, { force: true }) } catch (error) { logError('feishu attachment partial cleanup failed', error) }
     }
     logError('feishu attachment download failed', e)
+    onError?.(e)
     return undefined
   }
 }

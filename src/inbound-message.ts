@@ -1,3 +1,5 @@
+import { feishuErrorDetails, formatFeishuError, redactMemberIds } from './feishu-errors'
+
 /** Message freshness is measured when the daemon accepts the WS event, not
  * when a per-chat FIFO eventually gets around to processing it. */
 export function isStaleAtReceipt(
@@ -28,9 +30,29 @@ export interface InboundMessageResource {
   displayText: string
 }
 
-export function inboundResourceDownloadFailureText(messageType: unknown): string {
+export function inboundResourceDownloadFailureText(messageType: unknown, error?: unknown): string {
   const label = messageType === 'media' ? '视频' : messageType === 'image' ? '图片' : '文件'
-  return `❌ 收到的${label}下载失败，未转交给 Agent。备注：可能是${label}超过飞书消息资源 100 MB 下载上限。`
+  if (error === undefined || error === null || error === '') {
+    return `❌ 收到的${label}下载失败，未转交给 Agent。`
+  }
+  const details = feishuErrorDetails(error)
+  const isDomException = typeof DOMException !== 'undefined' && error instanceof DOMException
+  const isApiError = !isDomException && (
+    (error instanceof Error && error.name === 'FeishuRequestError')
+    || typeof details.status === 'number'
+    || details.logId !== undefined
+    || (details.code !== undefined && /^\d{4,}$/.test(String(details.code)))
+  )
+  const rawReason = isApiError
+    ? formatFeishuError(error)
+    : (error instanceof Error ? (error.message || error.name) : String(error)).trim()
+  const reason = redactMemberIds(rawReason)
+  const note = messageType === 'image' && String(details.code ?? '') === '234037'
+    ? ' 备注：飞书图片消息不支持分片下载（上限 100 MB），改用「文件」发送即可不受此限制。'
+    : ''
+  return reason
+    ? `❌ 收到的${label}下载失败，未转交给 Agent：${reason}${note}`
+    : `❌ 收到的${label}下载失败，未转交给 Agent。`
 }
 
 function nonEmptyString(value: unknown): string | undefined {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { FeishuRequestError } from './feishu-retry'
 import {
   inboundMessageResource,
   inboundResourceDownloadFailureText,
@@ -58,9 +59,34 @@ describe('inbound native message resources', () => {
     expect(inboundMessageResource('media', { file_name: 'clip.mp4' })).toBeNull()
   })
 
-  test('explains the 100 MB Feishu download limit without claiming it is the only cause', () => {
+  test('surfaces redacted Feishu and transport diagnostics instead of guessing a 100 MB video cap', () => {
     expect(inboundResourceDownloadFailureText('media')).toBe(
-      '❌ 收到的视频下载失败，未转交给 Agent。备注：可能是视频超过飞书消息资源 100 MB 下载上限。',
+      '❌ 收到的视频下载失败，未转交给 Agent。',
     )
+    const restricted = new FeishuRequestError(
+      'download file HTTP 400',
+      400,
+      234038,
+      null,
+      'log-restricted',
+      'Do not allow downloading for user ids: [ou_1234567890abcdef1234567890abcdef]',
+    )
+    expect(inboundResourceDownloadFailureText('media', restricted)).toBe(
+      '❌ 收到的视频下载失败，未转交给 Agent：code=234038 message=Do not allow downloading for user ids: […] log_id=log-restricted',
+    )
+    const oversizedImage = new FeishuRequestError(
+      'download image HTTP 400',
+      400,
+      234037,
+      null,
+      'log-img-limit',
+      'Downloaded file size exceeds limit.',
+    )
+    expect(inboundResourceDownloadFailureText('image', oversizedImage)).toBe(
+      '❌ 收到的图片下载失败，未转交给 Agent：code=234037 message=Downloaded file size exceeds limit. log_id=log-img-limit 备注：飞书图片消息不支持分片下载（上限 100 MB），改用「文件」发送即可不受此限制。',
+    )
+    expect(
+      inboundResourceDownloadFailureText('file', new DOMException('The operation timed out.', 'TimeoutError')),
+    ).toBe('❌ 收到的文件下载失败，未转交给 Agent：The operation timed out.')
   })
 })

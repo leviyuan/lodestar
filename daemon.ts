@@ -618,12 +618,24 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
     postHasAttachments = post.imageKeys.length > 0 || post.fileKeys.length > 0
     text = post.markdown.trim()
     for (const key of post.imageKeys) {
-      const p = await feishu.downloadAttachment(message.message_id, key, 'image')
-      if (p) filePaths.push(p)
+      let downloadError: unknown
+      const p = await feishu.downloadAttachment(message.message_id, key, 'image', undefined, err => { downloadError = err })
+      if (!p) {
+        for (const downloaded of filePaths) { try { unlinkSync(downloaded) } catch {} }
+        await feishu.sendText(chatId, inboundResourceDownloadFailureText('image', downloadError))
+        return
+      }
+      filePaths.push(p)
     }
     for (const f of post.fileKeys) {
-      const p = await feishu.downloadAttachment(message.message_id, f.key, 'file', f.name)
-      if (p) filePaths.push(p)
+      let downloadError: unknown
+      const p = await feishu.downloadAttachment(message.message_id, f.key, 'file', f.name, err => { downloadError = err })
+      if (!p) {
+        for (const downloaded of filePaths) { try { unlinkSync(downloaded) } catch {} }
+        await feishu.sendText(chatId, inboundResourceDownloadFailureText('media', downloadError))
+        return
+      }
+      filePaths.push(p)
     }
   }
 
@@ -656,14 +668,16 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
 
   const resource = inboundMessageResource(msgType, contentObj)
   if (resource) {
+    let downloadError: unknown
     const p = await feishu.downloadAttachment(
       message.message_id,
       resource.key,
       resource.type,
       resource.name,
+      err => { downloadError = err },
     )
     if (!p) {
-      await feishu.sendText(chatId, inboundResourceDownloadFailureText(msgType))
+      await feishu.sendText(chatId, inboundResourceDownloadFailureText(msgType, downloadError))
       return
     }
     filePaths.push(p)

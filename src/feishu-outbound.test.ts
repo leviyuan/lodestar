@@ -529,43 +529,234 @@ test('attachment downloads refuse ids that are not single path segments and stre
   `)
 })
 
-test('a failed attachment download reads at most 64 KB of the error body for its diagnostics', async () => {
+test('a failed attachment download reads at most 64 KB of the error body per attempt and retries transient 5xx failures', async () => {
   await runIsolated(`
     const { readdirSync } = await import('node:fs')
     const { attachmentDir } = await import('./src/attachments')
     const chunk = new TextEncoder().encode('{"code":234003,"msg":"' + 'x'.repeat(16 * 1024))
-    let pulled = 0, chunks = 0, cancelled = false
+    let attempts = 0, cancelled = 0
+    delays.length = 0
     globalThis.fetch = async url => {
       if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
-      // An 8 MB error body: only its first 64 KB may be read, the rest is cancelled.
+      attempts++
+      let pulled = 0, chunks = 0
+      // An 8 MB error body: only its first 64 KB may be read on each attempt, the rest is cancelled.
       return new Response(new ReadableStream({
         pull(controller) {
           if (chunks++ === 512) return controller.close()
           pulled += chunk.length
+          assert.ok(pulled <= 64 * 1024 + 2 * chunk.length, 'error body bytes read in one attempt: ' + pulled)
           controller.enqueue(chunk)
         },
-        cancel() { cancelled = true },
+        cancel() { cancelled++ },
       }), { status: 500, headers: { 'x-tt-logid': 'download-log' } })
     }
     let before = []
     try { before = readdirSync(attachmentDir()) } catch {}
     assert.equal(await feishu.downloadAttachment('om_message', 'file_v3_key', 'file', 'big.bin'), undefined)
-    assert.ok(pulled <= 64 * 1024 + 2 * chunk.length, 'error body bytes read: ' + pulled)
-    assert.ok(cancelled)
+    assert.equal(attempts, 3)
+    assert.equal(cancelled, 3)
+    assert.deepEqual(delays, [1000, 4000])
     let after = []
     try { after = readdirSync(attachmentDir()) } catch {}
     assert.deepEqual(after, before)
 
-    // A small error body is still parsed for its diagnostics.
-    globalThis.fetch = async url => String(url).includes('/tenant_access_token/')
-      ? Response.json({ code: 0, tenant_access_token: 'test-token' })
-      : Response.json({ code: 234003, msg: 'resource gone' }, { status: 400 })
+    // A small permanent 4xx error body is not retried and is surfaced to onError.
+    let permanentAttempts = 0, reportedError
+    delays.length = 0
+    globalThis.fetch = async url => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      permanentAttempts++
+      return Response.json({ code: 234003, msg: 'resource gone' }, { status: 400, headers: { 'x-tt-logid': 'gone-log' } })
+    }
     const output = []
     const originalWrite = process.stderr.write
     process.stderr.write = text => { output.push(String(text)); return true }
-    try { assert.equal(await feishu.downloadAttachment('om_message', 'file_v3_gone', 'file', 'gone.bin'), undefined) }
-    finally { process.stderr.write = originalWrite }
+    try {
+      assert.equal(
+        await feishu.downloadAttachment('om_message', 'file_v3_gone', 'file', 'gone.bin', err => { reportedError = err }),
+        undefined,
+      )
+    } finally { process.stderr.write = originalWrite }
+    assert.equal(permanentAttempts, 1)
+    assert.deepEqual(delays, [])
+    assert.equal(reportedError?.code, 234003)
+    assert.equal(reportedError?.logId, 'gone-log')
     assert.match(output.join(''), /feishu attachment download failed.*code=234003/)
+  `)
+})
+
+test('oversized file/video attachments switch on 234037 to <=32 MB Range chunks with in-place chunk retries', async () => {
+  await runIsolated(`
+    const { openSync, readSync, closeSync, rmSync, statSync } = await import('node:fs')
+    const chunkSize = feishu.ATTACHMENT_RANGE_CHUNK_BYTES
+    assert.ok(chunkSize > 0 && chunkSize <= 32 * 1024 * 1024)
+    const mib = 1024 * 1024
+    // 35 MiB spans 3 chunks (16 MiB + 16 MiB + 3 MiB) using the real production chunk size.
+    const totalBytes = 2 * chunkSize + 3 * mib
+    const rangeHeaders = []
+    let chunk1Failures = 0
+    const output = []
+    const originalWrite = process.stderr.write
+    process.stderr.write = text => { output.push(String(text)); return true }
+
+    const sliceStream = (start, end, truncateAfterBytes) => new ReadableStream({
+      start(controller) {
+        for (let pos = start; pos <= end;) {
+          const blockIndex = Math.floor(pos / mib)
+          const blockEnd = Math.min(end + 1, (blockIndex + 1) * mib)
+          const len = blockEnd - pos
+          if (truncateAfterBytes !== undefined && pos - start + len > truncateAfterBytes) {
+            const cut = Math.max(0, truncateAfterBytes - (pos - start))
+            if (cut > 0) controller.enqueue(new Uint8Array(cut).fill((blockIndex * 37 + 11) & 0xff))
+            controller.close()
+            return
+          }
+          controller.enqueue(new Uint8Array(len).fill((blockIndex * 37 + 11) & 0xff))
+          pos = blockEnd
+        }
+        controller.close()
+      },
+    })
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      const headers = new Headers(init.headers)
+      const range = headers.get('range')
+      if (!range) {
+        return Response.json({ code: 234037, msg: 'Downloaded file size exceeds limit.' }, { status: 400 })
+      }
+      rangeHeaders.push(range)
+      const m = /^bytes=(\\d+)-(\\d+)$/.exec(range)
+      assert.ok(m, 'unexpected Range header: ' + range)
+      const start = Number(m[1]), end = Number(m[2])
+      assert.ok(end >= start && end - start + 1 <= 32 * 1024 * 1024, 'chunk exceeds Feishu 32 MB Range limit: ' + range)
+      if (start > 0) assert.ok(end < totalBytes, 'subsequent chunk must clamp to known totalBytes: ' + range)
+      const actualEnd = Math.min(end, totalBytes - 1)
+      if (start === chunkSize && chunk1Failures < 2) {
+        chunk1Failures++
+        // First failure: silent mid-chunk truncation (detected via Content-Range length mismatch).
+        if (chunk1Failures === 1) {
+          return new Response(sliceStream(start, actualEnd, 2 * mib), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes ' + start + '-' + actualEnd + '/' + totalBytes },
+          })
+        }
+        // Second failure: transient 503 gateway error.
+        return new Response('upstream busy', { status: 503 })
+      }
+      return new Response(sliceStream(start, actualEnd), {
+        status: 206,
+        headers: {
+          'Content-Range': 'bytes ' + start + '-' + actualEnd + '/' + totalBytes,
+          'Content-Length': String(actualEnd - start + 1),
+        },
+      })
+    }
+
+    let path
+    try {
+      delays.length = 0
+      path = await feishu.downloadAttachment('om_vlog', 'file_v3_vlog', 'file', 'vlog.mp4')
+      assert.equal(typeof path, 'string')
+      assert.equal(statSync(path).size, totalBytes)
+      assert.deepEqual(rangeHeaders, [
+        'bytes=0-' + (chunkSize - 1),
+        'bytes=' + chunkSize + '-' + (2 * chunkSize - 1),
+        'bytes=' + chunkSize + '-' + (2 * chunkSize - 1),
+        'bytes=' + chunkSize + '-' + (2 * chunkSize - 1),
+        'bytes=' + (2 * chunkSize) + '-' + (totalBytes - 1),
+      ])
+      assert.deepEqual(delays, [1000, 4000])
+      // 234037 when followed by successful Range recovery must not emit a download failure log.
+      assert.doesNotMatch(output.join(''), /feishu attachment download failed|code=234037/)
+
+      // Verify every single MiB block landed at the exact byte offset without corruption from the retried chunk.
+      const fd = openSync(path, 'r')
+      try {
+        const probe = new Uint8Array(16)
+        for (let blockIndex = 0; blockIndex < totalBytes / mib; blockIndex++) {
+          for (const offset of [blockIndex * mib, blockIndex * mib + mib - 16]) {
+            readSync(fd, probe, 0, 16, offset)
+            const expected = (blockIndex * 37 + 11) & 0xff
+            assert.ok(probe.every(byte => byte === expected), 'corrupt byte at block ' + blockIndex + ' offset ' + offset)
+          }
+        }
+      } finally { closeSync(fd) }
+
+      // Images do not support Feishu Range downloads: 234037 fails cleanly without Range retries.
+      rangeHeaders.length = 0
+      let imageError
+      assert.equal(
+        await feishu.downloadAttachment('om_img', 'img_v3_huge', 'image', undefined, err => { imageError = err }),
+        undefined,
+      )
+      assert.deepEqual(rangeHeaders, [])
+      assert.equal(imageError?.code, 234037)
+
+      // Unknown total in Content-Range ('*') + 234046 on the trailing fixed chunk falls back to open-ended bytes=<start>-.
+      rangeHeaders.length = 0
+      const unknownTotalBytes = chunkSize + 2048
+      globalThis.fetch = async (url, init = {}) => {
+        if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+        const range = new Headers(init.headers).get('range')
+        if (!range) return Response.json({ code: 234037, msg: 'Downloaded file size exceeds limit.' }, { status: 400 })
+        rangeHeaders.push(range)
+        if (range === 'bytes=0-' + (chunkSize - 1)) {
+          return new Response(new Uint8Array(chunkSize).fill(0x5a), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-' + (chunkSize - 1) + '/*' },
+          })
+        }
+        if (range === 'bytes=' + chunkSize + '-' + (2 * chunkSize - 1)) {
+          return Response.json({ code: 234046, msg: 'Range Not Satisfiable' }, { status: 400 })
+        }
+        assert.equal(range, 'bytes=' + chunkSize + '-')
+        return new Response(new Uint8Array(2048).fill(0xa5), {
+          status: 206,
+          headers: { 'Content-Range': 'bytes ' + chunkSize + '-' + (unknownTotalBytes - 1) + '/' + unknownTotalBytes },
+        })
+      }
+      const tailPath = await feishu.downloadAttachment('om_tail', 'file_v3_tail', 'file', 'tail.mp4')
+      try {
+        assert.equal(typeof tailPath, 'string')
+        assert.equal(statSync(tailPath).size, unknownTotalBytes)
+        assert.deepEqual(rangeHeaders, [
+          'bytes=0-' + (chunkSize - 1),
+          'bytes=' + chunkSize + '-' + (2 * chunkSize - 1),
+          'bytes=' + chunkSize + '-',
+        ])
+      } finally { if (tailPath) rmSync(tailPath, { force: true }) }
+
+      // Node runtime body timeout (AbortError on an expired AbortSignal.timeout) also retries cleanly.
+      const originalTimeout = AbortSignal.timeout
+      try {
+        let controller, timeoutAttempts = 0
+        delays.length = 0
+        AbortSignal.timeout = () => {
+          controller = new AbortController()
+          return controller.signal
+        }
+        globalThis.fetch = async url => {
+          if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+          if (++timeoutAttempts === 1) {
+            controller.abort(new DOMException('deadline exceeded', 'TimeoutError'))
+            const abortErr = new DOMException('The operation was aborted', 'AbortError')
+            return new Response(new ReadableStream({ start(stream) { stream.error(abortErr) } }))
+          }
+          return new Response('recovered video payload')
+        }
+        const recoveredPath = await feishu.downloadAttachment('om_timeout', 'file_v3_timeout', 'file', 'clip.mp4')
+        try {
+          assert.equal(typeof recoveredPath, 'string')
+          assert.equal(timeoutAttempts, 2)
+          assert.deepEqual(delays, [1000])
+        } finally { if (recoveredPath) rmSync(recoveredPath, { force: true }) }
+      } finally { AbortSignal.timeout = originalTimeout }
+    } finally {
+      process.stderr.write = originalWrite
+      if (path) rmSync(path, { force: true })
+    }
   `)
 })
 
