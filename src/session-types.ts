@@ -33,6 +33,12 @@ export interface TurnState {
   trigger: 'user_message' | 'bg_task_resume' | 'scheduled_wakeup'
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
+  /** 完成加急判断「本任务的后台工作是否都结束」时的起点 turn：用户消息轮是它自己；
+   *  后台任务结算触发的续跑轮沿用发起这批工作的那个用户消息轮，同一任务链里还在跑的后台工作照样挡住加急。 */
+  noticeTurnNo?: number
+  /** Claude：本轮最后一次请求之后才结算的后台任务，其通知在原生侧排队，回合结束后会立刻开续跑轮汇报，
+   *  本轮收尾不抢先加急，交给续跑轮（没有续跑轮时按欠账补发到本卡）。 */
+  claudeResumeExpected?: boolean
   /** 冷启动首轮「📥 收到 (N) 🚀」面板的输入原文与标题里的账号标注。进程就绪后
    *  用实际分配结果重绘这块面板，其他 turn 不带账号标注。 */
   userInputs?: string[]
