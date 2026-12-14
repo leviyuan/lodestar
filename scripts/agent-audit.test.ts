@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AGENT_AUDIT_EXCEPTIONS, auditAgentRuntime, type AgentAuditDeps } from './agent-audit'
 
 const PICOMATCH = {
@@ -100,6 +103,63 @@ describe('Agent runtime audit exceptions', () => {
       picomatch: { name: 'picomatch', severity: 'high', via: [openLine, openLine], effects: [], range: '*', nodes: [] },
     }, metadata: { vulnerabilities: { total: 1 } } })
     expect(auditAgentRuntime('dsh', '/runtime', deps(twice))).toHaveLength(1)
+  })
+
+  test('a fix only in a new major that the dependents exclude keeps the exception, judged by their declared ranges', () => {
+    const TAR = { ...PICOMATCH, source: 1200001, name: 'tar', dependency: 'tar', range: '<8.0.0',
+      title: 'node-tar symlink escape', url: 'https://github.com/advisories/GHSA-mhqm-9wj8-w7r4' }
+    const exceptions = [{ agent: 'dsh' as const, advisory: 'GHSA-mhqm-9wj8-w7r4', package: 'tar', expires: '2027-01-15', reason: 'tar 8 is a rewrite the dependent cannot load' }]
+    const asked: string[] = []
+    const d = deps(report(TAR), {
+      exceptions,
+      dependentRanges: (_directory, name) => name === 'tar' ? ['^7.5.22'] : [],
+      maxSatisfying: (name, range) => { asked.push(`${name}@${range}`); return '7.5.24' },
+      latestVersion: () => { throw new Error('npm latest must not decide when dependents declare a range') },
+    })
+    const exempted = auditAgentRuntime('dsh', '/runtime', d)
+    expect(exempted).toEqual(['⚠️ dsh: 暂时豁免 GHSA-mhqm-9wj8-w7r4（tar high，受影响范围 <8.0.0，依赖方声明 ^7.5.22 内最高 7.5.24 仍受影响，2027-01-15 到期）：tar 8 is a rewrite the dependent cannot load'])
+    expect(asked).toEqual(['tar@^7.5.22'])
+
+    // As soon as any declared range admits a fixed release, the exception ends.
+    const fixed = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
+      exceptions,
+      dependentRanges: () => ['^7.5.22', '>=7 <9'],
+      maxSatisfying: (_name, range) => range === '^7.5.22' ? '7.5.24' : '8.1.8',
+    })))
+    expect(fixed).toContain('声明范围 >=7 <9 内已有 tar@8.1.8 不在受影响范围 <8.0.0')
+    expect(fixed).toContain('agentRuntimeOverrides.dsh')
+
+    // Registry or manifest failures fail closed.
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
+      exceptions, dependentRanges: () => ['^7.5.22'], maxSatisfying: () => { throw new Error('registry ETIMEDOUT') },
+    })))).toContain('无法确认声明范围内是否已有修复版本 ^7.5.22：registry ETIMEDOUT')
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
+      exceptions, dependentRanges: () => ['^7.5.22'], maxSatisfying: () => 'weird',
+    })))).toContain('版本号无法识别')
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
+      exceptions, dependentRanges: () => { throw new Error('EACCES') },
+    })))).toContain('无法读取依赖方声明：EACCES')
+  })
+
+  test('declared ranges are read from every installed dependent, scoped and nested', () => {
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-agent-audit-'))
+    try {
+      const write = (path: string, manifest: object) => {
+        mkdirSync(join(root, path), { recursive: true })
+        writeFileSync(join(root, path, 'package.json'), JSON.stringify(manifest))
+      }
+      write('node_modules/@deepseek-ai/dsh-upstream-skills', { name: '@deepseek-ai/dsh-upstream-skills', dependencies: { tar: '^7.5.22' } })
+      write('node_modules/@deepseek-ai/dsh-upstream-skills/node_modules/inner', { name: 'inner', optionalDependencies: { tar: '~7.4.0' } })
+      write('node_modules/other', { name: 'other', dependencies: { tar: '^7.5.22', yaml: '^2' } })
+      write('node_modules/tar', { name: 'tar', version: '7.5.24' })
+      const asked: string[] = []
+      const TAR = { ...PICOMATCH, name: 'tar', range: '<8.0.0', url: 'https://github.com/advisories/GHSA-mhqm-9wj8-w7r4' }
+      auditAgentRuntime('dsh', root, deps(report(TAR), {
+        exceptions: [{ agent: 'dsh', advisory: 'GHSA-mhqm-9wj8-w7r4', package: 'tar', expires: '2027-01-15', reason: 'reading declared ranges' }],
+        maxSatisfying: (_name, range) => { asked.push(range); return '7.5.24' },
+      }))
+      expect(asked.sort()).toEqual(['^7.5.22', '~7.4.0'])
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
 
   test('unreadable or failed audits fail closed', () => {
