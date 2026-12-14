@@ -6,7 +6,10 @@ import { getTenantToken } from './feishu'
 import { config } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
 import { logDiagnostic } from './log'
-import { FeishuRequestError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
+import {
+  FeishuRecoveryWindow, FeishuRequestError, UPLOAD_RECOVERY_MS, UPLOAD_REQUEST_TIMEOUT_MS,
+  isTransientFeishuError, readFeishuResponse, withFeishuRetry, type FeishuRetryOptions,
+} from './feishu-retry'
 import type { DeliveredFile, DeliveredFileOutcome, DeliveryFolder, GroupDeliveryFolder } from './file-delivery-types'
 import { planDeliverySplitParts, readVirtualPartRange, type VirtualSplitPart } from './zip-split'
 
@@ -17,8 +20,55 @@ export const DRIVE_MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024
 /** 自动分包的单包目标上限（900 MiB，留足余量并对齐 4 MiB / 20 MiB 分片粒度）。 */
 export const DRIVE_SPLIT_PART_BYTES = 900 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 60_000
+/** 关闭交付文件链接分享是必做的收尾，不随取消中止；窗口比上传短，免得停止后长时间挂住本轮收尾。 */
+const LINK_CLOSE_RECOVERY_MS = 10 * 60_000
+/** 对账时只看父目录里最新创建的这一页：丢了响应的那次创建一定排在最前面。 */
+const RECONCILE_PAGE_SIZE = 50
 /** A folder is created once per project; a lost request body must not end the delivery. */
 const CREATE_FOLDER_ATTEMPTS = 3
+
+/**
+ * 文件交付期间的每个云空间请求都在自己的恢复窗口里重试瞬态错误（3s、8s、之后 15s，不设次数上限）：
+ * WS 重连、代理切换、休眠唤醒这类断网常持续数十秒到几分钟，固定 3 次重试撑不过去，会让已传的文件作废。
+ * 窗口与聊天附件上传共用 `UPLOAD_RECOVERY_MS`；分片单次请求放宽到 `UPLOAD_REQUEST_TIMEOUT_MS`，照顾慢上行链路。
+ * 明确的拒绝与取消仍立即结束，不会为凑满窗口继续等待。
+ */
+interface RecoveryPolicy {
+  windowMs: number
+  requestTimeoutMs: number
+}
+
+const DRIVE_RECOVERY: RecoveryPolicy = { windowMs: UPLOAD_RECOVERY_MS, requestTimeoutMs: REQUEST_TIMEOUT_MS }
+const PART_RECOVERY: RecoveryPolicy = { windowMs: UPLOAD_RECOVERY_MS, requestTimeoutMs: UPLOAD_REQUEST_TIMEOUT_MS }
+const LINK_CLOSE_RECOVERY: RecoveryPolicy = { windowMs: LINK_CLOSE_RECOVERY_MS, requestTimeoutMs: REQUEST_TIMEOUT_MS }
+
+interface DriveListItem {
+  token: string
+  name: string
+  type: string
+  url?: string
+}
+
+/**
+ * 没有幂等键的创建（建文件夹、`upload_all`、`upload_finish`）：响应丢失时服务端可能已经建好了。发送前先记下
+ * 父目录里同名同类型的现有条目，瞬态失败后、重发之前再列一次，出现了新的同名条目就认作这次创建的结果，
+ * 不再重发；读不了目录（无权限等明确拒绝）时退回直接重发，宁可多一份也不让交付失败。
+ */
+interface CreateIdentity {
+  /** Parent folder token; '' is the app's root folder. */
+  parent: string
+  name: string
+  type: 'file' | 'folder'
+  result(item: DriveListItem): any
+}
+
+interface RequestOptions {
+  method?: string
+  body?: () => object | FormData
+  signal?: AbortSignal
+  policy?: RecoveryPolicy
+  create?: CreateIdentity
+}
 
 export function requireDriveUrl(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) throw new Error('云空间链接 MISS')
@@ -42,7 +92,7 @@ function isRejectedUnparsedBody(error: unknown): boolean {
 export interface FeishuDriveDeps {
   fetch(input: string, init: RequestInit): Promise<Response>
   getToken(): Promise<string>
-  retry<T>(label: string, operation: () => Promise<T>): Promise<T>
+  retry<T>(label: string, operation: () => Promise<T>, options?: FeishuRetryOptions): Promise<T>
   wait(ms: number): Promise<void>
   intervalMs: number
   maxSingleFileBytes?: number
@@ -62,48 +112,125 @@ export class FeishuDriveClient {
     intervalMs: 250,
   }) {}
 
-  private request(label: string, path: string, method = 'GET', body?: () => object | FormData, cancelled?: AbortSignal): Promise<any> {
-    const run = this.queue.then(() => this.deps.retry(label, async () => {
-      cancelled?.throwIfAborted()
-      const token = await this.deps.getToken()
-      const data = body?.()
-      const multipart = data instanceof FormData
-      const delay = this.deps.intervalMs - (Date.now() - this.lastStartedAt)
-      if (delay > 0) await this.deps.wait(delay)
-      cancelled?.throwIfAborted()
-      this.lastStartedAt = Date.now()
-      const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-      const controller = new AbortController()
-      const timeout = () => controller.abort(deadline.reason)
-      const cancel = () => controller.abort(cancelled!.reason)
-      deadline.addEventListener('abort', timeout, { once: true })
-      cancelled?.addEventListener('abort', cancel, { once: true })
-      const signal = controller.signal
-      try {
-        const response = await this.deps.fetch(`${openApiBaseFor(config.feishu.domain)}${path}`, {
-          method,
-          // Match the media type required by Feishu's Drive endpoints exactly.
-          headers: { Authorization: `Bearer ${token}`, ...(!multipart && data !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) },
-          ...(data !== undefined ? { body: multipart ? data : JSON.stringify(data) } : {}),
-          signal,
-        })
-        return (await readFeishuResponse(response, label)).data
-      } catch (error) {
-        if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
-        throw error
-      } finally {
-        deadline.removeEventListener('abort', timeout)
-        cancelled?.removeEventListener('abort', cancel)
-      }
-    }))
+  private request(label: string, path: string, options: RequestOptions = {}): Promise<any> {
+    const { method = 'GET', body, signal, policy = DRIVE_RECOVERY, create } = options
+    const run = this.queue.then(() => {
+      // The window starts when this request reaches the head of the serialized queue.
+      const recovery = new FeishuRecoveryWindow(policy.windowMs)
+      const send = () => this.attempt(label, path, method, body, signal, recovery.timeoutMs(policy.requestTimeoutMs))
+      if (!create) return this.deps.retry(label, send, { recovery, signal })
+      let known: Set<string> | undefined
+      let snapshotTaken = false
+      let sends = 0
+      return this.deps.retry(label, async () => {
+        if (!snapshotTaken) {
+          known = await this.snapshotNames(create, signal, recovery)
+          snapshotTaken = true
+        } else if (sends > 0) {
+          const found = await this.findCreated(create, known, signal, recovery)
+          if (found !== undefined) {
+            logDiagnostic('feishu drive create reconciled')
+            return found
+          }
+        }
+        sends++
+        try { return await send() } catch (error) {
+          // A replay rejected outright (e.g. an upload already finished) may still have its result in place.
+          if (sends > 1 && !isTransientFeishuError(error) && !signal?.aborted) {
+            const found = await this.findCreated(create, known, signal, recovery).catch(() => undefined)
+            if (found !== undefined) {
+              logDiagnostic('feishu drive create reconciled')
+              return found
+            }
+          }
+          throw error
+        }
+      }, { recovery, signal })
+    })
     // Release the queue on failure without changing the result seen by this caller.
     this.queue = run.then(() => {}, () => {})
     return run
   }
 
+  /** Newest entries of `parent`; runs inside the caller's queue slot. */
+  private async listNewest(create: CreateIdentity, signal: AbortSignal | undefined, recovery: FeishuRecoveryWindow): Promise<DriveListItem[]> {
+    const params = new URLSearchParams({ page_size: String(RECONCILE_PAGE_SIZE), order_by: 'CreatedTime', direction: 'DESC' })
+    if (create.parent) params.set('folder_token', create.parent)
+    const data = await this.attempt('核对云空间创建结果', `/drive/v1/files?${params}`, 'GET', undefined, signal, recovery.timeoutMs(REQUEST_TIMEOUT_MS))
+    if (!Array.isArray(data?.files)) throw new Error('云空间文件清单 MISS')
+    return data.files.filter((item: any) => typeof item?.token === 'string' && item.token
+      && item.name === create.name && item.type === create.type)
+  }
+
+  /** Transient failures are retried by the caller's window; a definitive refusal disables reconciliation. */
+  private async snapshotNames(create: CreateIdentity, signal: AbortSignal | undefined, recovery: FeishuRecoveryWindow): Promise<Set<string> | undefined> {
+    try {
+      return new Set((await this.listNewest(create, signal, recovery)).map(item => item.token))
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (isTransientFeishuError(error)) throw error
+      logDiagnostic('feishu drive reconcile unavailable')
+      return undefined
+    }
+  }
+
+  private async findCreated(
+    create: CreateIdentity, known: Set<string> | undefined, signal: AbortSignal | undefined, recovery: FeishuRecoveryWindow,
+  ): Promise<any> {
+    if (!known) return undefined
+    let items: DriveListItem[]
+    try { items = await this.listNewest(create, signal, recovery) } catch (error) {
+      signal?.throwIfAborted()
+      if (isTransientFeishuError(error)) throw error
+      return undefined
+    }
+    const created = items.find(item => !known.has(item.token))
+    return created ? create.result(created) : undefined
+  }
+
+  private async attempt(
+    label: string, path: string, method: string, body: (() => object | FormData) | undefined,
+    cancelled: AbortSignal | undefined, timeoutMs: number,
+  ): Promise<any> {
+    cancelled?.throwIfAborted()
+    const token = await this.deps.getToken()
+    const data = body?.()
+    const multipart = data instanceof FormData
+    const delay = this.deps.intervalMs - (Date.now() - this.lastStartedAt)
+    if (delay > 0) await this.deps.wait(delay)
+    cancelled?.throwIfAborted()
+    this.lastStartedAt = Date.now()
+    const deadline = AbortSignal.timeout(timeoutMs)
+    const controller = new AbortController()
+    const timeout = () => controller.abort(deadline.reason)
+    const cancel = () => controller.abort(cancelled!.reason)
+    deadline.addEventListener('abort', timeout, { once: true })
+    cancelled?.addEventListener('abort', cancel, { once: true })
+    const signal = controller.signal
+    try {
+      const response = await this.deps.fetch(`${openApiBaseFor(config.feishu.domain)}${path}`, {
+        method,
+        // Match the media type required by Feishu's Drive endpoints exactly.
+        headers: { Authorization: `Bearer ${token}`, ...(!multipart && data !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) },
+        ...(data !== undefined ? { body: multipart ? data : JSON.stringify(data) } : {}),
+        signal,
+      })
+      return (await readFeishuResponse(response, label)).data
+    } catch (error) {
+      if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
+      throw error
+    } finally {
+      deadline.removeEventListener('abort', timeout)
+      cancelled?.removeEventListener('abort', cancel)
+    }
+  }
+
   async createFolder(name: string, signal?: AbortSignal): Promise<DeliveryFolder> {
     const folderName = requiredString(name, '交付文件夹名称')
-    const create = () => this.request('创建交付文件夹', '/drive/v1/files/create_folder', 'POST', () => ({ name: folderName, folder_token: '' }), signal)
+    const create = () => this.request('创建交付文件夹', '/drive/v1/files/create_folder', {
+      method: 'POST', body: () => ({ name: folderName, folder_token: '' }), signal,
+      create: { parent: '', name: folderName, type: 'folder', result: item => ({ token: item.token, url: item.url }) },
+    })
     let result: any
     for (let attempt = 0; ; attempt++) {
       try {
@@ -122,12 +249,12 @@ export class FeishuDriveClient {
   }
 
   async getChatName(chatId: string, signal?: AbortSignal): Promise<string> {
-    const result = await this.request('读取群名称', `/im/v1/chats/${encodeURIComponent(chatId)}`, 'GET', undefined, signal)
+    const result = await this.request('读取群名称', `/im/v1/chats/${encodeURIComponent(chatId)}`, { signal })
     return requiredString(result?.name, '群名称')
   }
 
   async getFolder(folder: DeliveryFolder, signal?: AbortSignal): Promise<GroupDeliveryFolder> {
-    const result = await this.request('读取群文件夹', `/drive/explorer/v2/folder/${encodeURIComponent(folder.token)}/meta`, 'GET', undefined, signal)
+    const result = await this.request('读取群文件夹', `/drive/explorer/v2/folder/${encodeURIComponent(folder.token)}/meta`, { signal })
     const token = requiredString(result?.token, '群文件夹')
     if (token !== folder.token) throw new Error('群文件夹返回了不同的标识')
     return { token, url: requireDriveUrl(folder.url), name: requiredString(result?.name, '群文件夹名称') }
@@ -135,7 +262,9 @@ export class FeishuDriveClient {
 
   async renameFolder(folder: DeliveryFolder, name: string, signal?: AbortSignal): Promise<GroupDeliveryFolder> {
     try {
-      await this.request('同步群文件夹名称', `/drive/v1/files/${encodeURIComponent(folder.token)}?type=folder`, 'PATCH', () => ({ new_title: name }), signal)
+      await this.request('同步群文件夹名称', `/drive/v1/files/${encodeURIComponent(folder.token)}?type=folder`, {
+        method: 'PATCH', body: () => ({ new_title: name }), signal,
+      })
     } catch (error) {
       if (error instanceof FeishuRequestError && error.code === 99991672) {
         error.message = `同步群文件夹名称需要应用身份权限 drive:file:upload；${error.message}`
@@ -154,8 +283,8 @@ export class FeishuDriveClient {
     for (const member of [
       { member_type: 'openid', member_id: managerOpenId, perm: 'full_access', type: 'user' },
       { member_type: 'openchat', member_id: chatId, perm: 'view', type: 'chat' },
-    ]) await this.request('设置交付文件夹权限', path, 'POST', () => member, signal)
-    const result = await this.request('核对交付文件夹权限', path, 'GET', undefined, signal)
+    ]) await this.request('设置交付文件夹权限', path, { method: 'POST', body: () => member, signal })
+    const result = await this.request('核对交付文件夹权限', path, { signal })
     if (!Array.isArray(result?.items)) throw new Error('交付文件夹权限列表 MISS')
     for (const [memberType, id, permission] of [['openid', managerOpenId, 'full_access'], ['openchat', chatId, 'view']]) {
       const found = result.items.find((item: any) => item.member_type === memberType && item.member_id === id)
@@ -168,8 +297,8 @@ export class FeishuDriveClient {
   async closeFileLinkSharing(fileToken: string, signal?: AbortSignal): Promise<void> {
     requiredString(fileToken, '交付文件')
     const path = `/drive/v2/permissions/${encodeURIComponent(fileToken)}/public?type=file`
-    await this.request('关闭交付文件链接分享', path, 'PATCH', () => ({ link_share_entity: 'closed' }), signal)
-    const settings = await this.request('核对交付文件链接分享', path, 'GET', undefined, signal)
+    await this.request('关闭交付文件链接分享', path, { method: 'PATCH', body: () => ({ link_share_entity: 'closed' }), signal, policy: LINK_CLOSE_RECOVERY })
+    const settings = await this.request('核对交付文件链接分享', path, { signal, policy: LINK_CLOSE_RECOVERY })
     if (settings?.permission_public?.link_share_entity !== 'closed') {
       throw new Error('交付文件链接分享未关闭，不能发布交付链接')
     }
@@ -187,20 +316,28 @@ export class FeishuDriveClient {
     const name = part.name
     const metadata = { file_name: name, parent_type: 'explorer', parent_node: folder.token, size: part.totalBytes }
     let result: any
+    const created: CreateIdentity = { parent: folder.token, name, type: 'file', result: item => ({ file_token: item.token }) }
     if (part.totalBytes <= DRIVE_SINGLE_UPLOAD_BYTES) {
       const bytes = await readVirtualPartRange(handle, part, 0, part.totalBytes, '交付文件在读取时发生变化')
       const current = await handle.stat()
       if (current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
         throw new Error('交付文件在读取时发生变化')
       }
-      result = await this.request('上传交付文件', '/drive/v1/files/upload_all', 'POST', () => {
-        const form = new FormData()
-        for (const [key, value] of Object.entries(metadata)) form.append(key, String(value))
-        form.append('file', new Blob([Uint8Array.from(bytes)]), name)
-        return form
-      }, signal)
+      result = await this.request('上传交付文件', '/drive/v1/files/upload_all', {
+        method: 'POST',
+        body: () => {
+          const form = new FormData()
+          for (const [key, value] of Object.entries(metadata)) form.append(key, String(value))
+          form.append('file', new Blob([Uint8Array.from(bytes)]), name)
+          return form
+        },
+        signal,
+        policy: PART_RECOVERY,
+        create: created,
+      })
     } else {
-      const prepared = await this.request('准备上传交付文件', '/drive/v1/files/upload_prepare', 'POST', () => metadata, signal)
+      // An unused upload transaction is harmless, so preparing again needs no reconciliation.
+      const prepared = await this.request('准备上传交付文件', '/drive/v1/files/upload_prepare', { method: 'POST', body: () => metadata, signal })
       const uploadId = requiredString(prepared?.upload_id, '分片上传事务')
       const blockSize = prepared?.block_size
       const blockCount = prepared?.block_num
@@ -212,18 +349,26 @@ export class FeishuDriveClient {
         signal?.throwIfAborted()
         const size = Math.min(blockSize, part.totalBytes - seq * blockSize)
         const bytes = await readVirtualPartRange(handle, part, seq * blockSize, size)
-        await this.request('上传交付文件分片', '/drive/v1/files/upload_part', 'POST', () => {
-          const form = new FormData()
-          form.append('upload_id', uploadId); form.append('seq', String(seq)); form.append('size', String(size))
-          form.append('file', new Blob([Uint8Array.from(bytes)]), name)
-          return form
-        }, signal)
+        // upload_id + seq makes a part idempotent: the same bytes can simply be sent again.
+        await this.request('上传交付文件分片', '/drive/v1/files/upload_part', {
+          method: 'POST',
+          body: () => {
+            const form = new FormData()
+            form.append('upload_id', uploadId); form.append('seq', String(seq)); form.append('size', String(size))
+            form.append('file', new Blob([Uint8Array.from(bytes)]), name)
+            return form
+          },
+          signal,
+          policy: PART_RECOVERY,
+        })
       }
       const current = await handle.stat()
       if (current.size !== initial.size || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
         throw new Error('交付文件在上传期间被修改，未完成上传')
       }
-      result = await this.request('完成交付文件上传', '/drive/v1/files/upload_finish', 'POST', () => ({ upload_id: uploadId, block_num: blockCount }), signal)
+      result = await this.request('完成交付文件上传', '/drive/v1/files/upload_finish', {
+        method: 'POST', body: () => ({ upload_id: uploadId, block_num: blockCount }), signal, create: created,
+      })
     }
     const fileToken = requiredString(result?.file_token, '已上传文件')
     // Retain the identity before permission/URL checks so any failure remains manageable.
@@ -240,9 +385,11 @@ export class FeishuDriveClient {
       throw new AggregateError(completionErrors, completionErrors.map(error => error instanceof Error ? error.message : String(error)).join('；'))
     }
     signal?.throwIfAborted()
-    const meta = await this.request('读取交付文件链接', '/drive/v1/metas/batch_query', 'POST', () => ({
-      request_docs: [{ doc_token: fileToken, doc_type: 'file' }], with_url: true,
-    }), signal)
+    const meta = await this.request('读取交付文件链接', '/drive/v1/metas/batch_query', {
+      method: 'POST',
+      body: () => ({ request_docs: [{ doc_token: fileToken, doc_type: 'file' }], with_url: true }),
+      signal,
+    })
     const entry = meta?.metas?.find((item: any) => item.doc_token === fileToken && item.doc_type === 'file')
     if (meta?.failed_list?.length || !entry) throw new Error('已上传文件的元数据 MISS')
     const file = { ...uploaded, url: requireDriveUrl(entry.url) }

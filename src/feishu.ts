@@ -1,5 +1,8 @@
 import { networkFetch } from './network'
-import { FeishuRecoveryWindow, FeishuRequestError, feishuRetryAfterMs, isTransientFeishuError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
+import {
+  FeishuRecoveryWindow, FeishuRequestError, UPLOAD_RECOVERY_MS, UPLOAD_REQUEST_TIMEOUT_MS,
+  feishuRetryAfterMs, isTransientFeishuError, readFeishuResponse, withFeishuRetry,
+} from './feishu-retry'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { withChatMessageOrder } from './chat-message-order'
 import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort } from './agent-process'
@@ -236,6 +239,16 @@ function withOutputRecovery<T>(
       throw error
     }
   })
+}
+
+/** File uploads and the attachment messages that follow them: the shared long upload
+ * window, transient failures retried without an attempt cap, definitive rejections and
+ * cancellation reported at once. SDK calls inside take their deadline from this window. */
+function withAttachmentRecovery<T>(
+  label: string, operation: (recovery: FeishuRecoveryWindow) => Promise<T>, signal?: AbortSignal,
+): Promise<T> {
+  const recovery = new FeishuRecoveryWindow(UPLOAD_RECOVERY_MS)
+  return sdkRecovery.run(recovery, () => withFeishuRetry(label, () => operation(recovery), { recovery, signal }))
 }
 
 function rawFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
@@ -1796,8 +1809,12 @@ async function sendViaSdkWithRetry(
   // Same uuid across retries → Feishu dedupes on its side so a successful-
   // but-response-lost first attempt doesn't produce a duplicate message.
   const uuid = randomUUID()
+  // An attachment message follows an upload that may have taken many minutes: it keeps
+  // the upload's long window (well inside the 1-hour uuid dedupe) instead of the
+  // one-minute output grace, and reports a definitive rejection at once.
+  const recover = what === 'Image' || what === 'File' ? withAttachmentRecovery : withOutputRecovery
   try {
-    return await withOutputRecovery(`send${what} chat=${chatId}`, async () => {
+    return await recover(`send${what} chat=${chatId}`, async () => {
       const res: any = await client.im.message.create({
         params: { receive_id_type: 'chat_id' },
         data: { receive_id: chatId, msg_type: msgType, content, uuid },
@@ -2353,9 +2370,6 @@ export async function downloadAttachment(
 // 飞书图片接口（/im/v1/images）单图上限 10 MB；超过 10 MB、不超过 30 MB 的图片改走文件接口（/im/v1/files）；超过 30 MB 由 Session 路由到云空间。
 export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
-const FILE_UPLOAD_TIMEOUT_MS = 5 * 60_000
-const FILE_UPLOAD_RECOVERY_MS = 32 * 60_000
-const FILE_UPLOAD_MAX_RETRIES = 5
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.ico'])
 
 function looksLikeImage(filePath: string): boolean {
@@ -2396,7 +2410,9 @@ async function readUploadFile(filePath: string, maxBytes = MAX_UPLOAD_BYTES): Pr
   } finally { await handle.close() }
 }
 
-async function uploadMultipart(filePath: string, type: 'image' | 'file', file: Blob, signal?: AbortSignal): Promise<string> {
+async function uploadMultipart(
+  filePath: string, type: 'image' | 'file', file: Blob, signal?: AbortSignal, inline = false,
+): Promise<string> {
   const label = `upload${type === 'image' ? 'Image' : 'File'}`
   const upload = async (recovery: FeishuRecoveryWindow): Promise<string> => {
     const token = await getTenantToken(recovery)
@@ -2409,9 +2425,10 @@ async function uploadMultipart(filePath: string, type: 'image' | 'file', file: B
       form.append('file_name', basename(filePath))
     }
     form.append(type, file, basename(filePath))
-    // File transfers have their own longer deadline. Token acquisition, upload,
-    // response reads and retry waits still consume the same recovery budget.
-    const timeoutMs = recovery.timeoutMs(type === 'file' ? FILE_UPLOAD_TIMEOUT_MS : RAW_FETCH_TIMEOUT_MS)
+    // Uploads have their own longer per-request deadline (inline formula images keep the
+    // short output one). Token acquisition, upload, response reads and retry waits still
+    // consume the same recovery budget.
+    const timeoutMs = recovery.timeoutMs(inline ? RAW_FETCH_TIMEOUT_MS : UPLOAD_REQUEST_TIMEOUT_MS)
     // The caller's cancellation aborts the transfer itself; the deadline still reports as a timeout.
     const deadline = AbortSignal.timeout(timeoutMs)
     const data = await fetchFeishuJson(`${OPEN_API_BASE}/im/v1/${type}s`, {
@@ -2424,19 +2441,22 @@ async function uploadMultipart(filePath: string, type: 'image' | 'file', file: B
     if (typeof key !== 'string' || !key.trim()) throw new Error(`${label} ${type}_key MISS`)
     return key
   }
-  if (type === 'image') return withOutputRecovery(`${label} ${filePath}`, upload, signal)
-  const recovery = new FeishuRecoveryWindow(FILE_UPLOAD_RECOVERY_MS, FILE_UPLOAD_MAX_RETRIES)
-  // Unlike message/card recovery, rejected uploads and exhausted attempts must
-  // report immediately instead of waiting out the entire long upload window.
-  return withFeishuRetry(`${label} ${filePath}`, () => upload(recovery), { recovery, signal })
+  // A formula rendered into a streaming card is not a delivered file: keep the one-minute output policy.
+  if (inline) return withOutputRecovery(`${label} ${filePath}`, upload, signal)
+  // Unlike message/card recovery, rejected uploads must report immediately
+  // instead of waiting out the entire long upload window.
+  return withAttachmentRecovery(`${label} ${filePath}`, upload, signal)
 }
 
 /** Upload a local image for embedding inside a Card Kit card. Returns the
  * Feishu-accessible `image_key`, or null on any failure (missing/oversize
  * file, API rejection). Mirrors `uploadAndSend`'s validation but yields the
  * key so the caller can place an `{tag:'image'}` element instead of sending
- * a standalone image message. */
-export async function uploadImageKey(filePath: string, onFailure?: (error: unknown) => void): Promise<string | null> {
+ * a standalone image message. `inline` (formula images in a streaming card) keeps the
+ * one-minute output policy; everything else gets the long upload window. */
+export async function uploadImageKey(
+  filePath: string, onFailure?: (error: unknown) => void, options: { inline?: boolean } = {},
+): Promise<string | null> {
   let file: Blob
   try {
     file = await readUploadFile(filePath, MAX_IMAGE_UPLOAD_BYTES)
@@ -2446,7 +2466,7 @@ export async function uploadImageKey(filePath: string, onFailure?: (error: unkno
     onFailure?.(e)
     return null
   }
-  try { return await uploadMultipart(filePath, 'image', file) }
+  try { return await uploadMultipart(filePath, 'image', file, undefined, options.inline === true) }
   catch (error) {
     onFailure?.(error)
     return null

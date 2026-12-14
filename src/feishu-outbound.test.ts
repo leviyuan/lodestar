@@ -150,7 +150,17 @@ test('all message types retry transient SDK failures with the same UUID and reje
       }
       assert.equal(await feishu.sendFile('chat', 'key'), null)
       assert.equal(calls, 1)
-      assert.deepEqual(delays, failure.name === 'AbortError' ? [] : [60000])
+      // Attachment messages report a definitive rejection at once instead of waiting out a long window.
+      assert.deepEqual(delays, [])
+    }
+    {
+      let calls = 0
+      delays.length = 0
+      feishu.client.im.message.create = async () => { calls++; return { code: 230001, msg: 'invalid parameter' } }
+      assert.equal(await feishu.sendText('chat', 'hello'), null)
+      assert.equal(calls, 1)
+      // Text and cards keep the one-minute output grace.
+      assert.deepEqual(delays, [60000])
     }
     let calls = 0
     delays.length = 0
@@ -330,7 +340,8 @@ test('expired token waiters stop output without cancelling the shared refresh or
     }
     try {
       const started = now
-      const upload = feishu.uploadImageKey(png, error => failures.push(error))
+      // The inline (formula) policy: its one-minute window ends while the token refresh is still pending.
+      const upload = feishu.uploadImageKey(png, error => failures.push(error), { inline: true })
       while (!resolveToken) await new Promise(resolve => originalSetTimeout(resolve, 0))
       const shared = feishu.getTenantToken()
       assert.equal(tokenCalls, 1)
@@ -858,7 +869,7 @@ test('uploads retry token failures and rebuild multipart bodies; message retries
   `)
 })
 
-test('file uploads allow five-minute attempts and five retries, including Node timeout errors', async () => {
+test('file uploads allow five-minute attempts and keep retrying until the 32-minute window ends, including Node timeout errors', async () => {
   await runIsolated(`
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
     const { join } = await import('node:path')
@@ -882,7 +893,8 @@ test('file uploads allow five-minute attempts and five retries, including Node t
         globalThis.fetch = async (url, init) => {
           assert.ok(String(url).endsWith('/im/v1/files'))
           const timer = timers.get(init.signal)
-          assert.equal(timer.ms, 300000)
+          // Five minutes per attempt, the last one capped at what is left of the window.
+          assert.equal(timer.ms, Math.min(300000, 1920000 - (now - started)))
           starts.push(now - started)
           forms.push(init.body)
           signals.push(init.signal)
@@ -902,15 +914,16 @@ test('file uploads allow five-minute attempts and five retries, including Node t
           return { code: 0, data: { message_id: 'result' } }
         }
         assert.equal(await feishu.uploadAndSend('chat', path), succeeds)
-        assert.deepEqual(starts, [0, 303000, 611000, 926000, 1241000, 1556000])
-        assert.deepEqual(delays, [3000, 8000, 15000, 15000, 15000])
-        assert.equal(new Set(forms).size, 6)
-        assert.equal(new Set(signals).size, 6)
-        assert.equal(now - started, succeeds ? 1676000 : 1856000)
+        const attempts = succeeds ? 6 : 7
+        assert.deepEqual(starts, [0, 303000, 611000, 926000, 1241000, 1556000, 1871000].slice(0, attempts))
+        assert.deepEqual(delays, [3000, 8000, 15000, 15000, 15000, 15000].slice(0, attempts - 1))
+        assert.equal(new Set(forms).size, attempts)
+        assert.equal(new Set(signals).size, attempts)
+        assert.equal(now - started, succeeds ? 1676000 : 1920000)
         assert.equal(sent.length, 1)
         assert.equal(sent[0].msg_type, succeeds ? 'file' : 'text')
         if (succeeds) assert.equal(JSON.parse(sent[0].content).file_key, 'slow-upload')
-        else assert.match(JSON.parse(sent[0].content).text, /code=23 message=upload attempt 6 timed out/)
+        else assert.match(JSON.parse(sent[0].content).text, /code=23 message=upload attempt 7 timed out/)
       }
     } finally {
       AbortSignal.timeout = originalTimeout
@@ -989,21 +1002,23 @@ test('upload and send exhaustion produce visible errors; invalid files and perma
     try {
       assert.equal(await feishu.uploadAndSend('chat', path), false)
       assert.equal(uploads, 1)
-      assert.equal(sends.length, 6)
+      // The attachment message keeps the upload's long window: 3s, 8s, then every 15s until it closes.
+      assert.equal(sends.length, 130)
       assert.equal(new Set(sends.map(send => send.uuid)).size, 1)
       assert.equal(notices.length, 1)
       assert.match(notices[0], /出站文件发送失败.*report.txt/)
-      assert.deepEqual(delays, [3000, 8000, 15000, 15000, 15000, 4000])
+      assert.deepEqual(delays.slice(0, 3), [3000, 8000, 15000])
+      assert.equal(delays.reduce((sum, delay) => sum + delay, 0), 1920000)
 
       for (const [response, expectedAttempts, expectedWait] of [
-        [() => new Response('busy', { status: 503 }), 6, 56000],
+        [() => new Response('busy', { status: 503 }), 130, 1920000],
         [() => Response.json({ code: 234002, msg: 'unauthorized' }, { status: 401 }), 1, 0],
         [() => Response.json({ code: 234001, msg: 'invalid parameters' }), 1, 0],
         [() => Response.json({ code: 0, data: {} }), 1, 0],
         [() => Response.json({ data: { file_key: 'missing-code' } }), 1, 0],
         [() => new Response('invalid JSON'), 1, 0],
         [() => { throw new DOMException('cancelled', 'AbortError') }, 1, 0],
-        [() => new Response('busy', { status: 429, headers: { 'Retry-After': '120' } }), 6, 600000],
+        [() => new Response('busy', { status: 429, headers: { 'Retry-After': '120' } }), 16, 1920000],
         [() => new Response('busy', { status: 429, headers: { 'Retry-After': '2000' } }), 1, 1920000],
       ]) {
         uploads = 0; notices.length = 0; sends.length = 0; delays.length = 0

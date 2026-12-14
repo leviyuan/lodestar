@@ -17,7 +17,11 @@ function file(bytes: Buffer, name = 'report.bin') {
 }
 
 function deps(fetch: FeishuDriveDeps['fetch'], extra: Partial<FeishuDriveDeps> = {}): FeishuDriveDeps {
-  return { fetch, getToken: async () => 'test-token', retry: async (_label, run) => run(), wait: async () => {}, intervalMs: 0, ...extra }
+  // Answer the reconciliation listing with an empty folder unless a test handles it itself.
+  const withListing: FeishuDriveDeps['fetch'] = (url, init) => new URL(url).pathname === '/open-apis/drive/v1/files' && (init.method ?? 'GET') === 'GET'
+    ? Promise.resolve(Response.json({ code: 0, data: { files: [] } }))
+    : fetch(url, init)
+  return { fetch: withListing, getToken: async () => 'test-token', retry: async (_label, run) => run(), wait: async () => {}, intervalMs: 0, ...extra }
 }
 const folder = { token: 'folder', url: 'https://example.feishu.cn/drive/folder/folder' }
 
@@ -124,6 +128,153 @@ describe('Feishu Drive delivery transport', () => {
     expect(phases.some(phase => phase.includes('/im/'))).toBe(false)
     expect(uploaded[0]).toMatchObject({ token: 'uploaded', url: '' })
     expect(uploaded.at(-1).url).toBe(result.url)
+  })
+
+  test('keeps a large upload alive through a network outage longer than the default retry budget', async () => {
+    const source = Buffer.alloc(24 * 1024 * 1024, 7)
+    const blockSize = 4 * 1024 * 1024
+    const path = file(source)
+    const refused = () => Object.assign(new TypeError('Unable to connect. Is the computer able to access the url?'), { code: 'ConnectionRefused' })
+    let outage = 5
+    const parts = new Set<number>()
+    const policies: Array<{ label: string; recovery: boolean; signal: boolean }> = []
+    const controller = new AbortController()
+    const client = new FeishuDriveClient(deps(async (url, init) => {
+      const endpoint = new URL(url).pathname
+      if (endpoint.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'upload', block_size: blockSize, block_num: 6 } })
+      if (endpoint.endsWith('/upload_part')) {
+        const seq = Number((init.body as FormData).get('seq'))
+        // The link drops mid-file and stays down for more attempts than the default 3.
+        if (seq === 3 && outage-- > 0) throw refused()
+        parts.add(seq)
+        return Response.json({ code: 0 })
+      }
+      if (endpoint.endsWith('/upload_finish')) return Response.json({ code: 0, data: { file_token: 'uploaded' } })
+      if (endpoint.endsWith('/public')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+      if (endpoint.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{ doc_type: 'file', doc_token: 'uploaded', url: 'https://example.feishu.cn/file/uploaded' }] } })
+      throw new Error(`Unexpected endpoint ${endpoint}`)
+    }, { retry: async (label, operation, options) => {
+      policies.push({ label, recovery: !!options?.recovery, signal: options?.signal === controller.signal })
+      // Recovery-window requests retry transient failures without a fixed attempt cap.
+      for (let attempt = 0; ; attempt++) {
+        try { return await operation() } catch (error) {
+          if (!options?.recovery || attempt > 20) throw error
+        }
+      }
+    } }))
+    const result = await client.uploadFile(path, folder, () => {}, controller.signal)
+    expect(result.url).toBe('https://example.feishu.cn/file/uploaded')
+    expect([...parts].sort()).toEqual([0, 1, 2, 3, 4, 5])
+    expect(outage).toBe(-1)
+    // Every Drive request of a delivery gets the long recovery window; only link closing,
+    // mandatory cleanup, ignores the caller's cancellation.
+    const byLabel = (label: string) => policies.filter(item => item.label === label)
+    expect(byLabel('上传交付文件分片').every(item => item.recovery && item.signal)).toBe(true)
+    for (const label of ['准备上传交付文件', '完成交付文件上传', '读取交付文件链接']) expect(byLabel(label)).toEqual([{ label, recovery: true, signal: true }])
+    for (const label of ['关闭交付文件链接分享', '核对交付文件链接分享']) expect(byLabel(label)).toEqual([{ label, recovery: true, signal: false }])
+  })
+
+  const refused = () => Object.assign(new TypeError('Unable to connect. Is the computer able to access the url?'), { code: 'ConnectionRefused' })
+  const retryTransient: FeishuDriveDeps['retry'] = async (_label, operation, options) => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await operation() } catch (error) {
+        if (!options?.recovery || attempt > 20 || !(error instanceof TypeError)) throw error
+      }
+    }
+  }
+  const listing = (files: Array<{ token: string; name: string; type: string; url?: string }>) => Response.json({ code: 0, data: { files } })
+  const unused: FeishuDriveDeps['fetch'] = async () => { throw new Error('unused') }
+
+  test('a lost upload_all response is reconciled from the folder listing instead of uploading a duplicate', async () => {
+    const path = file(Buffer.from('PDF contents'), 'report.pdf')
+    let uploads = 0
+    const files = [{ token: 'older', name: 'report.pdf', type: 'file' }]
+    const listQueries: URLSearchParams[] = []
+    const client = new FeishuDriveClient({ ...deps(unused), fetch: async (url) => {
+      const { pathname, searchParams } = new URL(url)
+      if (pathname === '/open-apis/drive/v1/files') { listQueries.push(searchParams); return listing([...files].reverse()) }
+      if (pathname.endsWith('/upload_all')) {
+        uploads++
+        // The file is created, but the response never comes back.
+        files.push({ token: 'saved', name: 'report.pdf', type: 'file' })
+        throw refused()
+      }
+      if (pathname.endsWith('/public')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+      if (pathname.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{ doc_type: 'file', doc_token: 'saved', url: 'https://example.feishu.cn/file/saved' }] } })
+      throw new Error(`Unexpected endpoint ${pathname}`)
+    }, retry: retryTransient })
+    const result = await client.uploadFile(path, folder, () => {})
+    expect(result).toMatchObject({ token: 'saved', url: 'https://example.feishu.cn/file/saved' })
+    expect(uploads).toBe(1)
+    expect(listQueries).toHaveLength(2)
+    expect(Object.fromEntries(listQueries[0]!)).toEqual({ page_size: '50', order_by: 'CreatedTime', direction: 'DESC', folder_token: folder.token })
+  })
+
+  test('a lost upload_finish response is reconciled, and a replay rejection still finds the finished file', async () => {
+    for (const replay of ['found at once', 'rejected']) {
+      const path = file(Buffer.alloc(21 * 1024 * 1024, 1))
+      const files: Array<{ token: string; name: string; type: string }> = []
+      let finishes = 0, lists = 0
+      const client = new FeishuDriveClient({ ...deps(unused), fetch: async (url) => {
+        const { pathname } = new URL(url)
+        if (pathname === '/open-apis/drive/v1/files') {
+          lists++
+          // When the replay is rejected, the listing lagged behind the first finish.
+          return listing(replay === 'rejected' && lists === 2 ? [] : files)
+        }
+        if (pathname.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'upload', block_size: 4 * 1024 * 1024, block_num: 6 } })
+        if (pathname.endsWith('/upload_part')) return Response.json({ code: 0 })
+        if (pathname.endsWith('/upload_finish')) {
+          if (++finishes === 1) { files.push({ token: 'finished', name: 'report.bin', type: 'file' }); throw refused() }
+          return Response.json({ code: 1061002, msg: 'upload already finished' }, { status: 400 })
+        }
+        if (pathname.endsWith('/public')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+        if (pathname.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{ doc_type: 'file', doc_token: 'finished', url: 'https://example.feishu.cn/file/finished' }] } })
+        throw new Error(`Unexpected endpoint ${pathname}`)
+      }, retry: retryTransient })
+      const result = await client.uploadFile(path, folder, () => {})
+      expect(result.token).toBe('finished')
+      expect(finishes).toBe(replay === 'rejected' ? 2 : 1)
+    }
+  })
+
+  test('without permission to list the folder a lost create is simply sent again', async () => {
+    const path = file(Buffer.from('PDF contents'), 'report.pdf')
+    let uploads = 0
+    const client = new FeishuDriveClient({ ...deps(unused), fetch: async (url) => {
+      const { pathname } = new URL(url)
+      if (pathname === '/open-apis/drive/v1/files') return Response.json({ code: 1061004, msg: 'forbidden' }, { status: 403 })
+      if (pathname.endsWith('/upload_all')) {
+        if (++uploads === 1) throw refused()
+        return Response.json({ code: 0, data: { file_token: 'saved' } })
+      }
+      if (pathname.endsWith('/public')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+      if (pathname.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{ doc_type: 'file', doc_token: 'saved', url: 'https://example.feishu.cn/file/saved' }] } })
+      throw new Error(`Unexpected endpoint ${pathname}`)
+    }, retry: retryTransient })
+    expect((await client.uploadFile(path, folder, () => {})).token).toBe('saved')
+    expect(uploads).toBe(2)
+  })
+
+  test('a lost folder creation is reconciled from the app root listing', async () => {
+    let creates = 0
+    const roots: string[] = []
+    const entries: Array<{ token: string; name: string; type: string; url: string }> = [
+      { token: 'other', name: 'vlog', type: 'file', url: 'https://example.feishu.cn/file/other' },
+    ]
+    const client = new FeishuDriveClient({ ...deps(unused), fetch: async (url) => {
+      const { pathname, searchParams } = new URL(url)
+      if (pathname === '/open-apis/drive/v1/files') { roots.push(searchParams.get('folder_token') ?? 'root'); return listing(entries) }
+      if (pathname.endsWith('/create_folder')) {
+        creates++
+        entries.unshift({ token: 'created', name: 'vlog', type: 'folder', url: 'https://example.feishu.cn/drive/folder/created' })
+        throw refused()
+      }
+      throw new Error(`Unexpected endpoint ${pathname}`)
+    }, retry: retryTransient })
+    expect(await client.createFolder('vlog')).toEqual({ token: 'created', url: 'https://example.feishu.cn/drive/folder/created' })
+    expect(creates).toBe(1)
+    expect(roots).toEqual(['root', 'root'])
   })
 
   test('uses upload_all for a small file and preserves its uploaded identity if metadata fails', async () => {

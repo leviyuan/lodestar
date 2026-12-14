@@ -3,6 +3,14 @@ import { feishuErrorDetails, formatFeishuError } from './feishu-errors'
 
 const RETRY_DELAYS_MS = [1000, 4000]
 const RECOVERY_DELAYS_MS = [3000, 8000, 15000]
+/**
+ * 所有文件上传（聊天附件文件与图片、卡片内嵌图片、通知配图、云空间交付的每个请求）及上传后的附件消息发送
+ * 共用这一恢复窗口：瞬态错误按 3s、8s、之后 15s 退避，不设次数上限，几分钟的断网也能续上；明确的拒绝与
+ * 取消立即结束，不为凑满窗口继续等待。窗口短于飞书消息 uuid 的 1 小时去重期。
+ */
+export const UPLOAD_RECOVERY_MS = 32 * 60_000
+/** 上传单次请求上限，照顾慢上行链路；按剩余窗口裁剪。 */
+export const UPLOAD_REQUEST_TIMEOUT_MS = 5 * 60_000
 const TRANSIENT_HTTP_STATUS = new Set([408, 429, 500, 502, 503, 504])
 const TRANSIENT_NETWORK_CODES = new Set([
   'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN',

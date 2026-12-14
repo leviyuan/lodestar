@@ -437,7 +437,7 @@ interface UploadedFormula {
 const defaultUploader: FormulaUploader = async (filePath) => {
   // 延迟导入：纯解析/PNG 单测不应同步读取真实 Lodestar config 或凭据。
   const { uploadImageKey } = await import('./feishu.ts')
-  return uploadImageKey(filePath)
+  return uploadImageKey(filePath, undefined, { inline: true })
 }
 
 let uploaderIds = new WeakMap<FormulaUploader, number>()
