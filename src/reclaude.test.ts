@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { findReclaude, parseReclaudeStatus, readReclaudeStatus, reclaudePath, selectReclaudeBinding } from './reclaude'
@@ -27,6 +27,23 @@ describe('parseReclaudeStatus', () => {
       { orgId: '9', deviceId: '202', configDir: join('/home/u/.rec', 'claude', 'accounts', '202', 'config') },
     ])
     expect(parsed.current).toBe(parsed.bindings[0]!)
+  })
+
+  test('prefers the existing organisation config and keeps older device directories isolated', () => {
+    const data = join(root, 'mixed-bindings')
+    const accounts = join(data, 'claude', 'accounts')
+    const first = { org_id: 7, device_id: 101 }
+    const second = { org_id: 9, device_id: 101 }
+    const raw = { ...status({ bindings: [first, second], current: second }), global: { data_dir: data, version: 'v1.9.0' } }
+    const legacy = join(accounts, '101', 'config')
+    const org = join(accounts, 'org-9', 'config')
+    mkdirSync(legacy, { recursive: true })
+    expect(parseReclaudeStatus(raw).current?.configDir).toBe(legacy)
+    mkdirSync(org, { recursive: true })
+    const parsed = parseReclaudeStatus(raw)
+    expect(parsed.current).toBe(parsed.bindings[1]!)
+    expect(parsed.current?.configDir).toBe(org)
+    expect(selectReclaudeBinding(parsed, '7').configDir).toBe(legacy)
   })
 
   test('a machine without bindings parses with no current organisation', () => {

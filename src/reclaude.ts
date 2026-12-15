@@ -14,7 +14,7 @@ const STATUS_MAX_BYTES = 4 * 1024 * 1024
 /** 一个组织在本机的绑定；Claude Code 的配置、登录态与会话记录都在它的目录下。 */
 export interface ReclaudeBinding {
   orgId: string
-  /** reclaude 以设备号命名绑定目录。 */
+  /** 同一组织重新绑定设备后，已有进程仍属于旧设备。 */
   deviceId: string
   configDir: string
 }
@@ -71,7 +71,12 @@ function binding(value: unknown, dataDir: string): ReclaudeBinding | null {
   const { org_id: orgId, device_id: deviceId } = value
   const valid = (id: unknown): id is number | string => Number.isSafeInteger(id) || typeof id === 'string' && /^[\w-]+$/.test(id)
   if (!valid(orgId) || !valid(deviceId)) return null
-  return { orgId: String(orgId), deviceId: String(deviceId), configDir: join(dataDir, 'claude', 'accounts', String(deviceId), 'config') }
+  // reclaude 1.9 的实际历史目录已按组织命名，status 仍然同时返回两种 ID。
+  // 只检查该绑定的目录，不创建目录或迁移记录。旧布局继续按设备查找。
+  const accounts = join(dataDir, 'claude', 'accounts')
+  const orgDir = join(accounts, `org-${orgId}`, 'config')
+  const configDir = existsSync(orgDir) ? orgDir : join(accounts, String(deviceId), 'config')
+  return { orgId: String(orgId), deviceId: String(deviceId), configDir }
 }
 
 /** 解析 `reclaude status --check --json`；缺少所需字段时报错，不猜测目录。 */
@@ -90,7 +95,7 @@ export function parseReclaudeStatus(raw: unknown): ReclaudeStatus {
   const bindings = claude.bindings.map(item => binding(item, dataDir)).filter((item): item is ReclaudeBinding => item !== null)
   const current = binding(claude.current, dataDir)
   return { loginState, ...(loginDetail ? { loginDetail } : {}), bindings,
-    current: current && (bindings.find(item => item.deviceId === current.deviceId) ?? current) }
+    current: current && (bindings.find(item => item.orgId === current.orgId && item.deviceId === current.deviceId) ?? current) }
 }
 
 /** 默认跟随 reclaude 的当前组织；配置了 org 时固定使用该组织。 */

@@ -73,7 +73,7 @@ registerTokenSourceFactory({
       modelCatalogState: bin ? { status: 'idle', updatedAt: Date.now() } : { status: 'disabled', updatedAt: Date.now(), error: unavailable },
       ...(bin && binding ? { claudeLauncher: launcherFor(bin, binding), claudeHistoryDir: binding.configDir } : {}),
       // 换组织即换登录态与会话目录：空闲进程须按新绑定重启。
-      modelEnvironmentRevision: () => binding?.deviceId ?? '',
+      modelEnvironmentRevision: () => binding ? JSON.stringify([binding.orgId, binding.deviceId, binding.configDir]) : '',
       spawnEnv(base) {
         if (!binding) throw new Error('reclaude 组织绑定尚未就绪，后台刷新中')
         const env = scrubAnthropicEnv(base)

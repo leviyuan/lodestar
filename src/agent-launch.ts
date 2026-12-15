@@ -84,7 +84,7 @@ function assertClaudeHistoryReachable(source: TokenSource, launch: ConversationL
 }
 
 /** reclaude keeps each organization's binding directory side by side
- * (`<data>/claude/accounts/<device>/config`, see `parseReclaudeStatus`); a record in a sibling
+ * (`<data>/claude/accounts/org-<id>/config` or the older device layout, see `parseReclaudeStatus`); a record in a sibling
  * binding was written under another organization of the same reclaude. */
 function otherBindingRecorded(own: string, recorded: (configDir: string) => boolean): boolean {
   const binding = dirname(own)
