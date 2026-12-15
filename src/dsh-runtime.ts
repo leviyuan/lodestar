@@ -177,8 +177,9 @@ export class DshRuntime extends EventEmitter {
       { id: 'approval', config: { policy: 'ask' } },
       { id: 'permission', config: { defaultPreset: 'lodestar', presets: { lodestar: { sandbox: 'danger-full-access', approval: 'ask' } } } },
       // Keep native descendants able to delegate when DSH changes its default depth limit.
-      { id: 'tool-subagent', config: { provider: 'spawn', toolName: 'subagent', backgroundMode: 'continuable', maxDepth: 'provider-managed' } },
-      { id: 'tool-subagent-fork', config: { provider: 'fork', toolName: 'subagent_fork', backgroundMode: 'one-shot', maxDepth: 'provider-managed' } },
+      // 0.3 always runs delegated children in the background and removed `backgroundMode`.
+      { id: 'tool-subagent', config: { provider: 'spawn', toolName: 'subagent', maxDepth: 'provider-managed' } },
+      { id: 'tool-subagent-fork', config: { provider: 'fork', toolName: 'subagent_fork', maxDepth: 'provider-managed' } },
       // DSH supplies working-directory context; newer releases no longer register {{cwd}}.
       { id: 'system-prompt', config: { personaPrefix: 'You are a coding agent powered by {{model}}.', personaSuffix: '' } },
       { id: 'skill-filesystem', config: { includeDefaultRoots: true, ...(opts.managedSkillDir ? { customSkillDirs: [opts.managedSkillDir] } : {}) } },

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, LlmCallConfig, MessageId } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -19,6 +19,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-shell-env'
 import type {} from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-subagent'
 import type { DshOpenOptions } from './dsh-protocol.ts'
 import { DSH_PROTOCOL_VERSION } from './dsh-protocol.ts'
 
@@ -61,6 +62,17 @@ export function apply(ctx: Context): void {
     if (!root || closing) throw new Error('DSH session is not open')
     return root.agent
   }
+  // 0.3 fixes each step's route from the native model selection before
+  // `agent/request` and fails a step whose request proposes another route, so the
+  // staged choice is recorded natively (an equal choice appends nothing). Session
+  // appends cannot reenter, so this never runs inside a `session/event` listener.
+  const applySelection = (agent: Agent, config: LlmCallConfig): void => {
+    const next: ModelSelection = { provider: config.provider, model: config.model,
+      ...(config.reasoningEffort === undefined ? {} : { reasoningEffort: config.reasoningEffort }) }
+    const now = agent.model.current()
+    if (now?.provider === next.provider && now.model === next.model && now.reasoningEffort === next.reasoningEffort) return
+    agent.model.select(next)
+  }
   const delegationContext = process.env.DSH_LODESTAR_AGENT_CONTEXT
   delete process.env.DSH_LODESTAR_AGENT_CONTEXT
   ctx.shellEnv.register({ name: 'lodestar-agent',
@@ -93,8 +105,9 @@ export function apply(ctx: Context): void {
     if (inputId && event.type === 'user/message') steeringInputs.delete(event.data.id)
     notify('session.event', { sessionId: session.id, event, ...(inputId ? { inputId } : {}) })
     if (session.id === rootId && event.type === 'turn/start') {
-      turnRoute = selected
-      if (root) Object.assign(root.agent.options, selected)
+      // The native selection fixed for this turn; Lodestar changes stay staged.
+      const current = root?.agent.model.current()
+      turnRoute = current ? { ...current } : selected
       activeTurn = event.data.turn
       turnFailure = undefined
     }
@@ -116,9 +129,12 @@ export function apply(ctx: Context): void {
     if (agent.session.id === rootId) turnFailure = message
     notify('agent.error', { sessionId: agent.session.id, message })
   })
+  // 0.3 dispatches agent/created serially; listeners must return undefined or a Promise.
   ctx.on('agent/created', ({ agent }) => {
-    if (agent.session.id === rootId) return
-    notify('subagent.started', { sessionId: agent.session.id, parentSessionId: agent.session.header.parentSession })
+    if (agent.session.id !== rootId) {
+      notify('subagent.started', { sessionId: agent.session.id, parentSessionId: agent.session.header.parentSession })
+    }
+    return undefined
   })
   ctx.on('agent/disposed', ({ agent }) => {
     if (agent.session.id !== rootId) notify('subagent.disposed', { sessionId: agent.session.id })
@@ -180,9 +196,10 @@ export function apply(ctx: Context): void {
         if (context.scope !== agent) return assembly
         return { ...assembly, variables: { ...assembly.variables, provider: turnRoute!.provider, model: turnRoute!.model } }
       })
-      agentCtx.on('agent/request', async (payload, next) => {
-        const resolved = await next()
-        return payload.agent === agent ? { ...resolved, ...turnRoute } : resolved
+      // A Lodestar model change takes effect from the next root turn. Record it as the
+      // turn stops (outside any session append); idle changes apply immediately.
+      agentCtx.on('agent/turn-stopping', payload => {
+        if (payload.agent === agent && selected) applySelection(agent, selected)
       })
       if (input.allowUserInput === false) agentCtx.tools.restrict({ deny: ['ask_user_question'] })
       if (input.allowedTools) agentCtx.tools.restrict({ allow: input.allowedTools })
@@ -227,6 +244,8 @@ export function apply(ctx: Context): void {
       }
       await ctx.sessionPersistence.flush()
       lifecycle.signal.throwIfAborted()
+      // A resumed or forked log keeps its recorded choice; Lodestar's selection is explicit.
+      applySelection(root.agent, selected)
       return { sessionId: rootId, models: await catalog([input.model]) }
     } catch (error) {
       // Keep a successfully acquired handle available for shutdown after failure.
@@ -290,8 +309,9 @@ export function apply(ctx: Context): void {
         return rows.sort((a, b) => b.ts - a.ts)
       }
       case 'session/model': {
-        live()
+        const agent = live()
         selected = await route(params.model, params.effort)
+        if (agent.status === 'idle') applySelection(agent, selected)
         return {}
       }
       case 'session/prompt': {
@@ -315,6 +335,9 @@ export function apply(ctx: Context): void {
         if (closing || generation !== inputGeneration) throw new Error('DSH prompt cancelled before submission')
         if (isSteering && !acceptsSteering()) return { accepted: false }
         const message = createUserMessage({ content: content as ContentBlock[], source: { kind: 'user' } })
+        // Input on an idle agent opens a new turn: it must use the staged choice
+        // even when the previous turn ended without stopping (cancel or failure).
+        if (agent.status === 'idle' && selected) applySelection(agent, selected)
         const delivery = params.mode === 'auto' ? agent.status === 'running' ? 'steer' : 'queue' : params.mode
         if (delivery === 'steer') {
           if (isSteering) steeringInputs.set(message.id, params.inputId)
@@ -360,12 +383,11 @@ export function apply(ctx: Context): void {
         for (const pending of questions.values()) pending.reject(new Error('DSH shutdown'))
         questions.clear()
         if (root) {
-          for (const agent of ctx.agents.list()) {
-            if (agent === root.agent || ctx.agents.isOwnedBy(agent.id, root.agent)) {
-              agent.cancel(Object.freeze({ kind: 'disposed' as const }))
-            }
-          }
-          await root.dispose()
+          root.agent.cancel(Object.freeze({ kind: 'disposed' as const }))
+          // The subagent service owns runtime tree membership: drain the root's
+          // whole tree (live members and pending startup) before disposing it.
+          try { await ctx.get('subagents')?.drainDescendants([root.agent]) }
+          finally { await root.dispose() }
         }
         await settling
         await ctx.sessionPersistence.flush()

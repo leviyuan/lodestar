@@ -170,7 +170,9 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('verify the shared official account endpoint')
     expect(await done).toMatchObject({ is_error: false })
     expect(f.requests).toHaveLength(1)
-    expect((await readFile(requestsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))).toEqual([
+    // 0.3 also reads the official model catalog; only the protocol endpoint is asserted.
+    const urls: string[] = (await readFile(requestsPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(urls.filter(url => url !== 'https://api.deepseek.com/models')).toEqual([
       f.protocols[0] === 'chat-completions'
         ? 'https://api.deepseek.com/chat/completions'
         : 'https://api.deepseek.com/anthropic/v1/messages',
@@ -259,6 +261,8 @@ describe('DSH native runtime through Lodestar bridge', () => {
     done = nextResult(resumed); resumed.sendUserText('recall the lighthouse')
     expect(await done).toMatchObject({ is_error: false })
     expect(JSON.stringify(f.requests[3].messages)).toContain('remember the GLM lighthouse')
+    // The resumed log recorded `max`; Lodestar's explicit resume selection wins.
+    expectRequestEffort(f.requests[3], f.protocols[3]!, 'low')
     expect(f.requests.every(body => body.model === 'glm-5.3')).toBe(true)
   }, 30_000)
 
@@ -304,6 +308,41 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(store.active[0].steps.some(step => step.brief.includes('background-proof'))).toBe(true)
     expect(store.active[0].description).toBe('Background child probe')
     expect(store.active[0].title).toBe('Background child probe')
+  }, 30_000)
+
+  test('shutdown drains a live native subagent tree before disposing the root', async () => {
+    const childStarted = gate()
+    const hold = gate()
+    let parentRequests = 0
+    const f = await fixture(async body => {
+      if (requestUserTexts(body).some(text => text.startsWith('blocked-child-probe'))) {
+        childStarted.release()
+        await hold.promise
+        return completion({ content: 'child released after shutdown' })
+      }
+      parentRequests++
+      if (parentRequests === 1) return completion({ tool_calls: [{ index: 0, id: 'blocked-spawn', type: 'function', function: {
+        name: 'subagent', arguments: JSON.stringify({ description: 'Blocked child probe', prompt: 'blocked-child-probe', run_in_background: true }),
+      } }] }, 'tool_calls')
+      return completion({ content: 'parent-released' })
+    })
+    cleanups.push(async () => hold.release())
+    const proc = f.processFor()
+    await proc.initializationPromise()
+    const parentDone = nextResult(proc)
+    proc.sendUserText('start a child that stays busy')
+    expect(await parentDone).toMatchObject({ is_error: false })
+    await childStarted.promise
+    const exited = new Promise<any>(resolve => proc.once('exit', resolve))
+    const requests = spyOn((proc as any).runtime, 'request')
+    try {
+      await proc.kill()
+      const shutdown = requests.mock.calls.findIndex(call => call[0] === 'shutdown')
+      expect(shutdown).toBeGreaterThanOrEqual(0)
+      // The bridge must stop the native tree itself; a failed shutdown RPC only ends in a forced exit.
+      expect(await requests.mock.results[shutdown]!.value).toEqual({})
+    } finally { requests.mockRestore() }
+    expect(await exited).toBeDefined()
   }, 30_000)
 
   test('subagent descriptor names the child task instead of the bridge placeholder', async () => {
@@ -537,9 +576,19 @@ describe('DSH native runtime through Lodestar bridge', () => {
     const result = nextResult(proc)
     proc.sendUserText('call a tool with broken arguments')
     expect(await result).toMatchObject({ is_error: false })
+    // DSH 0.3 classifies the call as INVALID_TOOL_ARGUMENTS and retries the request
+    // natively, so the malformed call never becomes a tool call.
+    expect(f.requests).toHaveLength(2)
+    expect(uses).toEqual([])
+    expect(results).toEqual([])
+    expect(errors).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+    // A recorded native call with unparseable arguments is still shown raw.
+    ;(proc as any).runtime.emit('notification', { method: 'session.event', params: {
+      sessionId: proc.sessionId,
+      event: { type: 'tool/call', seq: 1_000, time: Date.now(), data: { callId: 'call-malformed', name: 'bash', arguments: malformed } },
+    } })
     expect(uses).toEqual([{ id: 'call-malformed', name: 'Bash', input: { raw: malformed }, parentToolUseId: null }])
-    expect(results).toHaveLength(1)
-    expect(results[0]).toMatchObject({ tool_use_id: 'call-malformed', is_error: true })
     expect(errors).toEqual([])
     expect(proc.isAlive()).toBe(true)
   }, 30_000)
@@ -1093,6 +1142,7 @@ describe('DSH native runtime through Lodestar bridge', () => {
     let rootRequests = 0
     let childRequests = 0
     let grandchildRequests = 0
+    const rootNotified = gate()
     const f = await fixture((body, _count, protocol) => {
       const grandchild = requestUserTexts(body).some(text => text.startsWith('grandchild-scope-check'))
       if (grandchild) {
@@ -1118,6 +1168,9 @@ describe('DSH native runtime through Lodestar bridge', () => {
         return completion({ content: 'child-finished' })
       }
       rootRequests++
+      // DSH 0.3 runs every delegated child in the background: its completion notice reaches
+      // the root inside a still-running turn or wakes the idle root for a continuation turn.
+      if (requestUserTexts(body).includes('child-finished')) rootNotified.release()
       if (rootRequests === 1) return completion({ tool_calls: [{ index: 0, id: 'spawn-child', type: 'function', function: {
         name: 'subagent', arguments: JSON.stringify({ description: 'Check scoped child', prompt: 'child-scope-check', run_in_background: false }),
       } }] }, 'tool_calls')
@@ -1152,10 +1205,11 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('delegate a scoped task')
     expect(await result).toMatchObject({ is_error: false })
     await descendantsDone
+    await rootNotified.promise
     expect(childRequests).toBe(3)
     expect(grandchildRequests).toBe(1)
     expect(background).toHaveLength(2)
-    expect(rootText.join('')).toBe('root-finished')
+    expect(rootText.join('')).toMatch(/^(root-finished)+$/)
     expect(toolResults.find(result => result.tool_use_id === 'child-shell')).toMatchObject({ is_error: false })
     expect(JSON.stringify(toolResults)).toContain('child-context-inherited')
   }, 30_000)
