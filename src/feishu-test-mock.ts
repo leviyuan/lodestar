@@ -267,6 +267,7 @@ mock.module('./feishu', () => ({
   },
   urgentApp: async (messageId: string, openIds: string[]) => {
     urgentPushes.push([messageId, openIds])
+    return true
   },
   bindSessionResumeChecked: (sessionName: string, sessionIdOrRef: string | { sessionId: string; provider: string }, provider?: string) => {
     if (resumeWriteError) throw resumeWriteError

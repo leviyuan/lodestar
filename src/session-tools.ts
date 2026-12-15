@@ -8,7 +8,7 @@
 import type { Session } from './session'
 import type { TurnState } from './session-types'
 import { statSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { basename, isAbsolute } from 'node:path'
 import { normalizeOutboundPath } from './outbound-markers'
 import * as cardkit from './cardkit'
 import * as cards from './cards'
@@ -409,19 +409,22 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
   const byCard = turn.imageDeliveryInflight ??= new Map()
   const tasks = byCard.get(cardId) ?? new Set<Promise<void>>()
   byCard.set(cardId, tasks)
+  const { signal, release } = s.registerImageDelivery()
   const failures: string[] = []
   const task = (async () => {
     const overImageApiLimit = bytes !== undefined && bytes > feishu.MAX_IMAGE_UPLOAD_BYTES
     let imageKey: string | null = null
     if (!overImageApiLimit) {
       try {
-        imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatFeishuError(error)}`) })
+        imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatFeishuError(error)}`) }, { signal })
       }
       catch (error) {
+        signal.throwIfAborted()
         failures.push(`图片上传：${formatFeishuError(error)}`)
         logError('session-tools: generated image upload failed', error)
       }
     }
+    signal.throwIfAborted()
     if (imageKey) {
       let landed = false
       try {
@@ -437,14 +440,17 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
         turn.outboundSentPaths.add(path)
         return
       }
+      signal.throwIfAborted()
       logDiagnostic('session-tools: generated image requires separate delivery')
     }
     // The user explicitly prefers a separate image when embedding is unavailable;
     // images above Feishu's 10 MiB image-API cap (up to 30 MiB) go through uploadAndSend's file endpoint.
     let sendFailure: unknown
     const sent = imageKey
-      ? await feishu.sendImage(s.chatId, imageKey, error => { sendFailure = error }) !== null
-      : await feishu.uploadAndSend(s.chatId, path)
+      ? await feishu.sendImage(s.chatId, imageKey, error => { sendFailure = error }, signal) !== null
+      : await feishu.uploadAndSend(s.chatId, path, signal)
+    release()
+    if (!sent) signal.throwIfAborted()
     if (sent) turn.outboundSentPaths.add(path)
     else logDiagnostic('session-tools: generated image delivery failed')
     if (!sent && imageKey) failures.push(`图片发送：${formatFeishuError(sendFailure)}`)
@@ -470,11 +476,17 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       await feishu.sendText(s.chatId, `❌ 生成图片发送失败：${failures.join('\n')}`)
     }
   })().catch(async error => {
+    if (signal.aborted) {
+      turn.cancelledImages ??= []
+      turn.cancelledImages.push(basename(path))
+      return
+    }
     logError('session-tools: generated image delivery failed', error)
     await feishu.sendText(s.chatId, `❌ 生成图片发送失败：${[...new Set([...failures, formatFeishuError(error)])].join('\n')}`)
   })
   tasks.add(task)
   void task.finally(() => {
+    release()
     tasks.delete(task)
     if (!tasks.size) byCard.delete(cardId)
   }).catch(error => logError('session-tools: generated image failure notice failed', error))

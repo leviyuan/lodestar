@@ -35,11 +35,22 @@ function fixture(overrides: Partial<FileDeliveryDeps> = {}, request: FileDeliver
 }
 
 describe('cloud file delivery receipts', () => {
+  test('separate requests for the same path publish both files even while the first is queued', async () => {
+    const f = fixture()
+    const path = '/tmp/report.pdf'
+    f.batch.add(path)
+    f.batch.add(path)
+    expect(await f.batch.finish()).toEqual([path, path])
+    expect(f.cards[0].files.map(file => file.file?.url)).toEqual([
+      'https://example.feishu.cn/file/1', 'https://example.feishu.cn/file/2',
+    ])
+    expect(f.folderCount()).toBe(1)
+  })
+
   test('one turn publishes one independent card and grants management only to its initiator', async () => {
     const f = fixture()
     f.batch.add('/tmp/report.pdf')
     f.batch.add('/tmp/video.mp4')
-    f.batch.add('/tmp/report.pdf')
     const firstFinish = f.batch.finish()
     expect(f.batch.finish()).toBe(firstFinish)
     expect(await firstFinish).toEqual(['/tmp/report.pdf', '/tmp/video.mp4'])

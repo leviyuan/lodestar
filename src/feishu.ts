@@ -274,7 +274,8 @@ async function fetchFeishuJson(input: string, init: RequestInit, label: string):
 let cachedToken = ''
 let tokenExpiry = 0
 let tokenInFlight: Promise<string> | null = null
-export async function getTenantToken(recovery?: FeishuRecoveryWindow): Promise<string> {
+export async function getTenantToken(recovery?: FeishuRecoveryWindow, cancel?: AbortSignal): Promise<string> {
+  cancel?.throwIfAborted()
   recovery?.timeoutMs(RAW_FETCH_TIMEOUT_MS)
   if (cachedToken && Date.now() < tokenExpiry) return cachedToken
   tokenInFlight ??= (async () => {
@@ -293,7 +294,8 @@ export async function getTenantToken(recovery?: FeishuRecoveryWindow): Promise<s
   // Only stop this caller's read-only wait. The shared refresh retains its own
   // timeout and may still provide a token to other callers after this deadline.
   const pending = tokenInFlight
-  const signal = AbortSignal.timeout(recovery.timeoutMs(60_000))
+  const deadline = AbortSignal.timeout(recovery.timeoutMs(60_000))
+  const signal = cancel ? AbortSignal.any([deadline, cancel]) : deadline
   return new Promise<string>((resolve, reject) => {
     const onTimeout = (): void => {
       try { recovery.timeoutMs(1) }
@@ -2040,24 +2042,30 @@ export async function deleteReaction(messageId: string, reactionId: string): Pro
  *   230012 — message not sent by this bot
  *   230023 — recipient has 200 unread urgent already
  *   230052 — missing scope / chat restricts urgent */
-export async function urgentApp(messageId: string, openIds: string[]): Promise<void> {
-  if (!messageId) { log('feishu urgent delivery missing message'); return }
-  if (openIds.length === 0) { log('feishu urgent delivery missing recipients'); return }
-  if (!isFeishuPathId(messageId)) { log('feishu urgent delivery invalid message'); return }
+export async function urgentApp(messageId: string, openIds: string[], stillRelevant?: () => boolean): Promise<boolean> {
+  if (!messageId) { log('feishu urgent delivery missing message'); return false }
+  if (openIds.length === 0) { log('feishu urgent delivery missing recipients'); return false }
+  if (!isFeishuPathId(messageId)) { log('feishu urgent delivery invalid message'); return false }
   const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/urgent_app?user_id_type=open_id`
   try {
     // Callers fire this without awaiting it; a failed token refresh must be logged here
     // like every other delivery failure instead of surfacing as an unhandled rejection.
-    const token = await getTenantToken()
-    const res = await rawFetch(url, {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id_list: openIds }),
+    const body = JSON.stringify({ user_id_list: openIds })
+    const json = await withFeishuRetry('urgentApp', async () => {
+      const token = await getTenantToken()
+      // 等待令牌或重试期间，后续轮次可能已经接手汇报。过时的加急不再发送。
+      if (stillRelevant && !stillRelevant()) return null
+      return fetchFeishuJson(url, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body,
+      }, 'urgentApp')
     })
-    const json = await readFeishuResponse(res, `urgentApp ${messageId}`)
-    const invalid = json.data?.invalid_user_id_list ?? []
-    if (invalid.length) log('feishu urgent delivery partially rejected')
-  } catch (e) { logError('feishu urgent delivery failed', e) }
+    if (!json) { log('feishu urgent delivery superseded'); return false }
+    if (json.data?.invalid_user_id_list?.length) { log('feishu urgent delivery partially rejected'); return false }
+    log('feishu urgent delivery accepted')
+    return true
+  } catch (e) { logError('feishu urgent delivery failed', e); return false }
 }
 
 /** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
@@ -2415,7 +2423,7 @@ async function uploadMultipart(
 ): Promise<string> {
   const label = `upload${type === 'image' ? 'Image' : 'File'}`
   const upload = async (recovery: FeishuRecoveryWindow): Promise<string> => {
-    const token = await getTenantToken(recovery)
+    const token = await getTenantToken(recovery, signal)
     signal?.throwIfAborted()
     // Rebuild the multipart body; the immutable Blob can be reused.
     const form = new FormData()
@@ -2455,8 +2463,9 @@ async function uploadMultipart(
  * a standalone image message. `inline` (formula images in a streaming card) keeps the
  * one-minute output policy; everything else gets the long upload window. */
 export async function uploadImageKey(
-  filePath: string, onFailure?: (error: unknown) => void, options: { inline?: boolean } = {},
+  filePath: string, onFailure?: (error: unknown) => void, options: { inline?: boolean; signal?: AbortSignal } = {},
 ): Promise<string | null> {
+  options.signal?.throwIfAborted()
   let file: Blob
   try {
     file = await readUploadFile(filePath, MAX_IMAGE_UPLOAD_BYTES)
@@ -2466,8 +2475,9 @@ export async function uploadImageKey(
     onFailure?.(e)
     return null
   }
-  try { return await uploadMultipart(filePath, 'image', file, undefined, options.inline === true) }
+  try { return await uploadMultipart(filePath, 'image', file, options.signal, options.inline === true) }
   catch (error) {
+    options.signal?.throwIfAborted()
     onFailure?.(error)
     return null
   } // Final upload diagnostics are logged by withFeishuRetry.

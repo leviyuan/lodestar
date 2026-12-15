@@ -243,6 +243,6 @@ Antigravity CLI（`agy`）是 Google 的命令行 Agent。Lodestar 只调用运�
 - 模型目录显示 `MISS` 并提示 `authentication required`：在运行 Lodestar 的本机执行一次 `agy` 登录，或配置 API Key 模式，等待后台刷新（约 5 分钟）。
 - 使用 API Key 模式时，`GEMINI_API_KEY` 必须出现在 Lodestar 服务进程的环境里（Lodestar 原样传给 agy，但不管理它）。
 
-**当前限制**：Antigravity CLI 本身不能分叉或回退会话（无头模式拒绝 `/fork`、`/rewind`，官方 ACP 服务也没有 fork 能力），所以 `fk`、`bk` 不可用，`rs` 只能就地续接而不能另建分支。agy 自己唤醒的那段输出没有原生的结束信号，唤醒卡在约 8 秒没有新输出后收尾，也没有这段的 token 用量（显示 `MISS`）。官方 ACP 不提供子 Agent 的过程与结果、网页搜索结果和后台任务管理的返回内容，卡片只显示调用本身；子 Agent 何时结束同样不报，按包含它的那一轮结束结算（agy 自己唤醒时启动的子 Agent，按之后一次唤醒推断为已结束，并在任务卡上写明是推断）。项目 `.mcp.json` 里的 http/sse 服务需要 agy 声明支持，否则启动时明确报错。Lodestar 不安装或更新 agy，由 agy 自行管理。实现细节见[后端说明](claude-agent-backend.md#antigravity-cli-后端)。
+**当前限制**：Antigravity CLI 本身不能分叉或回退会话（无头模式拒绝 `/fork`、`/rewind`，官方 ACP 服务也没有 fork 能力），所以 `fk`、`bk` 不可用，`rs` 只能就地续接而不能另建分支。agy 自己唤醒的那段输出没有原生的结束信号，正文会先写上卡，汇报期间约 2 分钟没有新活动才收尾。若本轮刚启动了还在运行的非常驻后台命令或子 Agent，约 8 秒没有新活动就先收卡，等后台完成再通知。唤醒本身没有 token 用量（显示 `MISS`）。官方 ACP 不提供子 Agent 的过程与结果、网页搜索结果和后台任务管理的返回内容，卡片只显示调用本身；子 Agent 何时结束同样不报，按包含它的那一轮结束结算（agy 自己唤醒时启动的子 Agent，按之后一次唤醒推断为已结束，并在任务卡上写明是推断）。项目 `.mcp.json` 里的 http/sse 服务需要 agy 声明支持，否则启动时明确报错。Lodestar 不安装或更新 agy，由 agy 自行管理。实现细节见[后端说明](claude-agent-backend.md#antigravity-cli-后端)。
 
 手动修改配置后需重启 daemon；群内账号启用和模型补录会自行重载相关配置。模型路由、配置优先级和后端差异见 [后端说明](claude-agent-backend.md)。

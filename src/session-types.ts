@@ -62,6 +62,8 @@ export interface TurnState {
   }>
   /** Generated images finish uploading/rendering before their owning card closes. */
   imageDeliveryInflight?: Map<string, Set<Promise<void>>>
+  /** 等待原轮次收尾时和其他取消提示一起处理，群解散时不再发消息。 */
+  cancelledImages?: string[]
   /** Current turn plan as reported by Codex app-server
    * turn/plan/updated. Deltas are only for the pre-authoritative
    * planning draft shown before this structure lands. */

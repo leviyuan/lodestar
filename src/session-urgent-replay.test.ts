@@ -88,6 +88,51 @@ test('background Bash: the resume turn reporting it gets the only push', async (
   } finally { session.dispose() }
 })
 
+test('task_notification replaces the earlier completion timer and duplicate events do not extend it', async () => {
+  const { session, feed } = setup()
+  try {
+    await userTurn(session, feed, [...launch('b1', 'tu1'), text('launched'), result()])
+    const [updated, notification] = done('b1', 'tu1')
+    await feed([updated])
+    const short = session.completionNoticeTimer
+    expect(short).not.toBeNull()
+    expect(session.completionNoticeGraceMs).toBe(10_000)
+    await feed([notification])
+    const grace = session.completionNoticeTimer
+    expect(grace).not.toBeNull()
+    expect(grace).not.toBe(short)
+    expect(session.completionNoticeGraceMs).toBe(45_000)
+    await feed([notification, level([])])
+    expect(session.completionNoticeTimer).toBe(grace)
+    const report = await resumeTurn(session, feed, [], [text('done'), result()])
+    expect(urgentPushes).toEqual([[report, ['ou_user']]])
+  } finally { session.dispose() }
+})
+
+for (const scenario of ['new user turn', 'expired', 'more work'] as const) {
+  test(`a previous idle notice cannot suppress a later report after ${scenario}`, async () => {
+    const { session, feed } = setup()
+    try {
+      const first = await userTurn(session, feed, [...launch('b1', 'tu1'), text('launched'), result()])
+      await feed([...done('b1', 'tu1'), level([])])
+      session.clearCompletionNoticeTimer()
+      await session.deliverCompletionNotice()
+      expect(urgentPushes).toEqual([[first, ['ou_user']]])
+      expect(session.taskEndNotice.expiresAt).toBeGreaterThan(Date.now())
+      if (scenario === 'new user turn') {
+        await userTurn(session, feed, [text('next answer'), result()])
+        expect(session.taskEndNotice).toBeNull()
+      }
+      if (scenario === 'expired') session.taskEndNotice.expiresAt = Date.now() - 1
+      const before = urgentPushes.length
+      const tools = scenario === 'more work' ? [toolUse('read', 'Read', { file_path: '/tmp/x' }), toolResult('read')] : []
+      await feed([init, ...tools, text('report'), result()])
+      await until(() => idle(session))
+      expect(urgentPushes.slice(before)).toEqual([[session.lastClosedTurnMessageId, ['ou_user']]])
+    } finally { session.dispose() }
+  })
+}
+
 test('background subagent (with its own foreground command): the resume turn gets the only push', async () => {
   const { session, feed } = setup()
   try {

@@ -3,10 +3,23 @@ import { existsSync, linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths } from './outbound-markers'
+import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths, sendMarkerTail } from './outbound-markers'
 import { CONFIG_FILE } from './paths'
 
 describe('outbound send markers', () => {
+  test('timer flush waits for a marker split at any character and forgets an incomplete line', () => {
+    let tail = ''
+    for (const character of '[[send: /tmp/report[1].pdf]') {
+      tail = sendMarkerTail(tail + character)
+      expect(tail).not.toBe('')
+      expect(tail.length).toBeLessThanOrEqual(8)
+    }
+    expect(sendMarkerTail(tail + ']')).toBe('')
+    expect(sendMarkerTail(tail + '\nnext')).toBe('')
+    expect(sendMarkerTail('first [[send: /a]] then [[se')).toBe('[[se')
+    expect(sendMarkerTail('[[ordinary]]')).toBe('')
+  })
+
   test('extracts paths that contain square brackets', () => {
     const text = '[[send: /home/leviyuan/mmo[avatar]/client/assets/avatar_demo/avatar_contact_sheet.png]]'
 

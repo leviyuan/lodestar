@@ -25,7 +25,7 @@ import { extname, isAbsolute, join } from 'node:path'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgyReasoningEffort } from './agent-process'
 import { AnswerNotRepresentableError, isAgyReasoningEffort, NothingToCompactError } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
-import { AGY_SAFE_ARG, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
+import { AGY_SAFE_ARG, AGY_WAKE_GRACE_MS, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
 import { AgyAcpClosedError, AgyAcpConnection, AgyAcpRpcError, AgyAcpTimeoutError, type AcpId } from './agy-acp'
 import { rememberAgyTier } from './agy-usage'
 import type { CodexResultMeta, CodexUsage, TurnPlanStep } from './codex-process'
@@ -34,6 +34,7 @@ import type { ConversationLaunch } from './conversation'
 import { validateConversationLaunch } from './conversation'
 import { ensureDataDir, logDiagnostic, logError } from './log'
 import { DATA_DIR } from './paths'
+import { sendMarkerTail } from './outbound-markers'
 
 /**
  * agy 本身没有分叉或回退：实测 1.5.20 无头模式（`-p`）以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`
@@ -69,8 +70,9 @@ const TIMING = {
    * 若某些模型或网关未发 `usage_update`，只要仍有后台命令、定时任务、子 Agent 或未收尾工具占着回合，正文停止增量这么久也收尾上卡。
    */
   backgroundTextFlushMs: 1_500,
-  /** 回合外的自行唤醒（没有 prompt，也就没有结束信号）：这么久没有新输出、也没有在等的提问与前台工具即视为本轮结束。 */
-  autonomousQuietMs: 8_000,
+  /** 回合外的自行唤醒没有 prompt，也没有结束信号。后台接手等待时可以先收卡，汇报期间留够下一步模型调用时间。 */
+  autonomousQuietMs: AGY_WAKE_GRACE_MS,
+  backgroundQuietMs: 8_000,
 }
 
 export interface AgySpawnOptions {
@@ -186,6 +188,7 @@ interface AgyTurn {
   quietTimer: ReturnType<typeof setTimeout> | null
   textFlushTimer: ReturnType<typeof setTimeout> | null
   textBlock: string | null
+  markerTail: string
   blockSeq: number
   thinking: boolean
   thoughtChars: number
@@ -765,7 +768,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
    * 已转入后台的命令（toolCallId → 说明）。它的结束（completed/failed）可能在本轮、之后的回合或回合之外到达，
    * 届时结算任务卡上的后台任务行；也是 `backgroundProcessCount` 的来源。
    */
-  private readonly backgroundCommands = new Map<string, { description: string }>()
+  private readonly backgroundCommands = new Map<string, { description: string; daemon: boolean }>()
   /** 仍在登记中的定时任务（已提前收尾工具行的 schedule）：回合外的唤醒据此判断是不是定时触发。 */
   private readonly activeSchedules = new Map<string, { description: string; prompt: string | null }>()
   /** 已提前收尾工具行（转入后台、定时登记）或已经结算过的工具：同一 toolCallId 迟到的更新不再开新行，也不触发唤醒卡。 */
@@ -1441,7 +1444,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       seq: ++this.turnSeq, child, startedAt: Date.now(), native: autonomous, autonomous, absorbing: 0, absorbedSteer: null,
       inferSubagentsDone: false,
       prompts: [], interrupted: false,
-      settled: false, cancelTimer: null, quietTimer: null, textFlushTimer: null, textBlock: null, blockSeq: 0,
+      settled: false, cancelTimer: null, quietTimer: null, textFlushTimer: null, textBlock: null, markerTail: '', blockSeq: 0,
       thinking: false, thoughtChars: 0,
       batchEndPending: false, itemSeq: 0, tools: new Map(),
     }
@@ -1458,7 +1461,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     this.turn = turn
     this.lastResult = emptyResult()
     this.lastUsage = null
-    const hint = this.wakeHint && Date.now() - this.wakeHint.at <= 120_000 ? this.wakeHint : null
+    const hint = this.wakeHint && Date.now() - this.wakeHint.at <= AGY_WAKE_GRACE_MS ? this.wakeHint : null
     this.wakeHint = null
     turn.inferSubagentsDone = !hint
     const schedule = [...this.activeSchedules.values()].at(-1)
@@ -1476,7 +1479,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private armQuiet(turn: AgyTurn): void {
     if (!turn.autonomous || turn.settled || turn.prompts.length) return
     if (turn.quietTimer) clearTimeout(turn.quietTimer)
-    const quiet = this.timing.autonomousQuietMs
+    // 只有本轮刚交给后台的工作能接手通知。普通工具之间、仅有常驻服务时都可能还在等下一步模型输出。
+    const waiting = [...this.backgroundCommands].some(([id, task]) => !task.daemon && turn.tools.has(id))
+      || [...this.subagents.values()].some(task => !task.settled && task.wakeSeq === turn.seq)
+    const quiet = waiting ? Math.min(this.timing.backgroundQuietMs, this.timing.autonomousQuietMs) : this.timing.autonomousQuietMs
     const ms = turn.interrupted ? Math.min(quiet, this.timing.detachGraceMs) : quiet
     turn.quietTimer = setTimeout(() => this.onAutonomousQuiet(turn), ms)
     turn.quietTimer.unref?.()
@@ -1879,7 +1885,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
         this.closeText(active)
         if (active.autonomous) this.armQuiet(active)
       } else if (!this.turn || this.turn.settled) {
-        this.armSubagentQuiet()
+        this.onSilentWakeActivity()
       }
       return
     }
@@ -1899,7 +1905,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     }
     if (!turn) {
       if (!this.isWakeOutput(kind, update)) {
-        if (kind === 'agent_thought_chunk') this.armSubagentQuiet()
+        if (kind === 'agent_thought_chunk') this.onSilentWakeActivity()
         return
       }
       if (this.compaction || !this.alive || this.closing) {
@@ -1977,6 +1983,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (state === 'command') {
       const entry = this.backgroundCommands.get(id)
       this.backgroundCommands.delete(id)
+      if (!outside && this.turn) this.armQuiet(this.turn)
       const output = agyToolOutput(update)
       const exitCode = asRecord(update.rawOutput)?.exit_code
       const result: 'completed' | 'failed' | 'stopped' = status === 'failed'
@@ -2043,7 +2050,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     tool.closed = true
     if (detach.kind === 'command') {
       this.rememberTool(tool.id, 'command')
-      this.backgroundCommands.set(tool.id, { description: detach.description })
+      this.backgroundCommands.set(tool.id, { description: detach.description, daemon: detach.daemon })
       this.safeEmit('tool_result', { tool_use_id: tool.id, parentToolUseId: null, is_error: false,
         content: detach.daemon ? '已转入后台常驻运行，结束后在任务卡结算' : '已转入后台运行，结束后在任务卡结算' })
       this.safeEmit('bg_task_started', {
@@ -2053,7 +2060,10 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.safeEmit('bg_task_updated', {
         task_id: tool.id, patch: { is_backgrounded: true, ...(detach.daemon ? { daemon: true } : {}) },
       })
-      if (this.turn && !this.turn.settled) this.armTextFlush(this.turn)
+      if (this.turn && !this.turn.settled) {
+        this.armTextFlush(this.turn)
+        this.armQuiet(this.turn)
+      }
       return
     }
     this.rememberTool(tool.id, 'schedule')
@@ -2084,8 +2094,12 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   }
 
   /** 回合外出现了思考或用量更新（却没开唤醒卡）：若存在纯唤醒启动的子 Agent，静默后按已完成结算，避免永久悬在 running。 */
-  private armSubagentQuiet(): void {
+  private onSilentWakeActivity(): void {
     if (this.compaction || !this.alive || this.closing || (this.turn && !this.turn.settled)) return
+    // 只延续正在等待的汇报。不能让很久以后的 cron 思考重新激活过期的命令提示。
+    const now = Date.now()
+    if (this.wakeHint && now - this.wakeHint.at <= AGY_WAKE_GRACE_MS) this.wakeHint.at = now
+    this.safeEmit('background_wake_activity')
     if (![...this.subagents.values()].some(subagent => !subagent.settled && subagent.wakeSeq !== null)) return
     this.clearSubagentQuiet()
     this.subagentQuietTimer = setTimeout(() => {
@@ -2131,6 +2145,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.markBatchEnd(turn)
       turn.textBlock = `agy:${turn.seq}:text${++turn.blockSeq}`
     }
+    turn.markerTail = sendMarkerTail(turn.markerTail + text)
     this.safeEmit('assistant_text', { uuid: turn.textBlock, text, parentToolUseId: null })
     this.armTextFlush(turn)
   }
@@ -2149,7 +2164,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
 
   private armTextFlush(turn: AgyTurn): void {
     this.clearTextFlush(turn)
-    if (turn.settled || !turn.textBlock || !this.hasInFlightWork(turn)) return
+    if (turn.settled || !turn.textBlock || turn.markerTail || (!turn.autonomous && !this.hasInFlightWork(turn))) return
     turn.textFlushTimer = setTimeout(() => {
       turn.textFlushTimer = null
       if (turn.settled || this.turn !== turn) return
@@ -2163,6 +2178,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     if (!turn.textBlock) return
     const index = turn.textBlock
     turn.textBlock = null
+    turn.markerTail = ''
     this.safeEmit('assistant_block_stop', { index, parentToolUseId: null })
   }
 

@@ -376,6 +376,37 @@ test('urgent push logs a failed token refresh instead of rejecting its fire-and-
   `)
 })
 
+test('urgent delivery confirms acceptance, bounds transient retries, and drops obsolete targets', async () => {
+  await runIsolated(`
+    const requests = []
+    let response
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 't' })
+      requests.push([String(url), init.method, init.body])
+      return response()
+    }
+    const send = check => feishu.urgentApp('om_urgent', ['ou_user'], check)
+    response = () => requests.length < 3 ? new Response('busy', { status: 503 }) : Response.json({ code: 0 })
+    assert.equal(await send(), true)
+    assert.deepEqual(delays, [1000, 4000])
+    assert.equal(requests.length, 3)
+    assert.deepEqual(requests[2], requests[0])
+    requests.length = delays.length = 0
+    response = () => Response.json({ code: 230052, msg: 'forbidden' })
+    assert.equal(await send(), false)
+    response = () => Response.json({ code: 0, data: { invalid_user_id_list: ['ou_user'] } })
+    assert.equal(await send(), false)
+    assert.equal(requests.length, 2)
+    assert.deepEqual(delays, [])
+    response = () => new Response('busy', { status: 429 })
+    assert.equal(await send(() => requests.length === 2), false)
+    assert.equal(requests.length, 3)
+    assert.deepEqual(delays, [1000])
+    assert.equal(await send(), false)
+    assert.equal(requests.length, 6)
+  `)
+})
+
 test('urgent push refuses a message id that is not a single path segment and encodes the rest', async () => {
   await runIsolated(`
     const urls = []
@@ -1117,6 +1148,23 @@ test('a cancelled attachment stops its upload, retry wait and send without posti
       const early = await feishu.uploadAndSend('chat', path, controller.signal).then(() => null, error => error)
       assert.equal(early?.message, '群已解散')
       assert.equal(uploads, 0)
+
+      for (const stage of ['request', 'backoff']) {
+        controller = new AbortController()
+        uploads = 0
+        onUpload = init => {
+          if (stage === 'request') {
+            stop('取消生图')
+            assert.equal(init.signal.aborted, true)
+            throw init.signal.reason
+          }
+          originalSetTimeout(() => stop('取消生图'), 0)
+          return new Response('busy', { status: 503 })
+        }
+        const aborted = await feishu.uploadImageKey(path, undefined, { signal: controller.signal }).then(() => null, error => error)
+        assert.equal(aborted?.message, '取消生图')
+        assert.equal(uploads, 1)
+      }
     } finally { rmSync(root, { recursive: true, force: true }) }
   `)
 })

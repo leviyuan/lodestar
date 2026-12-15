@@ -2,7 +2,7 @@ import { isAgentSession } from './agent-session-registry'
 import { queryDshRuntime } from './dsh-runtime'
 import { isDshReasoningEffort } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
-import { listAgyConversations } from './agy'
+import { AGY_WAKE_GRACE_MS, listAgyConversations } from './agy'
 /**
  * Session — 1 Feishu chat ↔ 1 Codex app-server process ↔ 1 streaming card.
  *
@@ -81,7 +81,7 @@ import * as cards from './cards'
 import * as feishu from './feishu'
 import { withChatMessageOrder } from './chat-message-order'
 import { formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
-import { logError, logDiagnostic } from './log'
+import { log, logError, logDiagnostic } from './log'
 import { MANAGED_CLAUDE_PLUGIN_DIR } from './paths'
 import { RestartContinuationQuotaWaitError } from './daemon-session-recovery'
 import { captureCodexUsageCache } from './usage'
@@ -497,11 +497,8 @@ export class Session {
    * cannot owe the push again. */
   private backgroundWorkGeneration = 0
   private notifiedBackgroundWorkGeneration = -1
-  /** Generation whose settle-owed push went out as the idle task-end notice.
-   * Only the SDK resume turn that then reports that same round skips its push,
-   * once; ordinary turn pushes never set it, so ⏰ wake-ups, DSH “继续执行” and
-   * later resume turns still push their own results. */
-  private taskEndNoticeGeneration = -1
+  /** 仅合并空闲补发后紧接着的同代简短回报。不能吞掉迟到的实际工作或无关的自主轮。 */
+  private taskEndNotice: { generation: number; expiresAt: number } | null = null
   /** stop 时仍在跑、且有真正后台化行的那一代：记下当时在跑的行，见 `dropCompletionNoticeForStop`。 */
   private tasksRunningAtStop: { generation: number; ids: Set<string> } | null = null
   /** A completion push that is owed but not delivered yet. Cleared only by an
@@ -509,9 +506,11 @@ export class Session {
    * opening over it must not be able to drop the notification silently.
    * `taskEndGeneration` marks a push owed because that background generation
    * settled after its turn had closed. */
-  private completionPushPending: { messageId: string; userOpenId: string; taskEndGeneration?: number; turnNo?: number; reminded?: boolean } | null = null
+  private completionPushPending: { messageId: string; userOpenId: string; taskEndGeneration?: number; turnNo?: number } | null = null
   private completionNoticeTimer: ReturnType<typeof setTimeout> | null = null
+  private completionNoticeGraceMs = 0
   private backgroundWaitReminderTimer: ReturnType<typeof setTimeout> | null = null
+  private backgroundWaitRemindedFor: number | string | null = null
   /** Feishu message_ids of user messages that arrived while the daemon
    * was busy (turn in flight or mid-open), mapped to the `reaction_id`
    * of the `OneSecond` reaction placed at arrival. The reaction_id is
@@ -549,7 +548,7 @@ export class Session {
    * transaction finishes. Lifecycle replacement waits this set even after
    * closeTurnCard has synchronously removed the old turn from currentTurn. */
   private turnCloseInflight = new Set<Promise<void>>()
-  private fileDeliveries = new Set<FileDeliveryHandle>()
+  private fileDeliveries = new Set<Pick<FileDeliveryHandle, 'cancel'>>()
   /** 取消了未完成的文件上传、还没在群里说过：同一次取消只说一次（`announceFileCancellation`）。 */
   private fileCancellationNoticeOwed = false
   private turnCounter = 0
@@ -2327,6 +2326,20 @@ export class Session {
     this.modelPanelRefreshEpoch++
     this.cancelFileDeliveries(reason)
     await this.runLifecycle('stop', () => this.stopUnlocked(reason, opts))
+  }
+
+  /** 生图由原卡等待收尾，取消与普通附件共用会话登记，覆盖已经摘下的卡和换卡窗口。 */
+  registerImageDelivery() {
+    const controller = new AbortController()
+    const handle = {
+      cancel(reason: string) {
+        if (controller.signal.aborted) return false
+        controller.abort(new DOMException(reason, 'AbortError'))
+        return true
+      },
+    }
+    this.fileDeliveries.add(handle)
+    return { signal: controller.signal, release: () => this.fileDeliveries.delete(handle) }
   }
 
   cancelFileDeliveries(reason: string): boolean {
@@ -4131,6 +4144,7 @@ export class Session {
   }
 
   private onBackgroundTaskChanged(immediate = false): void {
+    if (this.currentTurn?.provider === 'agy') this.armBackgroundWaitReminder()
     if (!this.backgroundTasks.length) return
     // Start and terminal states are published immediately; tool/progress bursts
     // coalesce within 1.5s. Titles have no ticking clock, so idle jobs need no timer.
@@ -4212,11 +4226,11 @@ export class Session {
     const card = messageId || this.lastClosedTurnMessageId
     const recipient = userOpenId || this.lastUserOpenId || owed?.userOpenId || ''
     if (!card) {
-      logDiagnostic('session: completion push missing card')
+      log('session: completion push missing card')
       return
     }
     if (!recipient) {
-      logDiagnostic('session: completion push missing recipient')
+      log('session: completion push missing recipient')
     }
     const generation = taskEndGeneration ?? owed?.taskEndGeneration
     const resolvedTurnNo = turnNo ?? owed?.turnNo
@@ -4225,8 +4239,6 @@ export class Session {
       userOpenId: recipient,
       ...(generation !== undefined ? { taskEndGeneration: generation } : {}),
       ...(resolvedTurnNo !== undefined ? { turnNo: resolvedTurnNo } : {}),
-      // 同一任务链已经提醒过的不再提醒第二次。
-      ...(owed?.reminded && owed.turnNo === resolvedTurnNo ? { reminded: true } : {}),
     }
     this.armCompletionNotice()
   }
@@ -4247,8 +4259,13 @@ export class Session {
       return
     }
     this.clearBackgroundWaitReminder()
-    if (this.completionNoticeTimer) return
-    const graceMs = this.bgResumePending ? CLAUDE_BG_RESUME_NOTICE_GRACE_MS : BACKGROUND_END_NOTICE_GRACE_MS
+    const graceMs = this.proc?.provider === 'agy' && this.completionPushPending.taskEndGeneration !== undefined
+      ? AGY_WAKE_GRACE_MS
+      : this.bgResumePending ? CLAUDE_BG_RESUME_NOTICE_GRACE_MS : BACKGROUND_END_NOTICE_GRACE_MS
+    // Claude 先发 task_updated(completed)，再发 task_notification。后者确认会续跑时必须替换短计时器。
+    if (this.completionNoticeTimer && this.completionNoticeGraceMs >= graceMs) return
+    if (this.completionNoticeTimer) clearTimeout(this.completionNoticeTimer)
+    this.completionNoticeGraceMs = graceMs
     this.completionNoticeTimer = setTimeout(() => {
       this.completionNoticeTimer = null
       void this.deliverCompletionNotice().catch(error => logError('session: completion notice failed', error))
@@ -4274,18 +4291,23 @@ export class Session {
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless || this.unclaimedClaudeInit || this.turnCloseInflight.size > 0) return
     if (this.stoppingProc || this.blockedProc) return
     if (!recipient) {
-      logDiagnostic('session: completion push missing recipient')
+      log('session: completion push missing recipient')
       this.completionPushPending = null
       return
-    }
-    if (pending.taskEndGeneration === this.backgroundWorkGeneration) {
-      this.taskEndNoticeGeneration = pending.taskEndGeneration
     }
     if (!this.hasNoticeBlockingBackgroundWork()) {
       this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
     }
     this.completionPushPending = null
-    await feishu.urgentApp(pending.messageId, [recipient])
+    const turnNo = this.turnCounter
+    const epoch = this.procEpoch
+    const accepted = await feishu.urgentApp(pending.messageId, [recipient], () =>
+      this.procEpoch === epoch && this.turnCounter === turnNo && !this.stoppingProc && !this.blockedProc
+      && !this.openingTurn && !this.currentTurn && !this.unclaimedClaudeInit && !this.bgResumeCardless)
+    if (accepted && this.proc?.provider !== 'agy' && this.procEpoch === epoch && this.turnCounter === turnNo
+      && pending.taskEndGeneration === this.backgroundWorkGeneration) {
+      this.taskEndNotice = { generation: pending.taskEndGeneration, expiresAt: Date.now() + BACKGROUND_END_NOTICE_GRACE_MS }
+    }
   }
 
   private clearCompletionNoticeTimer(): void {
@@ -4295,9 +4317,26 @@ export class Session {
     this.completionNoticeTimer = null
   }
 
+  /** agy 的普通 prompt 会一直等非常驻后台命令。此时卡还开着，提醒针对这张卡，不制造完成通知。 */
+  private backgroundReminderTarget() {
+    if (this.stoppingProc || this.blockedProc || this.bgResumeCardless || this.unclaimedClaudeInit) return null
+    const turn = this.currentTurn
+    if (turn && (turn.provider !== 'agy' || this.pendingAsks.size || this.pendingPermissions.size)) return null
+    if (!turn && (this.openingTurn || this.turnCloseInflight.size)) return null
+    const target = turn ?? this.completionPushPending
+    if (!target?.messageId) return null
+    const turnNo = turn?.noticeTurnNo ?? target.turnNo
+    const key = turnNo ?? target.messageId
+    if (key === this.backgroundWaitRemindedFor || !this.hasNoticeBlockingBackgroundWork(turnNo)) return null
+    return { target, key }
+  }
+
   private armBackgroundWaitReminder(): void {
-    const pending = this.completionPushPending
-    if (!pending || pending.reminded || this.backgroundWaitReminderTimer) return
+    if (!this.backgroundReminderTarget()) {
+      this.clearBackgroundWaitReminder()
+      return
+    }
+    if (this.backgroundWaitReminderTimer) return
     this.backgroundWaitReminderTimer = setTimeout(() => {
       this.backgroundWaitReminderTimer = null
       void this.deliverBackgroundWaitReminder().catch(error => logError('session: background wait reminder failed', error))
@@ -4311,29 +4350,28 @@ export class Session {
     this.backgroundWaitReminderTimer = null
   }
 
-  /** Agent 停下后只剩后台工作在跑、空闲满 `BACKGROUND_WAIT_REMINDER_MS`：对欠账的卡先推一次。欠账本身
-   * 保留，后台结束后汇报的那一轮（或空闲补发）照常再推；同一任务链只提醒一次。 */
+  /** 同一任务链只提醒一次。保留完成通知，后台结束后的汇报仍照常推送。 */
   private async deliverBackgroundWaitReminder(): Promise<void> {
-    const pending = this.completionPushPending
-    if (!pending || pending.reminded) return
-    const busy = (): boolean => !!(this.currentTurn || this.openingTurn || this.bgResumeCardless || this.unclaimedClaudeInit
-      || this.turnCloseInflight.size > 0 || this.stoppingProc || this.blockedProc)
-    if (busy() || !this.hasNoticeBlockingBackgroundWork(pending.turnNo)) return
-    const recipient = await this.resolveNotificationRecipient(pending.userOpenId)
-    if (this.completionPushPending !== pending || busy()) return
+    const reminder = this.backgroundReminderTarget()
+    if (!reminder) return
+    const { target, key } = reminder
+    const recipient = await this.resolveNotificationRecipient(target.userOpenId)
+    if (this.backgroundReminderTarget()?.target !== target) return
     if (!recipient) {
-      logDiagnostic('session: completion push missing recipient')
+      log('session: completion push missing recipient')
       return
     }
-    pending.reminded = true
-    logDiagnostic('session: completion reminder while background work still runs')
-    await feishu.urgentApp(pending.messageId, [recipient])
+    this.backgroundWaitRemindedFor = key
+    log('session: completion reminder while background work still runs')
+    await feishu.urgentApp(target.messageId, [recipient], () =>
+      (this.currentTurn ?? this.completionPushPending) === target && !this.stoppingProc && !this.blockedProc)
   }
 
   /** Drop the owed push too: the work it announced was stopped or replaced. */
   private clearCompletionNotice(): void {
     this.clearCompletionNoticeTimer()
     this.completionPushPending = null
+    this.taskEndNotice = null
   }
 
   /** 用户主动 stop：欠下的完成通知随被停止的工作作废，打断的轮次收尾后也不补发；这一代后台
@@ -4343,6 +4381,8 @@ export class Session {
    * 据此保留内存里的发送者；同时记下这时在跑的行，它们之后若全以 killed/failed 结束，仍按主动停止
    * 处理、不补发。 */
   dropCompletionNoticeForStop(): boolean {
+    if (this.currentTurn) this.clearBackgroundWaitReminder()
+    this.taskEndNotice = null
     const running = this.backgroundTasks.filter(task => cards.isNoticeBlockingBgTask(task))
     if (running.some(task => task.isBackgrounded === true)) {
       this.tasksRunningAtStop = { generation: this.backgroundWorkGeneration, ids: new Set(running.map(task => task.id)) }
@@ -4384,6 +4424,7 @@ export class Session {
    * stays streaming while other delegated work is still running. */
   /** `chatGone`：群已不存在，后台任务卡写不进去，不等在途写入、不再刷新，只清本地状态。 */
   private async resetBackgroundTasks(chatGone = false): Promise<void> {
+    this.backgroundWaitRemindedFor = null
     if (this.backgroundRefreshTimer) clearTimeout(this.backgroundRefreshTimer)
     this.backgroundRefreshTimer = null
     // Stopped work owes no “finished” push; a killed row must not announce itself.
@@ -4584,6 +4625,10 @@ export class Session {
             // 不能拦住本轮开卡，否则本轮整轮输出无卡可写、收尾也不加急。
             this.startScheduledTurnCard(p, epoch, '', null, 'bg_task_resume', dispatch, true)
             return
+          }
+          // 等待期间仍在写正文、思考、操作工具或接收追加，说明主线程没有静默满十分钟。
+          if (p.provider === 'agy' && this.currentTurn && (OPEN_WINDOW_BUFFERED_EVENTS.has(event) || event === 'user_input_consumed')) {
+            this.backgroundWaitReminderTimer?.refresh()
           }
           handler(payload, snapshot)
         }
@@ -5119,6 +5164,12 @@ export class Session {
       this.applyBgStore(cards.applyBgTaskProgress(this.bgStore(), { ...e }))
       this.onBackgroundTaskChanged()
     })
+    on('background_wake_activity', () => {
+      // 思考和 usage_update 不单独开卡。仍在处理后台结果时，把补发留给后面的可见汇报。
+      if (p.provider === 'agy' && this.completionPushPending?.taskEndGeneration !== undefined) {
+        this.completionNoticeTimer?.refresh()
+      }
+    })
     on('bg_task_updated', (e: BgTaskUpdatedEvent) => {
       this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { ...e, patch: { ...e.patch } }))
       this.onBackgroundTaskChanged(!!e.patch.status || e.patch.is_backgrounded === true)
@@ -5327,7 +5378,9 @@ export class Session {
       cardkit.cancelSummary(turn.cardId)
       await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })
       if (!recipient || this.currentTurn !== turn || !turn.quotaWaitNotified) return
-      await feishu.urgentApp(turn.messageId, [recipient])
+      const messageId = turn.messageId
+      await feishu.urgentApp(messageId, [recipient], () =>
+        this.currentTurn === turn && turn.messageId === messageId && !!turn.quotaWaitNotified)
     })().catch(error => logError('session: quota wait notification failed', error))
   }
 
@@ -5344,7 +5397,7 @@ export class Session {
       if (!forcePush || !msgId) return
       const recipient = await this.resolveNotificationRecipient('', senderHint)
       if (!recipient) {
-        logDiagnostic('session: urgent push has no recipient')
+        log('session: urgent push has no recipient')
         return
       }
       this.clearCompletionNotice()
@@ -5356,7 +5409,7 @@ export class Session {
     if (!targetMsgId) return
     const recipient = await this.resolveNotificationRecipient('', senderHint)
     if (!recipient) {
-      logDiagnostic('session: completion push has no recipient')
+      log('session: completion push has no recipient')
       return
     }
     if (!this.hasNoticeBlockingBackgroundWork()) {
@@ -5785,6 +5838,10 @@ export class Session {
     if (!this.ownsTurnOpen(owner)) return null
     // 任何 turn 开卡都消费掉 pending 的恢复轮标记 —— 若用户消息抢在恢复轮
     // init 前开了卡,SDK 会把结算通知并入该轮,标记留着只会误伤后续空 init。
+    if (trigger !== 'bg_task_resume') {
+      this.taskEndNotice = null
+      this.backgroundWaitRemindedFor = null
+    }
     this.bgResumePending = false
     this.unclaimedClaudeInit = false
     const turn = ++this.turnCounter
@@ -5926,6 +5983,7 @@ export class Session {
       this.onCardWriteFailure(turnState, cardId, code, failure)
     })
     this.currentTurn = turnState
+    if (turnState.provider === 'agy') this.armBackgroundWaitReminder()
     // 同步当前会话的任务清单镜像；仅在开卡窗口内已收到 Task 工具更新时才建实时任务总览。
     sessionTools.carryTaskListIntoTurn(this, turnState)
     if (opts.startThinking !== false) this.startThinkingFooter(turnState)
@@ -7338,6 +7396,7 @@ export class Session {
     // describes the conversation card. Admitted uploads keep their turn owner
     // and finish below; stop/restart cancel them through the session registry.
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
+    this.clearBackgroundWaitReminder()
     this.currentTurn = null
     // 本轮最后一次请求之后才结算的后台任务：原生侧已排队一个续跑轮。
     if (turn.provider === 'claude' && this.claudeSettledSinceLastRequest) turn.claudeResumeExpected = true
@@ -7402,6 +7461,9 @@ export class Session {
     // 重启的 interval,终态 footer 也写在新卡上。
     if (turn.rotating) await turn.rotating
     await sessionTools.waitForImageDeliveries(turn)
+    if (turn.cancelledImages?.length) {
+      void this.announceFileCancellation(turn.cancelledImages).catch(error => logError('session: file cancellation notice failed', error))
+    }
     // Chat attachments settle here as Drive files do below: 📎 counts only what reached the chat.
     if (turn.chatAttachments) {
       try {
@@ -7572,12 +7634,16 @@ export class Session {
     // last person who actually wrote in this chat (read live, never persisted).
     // Skipped once, and only for that report: ⏰ wake-ups, DSH “继续执行” and
     // later resume turns bring new results and push like any other turn.
-    const announcedByTaskEnd = !opts.forcePush && turn.trigger === 'bg_task_resume'
-      && turn.outboundSentPaths.size === 0
-      && this.taskEndNoticeGeneration === this.backgroundWorkGeneration
-    if (turn.trigger === 'bg_task_resume' && this.taskEndNoticeGeneration === this.backgroundWorkGeneration) {
-      this.taskEndNoticeGeneration = -1
-    }
+    const announcedByTaskEnd = !opts.forcePush && turn.provider !== 'agy' && turn.trigger === 'bg_task_resume'
+      && turn.outboundSentPaths.size === 0 && turn.toolCount === 0
+      && this.taskEndNotice?.generation === this.backgroundWorkGeneration && this.taskEndNotice.expiresAt > Date.now()
+    this.taskEndNotice = null
+    // 先做可能较慢的接收人查询，再判断是否已有后续轮次接手，避免查询期间状态改变后仍推旧卡。
+    const mayPush = (opts.forcePush || !suffix) && !!turn.messageId && !announcedByTaskEnd
+    const mayOwe = !!opts.hasFreshResult && !opts.forcePush && !announcedByTaskEnd
+      && (suffix === undefined || suffix === MID_TURN_HANDOFF_SUFFIX)
+    const recipient = turn.userOpenId || snapshot.lastUserOpenId || this.lastUserOpenId
+      || (mayPush || mayOwe ? await this.lastMessageSender() : '')
     const noticeTurnNo = turn.noticeTurnNo ?? turn.turnNo
     const blockingBg = this.hasNoticeBlockingBackgroundWork(noticeTurnNo)
     // 这一轮收尾的异步过程里（写卡、读额度可能耗时数秒）后端可能已经开了下一轮：那一轮接手通知，
@@ -7588,14 +7654,8 @@ export class Session {
     const laterTurnClosed = supersededByLaterTurn && this.lastClosedTurnMessageId !== turn.messageId
     // Claude 的后台任务在本轮最后一次请求之后、或收尾途中结算：续跑轮马上就来汇报结果，推送留给它。
     const resumeExpected = turn.provider === 'claude' && (turn.claudeResumeExpected === true || this.bgResumePending)
-    // Only a push or an owed push needs a person. Interrupted, killed, failed
-    // and already-announced closes never read the chat tail — stop and kill
-    // wait for this close.
-    const mayPush = (opts.forcePush || !suffix) && !!turn.messageId && !announcedByTaskEnd
-    const mayOwe = !!opts.hasFreshResult && !opts.forcePush && !announcedByTaskEnd
-      && (suffix === undefined || suffix === MID_TURN_HANDOFF_SUFFIX)
-    const recipient = turn.userOpenId || snapshot.lastUserOpenId || this.lastUserOpenId
-      || (mayPush || mayOwe ? await this.lastMessageSender() : '')
+      || turn.provider === 'agy' && this.completionPushPending?.messageId === turn.messageId
+        && this.completionPushPending.taskEndGeneration !== undefined
     const pushNow = mayPush && !!recipient
       && (!!opts.forcePush || (!blockingBg && !supersededByLaterTurn && !resumeExpected))
     if (pushNow) {
@@ -7606,12 +7666,14 @@ export class Session {
         this.notifiedBackgroundWorkGeneration = this.backgroundWorkGeneration
       }
       this.clearCompletionNotice()
-      void feishu.urgentApp(turn.messageId, [recipient])
+      void feishu.urgentApp(turn.messageId, [recipient], opts.forcePush ? undefined : () =>
+        this.procEpoch === snapshot.procEpoch && (turn.turnNo === undefined || this.turnCounter === turn.turnNo)
+        && !this.stoppingProc && !this.blockedProc)
     } else if (opts.forcePush) {
       if (!turn.messageId) {
-        logDiagnostic('session: urgent push skipped without card message id')
+        log('session: urgent push skipped without card message id')
       } else {
-        logDiagnostic('session: urgent push has no recipient')
+        log('session: urgent push has no recipient')
       }
     } else if (opts.hasFreshResult) {
       // The work finished but the push could not go out now: subagents or
@@ -7622,26 +7684,26 @@ export class Session {
       // grace. Interruptions and already-announced rounds owe nothing, and log
       // why so a missing push is never a mystery again.
       if (announcedByTaskEnd) {
-        logDiagnostic('session: completion push skipped for an announced round')
+        log('session: completion push skipped for an announced round')
       } else if (suffix !== undefined && suffix !== MID_TURN_HANDOFF_SUFFIX) {
-        logDiagnostic('session: completion push skipped for a terminal turn')
+        log('session: completion push skipped for a terminal turn')
       } else if (laterTurnClosed) {
-        logDiagnostic('session: completion push left to the later turn')
+        log('session: completion push left to the later turn')
       } else if (supersededByLaterTurn) {
-        logDiagnostic('session: completion push deferred to the later turn')
+        log('session: completion push deferred to the later turn')
         this.markCompletionPending(turn.messageId, recipient, undefined, noticeTurnNo)
       } else if (blockingBg) {
-        logDiagnostic('session: completion push deferred for active background work')
+        log('session: completion push deferred for active background work')
         this.markCompletionPending(turn.messageId, recipient, undefined, noticeTurnNo)
       } else if (resumeExpected) {
         // 续跑轮开卡即接手；没有续跑轮时空闲宽限期后仍补发到本卡。
-        logDiagnostic('session: completion push deferred to the resume turn')
+        log('session: completion push deferred to the resume turn')
         this.markCompletionPending(turn.messageId, recipient, undefined, noticeTurnNo)
       } else if (suffix === MID_TURN_HANDOFF_SUFFIX) {
-        logDiagnostic('session: completion push deferred to the next card')
+        log('session: completion push deferred to the next card')
         this.markCompletionPending(turn.messageId, recipient, undefined, noticeTurnNo)
       } else {
-        logDiagnostic('session: completion push has no recipient')
+        log('session: completion push has no recipient')
         this.markCompletionPending(turn.messageId, recipient, undefined, noticeTurnNo)
       }
     }

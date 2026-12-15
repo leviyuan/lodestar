@@ -35,7 +35,7 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
   add(path: string): void {
     if (this.finishPromise) throw new Error('本次文件交付已结束')
     this.abort.signal.throwIfAborted()
-    if (this.snapshot.files.some(file => file.path === path)) return
+    // 同段重复标记已由 Session 过滤。跨段再次请求时，即使上一份仍在排队，也单独交付、单独记回执。
     const entry: FileDeliveryEntry = { id: randomUUID(), path, name: basename(path), status: 'pending' }
     this.snapshot.files.push(entry)
     try { this.save() } catch (error) {

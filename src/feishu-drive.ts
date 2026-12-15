@@ -122,6 +122,7 @@ export class FeishuDriveClient {
       let known: Set<string> | undefined
       let snapshotTaken = false
       let sends = 0
+      let unconfirmedCreate: unknown
       return this.deps.retry(label, async () => {
         if (!snapshotTaken) {
           known = await this.snapshotNames(create, signal, recovery)
@@ -132,9 +133,17 @@ export class FeishuDriveClient {
             logDiagnostic('feishu drive create reconciled')
             return found
           }
+          // 创建可能已生效但列表尚不可见。第一次空查后沿用原错误和原恢复窗口再退避一次，
+          // 下一次仍查不到才重发。不能列目录时不增加等待。
+          if (unconfirmedCreate) {
+            const failure = unconfirmedCreate
+            unconfirmedCreate = undefined
+            throw failure
+          }
         }
         sends++
         try { return await send() } catch (error) {
+          if (known && isTransientFeishuError(error)) unconfirmedCreate = error
           // A replay rejected outright (e.g. an upload already finished) may still have its result in place.
           if (sends > 1 && !isTransientFeishuError(error) && !signal?.aborted) {
             const found = await this.findCreated(create, known, signal, recovery).catch(() => undefined)

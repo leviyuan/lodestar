@@ -3,6 +3,18 @@ import { CONFIG_FILE } from './paths'
 
 const SEND_MARKER = '[[send:'
 
+/** 定时冲刷不能截断标记。跨增量只记匹配到的前缀和可能的第一个右括号，不重复累计或扫描文件路径。 */
+export function sendMarkerTail(text: string): string {
+  const close = text.lastIndexOf(']]')
+  const line = text.slice(Math.max(text.lastIndexOf('\n') + 1, close < 0 ? 0 : close + 2))
+  if (line.includes(SEND_MARKER)) return line.endsWith(']') ? SEND_MARKER + ']' : SEND_MARKER
+  for (let length = SEND_MARKER.length - 1; length > 0; length--) {
+    const prefix = SEND_MARKER.slice(0, length)
+    if (line.endsWith(prefix)) return prefix
+  }
+  return ''
+}
+
 export interface SendMarkerScan {
   paths: string[]
   nextOffset: number

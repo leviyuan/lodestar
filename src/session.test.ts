@@ -44,8 +44,10 @@ interface FetchCall {
 const originalFetch = globalThis.fetch
 let calls: FetchCall[] = []
 let failureNotificationWait: { mockRestore(): void }
+let existingSessions: typeof Session.all
 
 beforeEach(() => {
+  existingSessions = new Set(Session.all)
   // These tests cover UI state and callbacks; the full recovery deadline is
   // exercised with a virtual clock in cardkit-retry.test.ts.
   failureNotificationWait = spyOn(FeishuRecoveryWindow.prototype, 'waitUntilDeadline').mockResolvedValue(undefined)
@@ -220,6 +222,8 @@ class FakeAgentProc extends EventEmitter {
 }
 
 afterEach(() => {
+  // 转交或收尾后仍可能在等补发。只释放本用例的会话，避免十秒后把旧卡写进别的用例的飞书 mock。
+  for (const session of Session.all) if (!existingSessions.has(session)) session.dispose()
   globalThis.fetch = originalFetch
   failureNotificationWait.mockRestore()
 })
@@ -1421,6 +1425,35 @@ describe('generated image delivery', () => {
       session.sendOutboundPath('/tmp/generated.png', 'duplicate marker')
       expect(sentLocalFiles).toEqual([])
     } finally { session.stopFooterStatus(turn); await cardkit.dispose(turn.cardId); session.dispose() }
+  })
+
+  test('stop cancels a generated image even while its original turn is closing, with no fallback send', async () => {
+    const session = new Session('image-stop', 'chat_id') as any
+    const turn = turnState('card_image_stop')
+    session.currentTurn = turn
+    session.footerUsageSuffix = async () => ''
+    cardkit.recordCardCreated(turn.cardId, 1)
+    let signal: AbortSignal | undefined
+    const upload = spyOn(feishu, 'uploadImageKey').mockImplementation(async (_path, _failure, options) => {
+      signal = options?.signal
+      return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal!.reason), { once: true }))
+    })
+    try {
+      sessionTools.addTool(session, 'img', 'ImageGeneration', { revisedPrompt: 'picture' })
+      sessionTools.completeTool(session, 'img', '/tmp/generated.png', false)
+      const closing = session.closeTurnCard()
+      expect(session.currentTurn).toBeNull()
+      expect(signal?.aborted).toBe(false)
+      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      await closing
+      expect(signal?.aborted).toBe(true)
+      expect(session.fileDeliveries.size).toBe(0)
+      expect(turn.outboundSentPaths.size).toBe(0)
+      expect(sentImages).toEqual([])
+      expect(sentLocalFiles).toEqual([])
+      expect(sentTexts.filter(text => text.includes('已取消未完成的文件上传'))).toHaveLength(1)
+      expect(sentTexts.some(text => text.includes('生成图片发送失败'))).toBe(false)
+    } finally { upload.mockRestore(); session.dispose(); await cardkit.dispose(turn.cardId) }
   })
 
   test('a rejected inline image uses the already uploaded image as one standalone message', async () => {
@@ -12595,6 +12628,61 @@ describe('Session with Antigravity CLI', () => {
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
+  test('an Antigravity background wake waits for a slow report and keeps consecutive model steps on one card', async () => {
+    const server = { CommandLine: 'serve', IsDaemon: true, WaitMsBeforeAsync: 500 }
+    const render = { CommandLine: 'render', WaitMsBeforeAsync: 500 }
+    const check = { CommandLine: 'check' }
+    const { session, idle } = await realAgySession('agy-slow-report', () => ({ acp: { prompts: [{
+      events: [acpTool('dev', 'run_command', server), acpText('已启动')],
+      after: [
+        { delayMs: 250 }, acpToolDone('dev', 'run_command', server, 'done'),
+        acpText('开始渲染'), acpTool('render', 'run_command', render),
+        { delayMs: 1100 }, acpToolDone('render', 'run_command', render, 'ok'),
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '检查结果' } },
+        { delayMs: 300 }, acpText('检查渲染输出'), { sessionUpdate: 'usage_update', used: 110, size: 1000 },
+        { delayMs: 300 }, acpTool('check', 'run_command', check), acpToolDone('check', 'run_command', check, 'ok'),
+        { delayMs: 300 }, acpText('最终报告'),
+      ],
+    }] } }), { detachGraceMs: 40, backgroundQuietMs: 100, autonomousQuietMs: 800, backgroundTextFlushMs: 50 })
+    try {
+      await session.onUserMessage('启动', [], 'ou_user', 'om_start')
+      await waitUntil(() => session.completionNoticeTimer !== null, 5_000)
+      expect(session.completionNoticeGraceMs).toBe(120_000)
+      expect(urgentPushes).toHaveLength(1)
+      await waitUntil(() => session.currentTurn?.trigger === 'bg_task_resume', 5_000)
+      const report = session.currentTurn
+      expect(session.completionNoticeTimer).toBeNull()
+      await waitUntil(() => idle() && JSON.stringify(calls).includes('最终报告'), 5_000)
+      expect(insertedInto(report.cardId).join('')).toContain('检查渲染输出')
+      expect(insertedInto(report.cardId).join('')).toContain('最终报告')
+      expect(urgentPushes).toHaveLength(2)
+      expect(urgentPushes[1]).toEqual([report.messageId, ['ou_user']])
+    } finally { await session.stop('测试收尾', { announce: false }) }
+  }, 15_000)
+
+  test('even after an idle fallback an Antigravity wake delivers its own report', async () => {
+    const { session, proc } = agySession('agy-late-wake')
+    session.proc = proc
+    session.lastUserOpenId = 'ou_user'
+    session.lastClosedTurnMessageId = 'om_waiting'
+    session.wireProc(proc)
+    session.status = 'idle'
+    try {
+      session.noteBackgroundWorkSettled()
+      session.clearCompletionNoticeTimer()
+      await session.deliverCompletionNotice()
+      expect(urgentPushes).toEqual([['om_waiting', ['ou_user']]])
+      proc.emit('scheduled_turn_input', { text: '后台命令结束', promptId: 'agy:2', trigger: 'bg_task_resume' })
+      proc.emit('turn_started', { turn_id: 'agy:2' })
+      await waitUntil(() => session.currentTurn !== null)
+      const report = session.currentTurn.messageId
+      proc.emit('assistant_text', { uuid: 'agy:2:text1', text: '最终报告', parentToolUseId: null })
+      proc.emit('result', { subtype: 'success', is_error: false })
+      await session.waitForTurnCloses()
+      expect(urgentPushes).toEqual([['om_waiting', ['ou_user']], [report, ['ou_user']]])
+    } finally { session.dispose() }
+  })
+
   test('an Antigravity interim reply after launching a non-daemon background command lands on the Feishu card immediately without waiting for stop or command exit', async () => {
     const watch = {
       CommandLine: '# desc: 后台静默监听审核状态直至出结果\ninterest-card-cli review status --watch',
@@ -12622,6 +12710,12 @@ describe('Session with Antigravity CLI', () => {
       // 此时后台监听命令仍在运行、本轮并未结束，但过渡回复已经先插入飞书卡片（排在命令面板之后）。
       expect(idle()).toBe(false)
       expect(prompts()).toEqual(['现在啥状态？'])
+      expect(session.backgroundWaitReminderTimer).not.toBeNull()
+      session.clearBackgroundWaitReminder()
+      await session.deliverBackgroundWaitReminder()
+      await session.deliverBackgroundWaitReminder()
+      expect(urgentPushes).toEqual([[session.currentTurn.messageId, ['ou_user']]])
+      expect(session.completionPushPending).toBeNull()
       const beforeStop = insertedInto(cardId)
       const toolIdx = beforeStop.findIndex(el => el.includes('"element_id":"tool_0"'))
       const msgIdx = beforeStop.findIndex(el => el.includes('"element_id":"assistant_0"'))
@@ -12658,6 +12752,7 @@ describe('Session with Antigravity CLI', () => {
           { delayMs: 600 },
           acpText('V46 已全场景上线，分享码如下：\n\n'),
           acpText(`[[send: ${qr}]`),
+          { delayMs: 160 },
           acpText(']'),
           { sessionUpdate: 'usage_update', used: 18_000, size: 1_048_576 },
           { waitForSteer: true },
@@ -12673,7 +12768,7 @@ describe('Session with Antigravity CLI', () => {
           { waitForCancel: true },
         ],
       },
-    ] } }), { detachGraceMs: 40 })
+    ] } }), { detachGraceMs: 40, backgroundTextFlushMs: 50 })
     try {
       await session.onUserMessage('上线后把码发我并继续盯工单', [], 'ou_user', 'om_agy_qr_1')
       await waitUntil(() => sentLocalFiles.length === 1, 10_000)

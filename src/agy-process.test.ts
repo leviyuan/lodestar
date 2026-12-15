@@ -1127,8 +1127,12 @@ describe('AgyProcess step lists, background commands, schedules and wake-ups', (
     const cron = { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: '检查构建状态' }
     const { proc, events } = launchBg({ prompts: [{
       events: [tool('call_cron', 'schedule', cron), { delayMs: 150 }, text('已设定。')],
-      after: [{ delayMs: 300 }, text('构建正常。')],
+      after: [{ delayMs: 300 }, thought('检查构建'), usageUpdate(100), text('构建正常。')],
     }] })
+    // 很早以前的命令没有可见汇报，不能因这次定时任务的思考/用量更新重新成为唤醒来由。
+    proc.once('result', () => {
+      Object.assign(proc, { wakeHint: { trigger: 'bg_task_resume', text: '旧命令', at: Date.now() - 180_000 } })
+    })
     proc.sendInitialize()
     proc.sendUserText('每五分钟检查构建')
     await waitFor(() => named(events, 'result').length === 1)

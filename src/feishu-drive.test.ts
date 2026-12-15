@@ -211,7 +211,7 @@ describe('Feishu Drive delivery transport', () => {
   })
 
   test('a lost upload_finish response is reconciled, and a replay rejection still finds the finished file', async () => {
-    for (const replay of ['found at once', 'rejected']) {
+    for (const replay of ['found at once', 'delayed listing', 'rejected']) {
       const path = file(Buffer.alloc(21 * 1024 * 1024, 1))
       const files: Array<{ token: string; name: string; type: string }> = []
       let finishes = 0, lists = 0
@@ -219,8 +219,9 @@ describe('Feishu Drive delivery transport', () => {
         const { pathname } = new URL(url)
         if (pathname === '/open-apis/drive/v1/files') {
           lists++
-          // When the replay is rejected, the listing lagged behind the first finish.
-          return listing(replay === 'rejected' && lists === 2 ? [] : files)
+          // The listing may lag behind the first finish, even through the second check.
+          const stale = replay === 'rejected' ? lists <= 3 : replay === 'delayed listing' && lists === 2
+          return listing(stale ? [] : files)
         }
         if (pathname.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'upload', block_size: 4 * 1024 * 1024, block_num: 6 } })
         if (pathname.endsWith('/upload_part')) return Response.json({ code: 0 })
@@ -235,6 +236,7 @@ describe('Feishu Drive delivery transport', () => {
       const result = await client.uploadFile(path, folder, () => {})
       expect(result.token).toBe('finished')
       expect(finishes).toBe(replay === 'rejected' ? 2 : 1)
+      if (replay === 'delayed listing') expect(lists).toBe(3)
     }
   })
 

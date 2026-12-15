@@ -254,6 +254,8 @@ export type AgentProcessEventMap = {
   bg_task_progress: BgTaskProgressEvent
   bg_task_updated: BgTaskUpdatedEvent
   bg_task_settled: BgTaskSettledEvent
+  /** Antigravity 在回合外已开始处理结果，但还没有可用于开卡的正文或工具。 */
+  background_wake_activity: void
   /** Claude SDK `background_tasks_changed` 电平快照（当前存活的全部后台任务 ID）：用于清理漏掉结算事件的僵尸后台项。 */
   bg_tasks_level: { activeTaskIds: string[] }
   /** 子 agent 过程步骤(codex: 子线程 item 按 thread_id 归属;claude 走

@@ -16,6 +16,8 @@ import { tokenSourceRuntimeModel, type TokenSource, type TokenSourceModel } from
 
 export const AGY_DISPLAY = 'Antigravity'
 export const AGY_MODELS_TIMEOUT_MS = 30_000
+/** 自主唤醒没有 end_turn。一轮模型调用可能超过一分钟，首段汇报和相邻步骤都留出同样的时间。 */
+export const AGY_WAKE_GRACE_MS = 120_000
 /** `agy acp` 列会话（启动、初始化与全部分页）的总时限。 */
 export const AGY_ACP_TIMEOUT_MS = 20_000
 /** 作为参数传给 agy 的值（slug、会话 ID）：经 argv 数组传递、不经 shell，仍拒绝以 `-` 开头或含空白的值。 */
