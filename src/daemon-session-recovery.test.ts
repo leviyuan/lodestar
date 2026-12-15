@@ -23,6 +23,7 @@ function harness(initialNames: string[]) {
     writeMarker: (names: string[]) => { marker = [...names]; writes.push([...names]) },
     sessions: () => sessions.values(),
     chatIdForSession: (name: string): string | null => `chat-${name}`,
+    skipRestore: undefined as ConstructorParameters<typeof DaemonSessionRecovery>[0]['skipRestore'],
     sessionFor: (chatId: string, _name: string): RecoverableSession => {
       const session = sessions.get(chatId)
       if (!session) throw new Error(`missing test session ${chatId}`)
@@ -40,6 +41,56 @@ function harness(initialNames: string[]) {
 }
 
 describe('daemon session recovery', () => {
+  test('an empty temporary group is removed from the revival list before any Session or continuation is created', async () => {
+    const h = harness(['proj*temp', 'proj'])
+    const events: string[] = []
+    h.deps.skipRestore = async (id, name) => {
+      expect(id).toBe(`chat-${name}`)
+      return name === 'proj*temp'
+    }
+    h.deps.sessionFor = (_chatId, name) => {
+      events.push(name)
+      const session = { sessionName: name, shouldRevive: () => true, restoreAfterDaemonRestart: async () => true }
+      h.sessions.set(`chat-${name}`, session)
+      return session
+    }
+    h.deps.restartContinuation = { chatId: 'chat-proj*temp', send: async () => { events.push('continue') } }
+    h.recovery.load()
+    await h.recovery.enqueue()
+    h.recovery.freezeForShutdown()
+    expect(events).toEqual(['proj'])
+    expect(h.marker()).toEqual(['proj'])
+    expect(h.logs).not.toContain('session.recovery.failed')
+  })
+
+  test('shutdown during a membership check neither starts a backend nor erases pending recovery', async () => {
+    const h = harness(['temp'])
+    const entered = deferred()
+    const gate = deferred()
+    h.deps.skipRestore = async () => { entered.resolve(); await gate.promise; return false }
+    h.recovery.load()
+    const revival = h.recovery.enqueue()
+    await entered.promise
+    h.shutdown()
+    gate.resolve()
+    await revival
+    expect(h.marker()).toEqual(['temp'])
+    expect(h.logs).not.toContain('session.recovery.failed')
+  })
+
+  test('a rebind during a group lookup preserves the intent and never starts in the old chat', async () => {
+    const h = harness(['proj*temp'])
+    h.deps.skipRestore = async () => {
+      h.deps.chatIdForSession = () => 'replacement'
+      return false
+    }
+    h.recovery.load()
+    await h.recovery.enqueue()
+    expect(h.marker()).toEqual(['proj*temp'])
+    expect(h.logs).toContain('session.recovery.binding_changed')
+    expect(h.logs).not.toContain('session.recovery.failed')
+  })
+
   test('continues only the exact configured chat after restoration, before admitted messages, once per boot', async () => {
     const h = harness(['a', 'a-extra'])
     const restored = deferred()

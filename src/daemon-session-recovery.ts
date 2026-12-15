@@ -31,6 +31,8 @@ export class DaemonSessionRecovery {
     writeMarker(names: string[]): void
     sessions(): Iterable<RecoverableSession>
     chatIdForSession(name: string): string | null
+    /** Already in the target actor, before constructing a Session or launching a backend. */
+    skipRestore?(chatId: string, name: string): Promise<boolean>
     sessionFor(chatId: string, name: string): RecoverableSession
     actor: PerKeyActor
     isShuttingDown(): boolean
@@ -100,6 +102,20 @@ export class DaemonSessionRecovery {
         if (this.deps.isShuttingDown()) return
         let session: RecoverableSession | undefined
         try {
+          if (this.deps.skipRestore) {
+            const skip = await this.deps.skipRestore(chatId, name)
+            if (skip) {
+              this.pending!.delete(name)
+              return
+            }
+            if (this.deps.isShuttingDown()) return
+            // A same-name chat can rebind while the old chat awaits Feishu. Never start the old
+            // backend under the new binding or consume the pending intent for its replacement.
+            if (this.deps.chatIdForSession(name) !== chatId) {
+              this.deps.log('session.recovery.binding_changed')
+              return
+            }
+          }
           session = this.deps.sessionFor(chatId, name)
           const ok = await session.restoreAfterDaemonRestart()
           if (!ok) this.deps.log('session.recovery.did_not_start')

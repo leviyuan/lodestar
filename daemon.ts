@@ -95,7 +95,7 @@ import {
   type DisbandTempSessionOptions,
   type DisbandTempSessionResult,
 } from './src/temp-session-runtime'
-import { chatWasDissolved, createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
+import { createChatDisbandRuntime, setGoneChatHandler } from './src/chat-disband'
 import { createChatBindingRuntime } from './src/chat-binding'
 import { cardActionRequesterTenant, messageRequesterTenant, shouldSeedDebugContext } from './src/requester-tenant'
 import {
@@ -278,6 +278,7 @@ const sessionRecovery = new DaemonSessionRecovery({
   writeMarker: feishu.writeAliveMarker,
   sessions: () => sessions.values(),
   chatIdForSession: feishu.chatIdForSession,
+  skipRestore: (chatId, name) => chatDisband.skipTempRestore(chatId, name),
   sessionFor,
   actor: chatActor,
   isShuttingDown: () => shutdownRequested,
@@ -1316,6 +1317,12 @@ async function pushNotifyCallbackPhase2(
 const chatDisband = createChatDisbandRuntime<Session>({
   registry: sessions,
   bindings: feishu.preferredChatForSession,
+  hasTempSessionLease: feishu.hasTempSessionLease,
+  getChat: id => feishu.client.im.chat.get({ path: { chat_id: id } }),
+  getMembers: id => feishu.client.im.chatMembers.get({
+    path: { chat_id: id }, params: { member_id_type: 'open_id', page_size: 1 },
+  }),
+  errorCode: error => feishuErrorDetails(error).code,
   clearSessionConversationState: feishu.clearSessionConversationState,
   forgetChatState: feishu.forgetChatState,
   persistRecovery: () => sessionRecovery.persist(),
@@ -1324,16 +1331,6 @@ const chatDisband = createChatDisbandRuntime<Session>({
   logError,
 })
 setGoneChatHandler(chatDisband.forgetGoneChat)
-
-/** Event subscription is best-effort on the Feishu side; reconcile bindings
- * after startup so a missed disband event does not leave a dead conversation
- * bound forever. Runs in the background and never blocks readiness. */
-function reconcileDissolvedChats(): Promise<void> {
-  return chatDisband.reconcileDissolvedChats(chatId => chatWasDissolved(chatId, {
-    getChat: id => feishu.client.im.chat.get({ path: { chat_id: id } }),
-    errorCode: error => feishuErrorDetails(error).code,
-  }))
-}
 
 // ── WebSocket boot ─────────────────────────────────────────────────────
 
@@ -1652,6 +1649,7 @@ async function boot(): Promise<void> {
     // A manual Feishu dissolution never reaches the message path, so cleanup
     // must be driven by this event. The handler acks immediately.
     'im.chat.disbanded_v1': (d: any) => { void chatDisband.handleDisbandedEvent(d) },
+    'im.chat.member.user.deleted_v1': (d: any) => { void chatDisband.handleMemberDeletedEvent(d) },
   })
 
   // Lifecycle callbacks only drive the current client. One fired by a replaced
@@ -1801,7 +1799,12 @@ async function boot(): Promise<void> {
       rebuildWs(`watchdog: stuck in '${state}' ~${Math.round((WS_WATCHDOG_INTERVAL_MS * WS_CONNECTING_GRACE_TICKS) / 1000)}s`)
     }
   }, WS_WATCHDOG_INTERVAL_MS)
+  // 旧应用可能没订阅用户出群，断线期间也可能漏事件。只点查正在运行或等待恢复的临时群。
+  const tempChatTimer = setInterval(() => {
+    void chatDisband.reconcileTempChats().catch(e => logError('daemon.chat.temp_reconcile_failed', e))
+  }, 5 * 60_000)
   stopFeishuWs = () => {
+    clearInterval(tempChatTimer)
     clearInterval(wsWatchdog)
     if (scheduledRebuildTimer) clearTimeout(scheduledRebuildTimer)
     if (verifyTimer) clearTimeout(verifyTimer)
@@ -1850,7 +1853,7 @@ async function boot(): Promise<void> {
   }, { enabled: config.runtime.agent_auto_update })
   startWs(ws, 'daemon.websocket.start_failed', 'initial start failed', false)
   log('daemon.ready')
-  void reconcileDissolvedChats().catch(e => logError('daemon.chat.reconcile_failed', e))
+  void chatDisband.reconcileDissolvedChats().catch(e => logError('daemon.chat.reconcile_failed', e))
   startDebugSocket()
   for (const reg of recoveredCallbacks) {
     void trackCardActionWork(chatActor.enqueue(reg.chatId, () => notifyReplies.recover(reg)))

@@ -62,7 +62,9 @@ test('the setup guide tells a new app to subscribe every event the daemon regist
   }
   visit(daemon)
   // 群解散事件不订阅时，新装的应用收不到解散通知，解散的群会话残留到下次启动核对。
-  expect(registered.sort()).toEqual(['card.action.trigger', 'im.chat.disbanded_v1', 'im.message.receive_v1'])
+  expect(registered.sort()).toEqual([
+    'card.action.trigger', 'im.chat.disbanded_v1', 'im.chat.member.user.deleted_v1', 'im.message.receive_v1',
+  ])
   const guide = readFileSync(join(root, 'src/setup.ts'), 'utf8')
   for (const event of registered) expect(guide).toContain('${C.bold}' + event + '${C.reset}')
 })

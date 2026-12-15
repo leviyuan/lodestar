@@ -5,9 +5,9 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import {
-  chatWasDissolved,
   createChatDisbandRuntime,
   disbandedChatId,
+  readChatState,
   notifyChatGone,
   setGoneChatHandler,
   type ChatDisbandDeps,
@@ -18,6 +18,9 @@ class FakeSession {
   stops: Array<{ reason: string; announce: boolean; chatGone?: boolean }> = []
   disposed = 0
   stopError: Error | null = null
+  running = true
+  isRunning() { return this.running }
+  shouldRevive() { return this.running }
   /** Runs while stop is still killing the process (it can take seconds). */
   duringStop: (() => Promise<void> | void) | null = null
   constructor(readonly sessionName: string) {}
@@ -25,6 +28,7 @@ class FakeSession {
     this.stops.push({ reason, announce: opts.announce, ...(opts.chatGone !== undefined ? { chatGone: opts.chatGone } : {}) })
     await this.duringStop?.()
     if (this.stopError) throw this.stopError
+    this.running = false
   }
   dispose(): void { this.disposed++ }
 }
@@ -47,6 +51,10 @@ function harness(options: {
   const deps: ChatDisbandDeps<FakeSession> = {
     registry,
     bindings,
+    hasTempSessionLease: () => false,
+    getChat: async () => ({ code: 0, data: { chat_status: 'normal' } }),
+    getMembers: async () => ({ code: 0, data: { items: [], member_total: 0, has_more: false } }),
+    errorCode: error => (error as { code?: unknown })?.code,
     // Same as feishu.clearSessionConversationState: the chat_id is only a hint, the binding
     // (with resume, model and turns) goes by name whichever group it points at.
     clearSessionConversationState: (sessionName, chatId) => {
@@ -72,7 +80,7 @@ function harness(options: {
   }
   return {
     runtime: createChatDisbandRuntime(deps),
-    registry, bindings, cleared, forgotten, logs, errors, exclusive, failures,
+    deps, registry, bindings, cleared, forgotten, logs, errors, exclusive, failures,
     persisted: () => persisted,
   }
 }
@@ -266,10 +274,11 @@ describe('dissolved group cleanup', () => {
     })
     const probed: string[] = []
 
-    await h.runtime.reconcileDissolvedChats(async chatId => {
+    h.deps.getChat = async chatId => {
       probed.push(chatId)
-      return chatId !== 'oc_2'
-    })
+      return { code: 0, data: { chat_status: chatId === 'oc_2' ? 'normal' : 'dissolved' } }
+    }
+    await h.runtime.reconcileDissolvedChats()
 
     expect(probed.sort()).toEqual(['oc_1', 'oc_2', 'oc_3'])
     expect(h.cleared.sort()).toEqual([['a', 'oc_1'], ['b', 'oc_1'], ['d', 'oc_3']])
@@ -283,6 +292,159 @@ describe('dissolved group cleanup', () => {
     expect(disbandedChatId({ event: { chat_id: 'oc_b' } })).toBe('oc_b')
     expect(disbandedChatId({ chat_id: '  ' })).toBe('')
     expect(disbandedChatId(undefined)).toBe('')
+  })
+})
+
+describe('last human leaving a temporary chat', () => {
+  const name = 'proj*note'
+  const empty = { code: 0, data: { chat_status: 'normal', name, user_count: '0' } }
+  const event = { event: { chat_id: 'oc_temp' } }
+  const setup = () => {
+    const session = new FakeSession(name)
+    const h = harness({ sessions: { oc_temp: session }, bindings: { [name]: 'oc_temp' } })
+    const reads: string[] = []
+    h.deps.hasTempSessionLease = (n, id) => n === name && id === 'oc_temp'
+    h.deps.getChat = async id => { reads.push(id); return empty }
+    return { ...h, session, reads }
+  }
+
+  test('leaving stops only the leased session and preserves the group and conversation for rejoining', async () => {
+    const h = setup()
+    await h.runtime.handleMemberDeletedEvent(event)
+    expect(h.session.stops).toEqual([{ reason: '临时群已无成员', announce: false, chatGone: true }])
+    expect(h.session.disposed).toBe(1)
+    expect(h.registry.size).toBe(0)
+    expect(h.persisted()).toBe(1)
+    expect(h.exclusive).toEqual(['oc_temp'])
+    expect(h.bindings.get(name)).toBe('oc_temp')
+    expect(h.cleared).toEqual([])
+    expect(h.forgotten).toEqual([])
+    await h.runtime.handleMemberDeletedEvent({ chat_id: 'oc_temp' })
+    await h.runtime.reconcileTempChats()
+    expect(h.reads).toEqual(['oc_temp'])
+    expect(h.logs).toEqual(['daemon.chat.empty_temp_stopped'])
+    expect(h.errors).toEqual([])
+  })
+
+  test('a missed event is caught by a sweep, which skips inactive, unleased, and rebound chats', async () => {
+    const h = setup()
+    for (const other of ['proj', 'proj[branch]', 'proj*manual']) {
+      h.registry.set(other, new FakeSession(other))
+      h.bindings.set(other, other)
+      await h.runtime.handleMemberDeletedEvent({ chat_id: other })
+      expect(await h.runtime.skipTempRestore(other, other)).toBe(false)
+    }
+    h.session.running = false
+    await h.runtime.reconcileTempChats()
+    h.session.running = true
+    h.bindings.set(name, 'oc_other')
+    await h.runtime.handleMemberDeletedEvent(event)
+    await h.runtime.handleMemberDeletedEvent({})
+    expect(h.reads).toEqual([])
+    h.bindings.set(name, 'oc_temp')
+    await h.runtime.reconcileTempChats()
+    expect(h.reads).toEqual(['oc_temp'])
+    expect(h.session.disposed).toBe(1)
+    expect(h.registry.size).toBe(3)
+  })
+
+  test('non-empty, incomplete, renamed or inaccessible groups never cause a stop', async () => {
+    const h = setup()
+    let memberReads = 0
+    h.deps.getMembers = async () => { memberReads++; return { code: 0 } }
+    for (const res of [
+      { code: 0, data: { ...empty.data, user_count: '1' } },
+      { code: 0, data: { ...empty.data, name: 'other' } },
+      { code: 0, data: { name, chat_status: 'normal' } },
+      { code: 0, data: { name, user_count: '0' } },
+      { code: 232011, data: empty.data },
+      { data: empty.data },
+    ]) {
+      h.deps.getChat = async () => res
+      await h.runtime.handleMemberDeletedEvent(event)
+      expect(await h.runtime.skipTempRestore('oc_temp', name)).toBe(false)
+    }
+    expect(memberReads).toBe(0)
+    expect(h.session.stops).toEqual([])
+    expect(h.cleared).toEqual([])
+  })
+
+  test('an uncertain or nonempty member page, a timeout or a permission error does not stop or skip recovery', async () => {
+    const h = setup()
+    const data = { items: [], member_total: 0, has_more: false }
+    for (const page of [
+      { code: 0 }, { code: 0, data: {} }, { code: 0, data: { items: [] } },
+      { code: 0, data: { ...data, items: [{}] } }, { code: 0, data: { ...data, member_total: 1 } },
+      { code: 0, data: { ...data, has_more: true } }, { code: 232011, data }, { code: 232009, data },
+    ]) {
+      h.deps.getMembers = async () => page
+      await h.runtime.reconcileTempChats()
+      expect(await h.runtime.skipTempRestore('oc_temp', name)).toBe(false)
+    }
+    h.deps.timeoutMs = 5
+    h.deps.getMembers = () => new Promise(() => {})
+    await h.runtime.handleMemberDeletedEvent(event)
+    expect(h.errors).toContain('daemon.chat.members_lookup_failed')
+    expect(h.session.stops).toEqual([])
+    expect(h.forgotten).toEqual([])
+  })
+
+  test('membership is confirmed in the actor after a rejoin, then ownership is checked again before stopping', async () => {
+    const h = setup()
+    let inside = false
+    h.deps.runExclusive = async (_id, task) => {
+      inside = true
+      try { return await task() } finally { inside = false }
+    }
+    h.deps.getMembers = async () => {
+      expect(inside).toBe(true)
+      return { code: 0, data: { member_total: 1, items: [{}], has_more: false } }
+    }
+    await h.runtime.handleMemberDeletedEvent(event)
+    expect(h.session.stops).toEqual([])
+    h.deps.getMembers = async () => {
+      h.bindings.set(name, 'oc_other')
+      return { code: 0, data: { member_total: 0, items: [], has_more: false } }
+    }
+    await h.runtime.reconcileTempChats()
+    expect(h.session.stops).toEqual([])
+    expect(h.errors).toEqual([])
+  })
+
+  test('only one sweep is in flight and a stop failure retains ownership for the next check', async () => {
+    const h = setup()
+    h.session.stopError = new Error('still running')
+    await Promise.all([h.runtime.reconcileTempChats(), h.runtime.reconcileTempChats()])
+    expect(h.reads).toEqual(['oc_temp'])
+    expect(h.registry.get('oc_temp')).toBe(h.session)
+    expect(h.session.disposed).toBe(0)
+    expect(h.errors).toEqual(['daemon.chat.temp_check_failed'])
+    h.session.stopError = null
+    await h.runtime.reconcileTempChats()
+    expect(h.session.disposed).toBe(1)
+  })
+
+  test('an already dissolved chat takes the ordinary full cleanup path even if no event arrived', async () => {
+    const h = setup()
+    h.deps.getChat = async () => ({ code: 0, data: { chat_status: 'dissolved_save' } })
+    await h.runtime.reconcileTempChats()
+    expect(h.cleared).toEqual([[name, 'oc_temp']])
+    expect(h.forgotten).toEqual(['oc_temp'])
+    expect(h.session.disposed).toBe(1)
+  })
+
+  test('startup skips a verified empty group without creating a session or clearing its state', async () => {
+    const h = setup()
+    h.registry.clear()
+    expect(await h.runtime.skipTempRestore('oc_temp', name)).toBe(true)
+    expect(h.exclusive).toEqual([])
+    expect(h.forgotten).toEqual([])
+    expect(h.cleared).toEqual([])
+    h.deps.getChat = async () => ({ code: 232006 })
+    expect(await h.runtime.skipTempRestore('oc_temp', name)).toBe(true)
+    expect(h.exclusive).toEqual([])
+    expect(h.forgotten).toEqual(['oc_temp'])
+    expect(h.cleared).toEqual([[name, 'oc_temp']])
   })
 })
 
@@ -306,12 +468,9 @@ describe('Session-side hook for a WT group the bot removed', () => {
   })
 })
 
-describe('chatWasDissolved', () => {
-  const probe = (getChat: () => Promise<unknown>, timeoutMs?: number) => chatWasDissolved('oc_x', {
-    getChat,
-    errorCode: error => (error as { code?: unknown }).code,
-    timeoutMs,
-  })
+describe('chat status probe', () => {
+  const probe = async (getChat: ChatDisbandDeps<FakeSession>['getChat'], timeoutMs?: number) =>
+    await readChatState('oc_x', { ...harness().deps, getChat, timeoutMs }) === 'dissolved'
 
   test('only a successful read of a dissolved status, or a gone-chat rejection, counts as dissolved', async () => {
     expect(await probe(async () => ({ code: 0, data: { chat_status: 'dissolved' } }))).toBe(true)
@@ -320,6 +479,9 @@ describe('chatWasDissolved', () => {
     expect(await probe(async () => ({ code: 0, data: { chat_status: 'normal' } }))).toBe(false)
     expect(await probe(async () => ({ code: 0, data: {} }))).toBe(false)
     expect(await probe(async () => ({ code: 99991400, data: { chat_status: 'dissolved' } }))).toBe(false)
+    expect(await probe(async () => ({ code: 232006 }))).toBe(true)
+    expect(await probe(async () => ({ code: 232009 }))).toBe(true)
+    expect(await probe(async () => ({ code: 232011 }))).toBe(false)
     expect(await probe(async () => { throw Object.assign(new Error('gone'), { code: 232009 }) })).toBe(true)
     expect(await probe(async () => { throw Object.assign(new Error('dissolved'), { code: 232006 }) })).toBe(true)
     expect(await probe(async () => { throw Object.assign(new Error('no permission'), { code: 232011 }) })).toBe(false)
@@ -350,13 +512,19 @@ function runWithRealState(work: string, initialFiles: Record<string, unknown>): 
     const read = name => { try { return JSON.parse(readFileSync(join(${JSON.stringify(dataDir)}, name), 'utf8')) } catch { return null } }
     const out = value => process.stdout.write('@@@' + JSON.stringify(value) + '@@@')
     const sessions = new Map()
-    const fakeSession = sessionName => ({ sessionName, async stop() {}, dispose() {} })
+    const fakeSession = sessionName => ({
+      sessionName, isRunning: () => true, shouldRevive: () => true, async stop() {}, dispose() {},
+    })
     const runtime = createChatDisbandRuntime({
       registry: sessions,
       bindings: feishu.preferredChatForSession,
+      hasTempSessionLease: feishu.hasTempSessionLease,
+      getChat: async id => ({ code: 0, data: { name: sessions.get(id)?.sessionName, chat_status: 'normal', user_count: '0' } }),
+      getMembers: async () => ({ code: 0, data: { items: [], member_total: 0, has_more: false } }),
+      errorCode: error => error?.code,
       clearSessionConversationState: feishu.clearSessionConversationState,
       forgetChatState: feishu.forgetChatState,
-      persistRecovery: () => {},
+      persistRecovery: () => feishu.writeAliveMarker([...sessions.values()].map(s => s.sessionName)),
       runExclusive: (_chatId, task) => task(),
       log: () => {},
       logError: (event, error) => { throw new Error(event + ': ' + error) },
@@ -383,6 +551,26 @@ function runWithRealState(work: string, initialFiles: Record<string, unknown>): 
 }
 
 describe('dissolved group cleanup against the real conversation state', () => {
+  test('an empty leased chat loses only its alive marker, not its lease, binding or resume point', () => {
+    const output = runWithRealState(`
+      sessions.set('oc_temp', fakeSession('proj*note'))
+      sessions.set('oc_main', fakeSession('proj'))
+      await runtime.handleMemberDeletedEvent({ chat_id: 'oc_temp' })
+      out({
+        leased: feishu.hasTempSessionLease('proj*note', 'oc_temp'),
+        binding: feishu.chatIdForSession('proj*note'),
+        resume: feishu.getSessionResumeRef('proj*note', 'codex')?.sessionId,
+        alive: feishu.readAliveMarker(),
+      })
+    `, {
+      'alive-on-shutdown.json': ['proj', 'proj*note'],
+      'temp-session-leases.json': { oc_temp: { sessionName: 'proj*note', chatId: 'oc_temp', createdAt: 1 } },
+      'session-chat-map.json': { 'proj*note': 'oc_temp', proj: 'oc_main' },
+      'session-resume-map.json': { 'proj*note': { codex: { provider: 'codex', sessionId: 'original', cwd: '/srv/proj' } } },
+    })
+    expect(output).toEqual({ leased: true, binding: 'oc_temp', resume: 'original', alive: ['proj'] })
+  })
+
   test('an old same-name group goes without touching the new group; then the bound group clears everything', () => {
     const output = runWithRealState(`
       // refreshChatList() at boot cached both same-name groups.
@@ -516,10 +704,14 @@ describe('daemon wiring for dissolved groups', () => {
     const deps = call.arguments[0] as ts.ObjectLiteralExpression
     expect(Object.fromEntries(deps.properties.map(property => [
       property.name!.getText(source),
-      ts.isPropertyAssignment(property) ? property.initializer.getText(source) : property.getText(source),
+      ts.isPropertyAssignment(property) ? property.initializer.getText(source).replace(/\s+/g, ' ') : property.getText(source),
     ]))).toEqual({
       registry: 'sessions',
       bindings: 'feishu.preferredChatForSession',
+      hasTempSessionLease: 'feishu.hasTempSessionLease',
+      getChat: 'id => feishu.client.im.chat.get({ path: { chat_id: id } })',
+      getMembers: "id => feishu.client.im.chatMembers.get({ path: { chat_id: id }, params: { member_id_type: 'open_id', page_size: 1 }, })",
+      errorCode: 'error => feishuErrorDetails(error).code',
       clearSessionConversationState: 'feishu.clearSessionConversationState',
       forgetChatState: 'feishu.forgetChatState',
       persistRecovery: '() => sessionRecovery.persist()',
@@ -531,15 +723,18 @@ describe('daemon wiring for dissolved groups', () => {
       && statement.expression.getText(source) === 'setGoneChatHandler(chatDisband.forgetGoneChat)')).toBe(true)
   })
 
-  test('the disband event, startup reconciliation and nothing else reach the cleanup', () => {
+  test('event handlers acknowledge immediately and both boot and background checks are wired', () => {
     const register = calls.find(call => call.expression.getText(source) === 'dispatcher.register'
       && call.arguments[0]!.getText(source).includes("'im.chat.disbanded_v1'"))
     const handler = (register!.arguments[0] as ts.ObjectLiteralExpression).properties[0] as ts.PropertyAssignment
     expect(handler.initializer.getText(source)).toBe('(d: any) => { void chatDisband.handleDisbandedEvent(d) }')
-    const reconcile = calls.find(call => call.expression.getText(source) === 'chatDisband.reconcileDissolvedChats')
-    expect(reconcile!.arguments[0]!.getText(source).replace(/\s+/g, ' ')).toBe(
-      'chatId => chatWasDissolved(chatId, { getChat: id => feishu.client.im.chat.get({ path: { chat_id: id } }), errorCode: error => feishuErrorDetails(error).code, })',
-    )
+    expect(register!.arguments[0]!.getText(source)).toContain(
+      "'im.chat.member.user.deleted_v1': (d: any) => { void chatDisband.handleMemberDeletedEvent(d) }")
+    expect(topLevel('sessionRecovery')?.initializer?.getText(source)).toContain('chatDisband.skipTempRestore(chatId, name)')
+    const expressions = calls.map(call => call.getText(source))
+    expect(expressions).toContain('chatDisband.reconcileDissolvedChats()')
+    expect(expressions).toContain('chatDisband.reconcileTempChats()')
+    expect(expressions).toContain('clearInterval(tempChatTimer)')
     // Name-level state is never cleared directly by the daemon any more.
     expect(calls.filter(call => /clearSessionConversationState$/.test(call.expression.getText(source)))).toEqual([])
   })
