@@ -62,7 +62,8 @@ import { agentApiUrl } from './agent-runtime'
 import { createAgentCards } from './agent-cards-runtime'
 import type { AgentCards } from './agent-cards'
 import { getTokenSource, getTokenSourceForAccount, listEnabledTokenSourcesByAgent, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
-import { boundCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT, processCodexAccount } from './codex-accounts'
+import { boundCodexAccount, codexAccountInUse, codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, processCodexAccount } from './codex-accounts'
+import { CodexAccountProcess } from './codex-account-process'
 import { waitForLiveCodexUsage } from './codex-live-usage'
 import { claudeAccounts, DEFAULT_CLAUDE_ACCOUNT, processClaudeAccount } from './claude-accounts'
 import { recordClaudeSessionAccount } from './claude-session-accounts'
@@ -780,6 +781,8 @@ export class Session {
 
   /** Pending account selection takes effect only after the old process exits. */
   private codexStartAccountOverride: string | undefined
+  /** Only the login that paused this chat may resume it after device authorization. */
+  private pausedCodexLogin: symbol | null = null
   private claudeStartAccountOverride: string | undefined
   /** Original Claude account of the conversation being resumed. Consulted only
    *  when every usable account is out of quota, so rs keeps the account the
@@ -1493,7 +1496,10 @@ export class Session {
     if (!this.proc || !this.modelSelectionNeedsProcessStop(provider, tokenSourceId, model, effort)) return
     if (this.currentTurn || this.openingTurn || this.bgResumeCardless
       || this.pendingUserMessageCount > 0 || this.pendingMidTurnMsgs.length > 0) return
-    const proc = this.proc
+    await this.stopIdleProcessUnlocked(this.proc)
+  }
+
+  private async stopIdleProcessUnlocked(proc: AgentProcess): Promise<void> {
     this.beginProcStop(proc)
     this.initCount = 0
     // 进程换掉:恢复轮标记 / 孤儿缓冲随旧进程作废,否则会泄漏到新进程的
@@ -1974,9 +1980,71 @@ export class Session {
     return await this.runLifecycle('start', () => this.startUnlocked(opts))
   }
 
+  /** Release only this chat's idle native writer. Never hold the lifecycle
+   * queue while the user is in the browser, or stop another chat's process. */
+  async pauseForCodexLogin(accountId: string, proc: AgentProcess | null): Promise<() => Promise<boolean>> {
+    const inUse = '账号正在使用中；其他会话、委派或查询仍在使用该账号。请稍后重试，或用 codex-login 新号 添加独立账号'
+    if (!proc) throw new Error(inUse)
+    return this.runLifecycle('pause-codex-login', async () => {
+      const assertIdle = () => {
+        if (!proc.isAlive() || proc !== this.proc || liveCodexAccount(proc) !== accountId
+          || (proc instanceof CodexAccountProcess ? !proc.canReleaseForLogin(accountId) : codexAccountInUse(accountId, false, proc))) {
+          throw new Error(inUse)
+        }
+        if (this.status !== 'idle' || this.hasActiveConversationWork() || this.hasActiveBackgroundWork()
+          || this.fileDeliveries.size || this.manualContextCompactionPending || this.modelSettingsChange
+          || this.pendingAsks.size || this.pendingPermissions.size || this.multiMsgBuffer
+          || this.blockedProc || this.stoppingProc || this.modelSettingsChangesClosed
+          || !Session.all.has(this) || this.selectedProvider !== 'codex' || this.selectedTokenSourceId !== 'codex-sub') {
+          throw new Error('本群还有任务或操作未结束，请等会话空闲后再登录')
+        }
+      }
+      assertIdle()
+      const error = await this.settleProcResumableState(proc)
+      if (error) throw new Error(error)
+      const { background } = await this.workload()
+      if (background === null) throw new Error('无法确认后台终端已结束，请稍后再登录')
+      if (background) throw new Error('本群仍有后台终端在运行，请结束后再登录')
+      assertIdle()
+      const resume = proc.isConversationResumable?.() === true
+      const empty = proc.launchKind === 'fresh' && this.turnCounter === 0
+      if (resume ? !proc.sessionId : !empty) {
+        throw new Error('原对话尚未确认保存，已保留当前进程，请稍后再登录')
+      }
+      this.modelPanelRefreshEpoch++
+      await this.stopIdleProcessUnlocked(proc)
+      const ref = this.lastSessionRef
+      const token = Symbol()
+      this.pausedCodexLogin = token
+      return () => this.runLifecycle('resume-codex-login', async () => {
+        if (this.pausedCodexLogin !== token) return false
+        this.pausedCodexLogin = null
+        if (this.proc || this.modelSettingsChangesClosed || !Session.all.has(this)
+          || this.selectedProvider !== 'codex' || this.selectedTokenSourceId !== 'codex-sub'
+          || this.lastSessionRef !== ref || isCodexLoginPending(accountId)) return false
+        let status = ''
+        this.codexStartAccountOverride = accountId
+        try {
+          const opts = { announce: false, afterCodexLogin: true, onStatus: (message: string) => { status = message } }
+          const ok = resume ? await this.restartUnlocked(true, opts) : await this.startUnlocked(opts)
+          if (!ok) throw new Error(status || '原会话恢复失败')
+          return true
+        } finally { this.codexStartAccountOverride = undefined }
+      })
+    })
+  }
+
+  private async reportPendingLogin(opts: LifecycleProgressOpts): Promise<false> {
+    const message = '⏳ 本群正在更换 Codex 登录，请先完成或取消授权'
+    opts.onStatus?.(message)
+    if (opts.announce !== false) await feishu.sendText(this.chatId, message)
+    return false
+  }
+
   /** hi <name> is an explicit, one-start account override. Native errors remain authoritative. */
   async startWithCodexAccount(accountId: string, opts: LifecycleProgressOpts = {}): Promise<boolean> {
     return this.runLifecycle('hi-account', async () => {
+      if (this.pausedCodexLogin) return this.reportPendingLogin(opts)
       codexAccounts.get(accountId)
       if (this.selectedProvider !== 'codex' || this.currentTokenSource()?.codexApiProvider) {
         if (this.proc?.isAlive()) await this.stopUnlocked('切换到 Codex', { ...opts, announce: false })
@@ -2017,6 +2085,7 @@ export class Session {
   }
 
   private async startUnlocked(opts: LifecycleProgressOpts = {}): Promise<boolean> {
+    if (this.pausedCodexLogin) return this.reportPendingLogin(opts)
     const announce = opts.announce ?? true
     const report = opts.onStatus
     const blocked = this.blockedProcessMessage()
@@ -2358,6 +2427,7 @@ export class Session {
   }
 
   private async stopUnlocked(reason = '已终止', opts: LifecycleProgressOpts = {}): Promise<void> {
+    this.pausedCodexLogin = null
     // 被停止的工作不欠完成通知：在第一个 await 之前同步作废，kill 等得再久也不会中途推送。
     this.clearCompletionNotice()
     this.cancelFileDeliveries(reason)
@@ -2553,9 +2623,10 @@ export class Session {
 
   private async restartUnlocked(
     resume = false,
-    opts: LifecycleProgressOpts = {},
+    opts: LifecycleProgressOpts & { afterCodexLogin?: boolean } = {},
     onResumeInvalidated?: (sessionId: string) => void,
   ): Promise<boolean> {
+    if (this.pausedCodexLogin) return this.reportPendingLogin(opts)
     // An exception must not leave the internal status card's footer timer running forever.
     const owned: { statusCard: StatusCardHandle | null } = { statusCard: null }
     try {
@@ -2573,7 +2644,7 @@ export class Session {
 
   private async restartWithStatusCard(
     resume: boolean,
-    opts: LifecycleProgressOpts,
+    opts: LifecycleProgressOpts & { afterCodexLogin?: boolean },
     onResumeInvalidated: ((sessionId: string) => void) | undefined,
     owned: { statusCard: StatusCardHandle | null },
   ): Promise<boolean> {
@@ -2729,9 +2800,11 @@ export class Session {
       }
       // Also close the beginStop→process-exit window (see stopUnlocked).
       refreshMaterializedCodexResume(proc)
-    } else {
+    } else if (!opts.afterCodexLogin) {
       // A prior stop can leave a delegated process whose exit was not yet
       // confirmed. Do not launch a new owner until that cleanup succeeds.
+      // A login pause only released the idle main process. Leave unrelated
+      // delegates on their own accounts running across its resume.
       try { await this.cancelAgentRuns('会话正在重启') }
       catch (error) { cancellationError = error }
     }
@@ -3668,6 +3741,10 @@ export class Session {
   }
 
   private async onUserMessageUnlocked(text: string, files: string[], userOpenId: string, msgId: string, resumedProc?: AgentProcess): Promise<void> {
+    if (this.pausedCodexLogin) {
+      await feishu.sendText(this.chatId, '⏳ 本群正在更换 Codex 登录，这条消息未提交。请完成或取消授权后重发。')
+      return
+    }
     const settingsBlocked = this.modelSettingsBlockReason()
     if (settingsBlocked) {
       await feishu.sendText(this.chatId, `⚠️ ${settingsBlocked} 本条消息未送给 Agent，请确认设置后重发。`)

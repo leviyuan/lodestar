@@ -54,6 +54,26 @@ async function sendErrorCard(s: Session, error: unknown): Promise<void> {
   }
 }
 
+/** A login result and a conversation resume can fail independently. Keep the
+ * confirmed account visible even if reopening the saved thread fails. */
+async function finishLogin(card: CodexAccountCard, view: CodexAccountCardView,
+  resume?: () => Promise<boolean>): Promise<void> {
+  if (resume) {
+    try {
+      if (await resume()) view.hint = '本群已恢复原会话 · codex-accounts 查看账号'
+    } catch (error) {
+      logError('session-codex-accounts: resume after login failed', error)
+      if (view.phase === 'success') {
+        view.phase = 'warning'
+        view.title = '登录成功，原会话恢复失败'
+      }
+      view.details = [view.details, `原会话恢复失败：${error instanceof Error ? error.message : String(error)}`].filter(Boolean).join('\n')
+      view.hint = `原会话未恢复，可重试 hi ${view.name === '默认' ? 'default' : view.name}`
+    }
+  }
+  await card.finish(view)
+}
+
 /** Explicit account selection bypasses quota/model catalog gates; uses the regular Session lifecycle. */
 export async function runCodexNamedHi(s: Session, name: string): Promise<void> {
   const card = await CodexAccountCard.open(s.chatId, { phase: 'checking', name, message: '正在启动指定账号…' })
@@ -75,7 +95,7 @@ export async function settleCodexAccountCards(): Promise<void> {
   if (errors.length) throw new AggregateError(errors, 'Codex 账号卡片未全部写入')
 }
 
-/** Bare codex-* commands own one compact card. Account selection never mutates the live process. */
+/** Bare codex-* commands own one compact card. */
 export async function runCodexAccountCommand(s: Session, command: string, argument: string, userOpenId: string, messageId?: string): Promise<void> {
   if (command === 'reset') {
     await runCodexResetCommand(s, argument, messageId)
@@ -93,6 +113,8 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
     return
   }
 
+  const loginProc = s.proc
+  let resume: (() => Promise<boolean>) | undefined
   const name = command === 'login' ? argument || '默认' : command === 'account' || command === 'account-delete' ? argument || undefined : undefined
   const namedLogin = command === 'login' && !!argument.trim() && !['default', '默认'].includes(argument.normalize('NFC').trim().toLowerCase())
   const card = await CodexAccountCard.open(s.chatId, { phase: command === 'login' ? 'connecting' : 'checking', name,
@@ -193,31 +215,40 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
       await card.update({ phase: 'connecting', flow: 'login', name, message: '正在获取设备码…' })
     }
     const account = codexAccounts.ensure(argument)
-    if (codexAccountInUse(account.id)) throw new Error('账号正在使用中；重新登录前先 kill 使用该账号的会话，或用新备注添加账号')
-    if (loginReceipts.has(account.id)) throw new Error('登录结果正在更新，请稍等')
+    if (codexLogins.pending(owner).includes(account.id)) {
+      throw new Error(`已有登录任务，请完成授权或发送 codex-login-cancel ${account.id === 'default' ? 'default' : account.name}`)
+    }
+    if (loginReceipts.has(account.id)) throw new Error('该账号已有登录任务，请等待登录结束')
+    if (codexAccountInUse(account.id)) resume = await s.pauseForCodexLogin(account.id, loginProc)
     const handle = await codexLogins.start(account.id, owner)
     try {
       await card.update({ phase: 'waiting', flow: 'login', name: account.name, verification: { url: handle.verificationUrl, code: handle.userCode },
-        hint: `取消：codex-login-cancel${argument ? ` ${account.name}` : ''}` })
+        message: `${resume ? '本群已暂停，授权结束后自动恢复原会话。' : ''}请在浏览器确认要使用的 ChatGPT 账号，授权后会更新「${account.name}」的登录。`,
+        hint: `取消：codex-login-cancel ${account.id === 'default' ? 'default' : account.name}` })
     } catch (error) {
       await codexLogins.cancel(account.id, owner)
       throw error
     }
     const receipt = (async () => {
-      let info
-      try { info = await handle.done }
-      catch (error) { await card.finish(errorView(error, account.name)); return }
-      buildTokenSourcesFromConfig()
-      getTokenSourceForAccount('codex-sub', account.id)
-      await card.finish({ phase: 'success', flow: 'login', name: account.name, email: info.email, plan: info.planType,
-        hint: `目录与额度正在后台刷新 · 优先使用：codex-account ${account.id === 'default' ? 'default' : account.name}` })
+      let view: CodexAccountCardView
+      try {
+        const info = await handle.done
+        buildTokenSourcesFromConfig()
+        getTokenSourceForAccount('codex-sub', account.id)
+        view = { phase: 'success', flow: 'login', name: account.name, email: info.email, plan: info.planType,
+          hint: `目录与额度正在后台刷新 · 本群使用：hi ${account.id === 'default' ? 'default' : account.name}` }
+      } catch (error) {
+        view = errorView(error, account.name)
+        if (view.phase !== 'cancelled') logError('session-codex-accounts: login failed', error)
+      }
+      await finishLogin(card, view, resume)
     })()
     loginReceipts.set(account.id, receipt)
     const release = () => { if (loginReceipts.get(account.id) === receipt) loginReceipts.delete(account.id) }
     void receipt.then(release, error => { logError('session-codex-accounts: terminal card write failed', error); release() })
   } catch (error) {
     logError('session-codex-accounts: account command failed', error)
-    await card.finish(errorView(error, name))
+    await finishLogin(card, errorView(error, name), resume)
   }
 }
 

@@ -5,11 +5,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { clearedResumes, resetFeishuMock, resumeRefs, sentCards, sentRawTexts, sentTexts, turnAnchorsBySession } from './feishu-test-mock'
 import { Session } from './session'
-import { bindProcessCodexAccount, codexAccounts, CodexAccounts, reserveCodexLogin } from './codex-accounts'
+import { bindProcessCodexAccount, codexAccounts, CodexAccounts, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 import { codexLogins } from './codex-login'
 import * as loginModule from './codex-login'
+import * as builtins from './token-source-builtins'
 import * as accountCommands from './session-codex-accounts'
 import * as accountUsageModule from './codex-account-usage'
+import { peekCodexAccountEmail } from './codex-account-info'
+import { CodexAccountProcess } from './codex-account-process'
+import type { AgentProcess } from './agent-process'
 import { CodexAccountCard } from './codex-account-card'
 import type { CodexAccountCardView } from './cards/codex-account'
 import { getTokenSourceForAccount, listTokenSources, refreshAllTokenSourceModels, registerTokenSource, resetTokenSourceRegistry, type TokenSource } from './token-source'
@@ -63,6 +67,52 @@ function session(): any {
   s.selectedModel = 'shared-model'; s.selectedEffort = 'high'
   sessions.push(s)
   return s
+}
+
+function idleSubscription(id = 'default') {
+  const s = session()
+  const old = new Proc()
+  procs.push(old)
+  bindProcessCodexAccount(old, id)
+  s.proc = old
+  s.status = 'idle'
+  s.wireProc(old)
+  const launches: Array<{ id: string; thread?: string }> = []
+  s.spawnAgent = (ref?: { sessionId: string }) => {
+    const account = s.codexStartAccountOverride
+    if (isCodexLoginPending(account)) throw new Error('login writer still alive')
+    launches.push({ id: account, thread: ref?.sessionId })
+    const proc = new Proc()
+    procs.push(proc)
+    bindProcessCodexAccount(proc, account)
+    return proc
+  }
+  return { s, old, launches }
+}
+
+function deviceLogin() {
+  let alive = true
+  const client = Object.assign(new EventEmitter(), {
+    initialize: async () => {}, isAlive: () => alive, close: async () => { alive = false },
+    async request(method: string) {
+      if (method === 'account/login/start') return { type: 'chatgptDeviceCode', loginId: 'login',
+        verificationUrl: 'https://example.test/device', userCode: 'TEST' }
+      if (method === 'account/read') return { account: { type: 'chatgpt', email: 'new@example.test', planType: 'plus' } }
+      if (method === 'account/login/cancel') return { status: 'canceled' }
+      throw new Error(`unexpected command ${method}`)
+    },
+  })
+  const manager = new loginModule.CodexLogins(() => client)
+  spies.push(spyOn(codexLogins, 'start').mockImplementation(manager.start.bind(manager)),
+    spyOn(codexLogins, 'cancel').mockImplementation(manager.cancel.bind(manager)),
+    spyOn(codexLogins, 'pending').mockImplementation(manager.pending.bind(manager)),
+    spyOn(builtins, 'buildTokenSourcesFromConfig').mockReturnValue(1),
+    spyOn(loginModule, 'requireDefaultCodexLogin').mockResolvedValue(undefined))
+  return { finish: async (failure?: string) => {
+    client.emit('notification', 'account/login/completed', { loginId: 'login', success: !failure, error: failure })
+    if (!failure) client.emit('notification', 'account/updated', { authMode: 'chatgpt' })
+    await accountCommands.settleCodexAccountCards()
+  } }
 }
 beforeEach(() => {
   usageModule.invalidateCodexUsage('default')
@@ -1164,7 +1214,132 @@ describe('bare Codex account commands', () => {
     expect(cardViews.filter(view => view.message?.includes('test cancellation'))).toHaveLength(2)
   })
 
-  test('login cannot overwrite credentials used by a live process, including delegated processes', async () => {
+  test.each(['default', '工作'])('relogin %s releases only the idle chat, then resumes its exact thread and account', async name => {
+    const { id } = store.ensure(name)
+    store.recordLogin(id, { email: 'old@example.test', planType: 'pro' })
+    const before = store.revision(id)
+    const { s, old, launches } = idleSubscription(id)
+    const cancel = spyOn(s, 'cancelAgentRuns'); spies.push(cancel)
+    const { finish } = deviceLogin()
+    await runAndSettle(s, `codex-login ${name}`, 'owner')
+    try {
+      expect(cardViews.at(-1)?.phase).toBe('waiting')
+      expect(old.killCalls).toBe(1)
+      expect(isCodexLoginPending(id)).toBe(true)
+      expect(store.revision(id)).toBe(before)
+      expect(resumeRefs.get(`${s.sessionName}:codex`)?.sessionId).toBe(old.sessionId)
+      await s.onUserMessage('during login')
+      expect(sentTexts.at(-1)).toContain('未提交')
+      expect(await s.start({ announce: false })).toBe(false)
+      expect(await s.restart(false, { announce: false })).toBe(false)
+      expect(launches).toHaveLength(0)
+    } finally { await finish() }
+    expect(store.revision(id)).not.toBe(before)
+    expect(peekCodexAccountEmail(id)?.email).toBe('new@example.test')
+    expect(cancel).not.toHaveBeenCalled()
+    expect(launches).toEqual([{ id, thread: old.sessionId }])
+    expect(store.preferred(s.sessionName)).toBeNull()
+    expect(clearedResumes).toEqual([])
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'success', email: 'new@example.test' })
+    expect(cardViews.at(-1)?.hint).toContain('恢复原会话')
+  })
+
+  test('the managed subscription releases the actual native child before the device code, even on cancellation', async () => {
+    const { s, old, launches } = idleSubscription()
+    Object.assign(old, { backgroundProcessCount: async () => 0 })
+    const owner = new CodexAccountProcess({
+      model: 'shared-model', preferred: 'default', workDir: s.workDir, launch: { kind: 'fresh' },
+      create: () => ({ process: old as unknown as AgentProcess, sourceRevision: 'initial' }),
+    })
+    await owner.initializationPromise()
+    s.proc = owner
+    s.wireProc(owner)
+    deviceLogin()
+    await runAndSettle(s, 'codex-login', 'owner')
+    try {
+      expect(old.killCalls).toBe(1)
+      expect(owner.isAlive()).toBe(false)
+      expect(isCodexLoginPending('default')).toBe(true)
+      await runAndSettle(s, 'codex-login', 'owner')
+      expect(cardViews.at(-1)?.message).toContain('codex-login-cancel default')
+    } finally { await runAndSettle(s, 'codex-login-cancel default', 'owner') }
+    expect(launches).toEqual([{ id: 'default', thread: old.sessionId }])
+    expect(cardViews.at(-1)?.phase).toBe('cancelled')
+  })
+
+  test('relogin restores the existing account after device authorization fails', async () => {
+    const { s, old, launches } = idleSubscription()
+    const before = store.revision('default')
+    const { finish } = deviceLogin()
+    await runAndSettle(s, 'codex-login 默认', 'owner')
+    await finish('设备码授权失败')
+    expect(store.revision('default')).toBe(before)
+    expect(launches).toEqual([{ id: 'default', thread: old.sessionId }])
+    expect(cardViews.at(-1)?.message).toBe('设备码授权失败')
+    expect(cardViews.at(-1)?.verification).toBeUndefined()
+  })
+
+  test('device-code startup failure restores the paused session and preserves the diagnostic', async () => {
+    const { s, old, launches } = idleSubscription()
+    spies.push(spyOn(codexLogins, 'start').mockRejectedValue(new Error('device unavailable')))
+    await runAndSettle(s, 'codex-login', 'owner')
+    expect(launches).toEqual([{ id: 'default', thread: old.sessionId }])
+    expect(cardViews.at(-1)?.message).toBe('device unavailable')
+  })
+
+  test('an unconfirmed native exit cannot grant the login writer', async () => {
+    const { s, old, launches } = idleSubscription()
+    const start = spyOn(codexLogins, 'start').mockRejectedValue(new Error('unexpected login')); spies.push(start)
+    const kill = spyOn(old, 'kill').mockResolvedValue(undefined)
+    try {
+      await runAndSettle(s, 'codex-login', 'owner')
+      expect(start).not.toHaveBeenCalled()
+      expect(launches).toHaveLength(0)
+      expect(s.blockedProcessMessage()).toBeTruthy()
+      expect(cardViews.at(-1)?.phase).toBe('error')
+    } finally { kill.mockRestore() }
+  })
+
+  test.each(['kill', 'shutdown', 'dispose'])('late login cannot revive a chat after %s', async action => {
+    const { s, launches } = idleSubscription()
+    const { finish } = deviceLogin()
+    await runAndSettle(s, 'codex-login', 'owner')
+    if (action === 'kill') await s.stop('test', { announce: false })
+    if (action === 'shutdown') s.closeModelSettingsChanges()
+    if (action === 'dispose') s.dispose()
+    await finish()
+    expect(launches).toHaveLength(0)
+    expect(cardViews.at(-1)?.phase).toBe('success')
+    expect(cardViews.at(-1)?.hint).not.toContain('已恢复')
+  })
+
+  test('a failed resume still displays confirmed login and the actual resume error', async () => {
+    const { s } = idleSubscription()
+    const { finish } = deviceLogin()
+    await runAndSettle(s, 'codex-login', 'owner')
+    s.spawnAgent = () => { throw new Error('resume denied') }
+    await finish()
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'warning', title: '登录成功，原会话恢复失败', email: 'new@example.test' })
+    expect(cardViews.at(-1)?.details).toContain('resume denied')
+    expect(s.codexStartAccountOverride).toBeUndefined()
+  })
+
+  test.each(['working', 'queued', 'background', 'unknown', 'unconfirmed', 'shared'])('relogin protects a %s session', async state => {
+    const { s, old } = idleSubscription()
+    if (state === 'working') s.status = 'working'
+    if (state === 'queued') s.pendingTurnInputs.push('pending')
+    if (state === 'background') Object.assign(old, { backgroundProcessCount: async () => 1 })
+    if (state === 'unknown') Object.assign(old, { backgroundProcessCount: async () => { throw new Error('unavailable') } })
+    if (state === 'unconfirmed') old.isConversationResumable = () => false
+    if (state === 'shared') idleSubscription()
+    const start = spyOn(codexLogins, 'start').mockRejectedValue(new Error('unexpected login')); spies.push(start)
+    await runAndSettle(s, 'codex-login', 'owner')
+    expect(start).not.toHaveBeenCalled()
+    expect(old.killCalls).toBe(0)
+    expect(cardViews.at(-1)?.phase).toBe('error')
+  })
+
+  test('login cannot overwrite credentials used by another live process, including delegated processes', async () => {
     const s = session()
     const proc = new Proc(); procs.push(proc)
     bindProcessCodexAccount(proc, 'default')

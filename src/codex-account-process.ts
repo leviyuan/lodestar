@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgentTurnRetry } from './agent-process'
 import type { CodexResultMeta } from './codex-process'
 import type { ConversationLaunch } from './conversation'
-import { bindProcessCodexAccount } from './codex-accounts'
+import { bindProcessCodexAccount, codexAccountInUse } from './codex-accounts'
 import { codexAccountScheduler, type CodexAccountCandidate, type CodexAccountDecision, type CodexSelectionOptions } from './codex-account-scheduler'
 import type { CodexQuotaFailure } from './codex-quota'
 import { peekUsage } from './usage'
@@ -81,6 +81,11 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
   get lastContextTokens() { return this.inner?.lastContextTokens ?? null }
   get turnRetry() { return this.ownRetry ?? this.inner?.turnRetry ?? null }
   sourceRevision() { return this.revision }
+  /** Only the current native child can be released by stopping this wrapper. */
+  canReleaseForLogin(accountId: string): boolean {
+    return this.selected?.account.id === accountId && !this.starting && !this.recovery && !this.shutdown
+      && !!this.inner?.isAlive() && !codexAccountInUse(accountId, false, this.inner)
+  }
   codexAccountSelectionMode(): 'automatic' | 'manual' | null {
     return this.selected ? this.selected.state === 'manual' ? 'manual' : 'automatic' : null
   }

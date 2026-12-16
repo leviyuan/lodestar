@@ -65,6 +65,21 @@ function harness(choices: Array<CodexAccountDecision | Promise<CodexAccountDecis
 }
 
 describe('Codex account process ownership and recovery', () => {
+  test('an idle wrapper can only release its own native child for login', async () => {
+    const h = harness()
+    expect(h.proc.canReleaseForLogin('a')).toBe(false)
+    await h.proc.initializationPromise()
+    expect(h.proc.canReleaseForLogin('a')).toBe(true)
+    expect(h.proc.canReleaseForLogin('b')).toBe(false)
+    const other = harness()
+    await other.proc.initializationPromise()
+    expect(h.proc.canReleaseForLogin('a')).toBe(false)
+    await other.proc.kill()
+    expect(h.proc.canReleaseForLogin('a')).toBe(true)
+    await h.proc.kill()
+    expect(h.proc.canReleaseForLogin('a')).toBe(false)
+  })
+
   test('background terminal count asks the running child and is zero when no app-server runs', async () => {
     const h = harness()
     // Waiting to choose an account: no child, so no terminal can exist.

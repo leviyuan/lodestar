@@ -1,5 +1,6 @@
 import { AppServerOnce, invalidateCodexUsage, requestCodexControlWithRetry } from './usage'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
+import { observeCodexAccountEmail } from './codex-account-info'
 import { log } from './log'
 
 export interface CodexLoginClient {
@@ -82,6 +83,7 @@ export class CodexLogins {
     private recordLogin = (id: string, account: CodexLoginAccount) => {
       codexAccounts.recordLogin(id, account)
       invalidateCodexUsage(id)
+      observeCodexAccountEmail(id, account, codexAccounts.revision(id))
     },
     private stateWaitMs = 10_000,
   ) {}
@@ -105,7 +107,9 @@ export class CodexLogins {
     attempt.notification = (method, params) => {
       if (attempt.finishing || !attempt.loginRequested) return
       if (method === 'account/updated') {
-        if (params?.authMode === 'chatgpt') {
+        // The previous account can finish routing discovery while the user is
+        // entering the device code. It does not confirm an auth change.
+        if (params?.authMode === 'chatgpt' && params.reason !== 'workspaceRoutingReady') {
           attempt.authUpdated = true
           if (attempt.loginSucceeded) void this.finish(attempt)
         }

@@ -154,6 +154,20 @@ describe('Codex device-code login controller', () => {
     expect(saved).toHaveLength(1)
   })
 
+  test('routing discovery for the previous account cannot complete an overwrite login', async () => {
+    const client = new Client()
+    const saved: string[] = []
+    const manager = new CodexLogins(() => client, 1000, (_id, account) => saved.push(account.email!))
+    const handle = await manager.start('default', owner)
+    client.emit('notification', 'account/updated', { authMode: 'chatgpt', reason: 'workspaceRoutingReady' })
+    client.emit('notification', 'account/login/completed', { loginId: handle.loginId, success: true })
+    expect(client.calls.map(([method]) => method)).toEqual(['account/login/start'])
+    client.account = { type: 'chatgpt', email: 'new@example.test', planType: 'pro' }
+    client.emit('notification', 'account/updated', { authMode: 'chatgpt', reason: null })
+    expect((await handle.done).email).toBe('new@example.test')
+    expect(saved).toEqual(['new@example.test'])
+  })
+
   test('missing updates and inconsistent account reads fail visibly without discarding credentials', async () => {
     const client = new Client()
     const saved: any[] = []

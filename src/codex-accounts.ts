@@ -317,8 +317,8 @@ export function watchCodexQuotaReaders(listener: () => void): () => void {
   quotaReaderWatchers.add(listener)
   return () => { quotaReaderWatchers.delete(listener) }
 }
-export function codexAccountInUse(id: string, includeWaitingTasks = false): boolean {
-  return [...boundProcesses].some(([proc, account]) => account.id === id
+export function codexAccountInUse(id: string, includeWaitingTasks = false, except?: object): boolean {
+  return [...boundProcesses].some(([proc, account]) => proc !== except && account.id === id
     && (account.ownsNativeProcess || includeWaitingTasks) && proc.isAlive())
 }
 const loginLeases = new Map<string, symbol>()
