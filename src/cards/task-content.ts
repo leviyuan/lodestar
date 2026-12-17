@@ -49,15 +49,20 @@ export function sliceUtf8Bytes(text: string, maxBytes: number): string {
  * card over about 30 KB, whatever the character count. Ordinary results stay complete; a cut ends
  * with `…`, closes an open code fence (else the notice and every later section would turn into
  * code) and says the result was truncated. */
-export function boundedResultBytes(value: string, maxBytes: number, render: (markdown: string) => string = markdown => markdown): string {
+export function boundedResultBytes(
+  value: string,
+  maxBytes: number,
+  render: (markdown: string) => string = markdown => markdown,
+  receipt = RESULT_TRUNCATED_RECEIPT,
+): string {
   // Rendered, a character takes at least half a byte (only whitespace trimmed inside math delimiters
   // takes less), so a far longer result is cut without rendering all of it on every card update.
   const whole = value.length <= maxBytes * 4 ? render(value) : null
   if (whole !== null && cardJsonBytes(whole) <= maxBytes) return whole
-  const receiptBytes = cardJsonBytes(`…\n\n${RESULT_TRUNCATED_RECEIPT}`)
+  const receiptBytes = cardJsonBytes(`…\n\n${receipt}`)
   let allowance = Math.max(0, maxBytes - receiptBytes)
   for (let attempt = 1; ; attempt++) {
-    const cut = render(`${closeOpenMarkdownFence(`${sliceUtf8Bytes(value, allowance)}…`)}\n\n${RESULT_TRUNCATED_RECEIPT}`)
+    const cut = render(`${closeOpenMarkdownFence(`${sliceUtf8Bytes(value, allowance)}…`)}\n\n${receipt}`)
     const size = cardJsonBytes(cut)
     if (size <= maxBytes || allowance === 0) return cut
     // HTML and JSON escaping make the rendered text larger than its source: scale the cut to the

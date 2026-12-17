@@ -5177,6 +5177,163 @@ describe('Session turn close vs mid-turn rotation race', () => {
 })
 
 describe('Session card size capacity', () => {
+  test('long scripts stay on one page with their results and full execution inputs', async () => {
+    const session = new Session('command-previews', 'chat_id') as any
+    const owner = session.beginTurnOpen(null, 0, true)
+    const turn = await session.openTurnCard(owner, '', 'user_message')
+    session.releaseTurnOpen(owner)
+    try {
+      const command = '# desc: 生成样本\n' + '中'.repeat(11_000) + 'END_OF_SCRIPT'
+      for (let i = 0; i < 9; i++) {
+        const id = `command-${i}`
+        sessionTools.addTool(session, id, 'Bash', { command })
+        sessionTools.completeTool(session, id, `结果 ${i}`, false)
+        expect(turn.toolByUseId.get(id).input.command).toBe(command)
+      }
+      await session.closeTurnCard()
+      expect(turn.rotateCount).toBe(0)
+      expect(JSON.stringify(calls)).not.toContain('END_OF_SCRIPT')
+      const updates = calls.filter(c => c.method === 'PUT' && c.path.includes('/elements/tool_'))
+      expect(updates).toHaveLength(9)
+      updates.forEach((c, i) => expect(c.body.element).toContain(`结果 ${i}`))
+      expect(sentRawTexts).toEqual([])
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
+  test('drains a synchronous burst across several pages before closing, keeping every finished tool once', async () => {
+    const session = new Session('size-burst', 'chat_id') as any
+    const owner = session.beginTurnOpen(null, 0, true)
+    const turn = await session.openTurnCard(owner, '', 'user_message')
+    session.releaseTurnOpen(owner)
+    try {
+      for (let i = 0; i < 9; i++) {
+        // Use full-length prompts to exercise pagination even with short command previews.
+        const prompt = '中'.repeat(i === 3 ? 10 : 3_000)
+        sessionTools.addTool(session, `burst-${i}`, 'ImageGeneration', { prompt })
+        sessionTools.completeTool(session, `burst-${i}`, `完成批次 ${i}`, false)
+      }
+      // No block-stop event. The final paragraph won't fit beside even one
+      // of the migrated tools. It must be delivered in full on a fresh page.
+      const answer = '最终回复' + '终'.repeat(7_000)
+      session.appendAssistant(answer)
+      await session.closeTurnCard()
+      const pages = new Map<string, Map<string, any>>()
+      for (const { method, path, body } of calls) {
+        const id = path.match(/^\/cards\/([^/]+)\/elements/)?.[1]
+        if (!id) continue
+        const element = method === 'POST' ? JSON.parse(body.elements)[0] : JSON.parse(body.element)
+        const elements = pages.get(id) ?? new Map()
+        pages.set(id, elements)
+        elements.set(element.element_id, element)
+      }
+      const results: string[] = []
+      for (const [id, elements] of pages) {
+        const json = JSON.stringify([...elements.values()])
+        expect(Buffer.byteLength(json)).toBeLessThan(27_000)
+        expect(cardkit.isDisposed(id)).toBe(true)
+        results.push(...json.match(/完成批次 \d+/g) ?? [])
+      }
+      expect(results).toEqual(Array.from({ length: 9 }, (_, i) => `完成批次 ${i}`))
+      expect([...pages.values()].flatMap(page => [...page.values()]).filter(el => el.content === answer)).toHaveLength(1)
+      expect(turn.failureRotateCount).toBe(0)
+      expect(sentTexts).toEqual([])
+      expect(sentRawTexts).toEqual([])
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
+  for (const operation of ['add', 'replace', 'assistant'] as const) {
+    test(`preflights a growing ${operation} below the count limit and migrates it even if the turn closes immediately`, async () => {
+      const session = new Session('size-preflight', 'chat_id') as any
+      session.pendingTurnInputs = ['原始输入' + '中'.repeat(4_000)]
+      const owner = session.beginTurnOpen(null, 0, true)
+      const turn = await session.openTurnCard(owner, '', 'user_message')
+      session.releaseTurnOpen(owner)
+      const oldId = turn.cardId
+      try {
+        const large = '大段内容' + '🌕'.repeat(4_000)
+        if (operation === 'assistant') {
+          session.appendAssistant(large)
+          session.finalizeCurrentAssistantSegment()
+        } else {
+          sessionTools.addTool(session, 'large', 'ImageGeneration', { prompt: operation === 'add' ? large : '初稿' })
+          sessionTools.completeTool(session, 'large', '保留结果', false, { prompt: large })
+        }
+        expect(turn.rotating).not.toBeNull()
+        await session.closeTurnCard()
+        expect(turn.cardId).not.toBe(oldId)
+        expect(turn.rotateCount).toBe(1)
+        expect(turn.failureRotateCount).toBe(0)
+        expect(sentCards).toHaveLength(2)
+        const writes = (id: string) => calls.filter(c => c.path.startsWith(`/cards/${id}/`))
+        expect(JSON.stringify(writes(oldId))).not.toContain('大段内容')
+        const migrated = writes(turn.cardId).filter(c => c.method === 'POST' && String(c.body.elements).includes('大段内容'))
+        expect(migrated).toHaveLength(1)
+        if (operation !== 'assistant') expect(migrated[0]!.body.elements).toContain('保留结果')
+        for (const id of [oldId, turn.cardId]) {
+          const last = writes(id).at(-1)!
+          expect(last.path).toBe(`/cards/${id}/settings`)
+          expect(JSON.parse(last.body.settings).config.streaming_mode).toBe(false)
+          expect(cardkit.isDisposed(id)).toBe(true)
+        }
+        expect(sentTexts).toEqual([])
+        expect(sentRawTexts).toEqual([])
+      } finally {
+        if (turn.rotating) await turn.rotating
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(oldId)
+        await cardkit.dispose(turn.cardId)
+      }
+    })
+  }
+
+  for (const failure of ['recover', 'persistent', 'validation'] as const) {
+    test(`only a 200860 old-page close gets one smaller receipt per operation (${failure})`, async () => {
+      const session = new Session('size-close', 'chat_id') as any
+      const oldId = 'card_size_close_old'
+      const turn = turnState(oldId)
+      session.currentTurn = turn
+      cardkit.recordCardCreated(oldId, 2)
+      const attempts: Record<string, any[]> = { PUT: [], PATCH: [] }
+      const goodFetch = globalThis.fetch
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname
+        const method = init?.method ?? 'GET'
+        if (!path.includes(`/cards/${oldId}/`)) return goodFetch(input, init)
+        const body = JSON.parse(String(init?.body))
+        attempts[method]!.push(JSON.parse(body.element ?? body.settings))
+        return Response.json(failure === 'recover' && attempts[method]!.length === 2 ? { code: 0 }
+          : failure === 'validation' ? { code: 300121, msg: 'invalid' }
+          : { code: 200860, msg: 'card over max size' }, { headers: { 'x-tt-logid': 'close-diagnostic' } })
+      }) as typeof fetch
+      try {
+        session.startMidTurnRotate(turn)
+        await turn.rotating
+        for (const values of Object.values(attempts)) {
+          expect(values).toHaveLength(failure === 'validation' ? 1 : 2)
+          if (values.length > 1) expect(Buffer.byteLength(JSON.stringify(values[1]))).toBeLessThan(Buffer.byteLength(JSON.stringify(values[0])))
+        }
+        expect(attempts.PATCH!.at(-1).config.streaming_mode).toBe(false)
+        expect(cardkit.isDisposed(oldId)).toBe(failure === 'recover')
+        if (failure === 'recover') expect(sentRawTexts).toEqual([])
+        else {
+          expect(sentRawTexts).toHaveLength(1)
+          expect(sentRawTexts[0]).toContain('footer=MISS, settings=MISS')
+          expect(sentRawTexts[0]).toContain('log_id=close-diagnostic')
+        }
+      } finally {
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(oldId)
+        await cardkit.dispose(turn.cardId)
+      }
+    })
+  }
+
   for (const provider of ['codex', 'claude'] as const) {
     test(`${provider} preserves live deltas and whitespace while earlier paragraphs migrate`, async () => {
       const session = new Session('rotate-live-buffer', 'chat_id') as any

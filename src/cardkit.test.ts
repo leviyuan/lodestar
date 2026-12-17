@@ -39,6 +39,51 @@ afterEach(() => {
 })
 
 describe('cardkit card operations', () => {
+  test('conversation byte budget counts initial and queued JSON and defers later tools in order', async () => {
+    const cardId = 'queued_budget'
+    const deferred: string[] = []
+    const element = (id: string, content: string) => ({ tag: 'markdown', element_id: id, content })
+    const panel = element('tool_0', '"'.repeat(6_000))
+    const card = { body: { elements: [element('user_input', '字'.repeat(4_000)), element('footer', 'Thinking')] } }
+    cardkit.recordCardCreated(cardId, { card, deferOverflow(id) { deferred.push(id); return true } })
+    try {
+      const first = cardkit.addElementResult(cardId, panel)
+      const update = cardkit.replaceElementResult(cardId, 'tool_0', panel)
+      const overflow = cardkit.addElementResult(cardId, element('tool_1', '🌕'.repeat(1_000)))
+      expect(deferred).toEqual(['tool_1'])
+      expect((await first).landed).toBe(true)
+      expect((await update).landed).toBe(true)
+      expect(await overflow).toEqual({ landed: false })
+      expect(cardkit.isDeadElement(cardId, 'tool_1')).toBe(true)
+      expect(cardkit.getElementCount(cardId)).toBe(3)
+      expect(await cardkit.addElementChecked(cardId, element('tool_2', 'small'))).toBe(false)
+      expect(deferred).toEqual(['tool_1', 'tool_2'])
+      expect(await cardkit.replaceElementChecked(cardId, 'tool_0', element('tool_0', 'done'))).toBe(true)
+      expect(calls.map(call => [call.method, call.body.sequence])).toEqual([
+        ['POST', 1], ['PUT', 2], ['PUT', 3],
+      ])
+    } finally { await cardkit.dispose(cardId) }
+  })
+
+  test('failed and shrinking replacements and deletes release reserved space', async () => {
+    const cardId = 'rejected_budget'
+    const element = (id: string, n: number) => ({ tag: 'markdown', element_id: id, content: 'x'.repeat(n) })
+    const card = { body: { elements: [element('tool_0', 10_000), element('footer', 10)] } }
+    cardkit.recordCardCreated(cardId, { card, deferOverflow: () => true })
+    try {
+      const goodFetch = globalThis.fetch
+      globalThis.fetch = (async () => Response.json({ code: 300121, msg: 'rejected' })) as unknown as typeof fetch
+      expect(await cardkit.replaceElementChecked(cardId, 'tool_0', element('tool_0', 23_000))).toBe(false)
+      globalThis.fetch = goodFetch
+      expect(await cardkit.addElementChecked(cardId, element('tool_1', 10_000))).toBe(true)
+      expect(await cardkit.replaceElementChecked(cardId, 'tool_0', element('tool_0', 1_000))).toBe(true)
+      expect(await cardkit.addElementChecked(cardId, element('tool_2', 8_000))).toBe(true)
+      await cardkit.deleteElement(cardId, 'tool_1')
+      expect(await cardkit.addElementChecked(cardId, element('tool_3', 15_000))).toBe(true)
+      expect(await cardkit.addElementChecked(cardId, element('tool_4', 3_000))).toBe(false)
+    } finally { await cardkit.dispose(cardId) }
+  })
+
   test('settings failures preserve the upstream error for the caller', async () => {
     const cardId = 'settings_error_details'
     cardkit.recordCardCreated(cardId, 1)

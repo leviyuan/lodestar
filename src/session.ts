@@ -5704,6 +5704,10 @@ export class Session {
       if (turn.rotating) await turn.rotating
       if (!ownsBoundary()) return
       this.finalizeCurrentAssistantSegment()
+      // Finalizing a buffered paragraph can itself reserve a continuation.
+      // Let that page land before opening the distinct steering input panel.
+      if (turn.rotating) await turn.rotating
+      if (!ownsBoundary()) return
       this.startMidTurnRotate(turn, {
         userInputs: boundary.inputs,
         onCardSent: () => {
@@ -5996,15 +6000,8 @@ export class Session {
       }
       return null
     }
-    // Tell cardkit how many elements the initial body already has so
-    // its element-count tracker is correct from the first addElement
-    // onwards (bg-resume banner + userInputPanel + footer).
-    const initialElementCount =
-      (trigger === 'bg_task_resume' || trigger === 'scheduled_wakeup' ? 1 : 0) +
-      (userInputs.length > 0 ? 1 : 0) +
-      1
     if (!this.ownsTurnOpen(owner)) {
-      cardkit.recordCardCreated(cardId, initialElementCount)
+      cardkit.recordCardCreated(cardId, card.body.elements.length)
       await this.terminalizeSupersededCard(cardId, '⚠️ 会话已切换，本卡已作废', true)
       return null
     }
@@ -6056,7 +6053,7 @@ export class Session {
       outboundSeenPaths: new Set(),
       outboundSentPaths: new Set(),
     }
-    cardkit.recordCardCreated(cardId, initialElementCount, (code, failure) => {
+    this.registerTurnPage(turnState, cardId, card, (code, failure) => {
       this.onCardWriteFailure(turnState, cardId, code, failure)
     })
     this.currentTurn = turnState
@@ -6086,6 +6083,40 @@ export class Session {
     owner.bufferedEvents = undefined
     if (!buffered?.length) return
     for (const run of buffered) run()
+  }
+
+  /** Only defer writes the migration code can recover. A burst can fill the
+   * replacement during its own rebuild, even after close captured the turn.
+   * Schedule another page only if something can stay behind on this one. */
+  private registerTurnPage(
+    turn: TurnState,
+    cardId: string,
+    card: ReturnType<typeof cards.mainConversationCard>,
+    onFailure: (code?: number, failure?: cardkit.CardWriteFailure) => void,
+    onRebuildOverflow?: () => void,
+  ): void {
+    const opening = turn.rotating
+    cardkit.recordCardCreated(cardId, {
+      card,
+      deferOverflow: (id, reserved) => {
+        if (turn.cardId !== cardId || turn.cardRotationFailed) return false
+        const rebuilding = opening && turn.rotating === opening
+        if (this.currentTurn !== turn && !(rebuilding && !this.currentTurn && turn.turnNo === this.turnCounter)) return false
+        const tools = [...turn.toolByUseId.values()]
+        if (!turn.segmentTexts.has(id) && !tools.some(meta => cards.ELEMENTS.tool(meta.i) === id)) return false
+        if (rebuilding) {
+          const others = new Set(reserved)
+          others.delete(id)
+          if (!onRebuildOverflow || !(others.has(cards.ELEMENTS.userInput)
+            || [...turn.segmentTexts.keys()].some(key => others.has(key))
+            || tools.some(meta => meta.output != null && others.has(cards.ELEMENTS.tool(meta.i))))) return false
+          onRebuildOverflow()
+          return true
+        }
+        this.startMidTurnRotate(turn)
+        return true
+      },
+    }, onFailure)
   }
 
   /** Cheap synchronous check called from stream handlers right before
@@ -6193,6 +6224,7 @@ export class Session {
     // rotating 期间不 reset,这段会一直累积到 swap,窗口期的字一个不丢。
     const oldToolByUseId = turn.toolByUseId
     const oldBatches = turn.toolBatches
+    let morePages = false
     const deferredWriteFailure: {
       value: { code?: number; failure?: cardkit.CardWriteFailure } | null
     } = { value: null }
@@ -6260,15 +6292,13 @@ export class Session {
           }
           return
         }
-        // Capacity pages have a banner; steering pages have the new inputs.
-        const initialElements = 1 + (forSteering ? (opts.userInputs!.length > 0 ? 1 : 0) : 1)
-        cardkit.recordCardCreated(newCardId, initialElements, (code, failure) => {
+        this.registerTurnPage(turn, newCardId, card, (code, failure) => {
           if (turn.rotating) {
             rememberDeferredWriteFailure(code, failure)
             return
           }
           this.onCardWriteFailure(turn, newCardId, code, failure)
-        })
+        }, () => { morePages = true })
         // 先让旧卡上已经登记的 assistant raw 写入定局，再读取 deadElements、
         // 迁移失败段和 drain mathRenderInflight。rotating 期间 finalize 会早退，
         // 不会再新增旧卡 completed write；这一轮 drain 足以封住 swap 竞态。
@@ -6428,14 +6458,23 @@ export class Session {
             : ''
           const failures: cardkit.CardWriteFailure[] = []
           const onFailure = (failure: cardkit.CardWriteFailure) => { failures.push(failure) }
-          const footerLanded = await cardkit.replaceElementChecked(
-            oldCardId,
-            cards.ELEMENTS.footer,
-            this.footerElement(this.withModel(`📨 已续至下一张卡 ↓${compactNote}`)),
-            { notifyCardFailure: false, onFailure },
-          )
+          // Feishu can still expand markup beyond the local estimate. On a
+          // confirmed size rejection only, try a smaller continuation receipt
+          // once. Never remove a landed body element to make it fit.
+          const writeFooter = (text: string) => cardkit.replaceElementChecked(
+            oldCardId, cards.ELEMENTS.footer, this.footerElement(text), { notifyCardFailure: false, onFailure })
+          let footerLanded = await writeFooter(this.withModel(`📨 已续至下一张卡 ↓${compactNote}`))
+          if (!footerLanded && failures.at(-1)?.code === 200860) {
+            footerLanded = await writeFooter('下张继续 ↓')
+          }
           cardkit.cancelSummary(oldCardId)
-          const settingsLanded = await cardkit.patchSettingsChecked(oldCardId, cards.streamingOffSettings({ suffix: '📨 转下一张' }), onFailure)
+          const writeSettings = (suffix: string) => cardkit.patchSettingsChecked(
+            oldCardId, cards.streamingOffSettings({ suffix }), onFailure)
+          const footerFailures = failures.length
+          let settingsLanded = await writeSettings('📨 转下一张')
+          if (!settingsLanded && failures.length > footerFailures && failures.at(-1)?.code === 200860) {
+            settingsLanded = await writeSettings('↓')
+          }
           if (footerLanded && settingsLanded) await cardkit.dispose(oldCardId)
           else {
             cardkit.disposeLater(oldCardId)
@@ -6460,6 +6499,13 @@ export class Session {
             deferred.code,
             deferred.failure,
           )
+        }
+        // A queued burst may already have ended. Keep the full chain inside
+        // the promise that close/steering is awaiting. A real failure belongs
+        // to the normal recovery path above, including its no-progress guard.
+        if (morePages && !deferred && !turn.rotating) {
+          this.startMidTurnRotate(turn)
+          await turn.rotating
         }
       }
     })()
@@ -7107,13 +7153,13 @@ export class Session {
     const cardId = turn.cardId
     const targetElementId = sessionTools.taskLiveAnchor(turn)
     const write = (async (): Promise<boolean> => {
-      const added = await cardkit.addElementChecked(
+      const added = await cardkit.addElementResult(
         cardId,
         this.completedAssistantElement(segId, text),
         { type: 'insert_before', targetElementId },
       )
-      if (!added) {
-        logDiagnostic('session: assistant text write failed')
+      if (!added.landed) {
+        if (added.failure) logDiagnostic('session: assistant text write failed')
         return false
       }
 
@@ -7537,6 +7583,16 @@ export class Session {
     // rotating 落定后再终态化:turn.cardId 此时是新卡,再 stop 一次清掉 swap
     // 重启的 interval,终态 footer 也写在新卡上。
     if (turn.rotating) await turn.rotating
+    // A missing block-stop, or deltas buffered during migration, can leave
+    // the final paragraph unqueued. This turn no longer owns currentTurn, so
+    // the normal write callback cannot start a rotation on its behalf.
+    if (!suffix && !this.currentTurn && !turn.cardRotationFailed && turn.turnNo === this.turnCounter
+      && turn.currentAssistantSegmentId && turn.currentAssistantText.trim()
+      && cardkit.needsPageForFinalElement(turn.cardId,
+        this.completedAssistantElement(turn.currentAssistantSegmentId, turn.currentAssistantText))) {
+      this.startMidTurnRotate(turn)
+      await turn.rotating
+    }
     await sessionTools.waitForImageDeliveries(turn)
     if (turn.cancelledImages?.length) {
       void this.announceFileCancellation(turn.cancelledImages).catch(error => logError('session: file cancellation notice failed', error))

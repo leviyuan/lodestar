@@ -37,12 +37,84 @@ interface ElementPlacement {
   targetElementId?: string
 }
 
+// Card Kit limits the complete card to 30 KB. Keep room for the final footer,
+// preview and server-side markup. Only conversation cards can replay a write.
+const CONVERSATION_PAGE_BYTES = 26_000
+
+interface ConversationPage {
+  card: { body: { elements: object[] } }
+  /** True only if the owner can rebuild this element on a continuation card. */
+  deferOverflow: (elementId: string, reserved: Iterable<string>) => boolean
+}
+
+/** Account for the actual outbound JSON, including the initial user panel. Reserve
+ * at enqueue time so a burst of tools or a synchronous turn close cannot outrun
+ * pagination. Repeated PUTs share a slot; keep its high-water mark until all
+ * pending writes settle, then charge only the last confirmed version. */
+class PageBudget {
+  private readonly slots = new Map<string, { written: number; reserved: number; pending: number }>()
+  private readonly deferOverflow: ConversationPage['deferOverflow']
+  private total: number
+  private forwarding = false
+
+  constructor(page: ConversationPage) {
+    this.deferOverflow = page.deferOverflow
+    const card = neutralizeMarkdownImagesInCard(page.card)
+    this.total = Buffer.byteLength(JSON.stringify(card))
+    for (const element of card.body.elements) {
+      const id = (element as { element_id?: string }).element_id
+      if (!id) continue
+      const bytes = Buffer.byteLength(JSON.stringify(element)) + 1 // array separator
+      this.slots.set(id, { written: bytes, reserved: bytes, pending: 0 })
+    }
+  }
+
+  needsPageForFinalElement(element: object): boolean {
+    if (this.slots.size <= 1) return false // only the footer has an ID on a blank continuation
+    return this.total + Buffer.byteLength(JSON.stringify(neutralizeMarkdownImagesInCard(element))) + 1 > CONVERSATION_PAGE_BYTES
+  }
+
+  reserve(id: string | undefined, element: object, replayable: boolean) {
+    const bytes = Buffer.byteLength(JSON.stringify(element)) + 1
+    const existing = id ? this.slots.get(id) : undefined
+    const slot = existing ?? { written: 0, reserved: 0, pending: 0 }
+    const growth = Math.max(0, bytes - slot.reserved)
+    // Don't let a small, later tool jump ahead of one already moving to the
+    // next page. Existing placeholders can still finish on their own page.
+    const full = growth > 0 && this.total + growth > CONVERSATION_PAGE_BYTES
+    if (id && replayable && (full || (this.forwarding && !existing)) && this.deferOverflow(id, this.slots.keys())) {
+      this.forwarding = true
+      return false
+    }
+    if (id) this.slots.set(id, slot)
+    this.total += growth
+    slot.reserved += growth
+    slot.pending++
+    return (landed: boolean) => {
+      if (landed) slot.written = bytes
+      if (--slot.pending > 0) return
+      this.total += slot.written - slot.reserved
+      slot.reserved = slot.written
+      if (id && !slot.written) this.slots.delete(id)
+    }
+  }
+
+  remove(id: string): void {
+    const slot = this.slots.get(id)
+    if (!slot) return
+    slot.written = 0
+    if (slot.pending) return
+    this.total -= slot.reserved
+    this.slots.delete(id)
+  }
+}
+
 interface CardState {
   sequence: number
   queue: Promise<void>
+  page?: PageBudget
   /** Live count of elements on the card. Initialised by
-   * `recordCardCreated` (session passes the body.elements.length of the
-   * just-sent card), then incremented in addElement's success branch and
+   * `recordCardCreated` from the initial body, then incremented in addElement's success branch and
    * decremented in deleteElement's. Used by session to pre-empt the
    * Card Kit component-count ceiling (300305, sometimes nested in 300315)
    * — once
@@ -151,22 +223,18 @@ export function isDisposed(cardId: string): boolean {
   return !cards.has(cardId)
 }
 
-/** Session calls this once right after sendCard + convertMessageToCard,
- * passing the number of elements that were in the card's initial body
- * (banner + userInputPanel + footer = 1–3 depending on turn
- * kind). Without this, the element-count tracker only sees adds/deletes
- * that happen *after* card creation, and session can't reliably decide
- * "is this card close to the limit?" — that's the data point that
- * triggers a mid-turn rotate before a confirmed `300305` capacity error. */
+/** Register immediately after sendCard + id_convert. Conversation cards pass
+ * their initial JSON for size accounting; other cards only track the count. */
 export function recordCardCreated(
   cardId: string,
-  initialElementCount: number,
+  initial: number | ConversationPage,
   onFailure?: (code?: number, failure?: CardWriteFailure) => void,
 ): void {
   cards.set(cardId, {
     sequence: 0,
     queue: Promise.resolve(),
-    elementCount: initialElementCount,
+    elementCount: typeof initial === 'number' ? initial : initial.card.body.elements.length,
+    page: typeof initial === 'number' ? undefined : new PageBudget(initial),
     contentFingerprints: new Map(),
     deadElements: new Set(),
     failedAdds: new Map(),
@@ -183,6 +251,13 @@ export function recordCardCreated(
  * for "this card has no elements that we know about"). */
 export function getElementCount(cardId: string): number {
   return cards.get(cardId)?.elementCount ?? 0
+}
+
+/** A turn can end without a block-stop event. Check its buffered final
+ * paragraph before close takes a fixed card ID for the terminal transaction. */
+export function needsPageForFinalElement(cardId: string, element: object): boolean {
+  const s = cards.get(cardId)
+  return !s?.closing && !!s?.page?.needsPageForFinalElement(element)
 }
 
 /** Body elements whose latest content actually landed. Session uses these
@@ -520,17 +595,25 @@ export function addElement(
   if (s.closing) return Promise.resolve()
   const safeElement = neutralizeMarkdownImagesInCard(element)
   const elementId = (safeElement as { element_id?: string }).element_id
-  const fingerprint = contentFingerprint(safeElement)
   const missing = () => {
     if (!elementId) return
     markElementDead(s, elementId)
     s.failedAdds.set(elementId, opts)
   }
+  const settle = s.page?.reserve(elementId, safeElement, true)
+  if (settle === false) {
+    // Keep the original queue position for migration and later tool results.
+    // No HTTP request was made, so do not consume a sequence or report an API error.
+    s.queue = s.queue.then(missing)
+    return s.queue
+  }
+  const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
     cardId,
     `addElement`,
     async recovery => {
       await addElementMutation(cardId, s, safeElement, opts, recovery)
+      settle?.(true)
       // The mutation confirms the POST or reconciliation before recording
       // either the element count or its latest content.
       if (elementId !== ELEMENTS.footer) s.contentFingerprints.set(elementId ?? `#${s.sequence}`, fingerprint)
@@ -543,6 +626,7 @@ export function addElement(
     (failure) => {
       // Retain the missing add's placement. A later tool result must create
       // its latest content rather than PUT a phantom ID or be discarded.
+      settle?.(false)
       missing()
       onFailure?.(failure.code, failure)
     },
@@ -564,17 +648,25 @@ export function replaceElement(
   const s = state(cardId)
   if (s.closing) return Promise.resolve()
   const safeElement = neutralizeMarkdownImagesInCard(element)
-  const fingerprint = contentFingerprint(safeElement)
   const rejected = () => {
     markElementDead(s, elementId)
     s.failedReplacements.add(elementId)
   }
+  const settle = s.page?.reserve(elementId, safeElement, notifyCardFailure)
+  if (settle === false) {
+    s.queue = s.queue.then(rejected)
+    return s.queue
+  }
+  const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
     cardId,
     `replaceElement ${elementId}`,
     async recovery => {
       const missing = s.failedAdds.get(elementId)
-      if (s.deadElements.has(elementId) && !missing && !s.failedReplacements.has(elementId)) return
+      if (s.deadElements.has(elementId) && !missing && !s.failedReplacements.has(elementId)) {
+        settle?.(false)
+        return
+      }
       if (missing) {
         await addElementMutation(cardId, s, safeElement, missing, recovery)
       } else {
@@ -582,6 +674,7 @@ export function replaceElement(
           element: JSON.stringify(safeElement),
         }, recovery)
       }
+      settle?.(true)
       s.deadElements.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
@@ -591,6 +684,7 @@ export function replaceElement(
     failure => {
       // 工具已完成不代表结果已写入。标记失败的更新，避免换卡时把最新结果
       // 留在旧卡。公式增强等局部事务自行处理失败，保留原始元素可写。
+      settle?.(false)
       if (notifyCardFailure) rejected()
       onFailure?.(failure.code, failure)
     },
@@ -693,6 +787,7 @@ export function deleteElement(
         sequence: seq,
       }, recovery)
       s.elementCount = Math.max(0, s.elementCount - 1)
+      s.page?.remove(elementId)
       s.contentFingerprints.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)

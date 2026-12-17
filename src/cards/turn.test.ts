@@ -938,6 +938,62 @@ describe('ask card rendering', () => {
 })
 
 describe('bash-like tool card rendering', () => {
+  test('bounds both running and completed shell previews after escaping, keeping the result outside the cut', () => {
+    const script = 'echo start\n' + '中文🌕"\\\n'.repeat(6_000) + 'echo end'
+    const input = { command: '# desc: 生成样本\n' + script }
+    for (const [name, args] of [['Bash', input], ['functions.write_stdin', { chars: script }]] as const) {
+      for (const output of [null, '出错原因']) {
+        const panel = toolCallElement(0, name, args, output, output === null ? '⏳' : '❌') as any
+        const body = panel.elements[0].content as string
+        expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(2_000)
+        expect(body).toContain('echo start')
+        expect(body).not.toContain('echo end')
+        expect(body).toContain('\n```\n_已截断，最多显示 300 个字符。_')
+        expect(body).not.toMatch(/[\ud800-\udfff]/u)
+        if (output) expect(body).toEndWith('**output:**\n```\n出错原因\n```')
+      }
+    }
+    expect(input.command).toEndWith('echo end')
+  })
+
+  test('cuts only the displayed command after stripping the description and keeps approval complete', () => {
+    const command = 'x'.repeat(300)
+    const input = { cmd: '# desc: 处理文件\n' + command }
+    const exact = toolCallElement(1, 'exec_command', input, null) as any
+    expect(exact.elements[0].content).toEndWith(`\n${command}\n\`\`\``)
+    const long = { cmd: input.cmd + 'TAIL' }
+    const preview = toolCallElement(1, 'functions.exec_command', long, 'ok', '✅') as any
+    expect(preview.elements[0].content).toContain(`\n${command}\n\`\`\`\n_已截断`)
+    expect(preview.elements[0].content).not.toContain('TAIL')
+    const approval = toolCallPermissionElement(1, 'functions.exec_command', long, 'req') as any
+    expect(approval.elements[0].content).toContain(command + 'TAIL')
+    expect(approval.elements[0].content).not.toContain('已截断')
+  })
+
+  test('keeps code fences and surrogate pairs intact at the command preview boundary', () => {
+    const head = 'echo ```' + '中'.repeat(291)
+    const input = { command: '# desc: ' + '很长'.repeat(8_000) + '\n' + head + '🌕TAIL' }
+    const panel = toolCallElement(1, 'Bash', input, 'ok', '✅') as any
+    const body = panel.elements[0].content as string
+    expect(body).toContain('````bash\n' + head + '\n````\n_已截断')
+    expect(body).not.toMatch(/[\ud800-\udfff]|TAIL/u)
+    expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(3_000)
+  })
+
+  test('bounds a single expanded diff, large path batches and escaped prose without losing image components', () => {
+    const path = '路径'.repeat(200)
+    const items = Array.from({ length: 100 }, () => ({ input: { file_path: path }, output: 'ok', isError: false }))
+    const changes = Array.from({ length: 5 }, () => ({ path: 'test', diff: '字'.repeat(2_000) }))
+    const image = toolCallElement(0, 'ImageGeneration', { prompt: '图'.repeat(20_000) }, null, '✅', undefined, 'img_test') as any
+    for (const panel of [toolCallElement(0, 'FileChange', { changes }, null), image,
+      toolCallElement(0, 'Agent', { description: '&'.repeat(7_000) }, null),
+      readBatchElement(0, items), editBatchElement(0, items)]) {
+      expect(Buffer.byteLength(JSON.stringify(panel))).toBeLessThan(21_000)
+      expect(panel.elements[0].content).toContain('已截断')
+    }
+    expect(image.elements[1]).toMatchObject({ tag: 'img', img_key: 'img_test', preview: true })
+  })
+
   test('summarizes dynamic exec_command input from # desc', () => {
     const input = {
       cmd: '# desc: 查看当前分支和工作区状态\n git status --short --branch',
