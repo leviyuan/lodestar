@@ -5978,6 +5978,8 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     const proc = new FakeAgentProc('claude', 'claude-session-1')
     session.proc = proc
     session.selectedProvider = 'claude'
+    // Keep the fake process and the session on the same source even if another suite registered a default.
+    session.selectedTokenSourceId = proc.tokenSourceId
     session.lastUserOpenId = 'ou_user'
     session.wireProc(proc)
     proc.emit('init', { session_id: 'claude-session-1' }) // boot init,无用户批次,不开卡
@@ -6540,6 +6542,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       // 下一条消息照常开卡、收尾并推送：打断标记没有吞掉它的 result。
       open.restore()
       await session.onUserMessage('下一条', [], 'ou_user', 'om_next')
+      expect(session.proc).toBe(proc)
       await waitFor(() => session.currentTurn !== null)
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null && urgentPushes.length === 1)
