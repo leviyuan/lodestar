@@ -102,8 +102,13 @@ const ERROR_CODES = new Set([
   'UND_ERR_SOCKET', 'ABORT_ERR', 'ERR_CANCELED', 'ERR_NETWORK', 'ConnectionRefused',
 ])
 const NUMERIC_FIELDS = new Set(['code', 'status', 'attempt', 'retryInMs', 'durationMs', 'timeoutMs', 'bytes'])
+const NOTICE_TYPES = ['completion', 'idle', 'reminder', 'cardless', 'error', 'quota', 'question', 'permission'] as const
+export type NoticeType = typeof NOTICE_TYPES[number]
 const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
   provider: new Set(['codex', 'claude', 'dsh', 'agy']),
+  notice: new Set(NOTICE_TYPES),
+  trigger: new Set(['user_message', 'bg_task_resume', 'scheduled_wakeup']),
+  blocker: new Set(['unbound_agent', 'subagent', 'shell', 'workflow', 'unknown']),
   method: new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
   reason: new Set([...ERROR_CODES, 'cancelled', 'timeout', 'authentication', 'permission', 'rate_limit',
     'capacity', 'network', 'not_found', 'conflict', 'invalid_data', 'unavailable', 'server_error', 'unknown',
@@ -195,8 +200,8 @@ function logDeduplicated(message: string): void {
   log(message)
 }
 
-export function logError(event: string, error: unknown): void {
-  logDeduplicated(formatLogError(event, error))
+export function logError(event: string, error: unknown, fields?: DiagnosticFields): void {
+  logDeduplicated(formatLogDiagnostic(event, { ...fields, ...errorLogFields(error) }))
 }
 
 export function logDiagnostic(event: string, fields: DiagnosticFields = {}): void {

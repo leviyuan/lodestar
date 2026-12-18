@@ -703,6 +703,9 @@ export class ClaudeAgentProcess extends EventEmitter {
   private emittedToolUseIds = new Set<string>()
   private emittedToolResultIds = new Set<string>()
   private ignoredTaskIds = new Set<string>()
+  /** SendMessage resumes reuse task_id. The SDK orders run_id strings within
+   * one task, so a late update from a prior run cannot close the new run. */
+  private readonly latestTaskRuns = new Map<string, { runId?: string; toolId?: string; previousToolId?: string }>()
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
   private pendingServerToolInputs: PendingServerToolInput[] = []
@@ -1379,7 +1382,31 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
   }
 
+  private isLateTaskEvent(raw: any): boolean {
+    const id = raw.task_id
+    if (typeof id !== 'string' || !id) return false
+    const latest = this.latestTaskRuns.get(id)
+    const runId = typeof raw.run_id === 'string' ? raw.run_id : undefined
+    if (runId && latest?.runId && runId < latest.runId) return true
+    if (raw.subtype === 'task_started') {
+      const toolId = typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined
+      this.latestTaskRuns.delete(id)
+      this.latestTaskRuns.set(id, {
+        runId, toolId, previousToolId: toolId === latest?.toolId ? latest?.previousToolId : latest?.toolId,
+      })
+      if (this.latestTaskRuns.size > EMITTED_ID_LIMIT) this.latestTaskRuns.delete(this.latestTaskRuns.keys().next().value!)
+    }
+    // Older producers have no run_id. Ignore only a notification positively
+    // identified as the previous invocation, never an unknown tool.
+    return raw.subtype === 'task_notification' && !runId && !!latest?.toolId && !!latest.previousToolId
+      && raw.tool_use_id === latest.previousToolId
+  }
+
   private handleSystemMessage(raw: any): void {
+    if (this.isLateTaskEvent(raw)) {
+      logDiagnostic('claude-agent-process: ignored event from earlier task run')
+      return
+    }
     switch (raw.subtype) {
       case 'background_tasks_changed':
         this.recordBackgroundTaskLevel(raw.tasks)

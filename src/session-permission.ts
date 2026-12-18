@@ -156,7 +156,9 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
       const recipient = turn.userOpenId || s.lastUserOpenId || (await s.resolveNotificationRecipient?.(turn.userOpenId)) || ''
       const messageId = turn.messageId
       const waiting = () => s.currentTurn === turn && turn.messageId === messageId && s.pendingPermissions.has(req.request_id)
-      if (recipient && waiting()) await feishu.urgentApp(messageId, [recipient], waiting)
+      if (recipient && waiting()) await feishu.urgentApp(messageId, [recipient], waiting, {
+        notice: 'permission', provider: turn.provider, trigger: turn.trigger,
+      })
     })().catch(error => logError('session-permission: approval notification failed', error))
   }
 }

@@ -57,7 +57,9 @@ export function announceAsk(s: Session, toolUseId: string): void {
     const messageId = turn.messageId
     const waiting = () => s.currentTurn === turn && turn.messageId === messageId && s.pendingAsks.get(toolUseId) === pending
       && pending.announcementVersion === announcementVersion && pending.currentIdx !== undefined && !askBlockReason(s, toolUseId)
-    if (recipient && waiting()) await feishu.urgentApp(messageId, [recipient], waiting)
+    if (recipient && waiting()) await feishu.urgentApp(messageId, [recipient], waiting, {
+      notice: 'question', provider: turn.provider, trigger: turn.trigger,
+    })
   })().catch(error => logError('session-ask: question notification failed', error))
 }
 

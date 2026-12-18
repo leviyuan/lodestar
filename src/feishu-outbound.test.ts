@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 
 // Exercise the real wrappers without the shared feishu mock, credentials or
 // external requests. Only retry timers are accelerated, with their delays checked.
-async function runIsolated(script: string): Promise<void> {
+async function runIsolated(script: string): Promise<string> {
   const child = Bun.spawn([process.execPath, '--eval', `
     import assert from 'node:assert/strict'
     const feishu = await import('./src/feishu')
@@ -33,6 +33,7 @@ async function runIsolated(script: string): Promise<void> {
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
   ])
   expect(code, stdout + stderr).toBe(0)
+  return stderr
 }
 
 test('SDK diagnostics preserve header request IDs and HTTP response messages', async () => {
@@ -377,7 +378,7 @@ test('urgent push logs a failed token refresh instead of rejecting its fire-and-
 })
 
 test('urgent delivery confirms acceptance, bounds transient retries, and drops obsolete targets', async () => {
-  await runIsolated(`
+  const logs = await runIsolated(`
     const requests = []
     let response
     globalThis.fetch = async (url, init) => {
@@ -385,14 +386,16 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
       requests.push([String(url), init.method, init.body])
       return response()
     }
-    const send = check => feishu.urgentApp('om_urgent', ['ou_user'], check)
+    const send = check => feishu.urgentApp('om_urgent', ['ou_user'], check, {
+      notice: 'completion', provider: 'claude', trigger: 'bg_task_resume', chatId: 'oc_private',
+    })
     response = () => requests.length < 3 ? new Response('busy', { status: 503 }) : Response.json({ code: 0 })
     assert.equal(await send(), true)
     assert.deepEqual(delays, [1000, 4000])
     assert.equal(requests.length, 3)
     assert.deepEqual(requests[2], requests[0])
     requests.length = delays.length = 0
-    response = () => Response.json({ code: 230052, msg: 'forbidden' })
+    response = () => Response.json({ code: 230052, msg: 'forbidden private-body' })
     assert.equal(await send(), false)
     response = () => Response.json({ code: 0, data: { invalid_user_id_list: ['ou_user'] } })
     assert.equal(await send(), false)
@@ -405,6 +408,12 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
     assert.equal(await send(), false)
     assert.equal(requests.length, 6)
   `)
+  const context = 'notice=completion provider=claude trigger=bg_task_resume'
+  expect(logs).toContain('feishu urgent delivery accepted ' + context + ' attempt=3')
+  expect(logs).toContain('feishu urgent delivery failed ' + context + ' attempt=1 code=230052')
+  expect(logs).toContain('feishu urgent delivery partially rejected ' + context + ' attempt=1')
+  expect(logs).toContain('feishu urgent delivery superseded ' + context + ' attempt=1')
+  expect(logs).not.toMatch(/om_urgent|ou_user|oc_private|private-body/)
 })
 
 test('urgent push refuses a message id that is not a single path segment and encodes the rest', async () => {

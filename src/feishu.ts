@@ -39,7 +39,7 @@ import {
   SESSION_TURNS_MAP_FILE,
   TEMP_SESSION_LEASES_FILE,
 } from './paths'
-import { log, logDiagnostic, logError } from './log'
+import { formatLogDiagnostic, log, logDiagnostic, logError, type NoticeType } from './log'
 import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
 import { sync as spawnSync } from 'cross-spawn'
@@ -2042,10 +2042,18 @@ export async function deleteReaction(messageId: string, reactionId: string): Pro
  *   230012 — message not sent by this bot
  *   230023 — recipient has 200 unread urgent already
  *   230052 — missing scope / chat restricts urgent */
-export async function urgentApp(messageId: string, openIds: string[], stillRelevant?: () => boolean): Promise<boolean> {
-  if (!messageId) { log('feishu urgent delivery missing message'); return false }
-  if (openIds.length === 0) { log('feishu urgent delivery missing recipients'); return false }
-  if (!isFeishuPathId(messageId)) { log('feishu urgent delivery invalid message'); return false }
+export async function urgentApp(
+  messageId: string,
+  openIds: string[],
+  stillRelevant?: () => boolean,
+  context?: { notice: NoticeType; provider?: AgentProvider; trigger?: string },
+): Promise<boolean> {
+  // Keep diagnostics separate from both the request and the target. Count
+  // only actual PATCH attempts, excluding token lookup and obsolete sends.
+  const fields = { notice: context?.notice, provider: context?.provider, trigger: context?.trigger, attempt: 0 }
+  if (!messageId) { logDiagnostic('feishu urgent delivery missing message', fields); return false }
+  if (openIds.length === 0) { logDiagnostic('feishu urgent delivery missing recipients', fields); return false }
+  if (!isFeishuPathId(messageId)) { logDiagnostic('feishu urgent delivery invalid message', fields); return false }
   const url = `${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/urgent_app?user_id_type=open_id`
   try {
     // Callers fire this without awaiting it; a failed token refresh must be logged here
@@ -2055,17 +2063,18 @@ export async function urgentApp(messageId: string, openIds: string[], stillRelev
       const token = await getTenantToken()
       // 等待令牌或重试期间，后续轮次可能已经接手汇报。过时的加急不再发送。
       if (stillRelevant && !stillRelevant()) return null
+      fields.attempt++
       return fetchFeishuJson(url, {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body,
       }, 'urgentApp')
     })
-    if (!json) { log('feishu urgent delivery superseded'); return false }
-    if (json.data?.invalid_user_id_list?.length) { log('feishu urgent delivery partially rejected'); return false }
-    log('feishu urgent delivery accepted')
+    if (!json) { logDiagnostic('feishu urgent delivery superseded', fields); return false }
+    if (json.data?.invalid_user_id_list?.length) { logDiagnostic('feishu urgent delivery partially rejected', fields); return false }
+    log(formatLogDiagnostic('feishu urgent delivery accepted', fields))
     return true
-  } catch (e) { logError('feishu urgent delivery failed', e); return false }
+  } catch (e) { logError('feishu urgent delivery failed', e, fields); return false }
 }
 
 /** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
