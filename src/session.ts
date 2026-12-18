@@ -117,7 +117,7 @@ import * as sessionCommands from './session-commands'
 import * as sessionCompact from './session-compact'
 import * as sessionModel from './session-model'
 import * as sessionAgentIdentities from './session-agent-identities'
-import { createChatAttachmentDelivery, createFileDelivery } from './file-delivery-runtime'
+import { createChatAttachmentDelivery, createFileDelivery, mergeDeliveryVolumes } from './file-delivery-runtime'
 import type { FileDeliveryHandle } from './file-delivery-types'
 import * as sessionWorktree from './session-worktree'
 import * as sessionTemp from './session-temp'
@@ -552,6 +552,7 @@ export class Session {
    * closeTurnCard has synchronously removed the old turn from currentTurn. */
   private turnCloseInflight = new Set<Promise<void>>()
   private fileDeliveries = new Set<Pick<FileDeliveryHandle, 'cancel'>>()
+  private volumeMerge?: Promise<void>
   /** 取消了未完成的文件上传、还没在群里说过：同一次取消只说一次（`announceFileCancellation`）。 */
   private fileCancellationNoticeOwed = false
   private turnCounter = 0
@@ -2404,8 +2405,8 @@ export class Session {
     await this.runLifecycle('stop', () => this.stopUnlocked(reason, opts))
   }
 
-  /** 生图由原卡等待收尾，取消与普通附件共用会话登记，覆盖已经摘下的卡和换卡窗口。 */
-  registerImageDelivery() {
+  /** 生图与分卷恢复和普通附件共用会话取消登记，覆盖已经摘下的卡和换卡窗口。 */
+  registerFileOperation() {
     const controller = new AbortController()
     const handle = {
       cancel(reason: string) {
@@ -2416,6 +2417,25 @@ export class Session {
     }
     this.fileDeliveries.add(handle)
     return { signal: controller.signal, release: () => this.fileDeliveries.delete(handle) }
+  }
+
+  /** Keep the chat actor free to accept stop while the host streams a large download. */
+  startVolumeMerge(managerOpenId: string, messageId: string, choice?: number): void {
+    if (this.volumeMerge) {
+      void feishu.sendText(this.chatId, '本群正在合并分卷，请等合并完成或发 stop 取消。')
+      return
+    }
+    const { signal, release } = this.registerFileOperation()
+    this.volumeMerge = mergeDeliveryVolumes({
+      chatId: this.chatId, projectName: this.sessionName, managerOpenId, createdAt: Date.now(),
+    }, messageId, choice, signal).catch(async error => {
+      if (signal.aborted) return
+      logError('file delivery: volume merge failed', error)
+      await feishu.sendText(this.chatId, `❌ 合并分卷未完成\n${redactMemberIds(messageOf(error))}`)
+    }).catch(error => logError('file delivery: volume merge notice failed', error)).finally(() => {
+      release()
+      this.volumeMerge = undefined
+    })
   }
 
   cancelFileDeliveries(reason: string): boolean {
@@ -2441,6 +2461,7 @@ export class Session {
     this.cancelFileDeliveries(reason)
     // 群已解散或机器人已退群：卡片收尾与文字提示发不出去，失败还要等满一分钟恢复窗口，只做本地清理。
     const chatGone = opts.chatGone === true
+    const merging = chatGone ? undefined : this.volumeMerge
     const announce = !chatGone && (opts.announce ?? true)
     const report = opts.onStatus
     this.daemonRestoreRequired = false
@@ -2452,6 +2473,7 @@ export class Session {
     try { await this.cancelAgentRuns(reason) }
     catch (error) { cancellationError = error }
     if (!proc) {
+      if (merging) await merging
       this.status = 'stopped'
       this.opts.onLifecycleChange?.()
       if (cancellationError) throw cancellationError
@@ -2535,7 +2557,7 @@ export class Session {
     // Feishu/CardKit failure skip finishProcStop: that would leave
     // stoppingProc set without blockedProc and turn later inputs into a black
     // hole whose backend events are deliberately ignored.
-    const cleanupResults = await Promise.allSettled([this.resetBackgroundTasks(chatGone), turnClose])
+    const cleanupResults = await Promise.allSettled([this.resetBackgroundTasks(chatGone), turnClose, merging])
     const cleanupErrors = cleanupResults
       .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       .map(result => result.reason)
@@ -3437,8 +3459,8 @@ export class Session {
   /** Run a bare-text control command (`hi`, `stop`, `kill`, `restart`, `clear`, `compact`, `model`)
    * plus their two-letter aliases where applicable.
    * Returns true if the command was consumed (don't forward to Codex). */
-  runCommand(raw: string, userOpenId = '', messageId?: string, requester?: RequesterTenant): Promise<boolean> {
-    return sessionCommands.runCommand(this, raw, userOpenId, messageId, requester)
+  runCommand(raw: string, userOpenId = '', messageId?: string, requester?: RequesterTenant, parentMessageId?: string): Promise<boolean> {
+    return sessionCommands.runCommand(this, raw, userOpenId, messageId, requester, parentMessageId)
   }
 
   /** Build the group hi-panel snapshot: this project only — status, model, and the

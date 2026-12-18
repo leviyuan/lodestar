@@ -1,11 +1,13 @@
 import { constants, type Stats } from 'node:fs'
-import { open, type FileHandle } from 'node:fs/promises'
-import { basename } from 'node:path'
+import { open, stat, type FileHandle } from 'node:fs/promises'
+import { basename, extname } from 'node:path'
 import { networkFetch } from './network'
 import { getTenantToken } from './feishu'
+import { boundedErrorResponse, writeBodyToFileAt } from './feishu-download'
 import { config } from './config'
 import { openApiBaseFor } from './feishu-endpoint'
-import { logDiagnostic } from './log'
+import { logDiagnostic, logError } from './log'
+import { needsVideoPreview, withVideoPreview } from './video-preview'
 import {
   FeishuRecoveryWindow, FeishuRequestError, UPLOAD_RECOVERY_MS, UPLOAD_REQUEST_TIMEOUT_MS,
   isTransientFeishuError, readFeishuResponse, withFeishuRetry, type FeishuRetryOptions,
@@ -15,9 +17,7 @@ import { planDeliverySplitParts, readVirtualPartRange, type VirtualSplitPart } f
 
 const DRIVE_SINGLE_UPLOAD_BYTES = 20 * 1024 * 1024
 const MAX_CHUNK_BYTES = 20 * 1024 * 1024
-/** 飞书云空间单文件上传上限 1 GB（1 GiB）；超出时自动分包后再逐包上传。 */
-export const DRIVE_MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024
-/** 自动分包的单包目标上限（900 MiB，留足余量并对齐 4 MiB / 20 MiB 分片粒度）。 */
+/** 仅在飞书明确拒绝整文件大小之后用作分包目标，不限制整文件上传。 */
 export const DRIVE_SPLIT_PART_BYTES = 900 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 60_000
 /** 关闭交付文件链接分享是必做的收尾，不随取消中止；窗口比上传短，免得停止后长时间挂住本轮收尾。 */
@@ -68,6 +68,32 @@ interface RequestOptions {
   signal?: AbortSignal
   policy?: RecoveryPolicy
   create?: CreateIdentity
+  download?: DownloadRange
+}
+
+interface DownloadRange {
+  file: FileHandle
+  offset: number
+  start: number
+  end: number
+  total: number
+}
+
+async function readDownload(response: Response, range: DownloadRange, label: string): Promise<void> {
+  const { file, offset, start, end, total } = range
+  if (!response.ok || response.headers.get('content-type')?.includes('application/json')) {
+    await readFeishuResponse(await boundedErrorResponse(response), label)
+    throw new Error('云盘未返回分卷数据')
+  }
+  const valid = response.status === 206
+    ? response.headers.get('content-range')?.toLowerCase() === `bytes ${start}-${end}/${total}`
+    : response.status === 200 && start === 0 && end + 1 === total
+  if (!valid || !response.body) {
+    await response.body?.cancel()
+    throw new Error('云盘分卷大小或下载范围与交付记录不符')
+  }
+  const length = end - start + 1
+  if (await writeBodyToFileAt(response.body, file, offset, length) !== length) throw new Error('云盘分卷下载不完整')
 }
 
 export function requireDriveUrl(value: unknown): string {
@@ -95,8 +121,23 @@ export interface FeishuDriveDeps {
   retry<T>(label: string, operation: () => Promise<T>, options?: FeishuRetryOptions): Promise<T>
   wait(ms: number): Promise<void>
   intervalMs: number
-  maxSingleFileBytes?: number
   splitPartBytes?: number
+  makePreview?: typeof withVideoPreview
+}
+
+function isFileSizeLimit(error: unknown): boolean {
+  return error instanceof FeishuRequestError && String(error.code) === '1061043'
+}
+
+function wholePart(name: string, size: number): VirtualSplitPart {
+  return { name, sliceOffset: 0, sliceLength: size, tail: new Uint8Array(0), totalBytes: size }
+}
+
+function assertUnchanged(current: Stats, initial: Stats): void {
+  if (current.dev !== initial.dev || current.ino !== initial.ino || current.size !== initial.size
+    || current.mtimeMs !== initial.mtimeMs || current.ctimeMs !== initial.ctimeMs) {
+    throw new Error('交付文件在读取时发生变化')
+  }
 }
 
 /** Requests are serialized because Drive upload/folder APIs disallow concurrent calls. */
@@ -117,7 +158,7 @@ export class FeishuDriveClient {
     const run = this.queue.then(() => {
       // The window starts when this request reaches the head of the serialized queue.
       const recovery = new FeishuRecoveryWindow(policy.windowMs)
-      const send = () => this.attempt(label, path, method, body, signal, recovery.timeoutMs(policy.requestTimeoutMs))
+      const send = () => this.attempt(label, path, method, body, signal, recovery.timeoutMs(policy.requestTimeoutMs), options.download)
       if (!create) return this.deps.retry(label, send, { recovery, signal })
       let known: Set<string> | undefined
       let snapshotTaken = false
@@ -199,7 +240,7 @@ export class FeishuDriveClient {
 
   private async attempt(
     label: string, path: string, method: string, body: (() => object | FormData) | undefined,
-    cancelled: AbortSignal | undefined, timeoutMs: number,
+    cancelled: AbortSignal | undefined, timeoutMs: number, download?: DownloadRange,
   ): Promise<any> {
     cancelled?.throwIfAborted()
     const token = await this.deps.getToken()
@@ -220,10 +261,15 @@ export class FeishuDriveClient {
       const response = await this.deps.fetch(`${openApiBaseFor(config.feishu.domain)}${path}`, {
         method,
         // Match the media type required by Feishu's Drive endpoints exactly.
-        headers: { Authorization: `Bearer ${token}`, ...(!multipart && data !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}) },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(!multipart && data !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+          ...(download ? { Range: `bytes=${download.start}-${download.end}`, 'Accept-Encoding': 'identity' } : {}),
+        },
         ...(data !== undefined ? { body: multipart ? data : JSON.stringify(data) } : {}),
         signal,
       })
+      if (download) return await readDownload(response, download, label)
       return (await readFeishuResponse(response, label)).data
     } catch (error) {
       if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
@@ -310,6 +356,52 @@ export class FeishuDriveClient {
     const settings = await this.request('核对交付文件链接分享', path, { signal, policy: LINK_CLOSE_RECOVERY })
     if (settings?.permission_public?.link_share_entity !== 'closed') {
       throw new Error('交付文件链接分享未关闭，不能发布交付链接')
+    }
+  }
+
+  /** A receipt is historical. Never restore a volume that has moved out of the current group's folder. */
+  private async volumeVersions(folder: DeliveryFolder, parts: DeliveredFile[], signal: AbortSignal): Promise<string[]> {
+    const missing = new Map(parts.map(part => [part.token, part.name]))
+    const versions = new Map<string, string>()
+    const params = new URLSearchParams({ folder_token: folder.token, page_size: '200' })
+    const seen = new Set<string>()
+    for (;;) {
+      const page = await this.request('核对云盘分卷', `/drive/v1/files?${params}`, { signal })
+      if (!Array.isArray(page?.files)) throw new Error('云盘文件清单 MISS')
+      for (const item of page.files) {
+        if (item?.type !== 'file' || !missing.has(item.token)) continue
+        if (item.name !== missing.get(item.token) || item.parent_token !== folder.token) {
+          throw new Error('云盘分卷已改名或移动')
+        }
+        versions.set(item.token, requiredString(item.modified_time, '分卷修改时间'))
+        missing.delete(item.token)
+      }
+      if (!missing.size) return parts.map(part => versions.get(part.token)!)
+      if (!page.has_more) throw new Error('在原群文件夹中找不到全部分卷，请确认文件未被移动或删除')
+      const next = requiredString(page.next_page_token, '云盘文件夹分页标记')
+      if (seen.has(next)) throw new Error('云盘文件夹分页标记重复')
+      seen.add(next)
+      params.set('page_token', next)
+    }
+  }
+
+  async downloadVolumes(folder: DeliveryFolder, parts: DeliveredFile[], file: FileHandle, signal: AbortSignal): Promise<void> {
+    const versions = await this.volumeVersions(folder, parts, signal)
+    let offset = 0
+    const chunk = 16 * 1024 * 1024
+    for (const part of parts) {
+      for (let start = 0; start < part.bytes; start += chunk) {
+        signal.throwIfAborted()
+        const end = Math.min(start + chunk, part.bytes) - 1
+        await this.request('下载云盘分卷', `/drive/v1/files/${encodeURIComponent(part.token)}/download`, {
+          signal, policy: PART_RECOVERY, download: { file, offset: offset + start, start, end, total: part.bytes },
+        })
+      }
+      offset += part.bytes
+    }
+    const current = await this.volumeVersions(folder, parts, signal)
+    if (versions.some((time, i) => time !== current[i]) || (await file.stat()).size !== offset) {
+      throw new Error('云盘分卷在合并期间发生变化，未上传')
     }
   }
 
@@ -406,7 +498,7 @@ export class FeishuDriveClient {
     return file
   }
 
-  async uploadFile(filePath: string, folder: DeliveryFolder, onUploaded: (file: DeliveredFile) => void, signal?: AbortSignal): Promise<DeliveredFile> {
+  async uploadFile(filePath: string, folder: DeliveryFolder, onUploaded: (file: DeliveredFile) => void, signal?: AbortSignal, name = basename(filePath)): Promise<DeliveredFile> {
     signal?.throwIfAborted()
     // The caller checked the path earlier; check and read through this one descriptor.
     // O_NONBLOCK keeps a path since replaced by a FIFO from blocking the open, and every
@@ -416,26 +508,17 @@ export class FeishuDriveClient {
       const initial = await handle.stat()
       if (!initial.isFile()) throw new Error('交付路径不是普通文件')
       if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('不能上传空文件或无效大小的文件')
-      const part: VirtualSplitPart = {
-        name: basename(filePath),
-        sliceOffset: 0,
-        sliceLength: initial.size,
-        tail: new Uint8Array(0),
-        totalBytes: initial.size,
-      }
-      return await this.uploadVirtualPart(handle, initial, part, folder, onUploaded, signal)
+      return await this.uploadVirtualPart(handle, initial, wholePart(name, initial.size), folder, onUploaded, signal)
     } finally { await handle.close() }
   }
 
-  /**
-   * 云空间文件交付统一入口：单文件不超过 1 GB 原样上传；超过 1 GB 自动分包后逐包上传
-   * （标准单卷 .zip 且单条目不超上限时拆为可各自独立解压的 .part1.zip / .part2.zip，其余文件按 .001 / .002 分卷）。
-   */
+  /** 优先在同一上传事务中完成整文件。只有云盘明确拒绝文件大小才按包交付。 */
   async uploadDeliverable(
     filePath: string,
     folder: DeliveryFolder,
     onProgress: (progress: DeliveredFileOutcome) => void,
     signal?: AbortSignal,
+    existingParts?: DeliveredFile[],
   ): Promise<DeliveredFileOutcome> {
     signal?.throwIfAborted()
     const handle = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
@@ -443,68 +526,79 @@ export class FeishuDriveClient {
       const initial = await handle.stat()
       if (!initial.isFile()) throw new Error('交付路径不是普通文件')
       if (!Number.isSafeInteger(initial.size) || initial.size <= 0) throw new Error('不能上传空文件或无效大小的文件')
-      const maxSingle = this.deps.maxSingleFileBytes ?? DRIVE_MAX_SINGLE_FILE_BYTES
-      if (initial.size <= maxSingle) {
-        const part: VirtualSplitPart = {
-          name: basename(filePath),
-          sliceOffset: 0,
-          sliceLength: initial.size,
-          tail: new Uint8Array(0),
-          totalBytes: initial.size,
-        }
-        const file = await this.uploadVirtualPart(
-          handle,
-          initial,
-          part,
-          folder,
-          uploaded => onProgress({ bytes: uploaded.bytes, file: uploaded }),
-          signal,
-        )
-        return { bytes: file.bytes, file }
-      }
-      const splitPartBytes = this.deps.splitPartBytes ?? DRIVE_SPLIT_PART_BYTES
-      if (!Number.isSafeInteger(splitPartBytes) || splitPartBytes <= 0 || splitPartBytes > maxSingle) {
-        throw new Error('云空间自动分包大小配置无效')
-      }
-      const planned = await planDeliverySplitParts(handle, filePath, initial.size, splitPartBytes)
-      const afterPlan = await handle.stat()
-      if (afterPlan.size !== initial.size || afterPlan.mtimeMs !== initial.mtimeMs || afterPlan.ctimeMs !== initial.ctimeMs) {
-        throw new Error('交付文件在读取时发生变化')
-      }
-      const uploadedParts: DeliveredFile[] = []
-      onProgress({
-        bytes: initial.size,
-        parts: [],
-        splitKind: planned.splitKind,
-        totalParts: planned.parts.length,
-      })
-      for (let i = 0; i < planned.parts.length; i++) {
+      const name = basename(filePath)
+      const result: DeliveredFileOutcome = { bytes: initial.size }
+      try {
+        await this.uploadVirtualPart(handle, initial, wholePart(name, initial.size), folder, file => {
+          result.file = file
+          onProgress({ ...result })
+        }, signal)
+      } catch (error) {
         signal?.throwIfAborted()
-        const file = await this.uploadVirtualPart(
-          handle,
-          initial,
-          planned.parts[i],
-          folder,
-          partState => {
-            uploadedParts[i] = { ...partState }
-            onProgress({
-              bytes: initial.size,
-              parts: uploadedParts.map(item => ({ ...item })),
-              splitKind: planned.splitKind,
-              totalParts: planned.parts.length,
-            })
-          },
-          signal,
-        )
-        uploadedParts[i] = file
+        // 授权、查链接或写回执失败时，文件已经存在，绝不再分包重传。
+        if (result.file || !isFileSizeLimit(error) || initial.size <= DRIVE_SINGLE_UPLOAD_BYTES) throw error
+        assertUnchanged(await handle.stat(), initial)
+        if (existingParts) {
+          // 合并历史交付时原分卷仍在云盘。限额未变时只补手机预览，避免再造一套分卷。
+          if (!needsVideoPreview(name, initial.size, true)) throw new Error(`合并后的文件仍超出云盘单文件上限，原分卷保留。${String(error)}`)
+          Object.assign(result, { splitKind: 'raw', totalParts: existingParts.length, parts: existingParts })
+        } else {
+          Object.assign(result, await this.uploadSplit(handle, initial, name, folder, onProgress, signal))
+        }
       }
-      return {
-        bytes: initial.size,
-        parts: uploadedParts,
-        splitKind: planned.splitKind,
-        totalParts: planned.parts.length,
+      if (needsVideoPreview(name, initial.size, !!result.parts)) {
+        const limit = result.parts?.reduce((max, part) => Math.max(max, part.bytes), 0) ?? initial.size
+        try {
+          assertUnchanged(await stat(filePath), initial)
+          const makePreview = this.deps.makePreview ?? withVideoPreview
+          await makePreview(filePath, limit, async previewPath => {
+            assertUnchanged(await stat(filePath), initial)
+            assertUnchanged(await handle.stat(), initial)
+            const previewName = basename(name, extname(name)) + '.手机预览.mp4'
+            return this.uploadFile(previewPath, folder, preview => {
+              result.preview = preview
+              onProgress({ ...result })
+            }, signal, previewName)
+          }, signal)
+        } catch (error) {
+          // 预览是附加副本。转码或预览上传失败不隐去已交付的原文件，未核对权限的链接不发布。
+          if (!signal?.aborted) logError('file delivery: video preview failed', error)
+          result.previewError = signal?.aborted ? '已取消' : error instanceof Error ? error.message : String(error)
+          if (existingParts && result.parts) throw new Error(`合并后仍超出单文件上限，原分卷保留。手机预览失败：${result.previewError}`)
+        }
       }
+      return result
     } finally { await handle.close() }
+  }
+
+  private async uploadSplit(
+    handle: FileHandle, initial: Stats, name: string, folder: DeliveryFolder,
+    onProgress: (progress: DeliveredFileOutcome) => void, signal?: AbortSignal,
+  ): Promise<DeliveredFileOutcome> {
+    const target = this.deps.splitPartBytes ?? DRIVE_SPLIT_PART_BYTES
+    if (!Number.isSafeInteger(target) || target <= 0) throw new Error('云空间自动分包大小配置无效')
+    // 部分版本只允许 20 MB。第一包也被拒绝且尚未创建文件时，才改用小包。
+    let size = initial.size > target ? target : DRIVE_SINGLE_UPLOAD_BYTES
+    for (;;) {
+      signal?.throwIfAborted()
+      const plan = await planDeliverySplitParts(handle, name, initial.size, size)
+      assertUnchanged(await handle.stat(), initial)
+      const parts: DeliveredFile[] = []
+      const outcome = () => ({ bytes: initial.size, parts: parts.slice(), splitKind: plan.splitKind, totalParts: plan.parts.length })
+      onProgress(outcome())
+      try {
+        for (const [i, part] of plan.parts.entries()) {
+          await this.uploadVirtualPart(handle, initial, part, folder, file => {
+            parts[i] = file
+            onProgress(outcome())
+          }, signal)
+        }
+        return outcome()
+      } catch (error) {
+        if (parts.length || size <= DRIVE_SINGLE_UPLOAD_BYTES || !isFileSizeLimit(error)) throw error
+        size = DRIVE_SINGLE_UPLOAD_BYTES
+      }
+    }
   }
 }
 

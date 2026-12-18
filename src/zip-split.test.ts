@@ -5,7 +5,7 @@ import { open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { DRIVE_MAX_SINGLE_FILE_BYTES, DRIVE_SPLIT_PART_BYTES } from './feishu-drive'
+import { DRIVE_SPLIT_PART_BYTES } from './feishu-drive'
 import { planDeliverySplitParts, readVirtualPartRange, type VirtualSplitPart } from './zip-split'
 
 const roots: string[] = []
@@ -166,9 +166,8 @@ async function materializePart(path: string, part: VirtualSplitPart, chunkBytes 
   }
 }
 
-describe('automatic >1 GB file splitting & sub-packaging', () => {
-  test('Drive single-file limit is 1 GiB and target split package size is 900 MiB', () => {
-    expect(DRIVE_MAX_SINGLE_FILE_BYTES).toBe(1024 * 1024 * 1024)
+describe('fallback splitting after a Drive file size rejection', () => {
+  test('target split package size is 900 MiB', () => {
     expect(DRIVE_SPLIT_PART_BYTES).toBe(900 * 1024 * 1024)
     expect(DRIVE_SPLIT_PART_BYTES).toBeLessThan(1_000_000_000)
     expect(DRIVE_SPLIT_PART_BYTES % (20 * 1024 * 1024)).toBe(0)

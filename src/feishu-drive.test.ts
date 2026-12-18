@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { appendFileSync, closeSync, constants, mkdtempSync, openSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
+import { appendFileSync, closeSync, constants, mkdtempSync, openSync, rmSync, truncateSync, writeFileSync, utimesSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -458,6 +458,82 @@ describe('Feishu Drive delivery transport', () => {
     expect(requests).toEqual(['https://open.feishu.cn/open-apis/drive/v1/files/upload_prepare'])
   })
 
+  test('a file above 1 GiB still requests one original upload and never splits on quota, permission or network failure', async () => {
+    const path = file(Buffer.alloc(0), 'large.mp4')
+    const size = 1024 ** 3 + 17
+    truncateSync(path, size)
+    for (const [status, code] of [[400, 1061061], [403, 1061073], [503, 1], [413, 0]]) {
+      const attempts: object[] = []
+      const client = new FeishuDriveClient(deps(async (url, init) => {
+        expect(url).toEndWith('/upload_prepare')
+        attempts.push(JSON.parse(String(init.body)))
+        return Response.json({ code, msg: 'rejected' }, { status })
+      }))
+      await expect(client.uploadDeliverable(path, folder, () => {})).rejects.toThrow('rejected')
+      expect(attempts).toEqual([{ file_name: 'large.mp4', parent_type: 'explorer', parent_node: 'folder', size }])
+    }
+  })
+
+  test('a size rejection at finish can split, and a missing encoder preserves the delivered volumes', async () => {
+    const path = file(Buffer.alloc(21 * 1024 ** 2), 'capture.mov')
+    const packages: string[] = []
+    const client = new FeishuDriveClient(deps(async (url, init) => {
+      if (url.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'id', block_size: 4 * 1024 ** 2, block_num: 6 } })
+      if (url.endsWith('/upload_part')) return Response.json({ code: 0 })
+      if (url.endsWith('/upload_finish')) return Response.json({ code: '1061043', msg: 'size limit' }, { status: 400 })
+      if (url.endsWith('/upload_all')) {
+        packages.push(String((init.body as FormData).get('file_name')))
+        return Response.json({ code: 0, data: { file_token: 't' + packages.length } })
+      }
+      if (url.includes('/public?')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+      if (url.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{
+        doc_token: 't' + packages.length, doc_type: 'file', url: 'https://example.test/' + packages.length,
+      }] } })
+      throw new Error('unexpected request')
+    }, { makePreview: async () => { throw new Error('FFmpeg missing') } }))
+    const outcome = await client.uploadDeliverable(path, folder, () => {})
+    expect(packages).toEqual(['capture.mov.001', 'capture.mov.002'])
+    expect(outcome.parts?.length).toBe(2)
+    expect(outcome.previewError).toBe('FFmpeg missing')
+    expect(outcome.preview).toBeUndefined()
+  })
+
+  test('a size code during access checks does not re-upload an already created file', async () => {
+    const path = file(Buffer.alloc(21 * 1024 ** 2), 'created.bin')
+    let created = 0
+    const client = new FeishuDriveClient(deps(async url => {
+      if (url.endsWith('/upload_prepare')) return Response.json({ code: 0, data: { upload_id: 'id', block_size: 4 * 1024 ** 2, block_num: 6 } })
+      if (url.endsWith('/upload_part')) return Response.json({ code: 0 })
+      if (url.endsWith('/upload_finish')) { created++; return Response.json({ code: 0, data: { file_token: 'saved' } }) }
+      if (url.includes('/public?')) return Response.json({ code: 1061043, msg: 'permission failure' }, { status: 400 })
+      throw new Error('must not create additional parts')
+    }))
+    await expect(client.uploadDeliverable(path, folder, () => {})).rejects.toThrow('permission failure')
+    expect(created).toBe(1)
+  })
+
+  test('a merge that is still over limit adds just the mobile preview, never a second set of volumes', async () => {
+    const path = file(Buffer.alloc(21 * 1024 ** 2), 'restored.mp4')
+    const old = [1, 2].map(i => ({ name: 'restored.mp4.00' + i, token: 'old' + i, url: 'https://example.test/' + i, bytes: 11 * 1024 ** 2 }))
+    const sent: string[] = []
+    const client = new FeishuDriveClient(deps(async (url, init) => {
+      if (url.endsWith('/upload_prepare')) return Response.json({ code: 1061043, msg: 'size limit' }, { status: 400 })
+      if (url.endsWith('/upload_all')) {
+        sent.push(String((init.body as FormData).get('file_name')))
+        return Response.json({ code: 0, data: { file_token: 'preview' } })
+      }
+      if (url.includes('/public?')) return Response.json({ code: 0, data: { permission_public: { link_share_entity: 'closed' } } })
+      if (url.endsWith('/batch_query')) return Response.json({ code: 0, data: { metas: [{
+        doc_token: 'preview', doc_type: 'file', url: 'https://example.test/preview',
+      }] } })
+      throw new Error('unexpected request')
+    }, { makePreview: async (_input, _limit, upload) => upload(file(Buffer.from('preview'))) }))
+    const outcome = await client.uploadDeliverable(path, folder, () => {}, undefined, old)
+    expect(sent).toEqual(['restored.手机预览.mp4'])
+    expect(outcome.parts).toEqual(old)
+    expect(outcome.preview?.url).toBe('https://example.test/preview')
+  })
+
   test('checks both initiator management and group viewing permissions by a fresh read', async () => {
     const grants: any[] = []
     const client = new FeishuDriveClient(deps(async (_url, init) => {
@@ -573,7 +649,7 @@ describe('Feishu Drive delivery transport', () => {
     expect(requests).toBe(1)
   })
 
-  test('uploadDeliverable automatically splits oversized files into sub-packages, closes sharing on every part, and retains uploaded part tokens on mid-batch failure', async () => {
+  test('only a size rejection splits the original and adds an independently secured mobile preview', async () => {
     const source = Buffer.alloc(45 * 1024 * 1024 + 777)
     for (let i = 0; i < source.length; i += 4096) source[i] = (i / 4096) & 0xff
     const path = file(source, 'recording.mp4')
@@ -582,6 +658,7 @@ describe('Feishu Drive delivery transport', () => {
     const uploadNames = new Map<string, string>()
     const closedTokens = new Set<string>()
     let uploadCounter = 0
+    let attemptedOriginal = false
 
     const client = new FeishuDriveClient(deps(async (url, init) => {
       const endpoint = new URL(url).pathname
@@ -595,6 +672,12 @@ describe('Feishu Drive delivery transport', () => {
       }
       if (endpoint.endsWith('/upload_prepare')) {
         const body = JSON.parse(String(init.body))
+        if (!attemptedOriginal) {
+          expect(body.file_name).toBe('recording.mp4')
+          expect(body.size).toBe(source.length)
+          attemptedOriginal = true
+          return Response.json({ code: 1061043, msg: 'file size beyond limit' }, { status: 400 })
+        }
         const id = `up_${++uploadCounter}`
         uploadedBlobs.set(id, [])
         uploadNames.set(id, body.file_name)
@@ -635,12 +718,21 @@ describe('Feishu Drive delivery transport', () => {
         })
       }
       throw new Error(`Unexpected endpoint ${endpoint}`)
-    }, { maxSingleFileBytes: 30 * 1024 * 1024, splitPartBytes: 22 * 1024 * 1024 }))
+    }, {
+      splitPartBytes: 22 * 1024 * 1024,
+      makePreview: async (input, limit, upload) => {
+        expect(input).toBe(path)
+        expect(limit).toBe(22 * 1024 * 1024)
+        return upload(file(Buffer.from('preview'), 'preview.mp4'))
+      },
+    }))
 
     const progresses: any[] = []
     const outcome = await client.uploadDeliverable(path, folder, state => progresses.push(structuredClone(state)))
     expect(outcome.bytes).toBe(source.length)
     expect(outcome.splitKind).toBe('raw')
+    expect(outcome.preview?.name).toBe('recording.手机预览.mp4')
+    expect(closedTokens.size).toBe(4)
     expect(outcome.totalParts).toBe(3)
     expect(outcome.parts?.map(part => part.name)).toEqual([
       'recording.mp4.001',

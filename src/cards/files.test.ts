@@ -59,6 +59,31 @@ describe('independent file cards', () => {
     expect(result.length).toBeLessThan(12000)
   })
 
+  test('shows the phone link before original volumes, and never exposes an unverified preview', () => {
+    const state = snapshot()
+    const original = state.files[0].file!
+    const preview = { ...original, name: '视频.手机预览.mp4', url: 'https://example.test/preview' }
+    state.files[0] = { ...state.files[0], name: '视频.mp4', preview }
+    let result = JSON.stringify(fileDeliveryCard(state))
+    expect(result).toContain('[▶ 手机预览](https://example.test/preview)')
+    expect(result).toContain(original.url)
+    Object.assign(state.files[0], {
+      file: undefined, parts: [{ ...original, name: '视频.mp4.001' }, { ...original, name: '视频.mp4.002' }], splitKind: 'raw',
+    })
+    result = JSON.stringify(fileDeliveryCard(state))
+    expect(result.indexOf('手机预览')).toBeGreaterThan(0)
+    expect(result.indexOf('手机预览')).toBeLessThan(result.indexOf('视频.mp4.001'))
+    expect(result).not.toContain('超过 1 GB')
+    state.files[0].previewError = '<未授权>'
+    result = JSON.stringify(fileDeliveryCard(state))
+    expect(result).toContain('手机预览未完成')
+    expect(result).not.toContain('<未授权>')
+    expect(result).not.toContain(preview.url)
+    expect(result).toContain(original.url)
+    state.files[0].status = 'failed'
+    expect(JSON.stringify(fileDeliveryCard(state))).not.toContain(original.url)
+  })
+
   test('renders multi-part split deliverables with direct package links and bounds inline part rows', () => {
     const state = snapshot()
     state.files = [{

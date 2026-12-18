@@ -409,7 +409,7 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
   const byCard = turn.imageDeliveryInflight ??= new Map()
   const tasks = byCard.get(cardId) ?? new Set<Promise<void>>()
   byCard.set(cardId, tasks)
-  const { signal, release } = s.registerImageDelivery()
+  const { signal, release } = s.registerFileOperation()
   const failures: string[] = []
   const task = (async () => {
     const overImageApiLimit = bytes !== undefined && bytes > feishu.MAX_IMAGE_UPLOAD_BYTES

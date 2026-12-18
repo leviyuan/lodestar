@@ -1,3 +1,4 @@
+import { boundedErrorResponse, writeBodyToFileAt } from './feishu-download'
 import { networkFetch } from './network'
 import {
   FeishuRecoveryWindow, FeishuRequestError, UPLOAD_RECOVERY_MS, UPLOAD_REQUEST_TIMEOUT_MS,
@@ -2084,58 +2085,11 @@ function isFeishuPathId(value: string): boolean {
   return /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
 }
 
-/** Copy a response body into a file chunk by chunk at an explicit byte offset: memory
- * stays bounded whatever the size, retried chunks overwrite in place, and a broken
- * transfer rejects. (Bun's `Readable.fromWeb` pipeline instead hangs on an errored body
- * and leaks the error as an unhandled rejection.) */
-async function writeBodyToFileAt(body: ReadableStream<Uint8Array>, file: FileHandle, startOffset = 0): Promise<number> {
-  const reader = body.getReader()
-  let written = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return written
-      for (let offset = 0; offset < value.length;) {
-        const { bytesWritten } = await file.write(value, offset, value.length - offset, startOffset + written)
-        if (bytesWritten <= 0) throw new Error('附件写入提前结束')
-        offset += bytesWritten
-        written += bytesWritten
-      }
-    }
-  } catch (error) {
-    // Stop the transfer on a local write failure; an already failed body has nothing to cancel.
-    await reader.cancel(error).catch(() => {})
-    throw error
-  }
-}
-
-const MAX_ERROR_BODY_BYTES = 64 * 1024
 /** 飞书消息资源接口单次 Range 分片上限为 32 MB（超限返回 234046）；取 16 MiB 留足边界余量，单分片重试开销也小。 */
 export const ATTACHMENT_RANGE_CHUNK_BYTES = 16 * 1024 * 1024
 const IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
 const FILE_DOWNLOAD_TIMEOUT_MS = 5 * 60_000
 const DOWNLOAD_RETRY_DELAYS_MS = [1000, 4000]
-
-/** A failed download's body is read only for its diagnostics (code/message/log_id): keep
- * at most 64 KB and cancel the rest instead of buffering it. A cut JSON body still fails
- * with its HTTP status and log_id. */
-async function boundedErrorResponse(response: Response): Promise<Response> {
-  const chunks: Uint8Array[] = []
-  let size = 0
-  const reader = response.body?.getReader()
-  if (reader) {
-    try {
-      while (size < MAX_ERROR_BODY_BYTES) {
-        const { done, value } = await reader.read()
-        if (done) break
-        const part = value.subarray(0, MAX_ERROR_BODY_BYTES - size)
-        chunks.push(part)
-        size += part.length
-      }
-    } finally { await reader.cancel().catch(() => {}) }
-  }
-  return new Response(Buffer.concat(chunks), { status: response.status, statusText: response.statusText, headers: response.headers })
-}
 
 function isFeishuRangeRequiredError(error: unknown): boolean {
   const { code } = feishuErrorDetails(error)

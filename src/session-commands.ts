@@ -87,7 +87,13 @@ export async function runCommand(
   userOpenId = '',
   messageId?: string,
   requester?: RequesterTenant,
+  parentMessageId?: string,
 ): Promise<boolean> {
+  const merge = raw.trim().match(/^合并分卷(?:[ \t]+(\d+))?$/)
+  if (merge) {
+    s.startVolumeMerge(userOpenId, parentMessageId ?? '', merge[1] ? Number(merge[1]) : undefined)
+    return true
+  }
   const namedHi = raw.trim().match(/^hi[ \t]+([^\r\n]+)$/i)
   if (namedHi) {
     if (s.currentProvider() === 'claude') {

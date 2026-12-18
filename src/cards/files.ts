@@ -24,7 +24,7 @@ function linkUrl(url: string): string {
 
 function icon(name: string): string {
   const extension = name.split('.').at(-1)?.toLowerCase()
-  if (['mp4', 'mov', 'mkv', 'webm'].includes(extension ?? '')) return '🎬'
+  if (['mp4', 'mov', 'mkv', 'webm', 'm4v', 'flv', 'wmv', 'avi', 'mpeg', 'mpg', 'm2ts', 'mts', '3gp'].includes(extension ?? '')) return '🎬'
   if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension ?? '')) return '🖼️'
   if (['zip', '7z', 'tar', 'gz'].includes(extension ?? '')) return '📦'
   if (['xlsx', 'xls', 'csv'].includes(extension ?? '')) return '📊'
@@ -33,10 +33,13 @@ function icon(name: string): string {
 
 function fileRow(file: FileDeliveryEntry): object {
   const name = escapeText(file.name)
+  const preview = file.status !== 'ready' ? '' : file.previewError
+    ? `\n<font color='orange'>手机预览未完成 · ${escapeText(file.previewError)}</font>`
+    : file.preview?.url ? `\n[▶ 手机预览](${linkUrl(file.preview.url)}) · MP4 · ${fileSizeLabel(file.preview.bytes)}` : ''
   if (file.status === 'ready' && file.parts && file.parts.length > 0) {
     const splitNote = file.splitKind === 'zip'
-      ? `超过 1 GB，已自动拆为 ${file.parts.length} 个独立压缩包（可分别直接解压）`
-      : `超过 1 GB，已自动分 ${file.parts.length} 卷上传（7-Zip / Keka 打开 .001 或按序合并）`
+      ? `超出云盘单文件上限，已自动拆为 ${file.parts.length} 个独立压缩包（可分别直接解压）`
+      : `超出云盘单文件上限，原件共 ${file.parts.length} 卷（可用 7-Zip / Keka 打开 .001）`
     const shownParts = file.parts.slice(0, FILE_DELIVERY_INLINE_PARTS)
     const partLines = shownParts.map(part =>
       `· [${escapeText(part.name)}](${linkUrl(part.url)}) <font color='grey'>(${fileSizeLabel(part.bytes)})</font>`,
@@ -49,7 +52,7 @@ function fileRow(file: FileDeliveryEntry): object {
       tag: 'column_set', flex_mode: 'none', horizontal_spacing: '12px',
       columns: [
         { tag: 'column', width: '32px', vertical_align: 'center', elements: [{ tag: 'markdown', content: icon(file.name) }] },
-        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `${name}\n${description}` }] },
+        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `${name}${preview}\n${description}` }] },
       ],
     }
   }
@@ -66,7 +69,7 @@ function fileRow(file: FileDeliveryEntry): object {
     tag: 'column_set', flex_mode: 'none', horizontal_spacing: '12px',
     columns: [
       { tag: 'column', width: '32px', vertical_align: 'center', elements: [{ tag: 'markdown', content: icon(file.name) }] },
-      { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `${title}\n${description}` }] },
+      { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [{ tag: 'markdown', content: `${title}${preview}\n${description}` }] },
     ],
   }
 }

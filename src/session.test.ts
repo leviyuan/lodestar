@@ -815,6 +815,69 @@ describe('Session automatic file delivery', () => {
     return path
   }
 
+  test('replying to a delivery card restores one file in the same folder without starting an agent or changing grants', async () => {
+    const { FILE_DELIVERIES_DIR } = await import('./paths')
+    const { mkdirSync, readFileSync, existsSync } = await import('node:fs')
+    const { groupFileDelivery } = await import('./file-delivery-runtime')
+    const { feishuDrive } = await import('./feishu-drive')
+    const session = new Session('merge-project', 'merge-chat') as any
+    const folder = { name: 'merge-project', token: 'folder', url: 'https://example.test/folder' }
+    const parts = [1, 2].map(i => ({ token: 'vol' + i, bytes: 2, name: 'clip.mp4.00' + i, url: 'https://example.test/' + i }))
+    const receipt = join(FILE_DELIVERIES_DIR, 'merge-old.json')
+    mkdirSync(FILE_DELIVERIES_DIR, { recursive: true })
+    writeFileSync(receipt, JSON.stringify({
+      version: 1, chatId: 'merge-chat', messageId: 'original-card', folderAccessReady: true, folder,
+      files: [{ name: 'clip.mp4', status: 'ready', splitKind: 'raw', bytes: 4, totalParts: 2, parts }],
+    }))
+    const get = spyOn(groupFileDelivery, 'get').mockReturnValue(folder)
+    const grant = spyOn(groupFileDelivery, 'resolveFolder').mockRejectedValue(new Error('must not change access'))
+    let merged = ''
+    const download = spyOn(feishuDrive, 'downloadVolumes').mockImplementation(async (_folder, _parts, handle) => {
+      await handle.writeFile('abcd')
+    })
+    const upload = spyOn(feishuDrive, 'uploadDeliverable').mockImplementation(async (path, _folder, progress) => {
+      merged = path
+      const outcome = { bytes: 4, file: { name: 'clip.mp4', token: 'complete', bytes: 4, url: 'https://example.test/' + readFileSync(path, 'utf8') } }
+      progress(outcome)
+      return outcome
+    })
+    try {
+      expect(await session.runCommand('请帮忙合并分卷')).toBe(false)
+      expect(await session.runCommand('合并分卷', 'user', 'reply', undefined, 'original-card')).toBe(true)
+      await session.volumeMerge
+      expect(download).toHaveBeenCalledTimes(1)
+      expect(upload.mock.calls[0]?.[4]).toEqual(parts)
+      expect(grant).not.toHaveBeenCalled()
+      expect(JSON.stringify(sentCards)).toContain('[clip.mp4](https://example.test/abcd)')
+      expect(existsSync(merged)).toBe(false)
+      expect(session.fileDeliveries.size).toBe(0)
+      expect(session.proc).toBeFalsy()
+    } finally {
+      get.mockRestore(); grant.mockRestore(); download.mockRestore(); upload.mockRestore()
+      rmSync(receipt, { force: true })
+      session.dispose()
+    }
+  })
+
+  test('a volume merge does not block the chat and can be stopped during download', async () => {
+    const runtime = await import('./file-delivery-runtime')
+    const session = new Session('merge-stop', 'merge-chat') as any
+    const merge = spyOn(runtime, 'mergeDeliveryVolumes').mockImplementation(async (_context, _message, _index, signal) => {
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    try {
+      await session.runCommand('合并分卷 2', 'user', 'reply', undefined, 'original-card')
+      const work = session.volumeMerge
+      await session.runCommand('合并分卷 2', 'user', 'duplicate', undefined, 'original-card')
+      expect(merge).toHaveBeenCalledTimes(1)
+      expect(merge.mock.calls[0]?.slice(1, 3)).toEqual(['original-card', 2])
+      await session.runCommand('stop')
+      await work
+      expect(merge.mock.calls[0]?.[3].aborted).toBe(true)
+      expect(session.fileDeliveries.size).toBe(0)
+    } finally { merge.mockRestore(); session.dispose() }
+  })
+
   test.each(['codex', 'claude', 'dsh'] as const)('%s routes files in main, BTW and WT sessions without changing user input', async provider => {
     const small = localFile('report.pdf', 1024)
     const large = localFile('video.mp4')

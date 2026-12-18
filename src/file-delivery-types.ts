@@ -23,18 +23,16 @@ export interface DeliveredFileOutcome {
   parts?: DeliveredFile[]
   splitKind?: FileDeliverySplitKind
   totalParts?: number
+  /** Additional, independently permission-checked copy for mobile playback. */
+  preview?: DeliveredFile
+  previewError?: string
 }
 
-export interface FileDeliveryEntry {
+export interface FileDeliveryEntry extends Partial<DeliveredFileOutcome> {
   id: string
   path: string
   name: string
-  bytes?: number
   status: 'pending' | 'ready' | 'failed'
-  file?: DeliveredFile
-  parts?: DeliveredFile[]
-  splitKind?: FileDeliverySplitKind
-  totalParts?: number
   error?: string
 }
 

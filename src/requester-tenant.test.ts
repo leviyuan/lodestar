@@ -123,11 +123,11 @@ describe('daemon requester wiring', () => {
     expect(writes).toEqual([statements[seeding]])
   })
 
-  test('commands and fork selections receive the requester computed from their own event', () => {
+  test('commands keep the replied-to message and both commands and fork selections use the requester of their own event', () => {
     const commands = calls(handler('handleMessage'))
       .filter(call => call.expression.getText(source) === 'session.runCommand')
       .map(call => call.arguments.map(argument => argument.getText(source)))
-    expect(commands).toEqual([['text', 'userOpenId', 'msgId', 'requester']])
+    expect(commands).toEqual([['text', 'userOpenId', 'msgId', 'requester', 'message.parent_id']])
     const forks = calls(handler('handleCardAction'))
       .filter(call => call.expression.getText(source) === 'session.onForkSelect')
       .map(call => call.arguments.map(argument => argument.getText(source)))

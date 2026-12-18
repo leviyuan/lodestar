@@ -54,6 +54,8 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
           if (outcome.parts !== undefined) entry.parts = outcome.parts.map(item => ({ ...item }))
           if (outcome.splitKind !== undefined) entry.splitKind = outcome.splitKind
           if (outcome.totalParts !== undefined) entry.totalParts = outcome.totalParts
+          if (outcome.preview !== undefined) entry.preview = { ...outcome.preview }
+          if (outcome.previewError !== undefined) entry.previewError = redactMemberIds(outcome.previewError)
         }
         const outcome = this.deps.uploadDeliverable
           ? await this.deps.uploadDeliverable(path, folder, progress => {
