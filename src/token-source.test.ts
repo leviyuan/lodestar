@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import {
   refreshAllTokenSourceModels,
   registerTokenSource,
@@ -25,6 +25,9 @@ function source(id: string, refresh: () => Promise<void>): TokenSource {
 }
 
 describe('token source model refresh', () => {
+  // Any of these tests can run last. Do not leave its simulated Claude source as the process default.
+  afterEach(() => resetTokenSourceRegistry())
+
   test('coalesces concurrent refreshes for one registry generation', async () => {
     resetTokenSourceRegistry()
     let calls = 0
@@ -84,7 +87,6 @@ describe('token source model refresh', () => {
       releaseOld()
       releaseNew()
       await Promise.all([oldRefresh, newRefresh, waiting])
-      resetTokenSourceRegistry()
     }
   })
 })

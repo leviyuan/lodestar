@@ -38,6 +38,7 @@ function setup(bootInit = true) {
   proc.sendInitialize = () => {}
   session.proc = proc
   session.selectedProvider = 'claude'
+  session.selectedTokenSourceId = proc.tokenSourceId
   session.wireProc(proc)
   if (bootInit) proc.handleMessage(init)
   const feed = async (msgs: any[], gap = 5) => { for (const m of msgs) { proc.handleMessage(m); await tick(gap) } }
