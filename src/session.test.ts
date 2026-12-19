@@ -308,7 +308,7 @@ describe('Session in-flight user guidance', () => {
       try {
         await session.onUserMessage('请先检查这里', ['/tmp/context.txt'], 'ou_user', 'om_guidance')
         await session.steeringSend
-        expect(steered).toEqual([['[file: /tmp/context.txt]\n请先检查这里', [], expect.any(String)]])
+        expect(steered).toEqual([['[file: /tmp/context.txt]\n请先检查这里', [], expect.any(String), 'user_message']])
         expect(proc.sentTexts).toEqual([])
         expect(session.currentTurn).toBe(turn)
         expect(session.pendingMidTurnMsgs).toEqual([])
@@ -341,6 +341,51 @@ describe('Session in-flight user guidance', () => {
         expect(oldWrites).toContain('提交之后仍未消费的旧任务输出')
         expect(newWrites).not.toContain('提交之后仍未消费的旧任务输出')
       } finally { await session.closeTurnCard('测试收尾') }
+    })
+  }
+
+  for (const trigger of ['bg_task_resume', 'scheduled_wakeup'] as const) {
+    test(`headless Claude accepts guidance during ${trigger} without waiting for result`, async () => {
+      const session = new Session('claude-steering', 'chat_id') as any
+      const proc = new ClaudeAgentProcess({ workDir: session.workDir, effort: 'high' }) as any
+      proc.started = true
+      session.selectedProvider = 'claude'
+      session.selectedTokenSourceId = null
+      session.wireProc(proc)
+      const native = (message: object) => proc.handleMessage({ session_id: 'claude-steering', ...message })
+      if (trigger === 'bg_task_resume') {
+        native({ type: 'system', subtype: 'task_notification', task_id: 'bg', status: 'completed' })
+        native({ type: 'system', subtype: 'init' })
+      } else {
+        native({ type: 'user', isMeta: true, promptSource: 'sdk', message: { content: '定时检查' } })
+      }
+      await waitUntil(() => session.currentTurn?.trigger === trigger && !session.openingTurn)
+      try {
+        await session.onUserMessage('先看日志', [], 'ou_user', 'om_extra')
+        await session.steeringSend
+        expect(proc.input.size).toBe(1)
+        const { value } = await proc.input.next()
+        expect(value.priority).toBe('next')
+        expect(value.message.content).toEqual([{ type: 'text', text: '先看日志' }])
+        expect(sentCards).toHaveLength(1)
+        expect(deletedReactions).toEqual([])
+        native({ type: 'command_lifecycle', command_uuid: value.uuid, state: 'started' })
+        native({ type: 'assistant', uuid: 'reply', message: { content: [{ type: 'text', text: '已检查日志' }] } })
+        await waitUntil(() => !session.steeringBoundary)
+        const replyCard = session.currentTurn.cardId
+        native({ type: 'result', subtype: 'success', user_message_uuids: [value.uuid], usage: { input_tokens: 1, output_tokens: 2 } })
+        await waitUntil(() => !session.currentTurn && !session.turnCloseInflight.size)
+        expect(sentCards).toHaveLength(2)
+        expect(JSON.stringify(sentCards[1])).toContain('📥 追加 (1) #1')
+        expect(calls.some(call => call.path === `/cards/${replyCard}/elements`
+          && String(call.body.elements).includes('已检查日志'))).toBe(true)
+        expect(deletedReactions).toEqual([['om_extra', 'reaction_1']])
+        expect(session.pendingMidTurnMsgs).toEqual([])
+        expect(session.turnCounter).toBe(1)
+        expect(sentRawTexts).toEqual([])
+      } finally {
+        if (session.currentTurn) await session.closeTurnCard('测试收尾')
+      }
     })
   }
 

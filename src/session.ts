@@ -5690,7 +5690,7 @@ export class Session {
       if (!ownsInput()) return
       const blocked = this.disabledClaudeSourceMessage(proc.tokenSourceId)
       if (blocked) throw new Error(blocked)
-      accepted = await proc.steerUserText!(batch.map(msg => msg.wireText).join('\n\n'), [], inputId)
+      accepted = await proc.steerUserText!(batch.map(msg => msg.wireText).join('\n\n'), [], inputId, turn.trigger)
       if (!ownsInput()) return
       if (!accepted) {
         // No request was sent (startup, quota recovery, or native turn ended

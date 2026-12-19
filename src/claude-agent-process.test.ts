@@ -328,6 +328,27 @@ describe('Claude native steering', () => {
     expect(proc.steeringInputs.size).toBe(0)
   })
 
+  test('headless steering needs both an autonomous turn and a live main SDK signal', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    const steer = () => proc.steerUserText('late guidance', [], 'extra', 'bg_task_resume')
+    const init = { type: 'system', subtype: 'init' }
+    expect(await steer()).toBe(false)
+    proc.handleMessage({ ...init, parent_tool_use_id: 'child' })
+    expect(await steer()).toBe(false)
+    proc.handleMessage(init)
+    expect(await proc.steerUserText('bare init')).toBe(false)
+    expect(proc.nativeTurnPending).toBe(false)
+    result(proc, [])
+    expect(await steer()).toBe(false)
+    proc.handleMessage(init)
+    proc.handleMessage({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+    expect(await steer()).toBe(false)
+    proc.handleMessage(init)
+    proc.sendInterrupt()
+    expect(await steer()).toBe(false)
+    expect(proc.input.size).toBe(0)
+  })
+
   test('a result preceding consumption keeps one logical task and aggregates native turns', async () => {
     const { proc, events } = running()
     const starts: any[] = []

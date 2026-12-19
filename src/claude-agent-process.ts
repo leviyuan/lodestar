@@ -30,6 +30,7 @@ import {
   NothingToCompactError,
   ModelSettingsUpdateError,
   type AgentReasoningEffort,
+  type AgentTurnTrigger,
   type ClaudeReasoningEffort,
   type ModelRefusalNotice,
 } from './agent-process'
@@ -691,6 +692,9 @@ export class ClaudeAgentProcess extends EventEmitter {
   /** Headless SDK streams do not always emit session_state_changed. A
    * submitted prompt also owns the task until its authoritative result. */
   private inputTurnPending = false
+  /** Headless background reports and cron prompts may have neither a host
+   * input nor a running event. An init alone must not mark the writer busy. */
+  private sdkTurnOpen = false
   /** Native turn submitted or running; shared session leases observe this. */
   private nativeTurnPending = false
   private compactionPending = false
@@ -915,9 +919,13 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
   }
 
-  async steerUserText(text: string, files: string[] = [], inputId = randomUUID()): Promise<boolean> {
+  async steerUserText(text: string, files: string[] = [], inputId = randomUUID(), trigger: AgentTurnTrigger = 'user_message'): Promise<boolean> {
     if (!this.alive || this.expectedExit) throw new Error('Claude 进程已关闭')
-    if (!this.turnActive && !this.inputTurnPending && this.steeringResults.length === 0) return false
+    if (this.opts.controlOnly) return false
+    // Session has to recognize the autonomous turn too. Its card can still
+    // be visible after a native result, e.g. while a card switch is pending.
+    const autonomous = trigger !== 'user_message' && this.sdkTurnOpen && !this.compactionPending
+    if (!this.turnActive && !this.inputTurnPending && !autonomous && this.steeringResults.length === 0) return false
     const uuid = inputId
     const fileHints = files.length ? files.map(f => `[file: ${f}]`).join(' ') + '\n\n' : ''
     this.steeringInputs.add(uuid)
@@ -942,6 +950,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     // result will arrive to clear the shared session lease's busy state.
     if (dropped > 0 && !this.nativeInputTaken) this.nativeTurnPending = false
     this.inputTurnPending = false
+    this.sdkTurnOpen = false
     this.steeringInputs.clear()
     this.steeringResults = []
     this.steeringFailures = []
@@ -1288,6 +1297,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.nativeTurnPending = false
     this.compactionPending = false
     this.inputTurnPending = false
+    this.sdkTurnOpen = false
     this.steeringInputs.clear()
     this.steeringResults = []
     this.steeringFailures = []
@@ -1423,6 +1433,7 @@ export class ClaudeAgentProcess extends EventEmitter {
         this.handleModelRefusal(raw)
         return
       case 'init':
+        if (!raw.parent_tool_use_id) this.sdkTurnOpen = !this.compactionPending
         if (this.opts.forkSession && raw.session_id === this.nativeSessionId) this.sessionLease?.releaseSource()
         if (typeof raw.model === 'string' && raw.model) this.lastModel = claudeModelKey(raw.model)
         this.lastEffort = this.opts.effort
@@ -1440,6 +1451,7 @@ export class ClaudeAgentProcess extends EventEmitter {
             ...(this.steeringResults.length ? { retry: true } : {}) })
         } else if (raw.state === 'idle') {
           this.turnActive = false
+          this.sdkTurnOpen = false
         }
         return
       case 'compact_boundary':
@@ -1689,6 +1701,7 @@ export class ClaudeAgentProcess extends EventEmitter {
       typeof rawContent === 'string' &&
       rawContent.trim()
     ) {
+      if (!raw.parent_tool_use_id) this.sdkTurnOpen = !this.compactionPending
       this.safeEmit('scheduled_turn_input', {
         text: rawContent,
         promptId: typeof raw.promptId === 'string' && raw.promptId ? raw.promptId : null,
@@ -1727,6 +1740,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.nativeTurnPending = false
     this.nativeInputTaken = false
     this.inputTurnPending = false
+    this.sdkTurnOpen = false
     const usage = usageFromSdk(raw.usage)
     const modelUsageRaw = raw.modelUsage ?? raw.model_usage
     const total = totalUsageFromModelUsage(modelUsageRaw)
@@ -1850,6 +1864,7 @@ export class ClaudeAgentProcess extends EventEmitter {
   private failTurnStart(e: Error): void {
     this.turnActive = false
     this.inputTurnPending = false
+    this.sdkTurnOpen = false
     this.lastAssistantUuid = null
     this.lastResult = {
       cost_usd: null,

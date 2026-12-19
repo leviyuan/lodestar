@@ -1,6 +1,6 @@
 /** Session 与 session-*.ts helper 共用的类型定义，不包含运行时导入。 */
 
-import type { AgentProvider, AgentReasoningEffort } from './agent-process'
+import type { AgentProvider, AgentReasoningEffort, AgentTurnTrigger } from './agent-process'
 import type { ConversationBranchBase, ConversationLaunch, ConversationRouting } from './conversation'
 import type { TurnAnchor } from './feishu'
 import type { FileDeliveryHandle } from './file-delivery-types'
@@ -30,7 +30,7 @@ export interface TurnState {
    *   'bg_task_resume' — 后台任务结算后 SDK 自发的恢复轮(无用户消息;
    *                      不开卡的话整轮正文会被丢弃)
    *   'scheduled_wakeup' — Claude SDK Cron 定时唤醒轮 */
-  trigger: 'user_message' | 'bg_task_resume' | 'scheduled_wakeup'
+  trigger: AgentTurnTrigger
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
   /** 完成加急判断「本任务的后台工作是否都结束」时的起点 turn：用户消息轮是它自己；
