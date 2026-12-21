@@ -971,3 +971,81 @@ test('a rejected new run does not reappear alongside the already-running rows be
   expect(h.sent[1]!.card.body.elements.map((el: any) => el.element_id)).toEqual([agentRunElementId('existing')])
   expect(rejected.cardMessageId).toBeUndefined()
 })
+
+test('multi-row rebuild splits across cards on sendCard 230099/11310 and 200860 capacity failures without duplicating landed chunks', async () => {
+  const h = harness()
+  const rows = [run('r1'), run('r2'), run('r3'), run('r4')]
+  for (const row of rows) await h.cards.add(row)
+  await h.cards.prepareNewCard('chat')
+  const send = h.deps.sendCard
+  let failOnceAfterHead = true
+  h.deps.sendCard = async (chatId, card, onFailure) => {
+    const count = (card as any).body.elements.length
+    if (count > 2) {
+      onFailure?.({
+        code: 230099,
+        msg: 'Failed to create card content, ext=ErrCode: 11310; ErrMsg: card table number over limit; ErrorValue: table;',
+      })
+      return null
+    }
+    if (failOnceAfterHead && h.sent.length >= 2) {
+      failOnceAfterHead = false
+      onFailure?.({ code: 230001, msg: 'transient send failure' })
+      return null
+    }
+    return send(chatId, card, onFailure)
+  }
+  h.tails.set('chat', 'main-card')
+  await expect(h.cards.rebuildTailCard('chat')).rejects.toThrow('transient send failure')
+  // First half [r1, r2] landed on message-2 and was sealed; [r3, r4] stay detached.
+  expect(h.sent).toHaveLength(2)
+  expect(h.elements.get('message-2')!.size).toBe(2)
+  // Retry sends only [r3, r4], hitting 200860 once to verify recursive split.
+  let splitTailOnce = true
+  h.deps.sendCard = async (chatId, card, onFailure) => {
+    if (splitTailOnce && (card as any).body.elements.length > 1) {
+      splitTailOnce = false
+      onFailure?.({
+        code: 230099,
+        msg: 'Failed to create card content, ext=ErrCode: 200860; ErrMsg: card over max size;',
+      })
+      return null
+    }
+    return send(chatId, card, onFailure)
+  }
+  await h.cards.rebuildTailCard('chat')
+  expect(h.sent).toHaveLength(4)
+  expect([...h.elements.get('message-2')!.keys()].sort()).toEqual([agentRunElementId('r1'), agentRunElementId('r2')])
+  expect([...h.elements.get('message-3')!.keys()]).toEqual([agentRunElementId('r3')])
+  expect([...h.elements.get('message-4')!.keys()]).toEqual([agentRunElementId('r4')])
+  expect(h.sent[1]!.card.config.streaming_mode).toBe(true)
+  expect(h.sent[2]!.card.config.streaming_mode).toBe(true)
+  expect(h.sent[3]!.card.config.streaming_mode).toBe(true)
+  // Intermediate pages keep the confirmed IM body's streaming state without a redundant PATCH.
+  expect(h.settings.get('message-2')).toBeUndefined()
+  expect(h.settings.get('message-3')).toBeUndefined()
+  expect(h.settings.get('message-4')).toBeUndefined()
+})
+
+test('rotates on 300315/300121 wrapping ErrCode 11310 table limit', async () => {
+  const h = harness()
+  const a = run('a'), b = run('b')
+  await h.cards.add(a)
+  h.deps.addElementResult = async () => failure(300315, 'Failed to add element: ErrCode: 11310; ErrMsg: card table number over limit;')
+  await h.cards.add(b)
+  expect(h.sent).toHaveLength(2)
+  expect(b.cardMessageId).toBe('message-2')
+  const replace = h.deps.replaceElementResult
+  h.deps.replaceElementResult = async (id, key, element) => id === 'message-2' && key === agentRunElementId('b')
+    ? failure(300121, 'Failed to replace element: ErrCode: 11310; ErrMsg: card table number over limit;')
+    : replace(id, key, element)
+  const c = run('c')
+  h.deps.addElementResult = async (id, element) => {
+    h.elements.get(id)!.set((element as any).element_id, structuredClone(element))
+    return { landed: true }
+  }
+  await h.cards.add(c)
+  terminal(b)
+  await h.cards.update(b, true)
+  expect(b.cardMessageId).toBe('message-3')
+})

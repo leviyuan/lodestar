@@ -125,6 +125,10 @@ describe('operational log privacy', () => {
     expect(formatLogError('request failed', new AggregateError([
       { code: '300308', httpStatus: 500, msg: 'Server Internal Error private-owner' },
     ], 'private-owner'))).toBe('request failed code=300308 status=500 reason=server_error')
+    expect(formatLogError('agent card creation failed', Object.assign(
+      new Error('agent card creation failed: code=230099 message=Failed to create card content, ext=ErrCode: 11310; ErrMsg: card table number over limit; ErrorValue: table; log_id=abc'),
+      { code: 230099 },
+    ))).toBe('agent card creation failed code=230099 reason=capacity')
   })
 
   test('does not accept identity fields or arbitrary strings disguised as enums', () => {
