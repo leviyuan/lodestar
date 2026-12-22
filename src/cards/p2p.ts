@@ -10,7 +10,7 @@ import { mainSessionName } from '../session-name'
 import type { SysInfo } from '../sysinfo'
 import { accountUsageBlock, accountUsageError, escapeInlineMarkdown } from './account-usage'
 import { consoleHostElement, errorDetailsElement, failedServiceCount, fmtUptime, sessionStatusEmoji, type ConsolePeer } from './console'
-import { ELEMENTS } from './elements'
+import { CARD_JSON_SAFE_BYTES, ELEMENTS, serializedCardBytes } from './elements'
 import { sessionWorkloadLabel } from './task-kind'
 
 /** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
@@ -40,7 +40,19 @@ const grey = (text: string): string => `<font color='grey'>${text}</font>`
 const md = (content: string): object => ({ tag: 'markdown', content, text_size: 'notation' })
 
 /** 多个块合进一个 markdown，块之间空一行；超过上限再开下一个元素。 */
-function blockElements(blocks: string[], perElement: number): object[] {
+function blockElements(blocks: string[], perElement: number, budget?: number): object[] {
+  if (budget !== undefined && Number.isFinite(budget)) {
+    // 只省略完整条目，超长的单个账号或模型不能把后面所有条目挤掉。
+    const kept: string[] = []
+    for (const block of blocks) {
+      const bytes = serializedCardBytes(md(block)) + 4
+      if (bytes > budget) continue
+      budget -= bytes
+      kept.push(block)
+    }
+    if (kept.length < blocks.length) kept.push(grey(`超出卡片容量，已省略 ${blocks.length - kept.length} 项`))
+    blocks = kept
+  }
   const elements: object[] = []
   for (let index = 0; index < blocks.length; index += perElement) {
     elements.push(md(blocks.slice(index, index + perElement).join('\n\n')))
@@ -89,22 +101,24 @@ function section(elementId: string, title: string, elements: object[]): object {
   }
 }
 
-function projectsSection(peers: ConsolePeer[]): object {
+function projectsSection(peers: ConsolePeer[], budget?: number): object {
   const blocks = [...peers].sort(byName).map(peer => projectBlock(peer))
   return section(ELEMENTS.consoleProjects, `🗂 活跃项目 (${peers.length})`,
-    blocks.length ? blockElements(blocks, PROJECTS_PER_MARKDOWN) : [md(grey('暂无运行中的项目'))])
+    blocks.length ? blockElements(blocks, PROJECTS_PER_MARKDOWN, budget) : [md(grey('暂无运行中的项目'))])
 }
 
-function usageSection(rows: AccountUsage[] | undefined): object {
+function usageSection(rows: AccountUsage[] | undefined, budget?: number): object {
   const elements: object[] = rows === undefined ? [md('加载中…')]
-    : rows.length ? blockElements(rows.map(accountUsageBlock), ACCOUNTS_PER_MARKDOWN)
+    : rows.length ? blockElements(rows.map(accountUsageBlock), ACCOUNTS_PER_MARKDOWN, budget)
     : [md(grey('暂无已配置账号'))]
   // 失败账号行内只留 MISS，原因收进默认折叠的错误详情，长错误不挤坏版面。
   const failures = (rows ?? []).flatMap(row => {
     const reason = accountUsageError(row.usage)
     return reason ? [`**${escapeInlineMarkdown(row.label)}**　${escapeInlineMarkdown(reason)}`] : []
   })
-  if (failures.length) elements.push(errorDetailsElement(`额度读取失败 (${failures.length})`, failures))
+  if (failures.length) elements.push(budget === undefined
+    ? errorDetailsElement(`额度读取失败 (${failures.length})`, failures)
+    : md(grey(`超出卡片容量，已省略 ${failures.length} 条额度错误详情`)))
   return section(ELEMENTS.consoleUsage, '📊 账号额度', elements)
 }
 
@@ -145,7 +159,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
     ...(failed ? [{ text: `服务失败 ${failed}`, color: 'red' }] : []),
   ]
   const summary = ['Lodestar', subtitle, ...tags.map(tag => tag.text)].filter(Boolean).join(' · ')
-  return {
+  const card = (projects: object, usage: object, host: object) => ({
     schema: '2.0',
     config: { update_multi: true, summary: { content: summary } },
     header: {
@@ -159,11 +173,33 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
       vertical_spacing: '8px',
       elements: [
         ...(opts.notice ? [md(opts.notice)] : []),
-        projectsSection(opts.peers),
-        usageSection(opts.accountUsages),
-        consoleHostElement(opts.sysinfo),
+        projects,
+        usage,
+        host,
         footerElement(opts.chatId),
       ],
     },
+  })
+  let projects = projectsSection(opts.peers)
+  let usage = usageSection(opts.accountUsages)
+  let host = consoleHostElement(opts.sysinfo)
+  const full = card(projects, usage, host)
+  if (serializedCardBytes(full) <= CARD_JSON_SAFE_BYTES) return full
+
+  // 普通消息、刷新应答与后续 patch 必须是同一张可写入的卡。先缩减错误详情和服务列表，
+  // 仍放不下才缩减项目或账号。总数、可见性提示和绑定单聊的刷新按钮始终保留。
+  usage = usageSection(opts.accountUsages, Infinity)
+  if (serializedCardBytes(card(projects, usage, host)) <= CARD_JSON_SAFE_BYTES) return card(projects, usage, host)
+  if (serializedCardBytes(host) > 6_000) {
+    host = section(ELEMENTS.consoleHost, '🖥 主机', [md(grey('超出卡片容量，已省略主机详情'))])
+    if (serializedCardBytes(card(projects, usage, host)) <= CARD_JSON_SAFE_BYTES) return card(projects, usage, host)
   }
+  // 给两个面板的外框和省略提示预留空间。项目少时可把余量用于账号，反之亦然。
+  const free = CARD_JSON_SAFE_BYTES - serializedCardBytes(card({}, {}, host)) - 1_500
+  const usageBudget = Math.max(Math.floor(free / 2), free - serializedCardBytes(projects))
+  if (serializedCardBytes(usage) > usageBudget) usage = usageSection(opts.accountUsages, usageBudget)
+  if (serializedCardBytes(card(projects, usage, host)) > CARD_JSON_SAFE_BYTES) {
+    projects = projectsSection(opts.peers, free - serializedCardBytes(usage))
+  }
+  return card(projects, usage, host)
 }

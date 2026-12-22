@@ -14,8 +14,9 @@ import * as cardkit from './cardkit'
 import * as cards from './cards'
 import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
-import { announceAsk, askRenderState } from './session-ask'
-import { formatFeishuError } from './feishu-errors'
+import { announceAsk, askRenderState, cancelAsk, paintAsk } from './session-ask'
+import { paintPermission } from './session-permission'
+import { formatChatFeishuError } from './feishu-errors'
 import { loadClaudeTaskList, saveClaudeTaskList } from './claude-task-lists'
 
 /** 过程元素(tool/assistant/plan/goal/context_compact)的插入锚点:实时任务总览区
@@ -283,21 +284,26 @@ export function addTool(s: Session, toolUseId: string, name: string, input: any)
   // permission flow (which would render 🔐 three-button buttons that
   // don't match the actual N options).
   if (name === 'AskUserQuestion') {
-    const questions = Array.isArray(shownInput?.questions) ? shownInput.questions as cards.AskQuestion[] : []
-    const startIdx = questions.length > 0 ? 0 : undefined
+    const questions: cards.AskQuestion[] = Array.isArray(shownInput?.questions)
+      ? shownInput.questions.map((q: cards.AskQuestion) => ({ ...q, options: Array.isArray(q?.options) ? q.options : [] }))
+      : []
+    if (!questions.length || questions.some(q => typeof q.question !== 'string' || !q.question.trim()
+      || q.options.some(opt => typeof opt?.label !== 'string' || (opt.description != null && typeof opt.description !== 'string')))) {
+      logDiagnostic('session-tools: invalid question payload')
+      // 不登记无法显示的待答问题，后续权限请求会被拒绝。
+      s.currentTurn.toolByUseId.delete(toolUseId)
+      void feishu.sendTextRaw(s.chatId, '⚠️ 提问内容不完整，无法显示，已跳过。')
+      return
+    }
     const answered = new Map<number, cards.AskAnswered>()
     s.pendingAsks.set(toolUseId, {
       questions,
       i,
       answers: {},
       answered,
-      currentIdx: startIdx,
+      currentIdx: 0,
     })
-    const el = cards.askUserQuestionElement(i, toolUseId, questions, '🤔', askRenderState(s, toolUseId))
-    void cardkit.addElement(s.currentTurn.cardId, el, {
-      type: 'insert_before',
-      targetElementId: taskLiveAnchor(s.currentTurn),
-    })
+    paintAsk(s, toolUseId, questions, '🤔', askRenderState(s, toolUseId), taskLiveAnchor(s.currentTurn))
     announceAsk(s, toolUseId)
     return
   }
@@ -360,6 +366,8 @@ export function completeTool(s: Session, toolUseId: string, content: any, isErro
   // via toolCallElement would clobber the nice option-row layout
   // with a generic JSON dump. Bail out; the panel is done.
   if (meta.name === 'AskUserQuestion') {
+    // DSH 和 Antigravity 主动取消尚未回答的提问时也发 tool_result，此时还没有终态面板。
+    if (isError && output === 'Question cancelled') cancelAsk(s, toolUseId, '后端已取消提问')
     startThinkingIfNoToolsRunning(s)
     return
   }
@@ -416,11 +424,11 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
     let imageKey: string | null = null
     if (!overImageApiLimit) {
       try {
-        imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatFeishuError(error)}`) }, { signal })
+        imageKey = await feishu.uploadImageKey(path, error => { failures.push(`图片上传：${formatChatFeishuError(error)}`) }, { signal })
       }
       catch (error) {
         signal.throwIfAborted()
-        failures.push(`图片上传：${formatFeishuError(error)}`)
+        failures.push(`图片上传：${formatChatFeishuError(error)}`)
         logError('session-tools: generated image upload failed', error)
       }
     }
@@ -430,9 +438,9 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       try {
         landed = await cardkit.replaceElementChecked(cardId, elementId,
           cards.toolCallElement(meta.i, meta.name, meta.input, meta.output ?? null, '✅', meta.resolvedNote, imageKey),
-          { notifyCardFailure: false, onFailure: failure => { failures.push(`图片嵌入：${formatFeishuError(failure)}`) } })
+          { notifyCardFailure: false, onFailure: failure => { failures.push(`图片嵌入：${formatChatFeishuError(failure)}`) } })
       } catch (error) {
-        failures.push(`图片嵌入：${formatFeishuError(error)}`)
+        failures.push(`图片嵌入：${formatChatFeishuError(error)}`)
         logError('session-tools: generated image embed failed', error)
       }
       if (landed) {
@@ -453,7 +461,7 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
     if (!sent) signal.throwIfAborted()
     if (sent) turn.outboundSentPaths.add(path)
     else logDiagnostic('session-tools: generated image delivery failed')
-    if (!sent && imageKey) failures.push(`图片发送：${formatFeishuError(sendFailure)}`)
+    if (!sent && imageKey) failures.push(`图片发送：${formatChatFeishuError(sendFailure)}`)
     const statusHeadline = overImageApiLimit
       ? (sent ? '图片超过 10 MB，已改用文件消息发送。' : '图片超过 10 MB，文件发送失败。')
       : (sent ? '图片已单独发送。' : '图片发送失败。')
@@ -482,7 +490,7 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       return
     }
     logError('session-tools: generated image delivery failed', error)
-    await feishu.sendText(s.chatId, `❌ 生成图片发送失败：${[...new Set([...failures, formatFeishuError(error)])].join('\n')}`)
+    await feishu.sendText(s.chatId, `❌ 生成图片发送失败：${[...new Set([...failures, formatChatFeishuError(error)])].join('\n')}`)
   })
   tasks.add(task)
   void task.finally(() => {
@@ -579,6 +587,19 @@ export function rebuildToolsOnRotate(
     const deadOnOld = cardkit.isDeadElement(oldCardId, cards.ELEMENTS.tool(meta.i))
     // 已完成且旧卡上活着 → 留在旧卡,不搬。
     if (done && !deadOnOld) continue
+    // 只为当前轮次重建交互按钮。审批期间单独占一行，避免被后续同类工具合并刷新覆盖。
+    if (!done && turn === s.currentTurn) {
+      const ask = meta.name === 'AskUserQuestion' ? s.pendingAsks.get(useId) : undefined
+      const approval = !ask && [...s.pendingPermissions].find(([, pending]) => pending.toolUseId === useId)
+      if (ask || approval) {
+        const ni = turn.toolCount++
+        turn.toolByUseId.set(useId, { ...meta, i: ni, batchSlot: undefined })
+        if (ask) paintAsk(s, useId, ask.questions, ask.currentIdx === undefined ? '✅' : '🤔',
+          askRenderState(s, useId), taskLiveAnchor(turn))
+        else if (approval) paintPermission(s, approval[0], taskLiveAnchor(turn))
+        continue
+      }
+    }
     if (batchSlot != null) {
       const kind = oldBatches.get(meta.i)?.kind
       if (!kind) continue
@@ -615,20 +636,8 @@ export function rebuildToolsOnRotate(
     const ni = turn.toolCount++
     turn.toolByUseId.set(useId, { ...meta, i: ni })
     const status: '⏳' | '✅' | '❌' = !done ? '⏳' : (isError ? '❌' : '✅')
-    const interactive = done ? null : pendingInteractionElement(s, useId, meta.name, input, ni)
-    void cardkit.addElement(newCardId, interactive ?? cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
+    void cardkit.addElement(newCardId, cards.toolCallElement(ni, meta.name, input, output, status, meta.resolvedNote, meta.imageKey), {
       type: 'insert_before', targetElementId: taskLiveAnchor(turn),
     })
   }
-}
-
-/** 换卡时还在等用户的提问与审批：新卡上照样重建按钮（回调只认 tool_use_id / request_id，新旧卡的按钮都有效）。
- * 旧卡上这一项可能根本没写进去——换卡往往正是它撞上了容量上限——只搬一个普通工具面板，两张卡就都没有按钮可点。 */
-function pendingInteractionElement(s: Session, toolUseId: string, name: string, input: any, i: number): object | null {
-  const ask = name === 'AskUserQuestion' ? s.pendingAsks.get(toolUseId) : undefined
-  if (ask) return cards.askUserQuestionElement(i, toolUseId, ask.questions, ask.currentIdx === undefined ? '✅' : '🤔', askRenderState(s, toolUseId))
-  for (const [requestId, pending] of s.pendingPermissions) {
-    if (pending.toolUseId === toolUseId) return cards.toolCallPermissionElement(i, name, input, requestId)
-  }
-  return null
 }

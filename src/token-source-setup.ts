@@ -1,6 +1,7 @@
 /** model 面板的账号启用引导，以及 factory 声明的 <source>-setup 命令。 */
 
 import * as feishu from './feishu'
+import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { getTokenSource, tokenSourceFactories } from './token-source'
 import { addTokenSource, configureTokenSource, TokenSourceSetupError } from './token-source-config'
 import type { Session } from './session'
@@ -67,9 +68,14 @@ export async function onTokenSourceEnable(s: Session, sourceId: string): Promise
       await feishu.sendText(s.chatId, `${ts.display} 当前不可用：${tokenSourceErrorMessage(error)}\n处理后等待后台刷新，或重启 Lodestar 后发送 \`md\` 查看状态。`)
       return
     }
+    const hint = '默认：codex-login · 额外：codex-login 备注'
+    let failure: unknown
     const sent = await feishu.sendCard(s.chatId, codexAccountCard({ phase: 'current', title: '添加账号',
-      message: '通过设备码完成浏览器授权', hint: '默认：codex-login · 额外：codex-login 备注' }))
-    if (!sent) throw new Error('Codex 登录引导卡片发送失败')
+      message: '通过设备码完成浏览器授权', hint }), error => { failure = error })
+    if (!sent) {
+      const notice = `通过设备码完成浏览器授权。${hint}\n⚠️ Codex 登录引导卡片发送失败\n${redactMemberIds(formatFeishuError(failure))}`
+      if (!await feishu.sendTextRaw(s.chatId, notice)) throw new Error(notice)
+    }
   } else if (ts.kind === 'claude-subscription') {
     await feishu.sendText(s.chatId, config.token_sources['claude-sub']?.enabled === false
       ? 'Claude Code 订阅已在 Lodestar 中禁用。发送 `claude-sub on` 启用，所有群共用，本机登录态保持不变。'

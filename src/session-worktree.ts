@@ -143,26 +143,26 @@ export async function runWorktreeCommand(
   }
 }
 
-async function buildWorktreeListCard(s: Session, notice?: { type: 'success' | 'error' | 'info'; content: string }): Promise<object> {
+async function buildWorktreeListCards(s: Session, notice?: { type: 'success' | 'error' | 'info'; content: string }): Promise<object[]> {
   const projectName = worktreeProjectName(s)
   const projectDir = worktreeProjectDir(s)
   return await worktree.withProjectWorktreeLock(projectDir, async () => {
-    return await buildWorktreeListCardUnlocked(projectName, projectDir, notice)
+    return await buildWorktreeListCardsUnlocked(projectName, projectDir, notice)
   })
 }
 
-async function buildWorktreeListCardUnlocked(
+async function buildWorktreeListCardsUnlocked(
   projectName: string,
   projectDir: string,
   notice?: { type: 'success' | 'error' | 'info'; content: string },
-): Promise<object> {
+): Promise<object[]> {
   const entries = worktree.listProjectWorktrees(projectDir, projectName)
   const hiddenMergedUnmountedCount = entries.filter(
     entry => entry.state === 'merged' && !entry.mounted,
   ).length
   const visibleEntries = entries.filter(entry => entry.state !== 'merged' || entry.mounted)
   const chatIndex = await feishu.listNormalChatIdsByName()
-  return cards.worktreeListCard({
+  return cards.worktreeListCards({
     projectName,
     projectDir,
     hiddenMergedUnmountedCount,
@@ -194,11 +194,15 @@ async function buildWorktreeListCardUnlocked(
 
 export async function showWorktrees(s: Session): Promise<void> {
   try {
-    const card = await buildWorktreeListCard(s)
-    let failure: unknown
-    const messageId = await feishu.sendCard(s.chatId, card, error => { failure = error })
-    // 列表读群与发卡都会带回飞书拒绝原文，可能回显成员 ID：同其他 wt 群内提示一样先去掉。
-    if (!messageId) await feishu.sendTextRaw(s.chatId, `❌ wt 列表失败\n${redactMemberIds(formatFeishuError(failure))}`)
+    const pages = await buildWorktreeListCards(s)
+    for (const card of pages) {
+      let failure: unknown
+      const messageId = await feishu.sendCard(s.chatId, card, error => { failure = error })
+      if (!messageId) {
+        await feishu.sendTextRaw(s.chatId, `❌ wt 列表失败\n${redactMemberIds(formatFeishuError(failure))}`)
+        break
+      }
+    }
   } catch (e) {
     await feishu.sendText(s.chatId, `❌ wt 列表失败: ${redactMemberIds(messageOf(e))}`)
   }
@@ -211,7 +215,13 @@ async function worktreeActionResult(
   type: 'success' | 'error' | 'info',
 ): Promise<WorktreeActionResult> {
   try {
-    return { ok, message, card: await buildWorktreeListCard(s, { type, content: message }) }
+    const pages = await buildWorktreeListCards(s, { type, content: message })
+    // The callback may belong to any page of an old list. Avoid replacing
+    // the clicked page with another page's destructive controls.
+    const card = pages.length === 1 ? pages[0]! : cards.selectionResultCard({
+      ok, title: '🌿 wt', message: `${message}\n发送 wt 查看所有工作区的最新状态。`,
+    })
+    return { ok, message, card }
   } catch (e) {
     const listError = `列表刷新失败: ${redactMemberIds(messageOf(e))}`
     logError('session-worktree: wt action panel refresh failed', e)

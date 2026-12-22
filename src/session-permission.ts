@@ -14,6 +14,44 @@ import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
 import { finalizeAsk } from './session-ask'
 
+/** 审批只能由按钮确认。沿用缺失工具时的拒绝策略，不能让后端一直等待不可见的按钮。
+ * 换卡时只要任一页上的按钮已确认写入，就仍然可以在那一页作答。 */
+export function paintPermission(s: Session, requestId: string, insertBefore?: string): void {
+  const turn = s.currentTurn
+  const pending = s.pendingPermissions.get(requestId)
+  const meta = pending && turn?.toolByUseId.get(pending.toolUseId)
+  if (!turn || !pending || !meta) return
+  const cardId = turn.cardId
+  const proc = s.proc
+  const el = cards.toolCallPermissionElement(meta.i, meta.name, meta.input, requestId)
+  void (async () => {
+    const landed = insertBefore
+      ? await cardkit.addElementChecked(cardId, el, { type: 'insert_before', targetElementId: insertBefore })
+      : await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.tool(meta.i), el)
+    if (landed) {
+      pending.displayed = true
+      return
+    }
+    // 容量失败会触发续卡。新卡另有自己的检查；旧卡迟到失败不得拒绝新卡或新回合的请求。
+    if (turn.rotating) await turn.rotating
+    if (s.currentTurn !== turn || turn.cardId !== cardId || s.pendingPermissions.get(requestId) !== pending
+      || s.proc !== proc || !proc || pending.displayed) return
+    const reason = '飞书未能显示审批按钮'
+    try {
+      proc.sendPermissionResponse(requestId, 'deny', { denyMessage: reason })
+    } catch (error) {
+      logError('session-permission: unavailable approval denial failed', error)
+      await feishu.sendTextRaw(s.chatId, `⚠️ ${reason}，拒绝请求也未送达，请发送 stop 停止等待。`)
+      return
+    }
+    s.pendingPermissions.delete(requestId)
+    if (!s.pendingPermissions.size && s.status === 'awaiting_permission') s.status = 'working'
+    meta.output = reason
+    meta.isError = true
+    await feishu.sendTextRaw(s.chatId, `⚠️ ${reason}，已拒绝本次 ${cards.displayToolName(meta.name)} 请求。`)
+  })().catch(error => logError('session-permission: approval panel failed', error))
+}
+
 export async function onPermissionDecision(
   s: Session,
   requestId: string,
@@ -136,8 +174,7 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
   }
   s.status = 'awaiting_permission'
   s.pendingPermissions.set(req.request_id, { toolUseId, permissionSuggestions: req.permission_suggestions })
-  const el = cards.toolCallPermissionElement(meta.i, meta.name, meta.input, req.request_id)
-  void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+  paintPermission(s, req.request_id)
   // Phone push — Codex is blocked until the user approves/denies.
   // Set summary to "🔐 等审批: <tool>(<input summary>)" so the lock-
   // screen notification shows which tool needs approval.

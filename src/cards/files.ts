@@ -1,5 +1,6 @@
 import type { FileDeliverySnapshot, FileDeliveryEntry } from '../file-delivery-types'
-import { ELEMENTS } from './elements'
+import { CARD_JSON_SAFE_BYTES, ELEMENTS, serializedCardBytes } from './elements'
+import { diagnosticPreview } from './task-content'
 
 export const FILE_DELIVERY_CARD_ROWS = 12
 export const FILE_DELIVERY_INLINE_PARTS = 6
@@ -34,7 +35,7 @@ function icon(name: string): string {
 function fileRow(file: FileDeliveryEntry): object {
   const name = escapeText(file.name)
   const preview = file.status !== 'ready' ? '' : file.previewError
-    ? `\n<font color='orange'>手机预览未完成 · ${escapeText(file.previewError)}</font>`
+    ? `\n<font color='orange'>手机预览未完成 · ${diagnosticPreview(file.previewError, 1500, escapeText)}</font>`
     : file.preview?.url ? `\n[▶ 手机预览](${linkUrl(file.preview.url)}) · MP4 · ${fileSizeLabel(file.preview.bytes)}` : ''
   if (file.status === 'ready' && file.parts && file.parts.length > 0) {
     const splitNote = file.splitKind === 'zip'
@@ -63,7 +64,7 @@ function fileRow(file: FileDeliveryEntry): object {
         : ' · 上传中')
     : ''
   const description = file.status === 'failed'
-    ? `<font color='red'>${escapeText(file.error ?? '交付失败')}</font>`
+    ? `<font color='red'>${diagnosticPreview(file.error ?? '交付失败', 1500, escapeText)}</font>`
     : `<font color='grey'>${fileSizeLabel(file.bytes)}${pendingLabel}</font>`
   return {
     tag: 'column_set', flex_mode: 'none', horizontal_spacing: '12px',
@@ -81,8 +82,22 @@ export function fileDeliveryCard(snapshot: FileDeliverySnapshot): object {
   const summary = `${ready} 个文件${failed ? ` · ${failed} 个未完成` : ''}`
   const folderUrl = snapshot.folderAccessReady && snapshot.folder ? linkUrl(snapshot.folder.url) : undefined
   const ordered = [...snapshot.files.filter(file => file.status === 'failed'), ...snapshot.files.filter(file => file.status !== 'failed')]
-  const visible = ordered.slice(0, FILE_DELIVERY_CARD_ROWS)
-  const hiddenFailures = ordered.slice(visible.length).filter(file => file.status === 'failed').length
+  // A single split file can contain six long names and links. Count whole
+  // rows, reserving room for the summary, failure notice and folder button.
+  const visible: object[] = []
+  let remaining = CARD_JSON_SAFE_BYTES - 4000 - serializedCardBytes({ folderUrl, name: snapshot.projectName })
+  for (const entry of ordered.slice(0, FILE_DELIVERY_CARD_ROWS)) {
+    const row = fileRow(entry)
+    remaining -= serializedCardBytes(row) + 1
+    if (remaining < 0) break
+    visible.push(row)
+  }
+  const hiddenFailures = Math.max(0, failed - visible.length)
+  const omitted = ordered.length - visible.length
+  const hiddenNotice = [
+    `其余 ${omitted} 个文件${hiddenFailures ? `中有 ${hiddenFailures} 个未完成` : ''}`,
+    ...(folderUrl && omitted > hiddenFailures ? ['请打开文件夹查看已上传文件'] : []),
+  ].join('，')
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default', summary: { content: `交付文件 · ${summary}` } },
@@ -96,11 +111,11 @@ export function fileDeliveryCard(snapshot: FileDeliverySnapshot): object {
       {
         tag: 'column_set', element_id: ELEMENTS.fileDeliveryList, flex_mode: 'none', background_style: 'grey-50',
         columns: [{ tag: 'column', width: 'weighted', weight: 1, padding: '12px', vertical_spacing: '12px', elements: [
-          ...visible.map(fileRow),
-          ...(snapshot.files.length > visible.length ? [{ tag: 'markdown', content: `<font color='grey'>其余 ${snapshot.files.length - visible.length} 个文件${hiddenFailures ? `中有 ${hiddenFailures} 个未完成，原因已单独提示；已上传文件` : ''}请打开文件夹查看</font>` }] : []),
+          ...visible,
+          ...(omitted ? [{ tag: 'markdown', content: `<font color='grey'>${hiddenNotice}</font>` }] : []),
         ] }],
       },
-      ...(snapshot.error ? [{ tag: 'markdown', content: `<font color='red'>${escapeText(snapshot.error)}</font>` }] : []),
+      ...(snapshot.error ? [{ tag: 'markdown', content: `<font color='red'>${diagnosticPreview(snapshot.error, 2000, escapeText)}</font>` }] : []),
       ...(folderUrl ? [
         { tag: 'button', text: { tag: 'plain_text', content: '管理群文件' }, type: 'primary_filled', width: 'fill', behaviors: [{ type: 'open_url', default_url: folderUrl }] },
         { tag: 'markdown', content: '<font color=\'grey\'>卡片仅列本轮云空间文件；管理入口查看本群全部云空间交付文件，可重命名、移动或删除。</font>', text_size: 'notation' },

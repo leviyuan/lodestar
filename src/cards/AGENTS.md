@@ -30,6 +30,8 @@
 - Card action 立即换卡返回 `{ card: { type: 'raw', data: card } }`，`data` 由 `actionCardResponse` 先过出站的 `neutralizeMarkdownImagesInCard`（与 sendCard / updateCard 相同；这道处理只改写自己不会再匹配的内容，同一张卡之后再经 updateCard 也不变）。异步更新先返回 toast ACK，再调用 `feishu.updateCard()`（应答之前 patch 原卡会被客户端随后到达的应答回滚、闪烁）；不用 callback-token 的 `/interactive/v1/card/update`，该端点会让 schema 2.0 卡片空白。应答可同时带 `toast` 与 `card`（飞书要求 3 秒内应答，否则报 200341；应答格式或卡片无效时客户端报 200672/200673）。`notify_callback` 与单聊面板的 `p2p_panel_refresh` 在 Session 存在性检查前分流；后者的应答等面板最多 `P2P_REFRESH_ANSWER_MS`（2.5 秒）：读完了应答立即换卡并带成功 toast「刷新完成」（卡片与提示一起出现），生成失败为错误 toast；到期没读完先应答 info toast「面板读取较慢，读完后自动更新」，读完后用 `feishu.updateCardFailFast()` 原地更新（飞书明确拒绝时立即失败、改发新面板）。应答已换卡后仍用 `updateCardFailFast()` 写一次同一张卡确认：飞书不回报应答里的卡是否换上，`message.patch` 只能更新 14 天内的消息（230031），被拒就改发新面板。刷新结果不写在卡上。
 - 项目独立 Agent 调用默认静默（`AgentRunSnapshot.display = 'silent'`），此时不进入 `agent-cards.ts`，群里没有卡片、进度或失败提示；调用方显式请求 `--card` / `display: "card"` 时才使用专属卡，一次 run 一张，不复用共享群尾卡；模板显示“项目任务”；项目调用不支持交互提问，不提供调用方回答指引。取消按钮通过 `agent_project_cancel` 路由，不依赖活跃 Session。
 
+- 卡片体积按最终净化后 JSON 的 UTF-8 字节数计算（`serializedCardBytes`）。列表预留渲染余量，按 28,000 字节和组件数分页。模型目录每页至多 20 项，分页边界随目录快照保存。共享任务卡分批重建时逐页确认，后续页失败只保留尚未落地的行。单聊超长时先省略错误详情和主机详情，再缩减项目和账号，保持可见范围、计数、提示和绑定单聊的刷新按钮。交付卡按完整文件行计算预算，管理入口和准确总数保留。所有预览缩短均需明确说明，不得更改执行输入、审批参数、回调载荷或实际交付内容。
+
 ## 验证
 
 - 模板、问答、工具和 IDs：`bun test src/cards/turn.test.ts src/cards/elements.test.ts src/cards/shell-command.test.ts`；Antigravity 工具面板与计划状态另见 `src/cards/agy-tools.test.ts`。

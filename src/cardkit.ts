@@ -18,13 +18,14 @@ import { networkFetch } from './network'
 import { createHash, randomUUID } from 'node:crypto'
 import { getTenantToken } from './feishu'
 import { config } from './config'
-import { openApiBaseFor } from './feishu-endpoint'
-import { FeishuRequestError, FeishuRecoveryWindow, isTransientFeishuError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
+import { isFeishuPathId, openApiBaseFor } from './feishu-endpoint'
+import { FeishuRequestError, FeishuRecoveryWindow, feishuRetryAfterMs, isTransientFeishuError, readFeishuResponse, withFeishuRetry } from './feishu-retry'
 import { log, logError, logDiagnostic } from './log'
 import { ELEMENTS, neutralizeMarkdownImagesInCard } from './cards/elements'
 
 const BASE = `${openApiBaseFor(config.feishu.domain)}/cardkit/v1`
 const CARDKIT_FETCH_TIMEOUT_MS = 15_000
+const MAX_CARD_REQUESTS_PER_SECOND = 10
 // A consumed UUID/duplicate after an ambiguous response can arrive while the
 // upstream service is still recovering. Keep confirmation in the same queue
 // slot, and give the upstream time to recover before confirming the state.
@@ -110,7 +111,9 @@ class PageBudget {
 }
 
 interface CardState {
-  sequence: number
+  cardId: string
+  /** The same remote entity keeps its sequence and rate limit across a local re-registration. */
+  transport: { sequence: number; rateLimit: CardKitRateLimit }
   queue: Promise<void>
   page?: PageBudget
   /** Live count of elements on the card. Initialised by
@@ -195,8 +198,10 @@ export function isDuplicateElementFailure(
   code?: number,
   failure?: Pick<CardWriteFailure, 'message'>,
 ): boolean {
-  if (code !== 300315) return false
-  return /(?:duplicate\s+(?:element\s*)?id|code\s*1001\s*:\s*duplicate id)/i
+  // The insert endpoint also returns 300301 directly. The code alone is
+  // ambiguous: it can describe an invalid element_id rather than a duplicate.
+  if (code !== 300315 && code !== 300301) return false
+  return /\bduplicate\s+(?:element[\s_]*)?id\b/i
     .test(failure?.message ?? '')
 }
 
@@ -230,9 +235,12 @@ export function recordCardCreated(
   initial: number | ConversationPage,
   onFailure?: (code?: number, failure?: CardWriteFailure) => void,
 ): void {
+  const previous = cards.get(cardId)
+  cancelSummary(cardId)
   cards.set(cardId, {
-    sequence: 0,
-    queue: Promise.resolve(),
+    cardId,
+    transport: previous?.transport ?? { sequence: 0, rateLimit: new CardKitRateLimit() },
+    queue: previous?.queue ?? Promise.resolve(),
     elementCount: typeof initial === 'number' ? initial : initial.card.body.elements.length,
     page: typeof initial === 'number' ? undefined : new PageBudget(initial),
     contentFingerprints: new Map(),
@@ -282,10 +290,36 @@ export function clearDeadElementForReconcile(cardId: string, elementId: string):
   s?.failedReplacements.delete(elementId)
 }
 
-function nextSeq(cardId: string): number {
-  const s = state(cardId)
-  s.sequence += 1
-  return s.sequence
+/** One queued write, including retries, any TTL reopen and a possible POST
+ * reconciliation. The transport is shared by all writes to one card. */
+class CardWriteWindow extends FeishuRecoveryWindow {
+  reconcilingAdd = false
+  insertionTarget?: string
+
+  constructor(readonly card: CardState) { super() }
+
+  nextSeq(): number { return ++this.card.transport.sequence }
+}
+
+export class CardKitRateLimit {
+  private readonly starts: number[] = []
+
+  /** Serialization alone doesn't enforce Feishu's rolling 10 requests/s
+   * limit. Count each physical request after token acquisition, allowing a
+   * short burst without delaying light traffic or writes to other cards. */
+  async waitForSlot(recovery: FeishuRecoveryWindow): Promise<void> {
+    const { starts } = this
+    while (starts.length >= MAX_CARD_REQUESTS_PER_SECOND) {
+      const delay = starts[0]! + 1000 - Date.now()
+      if (delay <= 0 || delay > 1000) { // elapsed or wall clock moved backwards
+        starts.shift()
+        break
+      }
+      await sleep(recovery.timeoutMs(delay))
+    }
+    recovery.timeoutMs(CARDKIT_FETCH_TIMEOUT_MS)
+    starts.push(Date.now())
+  }
 }
 
 function markElementDead(s: CardState, elementId: string): void {
@@ -318,6 +352,7 @@ async function call(method: string, path: string, body: object, recovery: Feishu
   const label = `cardkit ${method} ${path}`
   return withFeishuRetry(label, async () => {
     const token = await getTenantToken(recovery)
+    if (recovery instanceof CardWriteWindow) await recovery.card.transport.rateLimit.waitForSlot(recovery)
     const signal = AbortSignal.timeout(recovery.timeoutMs(CARDKIT_FETCH_TIMEOUT_MS))
     let res: Response | undefined
     try {
@@ -348,9 +383,9 @@ function isAmbiguousMutationFailure(error: unknown): boolean {
   // previous attempt actually applied the content.
   if (isUuidConsumedFailure(error)) return false
   if (error instanceof FeishuRequestError) {
-    // An explicit rate-limit rejection did not commit this mutation. A
+    // Rate limits and interaction-in-progress rejections did not commit it. A
     // malformed 2xx acknowledgement, however, cannot prove it was rejected.
-    if (error.status === 429 || error.code === 99991400 || error.code === 230020) return false
+    if (error.status === 429 || error.code === 99991400 || error.code === 230020 || error.code === 200810) return false
     if (error.status !== undefined && error.status >= 200 && error.status < 300 && error.code === undefined) return true
   }
   return isTransientFeishuError(error, { api: 'cardkit' })
@@ -360,12 +395,12 @@ function isAmbiguousMutationFailure(error: unknown): boolean {
  * followed by a consumed UUID, confirm with a new identity inside the same
  * queue slot and recovery deadline. Each identity needs its own evidence of an
  * uncertain response; a consumed UUID alone never authorizes a new write. */
-async function callStateMutation(cardId: string, method: 'PUT' | 'PATCH', path: string, body: object, recovery: FeishuRecoveryWindow): Promise<void> {
+async function callStateMutation(method: 'PUT' | 'PATCH', path: string, body: object, recovery: CardWriteWindow): Promise<void> {
   let confirming = false
   for (;;) {
     let uncertain = false
     try {
-      await call(method, path, { ...body, sequence: nextSeq(cardId) }, recovery, error => {
+      await call(method, path, { ...body, sequence: recovery.nextSeq() }, recovery, error => {
         if (isAmbiguousMutationFailure(error)) uncertain = true
       })
       if (confirming) log('cardkit uncertain write confirmed')
@@ -378,19 +413,33 @@ async function callStateMutation(cardId: string, method: 'PUT' | 'PATCH', path: 
   }
 }
 
+/** The live plan and task board can still be queued when subsequent elements
+ * choose their anchor. If its insertion failed, use the next live panel or
+ * the footer. A failed PUT leaves its original anchor in place. */
+function insertionTarget(s: CardState, opts: ElementPlacement): string | undefined {
+  const target = opts.targetElementId
+  if (opts.type !== 'insert_before' || (target !== ELEMENTS.planLive && target !== ELEMENTS.taskBoardLive)
+    || !s.deadElements.has(target) || (s.failedReplacements.has(target) && !s.failedAdds.has(target))) return target
+  return target === ELEMENTS.planLive && s.confirmedAdds.has(ELEMENTS.taskBoardLive)
+    ? ELEMENTS.taskBoardLive : ELEMENTS.footer
+}
+
 /** A failed POST may already exist remotely. Retry keeps its UUID; only an
  * observed ambiguous attempt followed by Duplicate ID or a consumed UUID
- * authorizes this PUT. Consumed UUID evidence is local to this request; an
+ * authorizes a PUT. Consumed UUID evidence is local to this request; an
  * unsolicited duplicate remains a real validation failure. */
-async function addElementMutation(cardId: string, s: CardState, element: object, opts: ElementPlacement, recovery: FeishuRecoveryWindow): Promise<void> {
-  const elementId = (element as { element_id?: string }).element_id
+async function insertOrReconcile(elementId: string | undefined, element: object, opts: ElementPlacement, recovery: CardWriteWindow): Promise<void> {
+  const s = recovery.card
+  const { cardId } = s
+  const target = insertionTarget(s, opts)
+  recovery.insertionTarget = target
   let uncertain = false
   try {
     await call('POST', `/cards/${cardId}/elements`, {
       type: opts.type ?? 'append',
-      ...(opts.targetElementId ? { target_element_id: opts.targetElementId } : {}),
+      ...(target ? { target_element_id: target } : {}),
       elements: JSON.stringify([element]),
-      sequence: nextSeq(cardId),
+      sequence: recovery.nextSeq(),
     }, recovery, error => {
       if (isAmbiguousMutationFailure(error)) {
         uncertain = true
@@ -402,7 +451,18 @@ async function addElementMutation(cardId: string, s: CardState, element: object,
     const duplicate = elementId && s.uncertainAdds.has(elementId) && isDuplicateElementFailure(failure?.code, failure)
     if (!elementId || !(duplicate || (uncertain && isUuidConsumedFailure(error)))) throw error
     if (!await recovery.waitForRetry(`cardkit reconcile uncertain add ${cardId} element=${elementId}`, error, MUTATION_CONFIRM_DELAY_MS)) throw error
-    await callStateMutation(cardId, 'PUT', `/cards/${cardId}/elements/${elementId}`, {
+    recovery.reconcilingAdd = true
+  }
+}
+
+async function addElementMutation(element: object, opts: ElementPlacement, recovery: CardWriteWindow): Promise<void> {
+  const s = recovery.card
+  const elementId = (element as { element_id?: string }).element_id
+  // A TTL error on the confirmation PUT must resume that PUT after reopening.
+  // Replaying the original POST with a new UUID could duplicate the insert.
+  if (!recovery.reconcilingAdd) await insertOrReconcile(elementId, element, opts, recovery)
+  if (recovery.reconcilingAdd) {
+    await callStateMutation('PUT', `/cards/${s.cardId}/elements/${elementId}`, {
       element: JSON.stringify(element),
     }, recovery)
     log('cardkit uncertain insertion reconciled')
@@ -424,7 +484,9 @@ function isStreamingClosed(e: unknown): boolean {
   // 300309 "streaming mode is closed" — TTL already fired before our write.
   // 200850 "card streaming timeout"   — TTL fired exactly during our write.
   // Both mean the streaming session is gone and a reopen will unstick the card.
+  // Element insertion also documents 200510 for "Card streaming timeout".
   return code === 300309 || code === 200850
+    || (code === 200510 && e instanceof FeishuRequestError && /\bcard streaming timeout\b/i.test(e.apiMessage))
 }
 
 /** Reopen streaming_mode on a card that Feishu auto-closed after its
@@ -432,27 +494,27 @@ function isStreamingClosed(e: unknown): boolean {
  * starts when streaming is opened and fires regardless of activity).
  * Called from inside the per-card queue's catch path, so it allocates
  * its own sequence and runs inline without re-enqueueing. */
-async function reopenStreaming(cardId: string, recovery: FeishuRecoveryWindow): Promise<void> {
-  await callStateMutation(cardId, 'PATCH', `/cards/${cardId}/settings`, {
+async function reopenStreaming(cardId: string, recovery: CardWriteWindow): Promise<void> {
+  await callStateMutation('PATCH', `/cards/${cardId}/settings`, {
     settings: JSON.stringify({ config: { streaming_mode: true } }),
   }, recovery)
 }
 
-/** Run `op` inside the per-card queue. If it fails with code=300309
- * or 200850 (Feishu auto-closed / timed-out streaming after the 10-
- * minute TTL), reopen streaming inline and retry `op` exactly once.
+/** Run `op` inside the per-card queue. On a streaming timeout, reopen
+ * streaming inline and retry `op` exactly once.
  * Each call first exhausts its bounded, idempotent transport retries.
  * Other failures, including failed reopens, are logged and reported through
  * callbacks, matching the fire-and-forget contract at the call sites. */
 async function withReopenOnStreamingClosed(
-  cardId: string,
+  s: CardState,
   label: string,
-  op: (recovery: FeishuRecoveryWindow) => Promise<void>,
+  op: (recovery: CardWriteWindow) => Promise<void>,
   onFailure?: (failure: CardWriteFailure) => void,
   silent: boolean | 'non-capacity' = false,
   meta: Pick<CardWriteFailure, 'elementId' | 'targetElementId'> & { contentFingerprint?: string } = {},
 ): Promise<void> {
-  const recovery = new FeishuRecoveryWindow()
+  const { cardId } = s
+  const recovery = new CardWriteWindow(s)
   // 失败统一出口:card-level handler 先(它同步快照当前段/tool 后再异步
   // 换卡),per-call onFailure 后(addElement 的 deadElements.add + session
   // 段游标 reset)。顺序要紧 —— 换卡的同步快照必须在 reset 把
@@ -466,7 +528,7 @@ async function withReopenOnStreamingClosed(
       cardId,
       operation: label,
       elementId: meta.elementId,
-      targetElementId: meta.targetElementId,
+      targetElementId: recovery.insertionTarget ?? meta.targetElementId,
       code: requestError?.code,
       httpStatus: requestError?.httpStatus,
       logId: requestError?.logId,
@@ -475,7 +537,7 @@ async function withReopenOnStreamingClosed(
     }
     if (isCardCapacityFailure(failure.code, failure)) {
       failure.capacityFingerprint = attemptedContentFingerprint(
-        state(cardId), meta.elementId, meta.contentFingerprint,
+        s, meta.elementId, meta.contentFingerprint,
       )
     }
     // Capacity is immediately handed to the existing pagination mechanism.
@@ -484,7 +546,7 @@ async function withReopenOnStreamingClosed(
       && !(error instanceof Error && error.name === 'AbortError')) await recovery.waitUntilDeadline()
     try {
       if (!silent || (silent === 'non-capacity' && isCardCapacityFailure(failure.code, failure))) {
-        state(cardId).onFailure?.(failure.code, failure)
+        s.onFailure?.(failure.code, failure)
       }
     } catch (error) {
       logError('cardkit failure callback failed', error)
@@ -534,36 +596,41 @@ export async function convertMessageToCard(
   messageId: string,
   opts: IdConvertOptions = {},
 ): Promise<string> {
+  if (!isFeishuPathId(messageId)) throw new Error('cardkit POST /cards/id_convert: missing message_id or invalid format')
   const recovery = new FeishuRecoveryWindow()
   const delays = opts.retryDelaysMs?.length ? opts.retryDelaysMs : ID_CONVERT_RETRY_DELAYS_MS
-  let lastErr: unknown = null
-  for (let i = 0; i < delays.length; i++) {
-    const delay = delays[i] ?? 0
-    if (delay > 0) await sleep(Math.min(delay, recovery.remainingMs()))
+  const initial = delays[0] ?? 0
+  if (initial > 0) await sleep(Math.min(initial, recovery.remainingMs()))
+  for (let i = 1; ; i++) {
     try {
       const data = await call('POST', '/cards/id_convert', { message_id: messageId }, recovery)
-      if (typeof data?.card_id !== 'string' || !data.card_id) {
+      if (!isFeishuPathId(data?.card_id)) {
         throw new Error(`cardkit POST /cards/id_convert: missing card_id`)
       }
       return data.card_id
     } catch (e) {
-      lastErr = e
+      if (e instanceof Error && e.name === 'AbortError') throw e
       if (!isIdConvertEmptyResult(e)) {
         await recovery.waitUntilDeadline()
         throw e
       }
-      if (i === delays.length - 1) {
+      if (i >= delays.length) {
         // The message may take longer than the initial indexing probes to
         // appear. Continue the same read under the original recovery window.
         if (!await recovery.waitForRetry(`cardkit id_convert ${messageId}`, e)) throw e
-        i--
         continue
       }
-      const nextDelay = delays[i + 1] ?? 0
-      logDiagnostic('cardkit lookup retry', { attempt: i + 2, retryInMs: nextDelay })
+      const delay = Math.max(delays[i] ?? 0, feishuRetryAfterMs(e))
+      logDiagnostic('cardkit lookup retry', { attempt: i + 1, retryInMs: delay })
+      if (delay >= recovery.remainingMs()) {
+        await recovery.waitUntilDeadline()
+        throw e
+      }
+      const retryAt = Date.now() + delay
+      while (Date.now() < retryAt) await sleep(retryAt - Date.now())
+      if (!recovery.remainingMs()) throw e
     }
   }
-  throw lastErr
 }
 
 /** Wait for all currently queued writes for a card. */
@@ -609,14 +676,14 @@ export function addElement(
   }
   const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
-    cardId,
+    s,
     `addElement`,
     async recovery => {
-      await addElementMutation(cardId, s, safeElement, opts, recovery)
+      await addElementMutation(safeElement, opts, recovery)
       settle?.(true)
       // The mutation confirms the POST or reconciliation before recording
       // either the element count or its latest content.
-      if (elementId !== ELEMENTS.footer) s.contentFingerprints.set(elementId ?? `#${s.sequence}`, fingerprint)
+      if (elementId !== ELEMENTS.footer) s.contentFingerprints.set(elementId ?? `#${s.transport.sequence}`, fingerprint)
       if (elementId) {
         s.deadElements.delete(elementId)
         s.failedAdds.delete(elementId)
@@ -659,7 +726,7 @@ export function replaceElement(
   }
   const fingerprint = contentFingerprint(safeElement)
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
-    cardId,
+    s,
     `replaceElement ${elementId}`,
     async recovery => {
       const missing = s.failedAdds.get(elementId)
@@ -668,9 +735,9 @@ export function replaceElement(
         return
       }
       if (missing) {
-        await addElementMutation(cardId, s, safeElement, missing, recovery)
+        await addElementMutation(safeElement, missing, recovery)
       } else {
-        await callStateMutation(cardId, 'PUT', `/cards/${cardId}/elements/${elementId}`, {
+        await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
           element: JSON.stringify(safeElement),
         }, recovery)
       }
@@ -767,26 +834,25 @@ export function deleteElement(
   if (s.closing) return Promise.resolve()
   const deleted = () => s.deadElements.has(elementId)
     && !s.failedAdds.has(elementId) && !s.failedReplacements.has(elementId)
-  if (deleted()) return Promise.resolve()
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
-    cardId,
+    s,
     `deleteElement ${elementId}`,
     async recovery => {
       if (deleted()) return
       // 插入被明确拒绝、远端从未创建过的元素没有可删的对象：只在本地记为已删除。发 DELETE 必然失败并占住本卡队列
       // 整个恢复窗口，保留 failedAdds 又会让之后的更新把它重新插入。结果未知的插入（uncertainAdds）可能已落地，照常删除。
-      if (s.failedAdds.has(elementId) && !s.uncertainAdds.has(elementId)) {
+      const uncounted = s.failedAdds.has(elementId) && !s.confirmedAdds.has(elementId)
+      if (uncounted && !s.uncertainAdds.has(elementId)) {
         s.failedAdds.delete(elementId)
         s.failedReplacements.delete(elementId)
         s.contentFingerprints.delete(elementId)
         markElementDead(s, elementId)
         return
       }
-      const seq = nextSeq(cardId)
       await call('DELETE', `/cards/${cardId}/elements/${elementId}`, {
-        sequence: seq,
+        sequence: recovery.nextSeq(),
       }, recovery)
-      s.elementCount = Math.max(0, s.elementCount - 1)
+      if (!uncounted) s.elementCount = Math.max(0, s.elementCount - 1)
       s.page?.remove(elementId)
       s.contentFingerprints.delete(elementId)
       s.failedAdds.delete(elementId)
@@ -810,7 +876,6 @@ export async function deleteElementChecked(
   if (isDisposed(cardId)) return false
   const s = state(cardId)
   if (s.closing) return false
-  if (s.deadElements.has(elementId) && !s.failedAdds.has(elementId) && !s.failedReplacements.has(elementId)) return true
   let failed = false
   await deleteElement(cardId, elementId, (_code, failure) => {
     failed = true
@@ -900,11 +965,11 @@ export async function patchSettingsChecked(
   let landed = false
   let failed = false
   s.queue = s.queue.then(() => withReopenOnStreamingClosed(
-    cardId,
+    s,
     'patchSettings',
     async recovery => {
       if (isDisposed(cardId)) return
-      await callStateMutation(cardId, 'PATCH', `/cards/${cardId}/settings`, {
+      await callStateMutation('PATCH', `/cards/${cardId}/settings`, {
         settings: JSON.stringify(settings),
       }, recovery)
       landed = true
@@ -932,7 +997,7 @@ export async function dispose(cardId: string): Promise<void> {
   s.closing = true
   cancelSummary(cardId)
   await s.queue
-  cards.delete(cardId)
+  if (cards.get(cardId) === s) cards.delete(cardId)
 }
 
 /** 终态写入失败的卡先保留状态（失败后仍可补写、诊断），但不能永久驻留：它的 onFailure 闭包还引着轮次与 Session。

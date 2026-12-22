@@ -439,3 +439,15 @@ test('SDK rejection normalization preserves bounded retries, Retry-After and fin
   ])
   expect(status, stdout + stderr).toBe(0)
 })
+
+test('card interaction locks and documented server errors retry only on Card Kit', async () => {
+  const { isTransientFeishuError } = await import('./feishu-retry')
+  for (const code of [200810, '200810', 300120, '300120']) {
+    const error = new FeishuRequestError('Server Internal Error', 400, code)
+    expect(isTransientFeishuError(error, { api: 'cardkit' })).toBe(true)
+    expect(isTransientFeishuError(error)).toBe(false)
+  }
+  expect(isTransientFeishuError({ code: '300120', msg: 'invalid input' }, { api: 'cardkit' })).toBe(false)
+  expect(isTransientFeishuError({ code: '230020x' })).toBe(false)
+  expect(isTransientFeishuError({ code: '99991400' })).toBe(true)
+})

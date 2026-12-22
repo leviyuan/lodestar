@@ -11,6 +11,7 @@ import {
   type NotifyRegistration, type NotifyTextResponse, type DispatchResult,
 } from './notify-callbacks'
 import { handleNotifyRequest } from './notify'
+import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './cards/elements'
 import { createNotifyReplyRuntime, type NotifyReplyMessage } from './notify-replies'
 import { PerKeyActor } from './card-action-runtime'
 import { consumePendingTextInput } from './inbound-message'
@@ -133,6 +134,35 @@ function questionsFor(h: ReturnType<typeof harness>) {
 }
 
 describe('notification text reply workflow', () => {
+  test('a delivered card with an unsaved registration returns a non-retry receipt and keeps the live binding', async () => {
+    const h = harness()
+    __setStoreFileForTest(dir)
+    const result = await h.request({ project: 'ops', text: '确认？', buttons: [{ id: 'ok', text: '确认' }] })
+    expect(result.status).toBe(500)
+    const body = JSON.parse(result.raw)
+    expect(body).toMatchObject({ ok: false, sent: true, message_id: 'om_card_1' })
+    expect(body.error).toContain('请勿重复发送')
+    expect(result.raw).not.toContain(dir)
+    expect(result.raw).not.toContain('oc_group')
+    expect(h.sent).toHaveLength(1)
+    expect(get(body.notify_id)?.messageId).toBe(body.message_id)
+    expect(() => beginCallbackDispatch(body.notify_id, 'ok', 'ou_owner')).toThrow()
+    expect(get(body.notify_id)?.dispatchState).toBeUndefined()
+  })
+
+  test('oversized escaped reply stays complete for dispatch and storage while both receipts remain writable', async () => {
+    register(registration())
+    const h = harness()
+    await h.open()
+    const text = '<&>😀'.repeat(2_000)
+    expect(await h.runtime.consume(incoming({ text }))).toBe(true)
+    expect(h.delivered[0]!.response.text).toBe(text)
+    expect(get('nf_reply')!.replyState!.response!.text).toBe(text)
+    expect(h.updated).toHaveLength(3)
+    for (const { card } of h.updated) expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
+    expect(JSON.stringify(h.updated[0]!.card)).toContain('卡片仅显示部分文字')
+  })
+
   test('HTTP send → fixed reply button → waiting card → user text → callback receipt → GET result', async () => {
     const h = harness()
     const res = await h.request({ project: 'ops', text: '填写时间', images: ['/abs/schedule.png'], allow_reply: true, callback: 'http://localhost:9999/hook' })
@@ -575,6 +605,8 @@ describe('notification text reply workflow', () => {
     h.controls.textFailure = { code: 230002, msg: 'send rejected', log_id: 'notice-log' }
     await expect(h.runtime.consume(incoming())).rejects.toThrow('code=230002 message=send rejected log_id=notice-log')
     expect(h.notices[0]).toContain('code=300121 message=replace rejected log_id=original-log')
+    expect(h.updated.at(-1)!.messageId).toBe('om_notification')
+    expect(h.notices).toHaveLength(1)
     expect(h.delivered).toHaveLength(0)
   })
 
@@ -584,11 +616,13 @@ describe('notification text reply workflow', () => {
     await h.open()
     h.controls.dispatch = async () => {
       h.controls.update = async () => { throw new Error('patch rejected') }
-      return { ok: true, detail: '200' }
+      return { ok: true, detail: '200', reply: '已安排部署' }
     }
     expect(await h.runtime.consume(incoming())).toBe(true)
     expect(get('nf_reply')!.resolvedAt).toBeDefined()
     expect(h.notices.join('\n')).toContain('回复已送达，卡片更新失败')
+    expect(h.notices).toHaveLength(1)
+    expect(h.notices[0]).toContain('已安排部署')
     expect(await h.runtime.consume(incoming())).toBe(true)
     expect((await h.open()).ok).toBe(false)
     expect(h.delivered).toHaveLength(1)

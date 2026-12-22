@@ -1,4 +1,6 @@
 import { networkFetch } from '../src/network'
+import { readFeishuResponse } from '../src/feishu-retry'
+import { formatFeishuError, redactMemberIds } from '../src/feishu-errors'
 /** Card Kit schema/transaction acceptance. Creates one unsent card under the configured app; never sends an IM message. */
 import assert from 'node:assert/strict'
 import * as feishu from '../src/feishu'
@@ -39,13 +41,15 @@ let created = ''
 const card = await CodexAccountCard.open('UNSENT', { phase: 'connecting', flow: 'login', name: '验收' }, {
   sendCard: async (_chatId, json) => {
     const token = await feishu.getTenantToken()
-    const response = await networkFetch('https://open.feishu.cn/open-apis/cardkit/v1/cards', {
+    const response = await networkFetch(`${feishu.OPEN_API_BASE}/cardkit/v1/cards`, {
+      signal: AbortSignal.timeout(15_000),
       method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'card_json', data: JSON.stringify(json) }),
     })
-    const body: any = await response.json()
-    assert.equal(body.code, 0, JSON.stringify(body))
-    created = body.data.card_id
+    const body = await readFeishuResponse(response, '创建未发送的验收卡片')
+    const id = body.data?.card_id
+    assert(typeof id === 'string' && id.trim(), '创建未发送的验收卡片缺少 card_id')
+    created = id
     return created
   },
   // This acceptance adapter uses an unsent Card Kit id, so no IM id conversion or message send is performed.
@@ -64,8 +68,14 @@ try {
   console.log(JSON.stringify({ result: 'passed', frames: frames.length + 2, sentMessages: 0 }))
 } finally {
   if (!cardkit.isDisposed(created)) {
-    const closed = await cardkit.patchSettingsChecked(created, { config: { streaming_mode: false } })
+    // A successful finish already disposes the card. Preserve the original
+    // exception when the best-effort cleanup of a failed run also fails.
+    let failure: unknown
+    const closed = await cardkit.patchSettingsChecked(created, { config: { streaming_mode: false } }, error => { failure = error })
     if (closed) await cardkit.dispose(created)
-    else throw new Error('未发送的验收卡片无法关闭流式状态')
+    else {
+      console.error('未发送的验收卡片无法关闭流式状态', redactMemberIds(formatFeishuError(failure)))
+      process.exitCode = 1
+    }
   }
 }

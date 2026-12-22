@@ -15,6 +15,9 @@ function text(value: unknown): string | undefined {
 }
 
 function code(value: unknown): number | string | undefined {
+  // Some transports return business codes as decimal strings. Keep network
+  // codes (and malformed values) distinct from the numeric API codes.
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))) return Number(value)
   return typeof value === 'number' && Number.isFinite(value) ? value : text(value)
 }
 
@@ -98,4 +101,10 @@ export function formatFeishuError(raw: unknown): string {
   return mismatch
     ? `${base}；应用与当前 [feishu].domain 不匹配（飞书 open.feishu.cn / Lark open.larksuite.com）`
     : base
+}
+
+/** Group-facing failure text. Keep unredacted data for the code which must
+ * inspect API details, e.g. to identify a rejected temporary group member. */
+export function formatChatFeishuError(error: unknown): string {
+  return redactMemberIds(formatFeishuError(error))
 }

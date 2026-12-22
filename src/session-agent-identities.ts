@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Session } from './session'
 import * as cards from './cards'
 import * as feishu from './feishu'
-import { formatFeishuError } from './feishu-errors'
+import { formatChatFeishuError } from './feishu-errors'
 import { getAgentIdentityCatalog } from './agent-identities'
 import type { ModelActionResult } from './session-util'
 
@@ -27,8 +27,11 @@ export async function showAgentIdentityPanel(s: Session, userOpenId: string): Pr
   const panelId = `agents_${randomUUID()}`
   panels.set(panelId, { ownerOpenId: userOpenId, codexAccountId: s.codexAccountId(), page: 0, createdAt: Date.now() })
   let failure: unknown
-  const messageId = await feishu.sendCard(s.chatId, listCard(panelId), error => { failure = error })
-  if (!messageId) await feishu.sendTextRaw(s.chatId, `❌ agents 面板发送失败\n${formatFeishuError(failure)}`)
+  try {
+    if (await feishu.sendCard(s.chatId, listCard(panelId), error => { failure = error })) return
+  } catch (error) { failure = error }
+  panels.delete(panelId)
+  await feishu.sendTextRaw(s.chatId, `❌ agents 面板发送失败\n${formatChatFeishuError(failure)}`)
 }
 
 export function onAgentIdentityPage(

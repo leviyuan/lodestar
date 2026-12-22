@@ -4,6 +4,7 @@ import * as feishu from './feishu'
 
 export const agentCardsDeps: AgentCardsDeps = {
   sendCard: feishu.sendCard,
+  closeUninitializedCard: (id, reason) => feishu.closeUninitializedCard(id, reason),
   getChatTailMessageId: feishu.getChatTailMessageId,
   convertMessageToCard: cardkit.convertMessageToCard,
   recordCardCreated: cardkit.recordCardCreated,

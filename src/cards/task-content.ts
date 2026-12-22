@@ -71,3 +71,8 @@ export function boundedResultBytes(
     allowance = Math.max(0, Math.min(allowance - 1, scaled, attempt >= 8 ? allowance >> 1 : allowance))
   }
 }
+
+/** Bound diagnostic prose without cutting an HTML entity introduced by its escaping function. */
+export function diagnosticPreview(value: string, maxBytes: number, escape: (text: string) => string): string {
+  return boundedResultBytes(value, maxBytes, escape, '详情过长，已截断。')
+}

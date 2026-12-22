@@ -1,7 +1,7 @@
 import type { Session } from './session'
 import { createHash } from 'node:crypto'
 import * as feishu from './feishu'
-import { formatFeishuError } from './feishu-errors'
+import { formatChatFeishuError } from './feishu-errors'
 import { boundCodexAccount, codexAccounts, codexAccountInUse } from './codex-accounts'
 import { codexLogins, requireDefaultCodexLogin } from './codex-login'
 import { getTokenSource, getTokenSourceForAccount } from './token-source'
@@ -50,7 +50,7 @@ function errorView(error: unknown, name?: string): CodexAccountCardView {
 async function sendErrorCard(s: Session, error: unknown): Promise<void> {
   let failure: unknown
   if (!await feishu.sendCard(s.chatId, codexAccountCard(errorView(error)), error => { failure = error })) {
-    throw new Error(`Codex 错误卡片发送失败\n${formatFeishuError(failure)}`)
+    throw new Error(`Codex 错误卡片发送失败\n${formatChatFeishuError(failure)}\n${error instanceof Error ? error.message : error}`)
   }
 }
 

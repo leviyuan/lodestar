@@ -47,6 +47,35 @@ async function runIsolated(script: string): Promise<void> {
   expect(code, stdout + stderr).toBe(0)
 }
 
+test('one rolling ten-request limit per card covers elements, settings and TTL reopen requests', async () => {
+  await runIsolated(`
+    const starts = []
+    const start = now
+    cardkit.recordCardCreated('first', 1)
+    cardkit.recordCardCreated('other', 1)
+    respond = async call => {
+      if (call.path.startsWith('/cards/first/')) {
+        starts.push(now - start)
+        if (starts.length === 10) return Response.json({ code: 200510, msg: 'Card streaming timeout' })
+      }
+      return Response.json({ code: 0 })
+    }
+    for (let i = 0; i < 8; i++) {
+      assert.equal(await cardkit.replaceElementChecked('first', 'tool_19', element()), true)
+      now += 25
+    }
+    assert.equal(await cardkit.patchSettingsChecked('first', { config: { streaming_mode: true } }), true)
+    now += 25
+    assert.equal(await cardkit.addElementChecked('other', element()), true)
+    assert.equal(await cardkit.addElementChecked('first', { ...element(), element_id: 'tool_20' }), true)
+    assert.deepEqual(starts, [0, 25, 50, 75, 100, 125, 150, 175, 200, 225, 1000, 1025])
+    assert.deepEqual(delays, [775, 25])
+    assert.deepEqual(calls.slice(-3).map(c => c.body.sequence), [10, 11, 12])
+    await cardkit.dispose('first')
+    await cardkit.dispose('other')
+  `)
+})
+
 test('lost acknowledgements retry queued mutations once per UUID and dispose waits for delivery', async () => {
   await runIsolated(`
     const failures = [], accepted = new Map(), remote = new Map()
@@ -231,7 +260,7 @@ test('repeated ambiguous UUIDs can recover within one minute without duplicate i
 test('a consumed UUID without an uncertain attempt does not authorize a new mutation identity', async () => {
   await runIsolated(`
     for (const method of ['POST', 'PUT', 'PATCH']) {
-      for (const prior of [undefined, 99991400, 230020, 'http429']) {
+      for (const prior of [undefined, 99991400, 230020, 200810, 'http429']) {
         const failures = []
         cardkit.recordCardCreated('card', 1, (_code, failure) => failures.push(failure))
         calls.length = 0; delays.length = 0
@@ -351,6 +380,26 @@ test('uncertain adds reconcile consumed UUIDs and reconfirm duplicate-ID replace
   `)
 })
 
+test('a TTL failure on a reconciliation PUT reopens and retries only the PUT', async () => {
+  await runIsolated(`
+    cardkit.recordCardCreated('card', 1)
+    respond = async () => {
+      if (calls.length === 1) return Response.json({ code: 300120, msg: 'Server Internal Error' }, { status: 400 })
+      if (calls.length === 2) return Response.json({ code: 300301, msg: 'Duplicate element_id in card component.' })
+      if (calls.length === 3) return Response.json({ code: 200850, msg: 'Card streaming timeout' })
+      return Response.json({ code: 0 })
+    }
+    assert.equal(await cardkit.addElementChecked('card', element()), true)
+    assert.deepEqual(calls.map(c => c.method), ['POST', 'POST', 'PUT', 'PATCH', 'PUT'])
+    assert.deepEqual(calls.map(c => c.body.sequence), [1, 1, 2, 3, 4])
+    assert.equal(calls[0].raw, calls[1].raw)
+    assert.equal(calls[2].body.element, calls[4].body.element)
+    assert.equal(cardkit.getElementCount('card'), 2)
+    assert.deepEqual(delays, [3000, 8000])
+    await cardkit.dispose('card')
+  `)
+})
+
 test('an uncertain add with a consumed UUID is not counted when the authoritative replacement fails', async () => {
   await runIsolated(`
     const failures = []
@@ -430,6 +479,8 @@ test('card mutations retry known transport, gateway and rate-limit failures but 
       ...[408, 429, 500, 502, 503, 504].map(status => [new Response('gateway unavailable', { status }), 3000]),
       [Response.json({ code: 99991400, msg: 'rate limited' }, { status: 400, headers: { 'retry-after': '7' } }), 7000],
       [Response.json({ code: 230020, msg: 'rate limited' }, { headers: { 'x-ogw-ratelimit-reset': '7' } }), 7000],
+      [Response.json({ code: 200810, msg: 'The card is in an ongoing interaction and cannot be updated' }, { status: 400 }), 3000],
+      [Response.json({ code: 300120, msg: 'Server Internal Error' }, { status: 400 }), 3000],
       [Response.json({ code: 300308, msg: 'Server Internal Error' }), 3000],
       [Response.json({ code: '300308', msg: 'Server Internal Error' }), 3000],
       [Response.json({ code: 300308, msg: 'Server Internal Error' }, { status: 400 }), 3000],
@@ -452,6 +503,8 @@ test('card mutations retry known transport, gateway and rate-limit failures but 
       Response.json({ code: 200860, msg: 'card over max size' }),
       Response.json({ code: 300305, msg: 'too many components' }),
       Response.json({ code: 300308, msg: 'unclassified API rejection' }),
+      Response.json({ code: 300120, msg: 'unclassified API rejection' }),
+      Response.json({ code: 200510, msg: 'not a streaming timeout' }),
       Response.json({ data: {} }), new Response('invalid success JSON'),
       new TypeError('programming error'), new DOMException('cancelled', 'AbortError'),
       Object.assign(new Error('certificate expired'), { code: 'CERT_HAS_EXPIRED' }),
@@ -675,5 +728,24 @@ test('id conversion can retry transport failures without adding mutation-only pa
     assert.equal(await cardkit.convertMessageToCard('om_recent', { retryDelaysMs: [0, 0] }), 'card_ready')
     assert.equal(calls.length, 3)
     assert.deepEqual(delays, [3000])
+  `)
+})
+
+test('id conversion respects server hints and cancellation without doubling the last probe delay', async () => {
+  await runIsolated(`
+    respond = async () => calls.length <= 2
+      ? Response.json({ code: 200740, msg: 'not indexed' }, { headers: { 'retry-after': '1' } })
+      : Response.json({ code: 0, data: { card_id: 'ready' } })
+    assert.equal(await cardkit.convertMessageToCard('om_recent', { retryDelaysMs: [0, 250] }), 'ready')
+    assert.deepEqual(delays, [1000, 3000])
+    delays.length = 0
+    respond = async () => Response.json({ code: 200740, msg: 'not indexed' }, { headers: { 'retry-after': '61' } })
+    await assert.rejects(cardkit.convertMessageToCard('om_recent'), { code: 200740 })
+    assert.deepEqual(delays, [60000])
+    delays.length = 0
+    respond = async () => { throw new DOMException('stop', 'AbortError') }
+    await assert.rejects(cardkit.convertMessageToCard('om_recent'), { name: 'AbortError' })
+    assert.deepEqual(delays, [])
+    assert.equal(calls.length, 5)
   `)
 })

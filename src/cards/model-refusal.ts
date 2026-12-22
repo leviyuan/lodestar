@@ -1,3 +1,4 @@
+import { diagnosticPreview } from './task-content'
 import type { ModelRefusalNotice } from '../agent-process'
 import { escapeInlineMarkdown } from './account-usage'
 
@@ -64,7 +65,7 @@ export function modelRefusalNoticeCard(notice: ModelRefusalNotice): object {
     elements.push({
       tag: 'markdown',
       text_size: 'notation',
-      content: `<font color='grey'>原生说明：${escapeInlineMarkdown(notice.explanation)}</font>`,
+      content: `<font color='grey'>原生说明：${diagnosticPreview(notice.explanation, 20_000, escapeInlineMarkdown)}</font>`,
     })
   }
   const title = modelRefusalNoticeTitle(notice)

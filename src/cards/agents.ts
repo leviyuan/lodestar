@@ -10,7 +10,7 @@ import {
   type AgentCardTaskKind,
 } from './task-kind'
 import {
-  boundedResultBytes, cardJsonBytes, compactTaskContent,
+  boundedResultBytes, cardJsonBytes, compactTaskContent, diagnosticPreview,
   TASK_ERROR_PREVIEW_BYTES, TASK_MIN_PREVIEW_BYTES, TASK_PANEL_MAX_BYTES, TASK_RESULT_PREVIEW_BYTES,
 } from './task-content'
 import { inlineCodeSpan } from '../markdown-code'
@@ -42,7 +42,7 @@ export function agentIdentityListCard(opts: AgentIdentityListCardOpts): object {
       expanded: false,
       elements: [{
         tag: 'markdown',
-        content: opts.failures.map(failure => `- **${escapeMarkdown(failure.display)}**：${escapeMarkdown(failure.reason)}`).join('\n'),
+        content: boundedResultBytes(opts.failures.map(failure => `- **${escapeMarkdown(failure.display)}**：${escapeMarkdown(failure.reason)}`).join('\n'), 8_000, undefined, '错误列表过长，已截断。'),
       }],
     })
   }
@@ -86,6 +86,8 @@ export function agentRunElement(run: AgentRunSnapshot): object {
   if (over > 0 && previewBytes > TASK_MIN_PREVIEW_BYTES) {
     content = panel(Math.max(TASK_MIN_PREVIEW_BYTES, previewBytes - Math.ceil(over / run.workers.length)))
   }
+  // One row can also overflow from many workers, questions or steps alone.
+  content = boundedResultBytes(content, TASK_PANEL_MAX_BYTES, undefined, '任务详情过长，已截断。')
   return {
     tag: 'collapsible_panel',
     element_id: agentRunElementId(run.runId),
@@ -214,7 +216,7 @@ export function agentRunFooterElement(run: AgentRunSnapshot) {
     `**${runStatusLabel(run)}** · 完成 ${completed}/${run.workers.length}`,
     ...(counts.length ? [counts.join(' · ')] : []),
     ...(duration != null && Number.isFinite(duration) ? [`⏱ 用时 ${formatDuration(duration / 1000)}`] : []),
-    ...(run.error ? [escapeMarkdown(run.error)] : []),
+    ...(run.error ? [diagnosticPreview(run.error, TASK_ERROR_PREVIEW_BYTES, escapeMarkdown)] : []),
   ]
   return {
     tag: 'markdown',
@@ -245,7 +247,7 @@ function identityRow(identity: AgentIdentity): object {
     tag: 'markdown',
     content: [
       `**${escapeMarkdown(identity.displayName)}** ${identity.sourceDefault ? '· 默认' : ''}`,
-      `${inlineCode(identity.id)}\n${inlineCode(identity.model)} · 默认 ${inlineCode(identity.defaultEffort ?? 'MISS')} · ${escapeMarkdown(detail)}`,
+      `${inlineCode(identity.id)}\n${inlineCode(identity.model)} · 默认 ${inlineCode(identity.defaultEffort ?? 'MISS')} · ${diagnosticPreview(detail, 1_400, escapeMarkdown)}`,
     ].join('\n'),
   }
 }

@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
 
 import { actionCardResponse } from './card-action'
 import { neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
+import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 const testCard = { schema: '2.0', body: { elements: [] } }
 
@@ -33,5 +36,56 @@ describe('card action callback response', () => {
     // The input is not mutated, and updateCard's second pass over the response changes nothing.
     expect((card.body.elements[0] as any).columns[0].elements[0].content).toContain('![x](img_key)')
     expect(neutralizeMarkdownImagesInCard(data)).toEqual(data)
+  })
+})
+
+// Importing daemon.ts would start the live service. As in p2p-panel.test.ts,
+// exercise just the callback wiring with injected dependencies.
+describe('post-ACK card update fallback', () => {
+  const source = ts.createSourceFile('daemon.ts', readFileSync(new URL('../daemon.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
+  const names = new Set(['cardActionLabel', 'rawCardFromActionResult', 'sendActionReceipt', 'publishCardActionResult'])
+  const functions = source.statements.filter(statement =>
+    ts.isFunctionDeclaration(statement) && statement.name && names.has(statement.name.text))
+  const js = ts.transpileModule(functions.map(fn => fn.getText(source)).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const make = new Function('feishu', 'sessions', 'logError', 'formatFeishuError', 'redactMemberIds',
+    `${js}\nreturn publishCardActionResult`)
+
+  const harness = () => {
+    const replies: string[] = []
+    const pending = { panelId: 'panel', cardMessageId: 'message' }
+    const session = {
+      modelCustomPrompt: pending as typeof pending | null,
+      async onModelPanelCancel() { this.modelCustomPrompt = null },
+    }
+    const publish = make({
+      updateCard: async () => { throw { code: 230031, msg: 'rejected for user ids: [ou_hidden]', log_id: 'trace' } },
+      sendTextRaw: async (_chatId: string, text: string) => { replies.push(text); return 'ok' },
+    }, new Map([['chat', session]]), () => {}, formatFeishuError, redactMemberIds)
+    const run = async (kind: string, message: string, panelId = 'panel') => {
+      const result = { ...actionCardResponse(testCard), __businessOk: true, __businessMessage: message }
+      await publish({ context: { open_chat_id: 'chat', open_message_id: 'message' },
+        action: { value: { kind, panel_id: panelId } } }, result)
+      return result
+    }
+    return { replies, run, session }
+  }
+
+  test('the actual result and the update error arrive together without member ids', async () => {
+    const h = harness()
+    expect((await h.run('worktree_disband', '已删除分支')).__businessOk).toBe(true)
+    expect(h.replies).toHaveLength(1)
+    expect(h.replies[0]).toContain('已删除分支')
+    expect(h.replies[0]).toContain('code=230031 message=rejected for user ids: […] log_id=trace')
+  })
+
+  test('only a matching model prompt is released after a failed update, allowing another click', async () => {
+    const h = harness()
+    await h.run('model_custom_prompt', '等待模型名', 'old')
+    expect(h.session.modelCustomPrompt).not.toBeNull()
+    expect((await h.run('model_custom_prompt', '等待模型名')).__businessOk).toBe(false)
+    expect(h.session.modelCustomPrompt).toBeNull()
+    expect(h.replies.at(-1)).toContain('已取消等待模型名')
   })
 })

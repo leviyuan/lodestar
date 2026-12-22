@@ -1,4 +1,6 @@
 import { inlineCodeSpan } from '../markdown-code'
+import { listCardPages, sanitizeMarkdownForCardKit } from './elements'
+import { boundedResultBytes } from './task-content'
 
 export interface WorktreeCardEntry {
   slug: string
@@ -35,13 +37,18 @@ export interface WorktreeListNotice {
   content: string
 }
 
-export function worktreeListCard(opts: WorktreeListCardOpts): object {
+export function worktreeListCards(opts: WorktreeListCardOpts): object[] {
+  // A row may have two columns, a label and a button with its own text.
+  return listCardPages(opts.entries, 30, (entries, page) => worktreeListCard({ ...opts, entries }, page))
+}
+
+export function worktreeListCard(opts: WorktreeListCardOpts, page = ''): object {
   const summary = worktreeListSummary(opts)
   return {
     schema: '2.0',
     config: { update_multi: true },
     header: {
-      title: { tag: 'plain_text', content: '🌿 wt' },
+      title: { tag: 'plain_text', content: '🌿 wt' + page },
       template: worktreeListHeaderTemplate(opts.notice),
     },
     body: {
@@ -68,10 +75,10 @@ function worktreeListNoticeElement(notice: WorktreeListNotice): object {
       : 'grey'
   return {
     tag: 'markdown',
-    content: notice.content
+    content: boundedResultBytes(notice.content, 4000, text => sanitizeMarkdownForCardKit(text)
       .split('\n')
       .map(line => `<font color='${color}'>${line || ' '}</font>`)
-      .join('\n'),
+      .join('\n'), '提示过长，已截断。'),
   }
 }
 
@@ -139,9 +146,9 @@ export function worktreeNoticeCard(opts: WorktreeNoticeCardOpts): object {
       elements: [{
         tag: 'markdown',
         content: [
-          opts.status,
+          boundedResultBytes(opts.status, 8000, sanitizeMarkdownForCardKit, '提示过长，已截断。'),
           inlineCode(opts.branch),
-          ...(opts.body ? [opts.body] : []),
+          ...(opts.body ? [boundedResultBytes(opts.body, 8000, sanitizeMarkdownForCardKit, '提示过长，已截断。')] : []),
         ].join('\n'),
       }],
     },

@@ -19,17 +19,25 @@ export const SUPPORTED_CARD_ACTION_KINDS = new Set([
  * malformed callbacks must never reach business handlers. */
 export function validateCardActionAdmission(data: any): string | null {
   const value = data?.action?.value ?? {}
-  const kind = String(value.kind ?? '')
-  if (!kind) return '无效操作'
-  if (!SUPPORTED_CARD_ACTION_KINDS.has(kind)) return `不支持的操作: ${kind}`
+  const kind = value.kind
+  if (typeof kind !== 'string' || !kind.trim()) return '无效操作'
+  if (!SUPPORTED_CARD_ACTION_KINDS.has(kind)) return `不支持的操作: ${kind.slice(0, 64)}`
+  const validId = (id: unknown) => typeof id === 'string' && id.trim() !== '' && id === id.trim()
   const notification = kind === 'notify_callback' || kind === 'notify_reply' || kind === 'notify_reply_cancel'
-  if (!notification && !String(data?.context?.open_chat_id ?? '')) {
+  const chat = data?.context?.open_chat_id
+  const message = data?.context?.open_message_id
+  if ((!notification || chat) && !validId(chat)) {
     return '回调缺少 chat_id，操作未执行'
   }
-  if (!notification && !String(data?.context?.open_message_id ?? '')) {
+  if ((!notification || message) && !validId(message)) {
     return '回调缺少原卡 message_id，操作未执行'
   }
-  if (kind === 'permission' && !['allow', 'allow_always', 'deny'].includes(String(value.decision ?? ''))) {
+  if (notification && (!validId(value.notify_id)
+    || (kind === 'notify_callback' && !validId(value.button_id))
+    || (kind === 'notify_reply_cancel' && !validId(value.reply_id)))) {
+    return '通知按钮缺少有效标识，操作未执行'
+  }
+  if (kind === 'permission' && !['allow', 'allow_always', 'deny'].includes(value.decision)) {
     return '无效的权限决定，操作未执行'
   }
   return null

@@ -217,6 +217,17 @@ describe('card action identity', () => {
     }))).toBeNull()
   })
 
+  test('refuses malformed action and notification identifiers without coercion', () => {
+    expect(validateCardActionAdmission(data({ kind: ['menu'] }))).toContain('无效')
+    expect(validateCardActionAdmission(data({ kind: 'permission', decision: ['allow'] }))).toContain('权限决定')
+    expect(validateCardActionAdmission({ ...data({ kind: 'menu' }),
+      context: { open_chat_id: 'chat', open_message_id: '   ' },
+    })).toContain('message_id')
+    expect(validateCardActionAdmission(data({ kind: 'notify_reply_cancel', notify_id: 'nf' }))).toContain('通知按钮')
+    expect(validateCardActionAdmission(data({ kind: 'notify_callback', notify_id: 'nf', button_id: {} }))).toContain('通知按钮')
+    expect(validateCardActionAdmission({ action: { value: { kind: 'notify_reply', notify_id: 'nf' } } })).toBeNull()
+  })
+
   test('defers work beyond the current microtask checkpoint', async () => {
     let ran = false
     const deferred = afterCardActionAck().then(() => { ran = true })

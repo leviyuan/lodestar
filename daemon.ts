@@ -35,6 +35,7 @@ import { actionCardResponse } from './src/card-action'
 import { debugModelActionEvent, debugModelState } from './src/debug-model'
 import {
   get as getNotifyCallback,
+  notifyActionRefusal,
   markResolved as markNotifyCallbackResolved,
   recordCallbackSuccess,
   recordCallbackFailure,
@@ -745,7 +746,7 @@ function modelActionResponse(result: ModelActionResult): any {
       ? actionCardResponse(result.card)
       : { toast: { type: result.ok ? 'success' : 'error', content: result.message } },
     result.ok,
-    result.pending ? undefined : result.message,
+    result.message,
   )
   if (result.completion) response.__modelActionCompletion = result.completion
   if (result.canPresent) response.__modelActionCanPresent = result.canPresent
@@ -757,7 +758,7 @@ async function sendActionReceipt(chatId: string, text: string): Promise<void> {
     log('daemon.card_action.receipt_binding_missing')
     return
   }
-  const sent = await feishu.sendTextRaw(chatId, text)
+  const sent = await feishu.sendTextRaw(chatId, redactMemberIds(text))
   if (!sent) log('daemon.card_action.receipt_failed')
 }
 
@@ -777,25 +778,33 @@ async function publishCardActionResult(data: any, result: any): Promise<void> {
   // session actions are admission-validated and use the context id.
   const messageId = String(result?.__cardActionMessageId ?? data?.context?.open_message_id ?? '')
   const card = rawCardFromActionResult(result)
-  const businessFailure = result?.__businessOk === false && typeof result?.__businessMessage === 'string'
-    ? ` 业务失败: ${result.__businessMessage.replace(/\s+/g, ' ').trim().slice(0, 300)}。`
-    : ''
-  if (card && messageId) {
-    try {
-      await feishu.updateCard(messageId, card)
-      return
-    } catch (e) {
-      logError('daemon.card_action.original_card_update_failed', e)
-      const recovery = kind === 'temp_resume_select'
-        ? '请发送 rs 查看当前状态。'
-        : '请重新打开操作面板。'
-      await sendActionReceipt(chatId, `⚠️ ${label}已处理，但原卡更新失败。${businessFailure}${recovery}`)
-      return
-    }
-  }
   if (card) {
-    const recovery = kind === 'temp_resume_select' ? '请发送 rs 查看当前状态。' : ''
-    await sendActionReceipt(chatId, `⚠️ ${label}已处理，但回调缺少原卡 message_id，无法更新。${businessFailure}${recovery}`)
+    let failure = '回调缺少原卡 message_id'
+    if (messageId) {
+      try {
+        await feishu.updateCard(messageId, card)
+        return
+      } catch (error) {
+        logError('daemon.card_action.original_card_update_failed', error)
+        failure = formatFeishuError(error)
+      }
+    }
+    // The next ordinary message would otherwise be consumed as a model id
+    // without ever displaying the input instructions or the cancel button.
+    if (kind === 'model_custom_prompt' && result.__businessOk) {
+      const session = sessions.get(chatId)
+      const panelId = String(data.action.value.panel_id ?? '').trim()
+      if (session?.modelCustomPrompt?.panelId === panelId && session.modelCustomPrompt.cardMessageId === messageId) {
+        await session.onModelPanelCancel(panelId)
+        result.__businessOk = false
+        result.__businessMessage = '已取消等待模型名，请重新发送 md 打开面板。'
+      }
+    }
+    const outcome = result.__businessMessage || (result.__businessOk === false ? '操作失败' : '操作已处理')
+    const recovery = kind === 'temp_resume_select' ? '请发送 rs 查看当前状态。'
+      : kind === 'notify_callback' || kind === 'model_custom_prompt' || result.__modelActionCompletion ? ''
+      : '请重新打开操作面板。'
+    await sendActionReceipt(chatId, [`⚠️ ${label}原卡更新失败`, outcome, recovery, failure].filter(Boolean).join('\n'))
     return
   }
   // Push-mode notify callbacks own their two-phase visible card update. Other
@@ -899,6 +908,8 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
 })
 
 function acceptCardAction(data: any): object | Promise<object> {
+  const refusal = notifyActionRefusal(data)
+  if (refusal) return { toast: { type: 'error', content: refusal } }
   return cardActionAdmission.accept(data)
 }
 
@@ -985,16 +996,15 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
       try {
         if (!Number.isInteger(choice) || choice < 0) throw new Error('无效的菜单选项')
         await session.onUserMessage(`(menu choice ${choice + 1})`)
+        const message = `已选择第 ${choice + 1} 项`
         return withBusinessOutcome(actionCardResponse(cards.selectionResultCard({
-          title: '📋 菜单选择',
-          message: `已选择第 ${choice + 1} 项`,
-          ok: true,
-        })), true)
+          title: '📋 菜单选择', message, ok: true,
+        })), true, message)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return withBusinessOutcome(actionCardResponse(cards.selectionResultCard({
           title: '📋 菜单选择', message, ok: false,
-        })), false)
+        })), false, message)
       }
     }
     case 'provider_select': {
@@ -1073,7 +1083,7 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
     }
     case 'worktree_disband': {
       const result = await session.onWorktreeDisband(String(value.slug ?? ''))
-      return withBusinessOutcome(actionCardResponse(result.card), result.ok)
+      return withBusinessOutcome(actionCardResponse(result.card), result.ok, result.message)
     }
     case 'temp_fork_select': {
       // 外部联系人分叉时新群需要本企业群主；只比较本次回调里的两个租户字段，不记录操作者。
@@ -1082,13 +1092,13 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
       )
       return withBusinessOutcome(result.replaceCard === false
         ? { toast: { type: 'error', content: result.message } }
-        : actionCardResponse(cards.selectionResultCard({ title: '🔱 会话分叉', message: result.message, ok: result.ok })), result.ok)
+        : actionCardResponse(cards.selectionResultCard({ title: '🔱 会话分叉', message: result.message, ok: result.ok })), result.ok, result.message)
     }
     case 'temp_back_select': {
       const result = await session.onBackSelect(String(value.panel_id ?? ''), String(value.choice_id ?? ''), userId)
       return withBusinessOutcome(result.replaceCard === false
         ? { toast: { type: 'error', content: result.message } }
-        : actionCardResponse(cards.selectionResultCard({ title: '⏪ 会话回滚', message: result.message, ok: result.ok })), result.ok)
+        : actionCardResponse(cards.selectionResultCard({ title: '⏪ 会话回滚', message: result.message, ok: result.ok })), result.ok, result.message)
     }
     case 'temp_resume_select': {
       const result = await session.onResumeSelect(String(value.panel_id ?? ''), String(value.choice_id ?? ''), userId)
@@ -1193,11 +1203,9 @@ async function handleNotifyCallback(value: any, _chatId: string, userId: string)
         toast: { type: 'error', content: `保存反馈结果失败: ${e instanceof Error ? e.message : e}` },
       }, false))
     }
-    return withNotifyContext(reg, {
-      ...actionCardResponse(
-        buildNotifyCardFromReg(reg, { status: 'done', buttonId: button.id, text: button.text, operatorOpenId: userId }),
-      ),
-    })
+    return withNotifyContext(reg, withBusinessOutcome(actionCardResponse(
+      buildNotifyCardFromReg(reg, { status: 'done', buttonId: button.id, text: button.text, operatorOpenId: userId }),
+    ), true, `已记录选择「${button.text}」。`))
   }
 
   // Push mode: ACK with a toast immediately, then async drive BOTH card
@@ -1238,11 +1246,10 @@ async function pushNotifyCallbackPhase2(
 ): Promise<'complete' | 'retry' | 'unknown'> {
   try {
     // Phase 1: processing card via message.patch (after the toast ACK).
-    const processingCard = buildNotifyCardFromReg(reg, {
-      status: 'processing', buttonId: button.id, text: button.text, operatorOpenId: userId,
-    })
     try {
-      await feishu.updateCard(reg.messageId, processingCard)
+      await feishu.updateCardFailFast(reg.messageId, buildNotifyCardFromReg(reg, {
+        status: 'processing', buttonId: button.id, text: button.text, operatorOpenId: userId,
+      }))
     } catch (e) {
       logError('daemon.notify_callback.processing_card_failed', e)
     }
@@ -1295,10 +1302,12 @@ async function pushNotifyCallbackPhase2(
     } catch (e) {
       logError('daemon.notify_callback.final_card_failed', e)
       try {
-        await sendActionReceipt(
-          reg.chatId,
-          `⚠️ 通知反馈${outcome === 'retry' ? '失败且结果卡更新失败，可重新点击' : outcome === 'unknown' ? '送达状态未知且结果卡更新失败，禁止自动重试' : '已执行，但结果卡更新失败'}: ${redactMemberIds(e instanceof Error ? e.message : String(e))}`,
-        )
+        const status = outcome === 'retry'
+          ? '回调失败。原卡仍有按钮时可重新点击，否则请联系通知发起方。'
+          : outcome === 'unknown' ? '送达状态未知，请先向接收方核实，禁止自动重试。' : '反馈已送达。'
+        await sendActionReceipt(reg.chatId, [
+          `⚠️ 通知反馈「${button.text}」结果卡更新失败`, status, resolution.reply ?? resolution.detail, formatFeishuError(e),
+        ].filter(Boolean).join('\n'))
       } catch (receiptError) {
         logError('daemon.notify_callback.fallback_receipt_failed', receiptError)
       }

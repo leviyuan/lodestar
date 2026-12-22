@@ -14,6 +14,7 @@ import {
   loadCallbacks,
   findPendingReply,
   markResolved,
+  notifyActionRefusal,
   recordCallbackSuccess,
   recordCallbackFailure,
   prune,
@@ -54,6 +55,23 @@ afterEach(() => {
 })
 
 describe('notify-callbacks store', () => {
+  test('forwarded notification controls are refused before dispatch, including the separate cancel card', () => {
+    const action = (kind: string, chat?: string, message?: string) => notifyActionRefusal({
+      action: { value: { notify_id: 'nf_test1', kind } }, context: { open_chat_id: chat, open_message_id: message },
+    })
+    expect(action('notify_callback')).toContain('过期')
+    register(sampleReg({ replyState: { status: 'waiting', id: 'r', openedAt: Date.now(), promptMessageId: 'om_reply' } }))
+    for (const kind of ['notify_callback', 'notify_reply', 'notify_reply_cancel']) {
+      const messageId = kind === 'notify_reply_cancel' ? 'om_reply' : 'om_msg'
+      expect(action(kind)).toBeNull()
+      expect(action(kind, 'oc_chat', messageId)).toBeNull()
+      expect(action(kind, 'oc_other', messageId)).toContain('原通知')
+      expect(action(kind, 'oc_chat', 'om_forwarded')).toContain('原通知')
+    }
+    expect(action('notify_reply_cancel', 'oc_chat', 'om_msg')).toContain('原通知')
+    expect(action('model_page', 'oc_other', 'om_other')).toBeNull()
+  })
+
   test('register + get round-trip', () => {
     expect(get('nf_test1')).toBeUndefined()
     register(sampleReg())
@@ -138,6 +156,17 @@ describe('notify-callbacks store', () => {
     expect(removed).toBe(1)
     expect(get('nf_old')).toBeUndefined()
     expect(get('nf_new')).toBeDefined()
+  })
+
+  test('pruning cannot discard a pending callback between dispatch and confirmation', () => {
+    const now = Date.now()
+    register(sampleReg({ createdAt: now - 8 * 24 * 3600_000 }))
+    beginCallbackDispatch('nf_test1', 'approve', 'ou_user')
+    setDispatching('nf_test1')
+    expect(prune(now)).toBe(0)
+    expect(recordCallbackSuccess('nf_test1', 'approve', 'ou_user')).toEqual({ state: 'complete' })
+    clearDispatching('nf_test1')
+    expect(prune(now)).toBe(1)
   })
 
   test('only a missing store is treated as first boot; unreadable and malformed stores fail visibly', () => {

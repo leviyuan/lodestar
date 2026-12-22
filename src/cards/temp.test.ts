@@ -525,3 +525,15 @@ test('btwListCard：空列表显示占位，不伪造条目', () => {
   expect(JSON.stringify(btwListCard({ entries: [] }))).toContain('_还没有临时会话')
 })
 
+
+test('large temporary session lists split on entry boundaries after escaping', async () => {
+  const { btwListCards } = await import('./temp')
+  const entries = Array.from({ length: 431 }, (_, i) => ({
+    chatName: '项目*' + i + '🌟'.repeat(20), createdAt: null, isCurrent: false, running: false,
+    status: null, provider: null, model: null, effort: null,
+  }))
+  const pages = btwListCards({ entries }).map(page => JSON.stringify(page))
+  expect(pages.length).toBeGreaterThan(1)
+  expect(pages.every(page => Buffer.byteLength(page) < 28000)).toBe(true)
+  expect([...pages.join('').matchAll(/项目\*(\d+)🌟/g)].map(match => Number(match[1]))).toEqual(entries.map((_, i) => i))
+})

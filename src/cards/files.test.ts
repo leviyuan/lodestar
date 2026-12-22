@@ -110,3 +110,21 @@ describe('independent file cards', () => {
     expect(result.length).toBeLessThan(12000)
   })
 })
+
+test('long split filenames and diagnostics leave room for the folder button and honest totals', () => {
+  const state = snapshot()
+  state.error = '错误'.repeat(30000)
+  state.files = Array.from({ length: 12 }, (_, i) => ({
+    id: 'row' + i, path: '/private/item', name: '演示.zip', status: 'ready',
+    parts: Array.from({ length: 6 }, (_, index) => ({
+      token: 'tok', name: '_'.repeat(190) + index, url: 'https://example.test/item/' + index, bytes: 1024,
+    })),
+  }))
+  const result = JSON.stringify(fileDeliveryCard(state))
+  expect(Buffer.byteLength(result)).toBeLessThan(28000)
+  expect(result).toContain('12 个文件')
+  expect(result).toContain('其余')
+  expect(result).toContain('详情过长，已截断')
+  expect(result).toContain(state.folder!.url)
+  expect(result).toContain('https://example.test/item/5')
+})

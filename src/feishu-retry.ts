@@ -56,11 +56,12 @@ function pause(ms: number, signal?: AbortSignal): Promise<void> {
 export function isTransientFeishuError(error: unknown, options: FeishuRetryOptions = {}): boolean {
   if (!error || typeof error !== 'object') return false
   const { status, code, message } = feishuErrorDetails(error)
-  // Card Kit can return HTTP 200 for its internal server failure. Keep this
-  // observed code/message pair scoped to Card Kit; other 300xxx rejections
-  // (parameters, permissions, layout and sequence) remain permanent.
-  if (options.api === 'cardkit' && (code === 300308 || code === '300308')
-    && /^server internal error[.!]?$/i.test(message.trim())) return true
+  // A card cannot be written during an interaction. Internal errors can also
+  // arrive with HTTP 200/400. Do not generalize to layout or sequence errors.
+  if (options.api === 'cardkit') {
+    if (code === 200810) return true
+    if ((code === 300308 || code === 300120) && /^server internal error[.!]?$/i.test(message.trim())) return true
+  }
   // Drive explicitly marks 1061045 as retryable; rate limits may also use HTTP 400.
   if (code === 99991400 || code === 230020 || code === 1061045
     || (status !== undefined && TRANSIENT_HTTP_STATUS.has(status))) return true

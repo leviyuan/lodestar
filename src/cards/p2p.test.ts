@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
+import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './elements'
 import type { SysInfo } from '../sysinfo'
 import type { AccountUsage } from '../account-usage'
 
@@ -209,6 +210,40 @@ describe('1:1 read-only panel card', () => {
     expect(blocks(card)).toHaveLength(45)
     const count = (elements: any[]): number => elements.reduce((sum, element) => sum + 1 + count(element.elements ?? []), 0)
     expect(count(card.body.elements)).toBeLessThan(20)
+  })
+
+  test('large account errors do not break the whole panel or hide healthy accounts and projects', () => {
+    const failed: AccountUsage = {
+      id: 'err', label: '故障账号', usage: { state: 'network', windows: [], reason: '&错误'.repeat(6000) },
+    }
+    const card = p2pConsoleCard({ peers, sysinfo, accountUsages: [...Array(24).fill(failed), ...accountUsages], chatId: 'oc_panel' })
+    expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
+    const text = JSON.stringify(section(card, 'console_usage'))
+    expect(text).toContain('故障账号')
+    expect(text).toContain('MISS')
+    expect(text).toContain('已省略 24 条额度错误详情')
+    expect(text).toContain('DeepSeek')
+    expect(blocks(card)).toHaveLength(2)
+    expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
+  })
+
+  test('oversized sections keep full totals and explicitly omit whole rows within the serialized byte budget', () => {
+    const card = p2pConsoleCard({
+      peers: [...peers, ...Array.from({ length: 500 }, (_, i) => ({
+        name: `项目${i}`, status: 'working' as const, model: '模型😀'.repeat(6),
+      }))],
+      accountUsages: [{ ...accountUsages[0]!, label: '大'.repeat(50_000) }, ...accountUsages],
+      sysinfo: { ...sysinfo, servicesError: 'offline'.repeat(6000) },
+      notice: '部分项目已隐藏', chatId: 'oc_panel',
+    }) as any
+    expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
+    expect(card.header.subtitle.content).toBe('502 个项目运行中')
+    expect(JSON.stringify(card)).toContain('部分项目已隐藏')
+    expect(JSON.stringify(section(card, 'console_usage'))).toContain('已省略 1 项')
+    expect(JSON.stringify(section(card, 'console_usage'))).toContain('DeepSeek')
+    expect(JSON.stringify(section(card, 'console_host'))).toContain('已省略')
+    expect(JSON.stringify(section(card, 'console_projects'))).toContain('已省略')
+    expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
   })
 
   test('element ids stay within the Card Kit limit and unique', () => {

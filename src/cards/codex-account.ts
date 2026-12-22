@@ -1,5 +1,6 @@
 import type { CodexUsageTotal } from '../codex-account-usage'
 import { ELEMENTS } from './elements'
+import { diagnosticPreview } from './task-content'
 import { codexCreditsSummary, fmtResetIn, usageWindowElements } from './usage'
 import { compareCodexQuota } from '../codex-quota'
 import type { CodexAccountCandidate } from '../codex-account-scheduler'
@@ -77,7 +78,7 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
     ]))
   }
   if (view.plan || view.email) elements.push(md([view.plan?.toUpperCase(), view.email].filter(Boolean).map(value => text(value!)).join(' · ')))
-  if (view.message) elements.push(md(text(view.message)))
+  if (view.message) elements.push(md(diagnosticPreview(view.message, view.total ? 1_000 : 8_000, text)))
   if (view.resetUsage) {
     const usage = view.resetUsage
     elements.push(md(`**重置卡**　${usage.state === 'ok' && usage.resetCredits != null ? `${usage.resetCredits} 次可用` : 'MISS'}`))
@@ -106,7 +107,7 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
     ].join('\n')), muted('备注可用 default 指定设备默认账号；默认账号不可删除。')] })
   if (view.hint) elements.push(muted(view.hint))
   if (view.details) elements.push({ tag: 'collapsible_panel', expanded: false,
-    header: { title: { tag: 'plain_text', content: '查看详情' } }, elements: [md(text(view.details))] })
+    header: { title: { tag: 'plain_text', content: '查看详情' } }, elements: [md(diagnosticPreview(view.details, view.total ? 2_000 : 12_000, text))] })
   return { tag: 'collapsible_panel', element_id: ELEMENTS.codexAccountPanel, expanded: true,
     header: { title: { tag: 'plain_text', content: codexAccountSummary(view) }, background_color: `${color}-50` },
     border: { color: `${color}-100`, corner_radius: '8px' }, padding: view.phase === 'accounts' ? '8px' : '12px',
@@ -145,7 +146,7 @@ function accountRows(view: CodexAccountCardView): object[] {
       border: { color: 'grey-100', corner_radius: '8px' }, padding: '8px', vertical_spacing: '2px', elements: row })
     row.push(muted(`邮箱：${entry.email ?? 'MISS'}`))
     if (entry.emailError) row.push({ tag: 'collapsible_panel', expanded: false,
-      header: { title: { tag: 'plain_text', content: '邮箱查询错误' } }, elements: [md(text(entry.emailError))] })
+      header: { title: { tag: 'plain_text', content: '邮箱查询错误' } }, elements: [md(diagnosticPreview(entry.emailError, 1_400, text))] })
     if (entry.duplicateOf) { row.push(muted(`与「${entry.duplicateOf}」同一账号，合计只计一次`)); continue }
     if (schedule && schedule.state !== 'ready') {
       row.push(muted(schedule.state === 'exhausted' ? '⏳ 暂不可用'
@@ -153,12 +154,12 @@ function accountRows(view: CodexAccountCardView): object[] {
           : schedule.state === 'waiting' ? `⏳ 周余量 ${schedule.remaining?.toPrecision(3)} 份 · 未达 0.5 份`
           : 'MISS · 无法排序'))
       if (schedule.reason && usage.state === 'ok') row.push({ tag: 'collapsible_panel', expanded: false,
-        header: { title: { tag: 'plain_text', content: '未参与原因' } }, elements: [md(text(schedule.reason))] })
+        header: { title: { tag: 'plain_text', content: '未参与原因' } }, elements: [md(diagnosticPreview(schedule.reason, 1_400, text))] })
     }
     if (usage.state !== 'ok') {
       row.push(md(usage.state === 'no_credentials' ? '⚪ 未登录' : '⚠️ 额度 MISS'))
       if (usage.state === 'network' && usage.reason) row.push({ tag: 'collapsible_panel', expanded: false,
-        header: { title: { tag: 'plain_text', content: '查询错误' } }, elements: [md(text(usage.reason))] })
+        header: { title: { tag: 'plain_text', content: '查询错误' } }, elements: [md(diagnosticPreview(usage.reason, 1_400, text))] })
       continue
     }
     if (usage.weekly) row.push(accountUsageWindow(usage.weekly, '周'))
@@ -167,7 +168,7 @@ function accountRows(view: CodexAccountCardView): object[] {
     if (credits) row.push(md(credits))
     const activationError = view.activationErrors?.[entry.account.id]
     if (activationError) row.push({ tag: 'collapsible_panel', expanded: false,
-      header: { title: { tag: 'plain_text', content: '后台激活 MISS' } }, elements: [md(text(activationError))] })
+      header: { title: { tag: 'plain_text', content: '后台激活 MISS' } }, elements: [md(diagnosticPreview(activationError, 1_400, text))] })
   }
   if (pages > 1) elements.push(muted(`${page}/${pages} 页 · ${page < pages ? `下一页 codex-accounts ${page + 1}` : '首页 codex-accounts'}`))
   return elements

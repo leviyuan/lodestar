@@ -1237,3 +1237,141 @@ test('SDK logger drops normal chatter and excludes identities, bodies, paths and
     } finally { process.stderr.write = originalWrite }
   `)
 })
+
+test('card preparation failures stop locally and report the original cause exactly once', async () => {
+  await runIsolated(`
+    const failures = []
+    const card = { body: { elements: [{ tag: 'markdown', content: '！'.repeat(11000) }] } }
+    assert.equal(await feishu.sendCard('chat', card, error => failures.push(error)), null)
+    assert.match(failures[0].message, /30 KB/)
+    await assert.rejects(feishu.updateCard('message', card), /30 KB/)
+    for (const id of ['..', 'message/other', ' ', 'bad?query']) {
+      await assert.rejects(feishu.updateCard(id, {}), /invalid message_id/)
+      await assert.rejects(feishu.updateCardFailFast(id, {}), /invalid message_id/)
+    }
+    await assert.rejects(feishu.updateCardFailFast('message', card), /30 KB/)
+    assert.equal(await feishu.sendCard('chat', { invalid: BigInt(3) }, error => failures.push(error)), null)
+    assert.equal(failures.length, 2)
+    assert.deepEqual(delays, [])
+  `)
+})
+
+test('business rate limits honor headers over HTTP 200 and raw fallback shares the same five-per-chat window', async () => {
+  await runIsolated(`
+    const sdk = []
+    feishu.client.im.message.create = async args => feishu.client.httpInstance.request({
+      url: 'https://example.invalid/open-apis/im/v1/messages', method: 'POST', data: args.data,
+      adapter: async config => {
+        sdk.push(JSON.parse(config.data))
+        const data = sdk.length === 1 ? { code: '230020', msg: 'busy' } : { code: 0, data: { message_id: 'ok' } }
+        return { config, data, status: 200, statusText: 'OK', headers: { 'x-ogw-ratelimit-reset': '7' } }
+      },
+    })
+    globalThis.fetch = async url => String(url).includes('/tenant_access_token/')
+      ? Response.json({ code: 0, tenant_access_token: 'test-token' })
+      : Response.json({ code: 0, data: { message_id: 'raw' } })
+    for (let i = 0; i < 5; i++) assert.equal(await feishu.sendCard('chat', {}), 'ok')
+    assert.equal(sdk[0].uuid, sdk[1].uuid)
+    assert.equal(await feishu.sendTextRaw('other', 'independent'), 'raw')
+    assert.deepEqual(delays, [7000])
+    assert.equal(await feishu.sendTextRaw('chat', 'fallback'), 'raw')
+    assert.deepEqual(delays, [7000, 1000])
+  `)
+})
+
+test('long card fallbacks keep UTF-8 and chat order, stop on partial failure and reuse UUID only for retries', async () => {
+  await runIsolated(`
+    const parts = []
+    const long = 'a'.repeat(139999) + '🌙<at user_id="all">' + ('中文\\n"🌙').repeat(24000)
+    const target = feishu.neutralizeTextMentions(long)
+    const accept = data => {
+      assert.ok(Buffer.byteLength(data.content) < 150000)
+      assert.ok(JSON.parse(data.content).text.isWellFormed())
+      parts.push(data)
+      return { code: 0, data: { message_id: 'part-' + parts.length } }
+    }
+    feishu.client.im.message.create = async args => accept(args.data)
+    const receipt = feishu.sendText('chat', long)
+    const next = feishu.sendText('chat', 'next')
+    const id = await receipt
+    await next
+    assert.equal(JSON.parse(parts.pop().content).text, 'next')
+    assert.equal(id, 'part-' + parts.length)
+    assert.ok(parts.length >= 3)
+    assert.equal(parts.map(item => JSON.parse(item.content).text).join(''), target)
+    assert.equal(new Set(parts.map(item => item.uuid)).size, parts.length)
+    parts.length = 0
+    let first
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      if (!first) { first = init.body; return new Response('temporary', { status: 503 }) }
+      if (!parts.length) assert.equal(first, init.body)
+      return Response.json(accept(JSON.parse(init.body)))
+    }
+    assert.ok(await feishu.sendTextRaw('chat', long))
+    assert.equal(parts.map(item => JSON.parse(item.content).text).join(''), target)
+    assert.equal(new Set(parts.map(item => item.uuid)).size, parts.length)
+    assert.deepEqual(delays, [3000])
+    let attempts = 0
+    globalThis.fetch = async () => ++attempts === 1 ? Response.json({ code: 0, data: { message_id: 'first' } })
+      : Response.json({ code: 0, data: { message_id: ' ' } })
+    assert.equal(await feishu.sendTextRaw('chat', long), null)
+    assert.equal(attempts, 2)
+  `)
+})
+
+test('whole-card updates serialize across both patch paths, isolate different messages, and close abandoned shells', async () => {
+  await runIsolated(`
+    const calls = []
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    feishu.client.im.v1.message.patch = async args => {
+      const content = JSON.parse(args.data.content)
+      calls.push(content)
+      if (content.phase === 'pending') { await gate; return { code: 230031, msg: 'expired' } }
+      return { code: 0 }
+    }
+    const first = feishu.updateCard('same', { phase: 'pending' }).catch(error => error)
+    const final = feishu.updateCardFailFast('same', { phase: 'done' })
+    await feishu.closeUninitializedCard('other', '初始化失败 <at id=all>')
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].config.streaming_mode, false)
+    assert.doesNotMatch(calls[1].body.elements[0].content, /<at/)
+    release()
+    assert.equal((await first).code, 230031)
+    await final
+    assert.equal(calls[2].phase, 'done')
+  `)
+})
+
+test('real SDK token lookup preserves HTTP 200 diagnostics and retries only the rate-limited lookup', async () => {
+  await runIsolated(`
+    const lark = await import('@larksuiteoapi/node-sdk')
+    // im.v1.message.create is the generated SDK method, bypass the fixture's
+    // default im.message.create guard while intercepting every HTTP request.
+    feishu.client.im.message.create = feishu.client.im.v1.message.create
+    let tokens = 0, creates = 0
+    lark.defaultHttpInstance.request = async options => {
+      if (options.url.endsWith('/auth/v3/tenant_access_token/internal')) {
+        tokens++
+        if (tokens === 1) return { data: { code: 99991672, msg: 'denied' }, headers: { 'x-tt-logid': 'token-failure' } }
+        if (tokens === 2) return { data: { code: 99991400, msg: 'rate limit' }, headers: { 'retry-after': '6' } }
+        return { data: { code: 0, tenant_access_token: 'local-token', expire: 7200 }, headers: {} }
+      }
+      assert.ok(options.url.endsWith('/im/v1/messages'))
+      assert.equal(options.data.msg_type, 'interactive')
+      creates++
+      return { data: { code: 0, data: { message_id: 'om_local' } }, headers: {} }
+    }
+    let problem
+    assert.equal(await feishu.sendCard('chat', {}, error => problem = error), null)
+    assert.equal(problem.code, 99991672)
+    assert.equal(problem.logId, 'token-failure')
+    assert.equal(tokens, 1)
+    assert.equal(creates, 0)
+    assert.equal(await feishu.sendCard('chat', {}), 'om_local')
+    assert.deepEqual(delays, [60000, 6000])
+    assert.equal(tokens, 3)
+    assert.equal(creates, 1)
+  `)
+})

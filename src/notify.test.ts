@@ -14,6 +14,7 @@ import './feishu-test-mock'
 import { buildNotifyCard, handleNotifyRequest, isCrossOriginBrowserRequest, isLoopbackHostHeader, listenNotifyServer, notifyListenError, parseButtons, parseCallbackUrl, startNotifyServer } from './notify'
 import { FeishuRequestError } from './feishu-retry'
 import { ConfigError } from './config-error'
+import { CARD_JSON_MAX_BYTES, serializedCardBytes } from './cards/elements'
 
 describe('notification HTTP input', () => {
   async function invoke(chunks: Buffer[], path = '/notify', transport: Partial<NonNullable<Parameters<typeof handleNotifyRequest>[2]>> = {}) {
@@ -61,6 +62,53 @@ describe('notification HTTP input', () => {
     expect((await invoke([], '/notify/result/%ZZ')).status).toBe(400)
   })
 
+  test('rejects oversized rendered cards before uploading even when the HTTP body is small', async () => {
+    let uploaded = 0
+    for (const values of [
+      { text: '中文'.repeat(6_000) },
+      { text: '\\'.repeat(16_000) },
+      { text: '![外链](x)'.repeat(2_000) },
+      { images: Array.from({ length: 99 }, () => '/abs/file.png') },
+      { buttons: Array.from({ length: 100 }, (_, i) => ({ id: `b${i}`, text: 'A' })) },
+      { buttons: Array.from({ length: 96 }, (_, i) => ({ id: `b${i}`, text: 'A' })) },
+      { buttons: Array.from({ length: 150 }, (_, i) => ({ id: `btn${i}`, text: '选择' })) },
+    ]) {
+      const result = await invoke([Buffer.from(JSON.stringify({
+        project: 'ops', text: 'ok', images: ['/abs/file.png'], ...values,
+      }))], '/notify', { uploadImageKey: async () => { uploaded++; return 'img_test' } })
+      expect(result.status).toBe(413)
+      expect(result.body).toContain('通知未发送')
+      expect(result.body).toContain('请精简')
+      expect(result.sent).toEqual([])
+    }
+    expect(uploaded).toBe(0)
+  })
+
+  test('checks actual uploaded keys and compacts excess error detail without dropping the notification', async () => {
+    const text = '原文'.repeat(4_900)
+    const request = Buffer.from(JSON.stringify({ project: 'ops', text, images: ['/abs/file.png'] }))
+    const oversized = await invoke([request], '/notify', { uploadImageKey: async () => 'img_' + 'x'.repeat(2000) })
+    expect(oversized.status).toBe(413)
+    expect(oversized.sent).toEqual([])
+    const imageFailure = await invoke([request], '/notify', { uploadImageKey: async (_path, report) => {
+      report?.({ code: 234001, msg: '失败'.repeat(1_000), log_id: 'upload' })
+      return null
+    } })
+    expect(imageFailure.status).toBe(200)
+    expect(JSON.parse(imageFailure.body).image_errors[0].error).toContain('log_id=upload')
+    expect(serializedCardBytes(imageFailure.sent[0])).toBeLessThanOrEqual(CARD_JSON_MAX_BYTES)
+    expect(JSON.stringify(imageFailure.sent[0])).toContain('图片上传失败')
+    expect(JSON.stringify(imageFailure.sent[0])).toContain(text)
+  })
+
+  test('counts image alt and title as plain_text and admits exactly 200 tagged elements', async () => {
+    const result = await invoke([Buffer.from(JSON.stringify({
+      project: 'ops', text: 'ok', images: Array.from({ length: 98 }, () => '/abs/file.png'),
+    }))])
+    expect(result.status).toBe(200)
+    expect(JSON.stringify(result.sent[0]).match(/"tag":/g)).toHaveLength(200)
+  })
+
   test('send rejection exposes Feishu diagnostics without serializing SDK request credentials', async () => {
     const result = await invoke([Buffer.from(JSON.stringify({ project: 'ops', text: 'done' }))], '/notify', {
       sendCard: async (_chatId, _card, onFailure) => {
@@ -96,6 +144,20 @@ describe('notification HTTP input', () => {
     })
     expect(result.status).toBe(502)
     expect(result.body).toContain('code=MISS message=MISS log_id=MISS')
+  })
+
+  test('thrown upload and card API errors follow the same redacted paths as rejected results', async () => {
+    const error = new FeishuRequestError('failed', 400, 230002, undefined, 'log-1', 'error at /home/alice/file.png')
+    const request = Buffer.from(JSON.stringify({ project: 'ops', text: 'done', images: ['/home/alice/file.png'] }))
+    const image = await invoke([request], '/notify', { uploadImageKey: async () => { throw error } })
+    expect(image.status).toBe(200)
+    expect(JSON.parse(image.body).image_errors).toEqual([
+      { index: 0, src: '<path>', error: 'code=230002 message=error at <path> log_id=log-1' },
+    ])
+    expect(JSON.stringify(image.sent)).toContain('图片上传失败')
+    const card = await invoke([request], '/notify', { sendCard: async () => { throw error } })
+    expect(card.status).toBe(502)
+    expect(card.body).toBe('feishu sendCard failed: code=230002 message=error at <path> log_id=log-1')
   })
 
   test('upload diagnostics remain visible in the notification after an image upload fails', async () => {
@@ -404,6 +466,28 @@ function findButtonValues(card: any): any[] {
 }
 
 describe('buildNotifyCard', () => {
+  test('a near-limit original is sent in full, then a longer receipt retains the result and correct controls', () => {
+    const base = {
+      title: 'ops', text: '中文😀'.repeat(2_900), level: 'info' as const, notifyId: 'nf_large',
+      buttons: [{ id: 'ok', text: '确认', type: 'primary' as const }],
+    }
+    const initial = buildNotifyCard(base)
+    expect(serializedCardBytes(initial)).toBeLessThanOrEqual(CARD_JSON_MAX_BYTES)
+    expect(JSON.stringify(initial)).toContain(base.text)
+    for (const status of ['delivered', 'failed'] as const) {
+      const detail = '接收方说明' + '&'.repeat(480)
+      const card = buildNotifyCard({ ...base, resolution: {
+        status, text: '确认', buttonId: 'ok', operatorOpenId: 'ou_owner',
+        ...(status === 'delivered' ? { reply: detail } : { detail }),
+      } })
+      expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_MAX_BYTES)
+      expect(JSON.stringify(card)).toContain('通知原文过长，已截断')
+      expect(JSON.stringify(card)).toContain('接收方说明')
+      expect(JSON.stringify(card)).toContain(status === 'delivered' ? '反馈已送达' : '回调失败')
+      expect(findButtonValues(card)).toHaveLength(status === 'delivered' ? 0 : 1)
+    }
+  })
+
   test('plain card has no button row and empty config', () => {
     const card: any = buildNotifyCard({ title: 'ops', text: 'hi', level: 'info' })
     expect(card.schema).toBe('2.0')
@@ -536,6 +620,16 @@ describe('buildNotifyCard', () => {
     const md = cardBody(card).filter((e: any) => e.tag === 'markdown').map((e: any) => e.content)
     expect(md.some((c: string) => c.includes('反馈已送达'))).toBe(true)
     expect(md.some((c: string) => c === '已发布 **v1.2.3** · 提交 `abc123`')).toBe(true)
+  })
+
+  test('button labels remain literal when copied into a Markdown receipt', () => {
+    const text = '<at id=all></at> **上线**'
+    const card = buildNotifyCard({
+      title: 'ops', text: 'approve?', level: 'info',
+      resolution: { status: 'failed', text, operatorOpenId: 'ou_x', detail: 'timeout' },
+    })
+    expect(JSON.stringify(card)).not.toContain('<at id=all>')
+    expect(JSON.stringify(card)).toContain('&#60;at id=all&#62;')
   })
 
   test('failed image upload surfaces inline in red, never dropped', () => {

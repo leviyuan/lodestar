@@ -51,3 +51,10 @@ export function openApiBaseFor(domain: string | undefined): string {
 export function consoleBaseFor(domain: string | undefined): string {
   return apiBaseFor(domain)
 }
+
+/** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
+ * path segments of an authenticated request: anything else, including `.`/`..`, is
+ * refused before a request is made. */
+export function isFeishuPathId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
+}

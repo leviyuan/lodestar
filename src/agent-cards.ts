@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import * as cards from './cards'
 import { isCardCapacityFailure, type CardWriteFailure, type CardWriteResult } from './cardkit'
-import { formatFeishuError } from './feishu-errors'
+import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './cards/elements'
+import { feishuErrorDetails, formatFeishuError } from './feishu-errors'
 import type { AgentRunSnapshot } from './agent-run-types'
 import type { BgTaskEntry } from './cards/background'
 import type { AgentCardTaskKind } from './cards/task-kind'
@@ -16,6 +17,7 @@ export interface AgentCardsDeps {
   sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
   getChatTailMessageId(chatId: string): Promise<string | null>
   convertMessageToCard(messageId: string): Promise<string>
+  closeUninitializedCard?(messageId: string, reason: string): Promise<void>
   recordCardCreated(cardId: string, elementCount: number, onFailure?: (code?: number) => void): void
   getElementCount(cardId: string): number
   addElementResult(cardId: string, element: object): Promise<CardWriteResult>
@@ -43,12 +45,38 @@ interface TaskRow {
   chatId: string
   elementId: string
   element: object
+  bytes?: number
   summary: string
   kind: AgentCardTaskKind
   status: string
   terminal: boolean
   progressState?: string
   attach?: (messageId: string) => void
+}
+
+// Each snapshot is immutable. Cache its escaped size once, and allow space
+// for the shell, summary and array delimiters on shared task cards.
+const ROWS_BYTES = CARD_JSON_SAFE_BYTES - 512
+function rowBytes(row: TaskRow): number {
+  return row.bytes ??= serializedCardBytes(row.element) + 1
+}
+
+function fitsGroup(group: CardGroup, row: TaskRow): boolean {
+  let bytes = rowBytes(row)
+  for (const other of group.rows.values()) {
+    if (other.key !== row.key) bytes += rowBytes(other)
+  }
+  return bytes <= ROWS_BYTES
+}
+
+class CardCreationError extends Error {
+  readonly capacity: boolean
+  constructor(failure: unknown) {
+    super(`agent card creation failed: ${formatFeishuError(failure)}`)
+    const { code, message } = feishuErrorDetails(failure)
+    this.capacity = code === 230025 || code === 200860 || code === 300305
+      || (code === 230099 && /ErrCode:\s*(?:200860|300305)\b/i.test(message))
+  }
 }
 
 /** All carded work shares placement, capacity and streaming ownership. */
@@ -170,7 +198,7 @@ export class AgentCards {
       if (group) {
         const atTail = await this.deps.getChatTailMessageId(row.chatId) === group.messageId
         if (atTail) {
-          if (this.deps.getElementCount(group.cardId) < CARD_ROW_SOFT_LIMIT) {
+          if (this.deps.getElementCount(group.cardId) < CARD_ROW_SOFT_LIMIT && fitsGroup(group, row)) {
             const result = await this.deps.addElementResult(group.cardId, row.element)
             if (result.landed) {
               this.attach(group, row)
@@ -190,9 +218,16 @@ export class AgentCards {
         // row moves with this one to a fresh card at the tail.
         const errors: unknown[] = []
         await this.detachActive(group, errors)
-        this.detachedRows(row.chatId).set(row.key, row)
+        const moving = this.detachedRows(row.chatId)
+        moving.set(row.key, row)
         try { await this.createDetached(row.chatId) }
-        catch (error) { errors.push(error) }
+        catch (error) {
+          // This new row never owned a card. Its caller handles startup
+          // failure. Only tasks removed from a previous card need restoring.
+          moving.delete(row.key)
+          if (!moving.size) this.detached.delete(row.chatId)
+          errors.push(error)
+        }
         if (errors.length) throw combinedError(errors)
         return
       }
@@ -204,9 +239,12 @@ export class AgentCards {
     return withChatMessageOrder(row.chatId, async () => {
       let group = this.byTask.get(row.key)
       if (!group) {
-        // Durable history, a disposed card, or a row waiting for its rebuilt
-        // tail card. Keep the newest state for the row that is still detached.
-        this.updateDetached(row)
+        // A failed tail rebuild may have left no live card. A terminal or
+        // input request cannot rely on another progress event to present it.
+        // Durable history and disposed cards are never re-created.
+        if (this.updateDetached(row) && (terminal || row.status === 'needs_input')) {
+          await this.createDetached(row.chatId)
+        }
         return true
       }
       if (group.settled.has(row.key) && !allowTerminalCorrection) {
@@ -219,8 +257,9 @@ export class AgentCards {
       // 此时不能证明远端仍已关闭，即便补充结果没有改变标题和摘要。
       if (group.settled.size === group.rows.size) group.settingsJson = undefined
       const errors: unknown[] = []
-      const result = await this.deps.replaceElementResult(group.cardId, row.elementId, row.element)
-      if (!result.landed) {
+      const split = group.rows.size > 1 && !fitsGroup(group, row)
+      const result = split ? null : await this.deps.replaceElementResult(group.cardId, row.elementId, row.element)
+      if (result && !result.landed) {
         const previous = group.rows.get(row.key)
         if (progressOnly && !terminal && !row.terminal && !group.pendingSettings && !isCapacity(result)
           && previous?.status === 'running' && row.status === previous.status
@@ -229,6 +268,8 @@ export class AgentCards {
           return false
         }
         if (!isCapacity(result) || group.rows.size === 1) throw writeError('agent task row update', result)
+      }
+      if (!result?.landed) {
         // A later result can exhaust the shared card's byte capacity. Move only
         // this row, keeping every other running task attached to its own card.
         group = await this.moveRow(group, row, errors)
@@ -280,8 +321,15 @@ export class AgentCards {
       },
       body: { elements: rows.map(item => item.element) },
     }, error => { sendFailure = error })
-    if (!messageId) throw new Error(`agent card creation failed: ${formatFeishuError(sendFailure)}`)
-    const cardId = await this.deps.convertMessageToCard(messageId)
+    if (!messageId) throw new CardCreationError(sendFailure)
+    let cardId: string
+    try { cardId = await this.deps.convertMessageToCard(messageId) }
+    catch (error) {
+      if (rows.some(item => !item.terminal)) {
+        await this.deps.closeUninitializedCard?.(messageId, '⚠️ 任务卡片初始化失败，本卡已停用。')
+      }
+      throw error
+    }
     this.deps.recordCardCreated(cardId, rows.length)
     const group: CardGroup = {
       cardId, messageId, chatId: row.chatId, rows: new Map(), settled: new Set(), sealed: row.dedicated === true,
@@ -305,14 +353,36 @@ export class AgentCards {
     return true
   }
 
-  /** Rebuild every detached row as one card at the current chat tail. A failed
-   * send keeps the rows detached so the next write retries instead of losing
-   * them. */
+  /** Detached work can span several full cards. Commit each new group as
+   * soon as it lands so a later failure leaves only unsent rows pending. */
   private async createDetached(chatId: string): Promise<void> {
     const rows = this.detached.get(chatId)
     if (!rows?.size) return
-    await this.create([...rows.values()])
-    rows.clear()
+    while (rows.size) {
+      const batch: TaskRow[] = []
+      let bytes = 0
+      for (const row of rows.values()) {
+        bytes += rowBytes(row)
+        if (batch.length && (bytes > ROWS_BYTES || batch.length >= CARD_ROW_SOFT_LIMIT)) break
+        batch.push(row)
+      }
+      let group: CardGroup
+      for (;;) {
+        try { group = await this.create(batch); break }
+        catch (error) {
+          // Only a definite size rejection permits a smaller, different send.
+          if (!(error instanceof CardCreationError) || !error.capacity || batch.length === 1) throw error
+          batch.length = Math.ceil(batch.length / 2)
+        }
+      }
+      for (const row of batch) rows.delete(row.key)
+      if (rows.size) {
+        // The just-confirmed IM body already has this group's summary and
+        // streaming state. Do not block subsequent pages on a redundant PATCH.
+        this.markSealed(group)
+        if (group.settled.size === group.rows.size) await this.release(group)
+      }
+    }
     this.detached.delete(chatId)
   }
 
@@ -452,11 +522,13 @@ export class AgentCards {
       group.settingsJson = settingsJson
       group.pendingSettings = false
     }
-    if (complete && group.sealed) {
-      await this.deps.dispose(group.cardId)
-      for (const key of group.rows.keys()) {
-        if (this.byTask.get(key) === group) this.byTask.delete(key)
-      }
+    if (complete && group.sealed) await this.release(group)
+  }
+
+  private async release(group: CardGroup): Promise<void> {
+    await this.deps.dispose(group.cardId)
+    for (const key of group.rows.keys()) {
+      if (this.byTask.get(key) === group) this.byTask.delete(key)
     }
   }
 }

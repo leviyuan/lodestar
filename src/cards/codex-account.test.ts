@@ -207,3 +207,14 @@ describe('compact Codex account cards', () => {
     expect(failed).not.toContain('0 次可用')
   })
 })
+
+test('verbose upstream errors cannot crowd the account rows and command hints out of the card', () => {
+  const reason = '<上游失败>🌕'.repeat(5000)
+  const total = aggregateCodexUsage(Array.from({ length: 4 }, (_, i) => ({ ...entry(i), emailError: reason })))
+  const json = JSON.stringify(codexAccountCard({ phase: 'accounts', total, details: reason,
+    activationErrors: Object.fromEntries(total.entries.map(item => [item.account.id, reason])) }))
+  expect(Buffer.byteLength(json)).toBeLessThan(28000)
+  expect(json).toContain('详情过长，已截断')
+  expect(json).toContain('codex-login')
+  expect(json).toContain('账号 3')
+})

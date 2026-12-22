@@ -72,3 +72,17 @@ function entry(overrides: Partial<WorktreeCardEntry>): WorktreeCardEntry {
     ...overrides,
   }
 }
+
+test('large worktree lists retain every delete action on a bounded page', async () => {
+  const { worktreeListCards } = await import('./worktree')
+  const entries = Array.from({ length: 102 }, (_, i) => entry({ slug: 'feature-' + i }))
+  const pages = worktreeListCards({ projectDir: '/tmp/demo', projectName: 'demo', entries })
+  expect(pages.length).toBeGreaterThan(1)
+  const actions: string[] = []
+  for (const page of pages as any[]) {
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(28000)
+    expect(page.body.elements.length).toBeLessThanOrEqual(30)
+    for (const row of page.body.elements) actions.push(row.columns[1].elements[0].behaviors[0].value.slug)
+  }
+  expect(actions).toEqual(entries.map(item => item.slug))
+})

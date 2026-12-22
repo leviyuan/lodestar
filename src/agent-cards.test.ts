@@ -861,3 +861,113 @@ test('each project invocation owns a card in both directions while session work 
   await h.cards.update(first, true)
   expect(h.disposed.has(b.cardMessageId!)).toBe(false)
 })
+
+test('rebuilding large detached rows commits one page at a time and retries only the unsent suffix', async () => {
+  const h = harness()
+  const rows = [run('one'), run('two'), run('three')]
+  for (const row of rows) await h.cards.add(row)
+  await h.cards.prepareNewCard('chat')
+  for (const row of rows) {
+    row.workers[0]!.output = '进度🌕'.repeat(3500)
+    await h.cards.update(row)
+  }
+  const send = h.deps.sendCard
+  let attempts = 0
+  h.deps.sendCard = async (...args) => ++attempts === 2 ? null : send(...args)
+  await expect(h.cards.rebuildTailCard('chat')).rejects.toThrow('agent card creation failed')
+  expect(h.sent).toHaveLength(2)
+  await h.cards.rebuildTailCard('chat')
+  const pages = h.sent.slice(1)
+  expect(pages).toHaveLength(3)
+  expect(pages.every(page => Buffer.byteLength(JSON.stringify(page.card)) < 28000)).toBe(true)
+  expect(pages.flatMap(page => page.card.body.elements.map((el: any) => el.element_id)))
+    .toEqual(rows.map(row => agentRunElementId(row.runId)))
+  for (const row of rows) {
+    terminal(row)
+    await h.cards.update(row, true)
+    expect(h.settings.get(row.cardMessageId!).config.streaming_mode).toBe(false)
+  }
+  expect(h.disposed.has('message-2')).toBe(true)
+  expect(h.disposed.has('message-3')).toBe(true)
+})
+
+test('only an explicit IM size rejection allows subdividing an attempted rebuild', async () => {
+  for (const code of [230025, 230099, 230027]) {
+    const h = harness()
+    await h.cards.add(run('one'))
+    await h.cards.add(run('two'))
+    await h.cards.prepareNewCard('chat')
+    const send = h.deps.sendCard
+    let attempts = 0
+    h.deps.sendCard = async (...args) => {
+      if (++attempts !== 1) return send(...args)
+      args[2]?.({ code, msg: 'ErrCode: 200860' })
+      return null
+    }
+    if (code === 230027) {
+      await expect(h.cards.rebuildTailCard('chat')).rejects.toThrow('230027')
+      expect(attempts).toBe(1)
+    } else {
+      await h.cards.rebuildTailCard('chat')
+      expect(attempts).toBe(3)
+      expect(h.sent.slice(1).map(page => page.card.body.elements.length)).toEqual([1, 1])
+    }
+  }
+})
+
+test('an unconvertible streaming task shell is retired without claiming ownership or resending', async () => {
+  const h = harness()
+  const closed: string[] = []
+  h.deps.closeUninitializedCard = async id => { closed.push(id) }
+  h.deps.convertMessageToCard = async () => { throw new Error('conversion failed') }
+  const work = run('one')
+  await expect(h.cards.add(work)).rejects.toThrow('conversion failed')
+  expect(work.cardMessageId).toBeUndefined()
+  expect(closed).toEqual(['message-1'])
+  expect(h.sent).toHaveLength(1)
+})
+
+test('an input request or final result restores its detached row after a failed tail rebuild', async () => {
+  for (const done of [true, false]) {
+    const h = harness()
+    const work = run('last')
+    await h.cards.add(work)
+    await h.cards.prepareNewCard('chat')
+    const send = h.deps.sendCard
+    h.deps.sendCard = async () => null
+    await expect(h.cards.rebuildTailCard('chat')).rejects.toThrow('agent card creation failed')
+    h.deps.sendCard = send
+    if (done) terminal(work)
+    else {
+      work.status = 'needs_input'
+      work.workers[0]!.status = 'needs_input'
+      work.workers[0]!.pendingInput = { requestId: 'ask', questions: [{ id: 'question', question: '请确认', options: [] }] }
+    }
+    await h.cards.update(work, done)
+    expect(work.cardMessageId).toBe('message-2')
+    expect(h.sent[1]!.card.config.streaming_mode).toBe(!done)
+    expect(JSON.stringify(h.sent[1]!.card)).toContain(done ? '结果 last' : '请确认')
+    await h.cards.rebuildTailCard('chat')
+    expect(h.sent).toHaveLength(2)
+  }
+})
+
+test('a rejected new run does not reappear alongside the already-running rows being moved', async () => {
+  const h = harness()
+  const old = run('existing')
+  await h.cards.add(old)
+  h.tails.set('chat', 'external-message')
+  const rejected = run('not-started')
+  const send = h.deps.sendCard
+  h.deps.sendCard = async () => null
+  await expect(h.cards.add(rejected)).rejects.toThrow('agent card creation failed')
+  h.deps.sendCard = send
+  terminal(rejected)
+  await h.cards.update(rejected, true)
+  expect(h.sent).toHaveLength(1)
+  terminal(old)
+  await h.cards.update(old, true)
+  expect(h.sent).toHaveLength(2)
+  expect(h.sent[1]!.card.body.elements.map((el: any) => el.element_id)).toEqual([agentRunElementId('existing')])
+  expect(rejected.cardMessageId).toBeUndefined()
+})

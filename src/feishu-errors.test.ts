@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { feishuErrorDetails, formatFeishuError, redactMemberIds } from './feishu-errors'
+import { feishuErrorDetails, formatChatFeishuError, formatFeishuError, redactMemberIds } from './feishu-errors'
 
 test('API and card failures retain the upstream message and body log_id', () => {
   expect(formatFeishuError({ code: 300121, msg: 'Failed to replace element', error: { log_id: 'body-log' } }))
@@ -104,4 +104,10 @@ test('member ID redaction leaves chat, message and log identifiers and ordinary 
   ]) {
     expect(redactMemberIds(ordinary)).toBe(ordinary)
   }
+})
+
+test('a card failure displayed in a chat keeps API diagnostics without echoing member ids', () => {
+  const error = { code: '230001', msg: 'invalid user_id: ou_example', log_id: 'request-log' }
+  expect(formatChatFeishuError(error)).toBe('code=230001 message=invalid user_id: … log_id=request-log')
+  expect(feishuErrorDetails(error).message).toBe('invalid user_id: ou_example')
 })

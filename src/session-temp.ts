@@ -10,7 +10,7 @@
 import type { Session } from './session'
 import type { AgentProvider } from './agent-process'
 import * as feishu from './feishu'
-import { formatFeishuError, redactMemberIds } from './feishu-errors'
+import { formatChatFeishuError, redactMemberIds } from './feishu-errors'
 import { logError } from './log'
 import { INTERNAL_REQUESTER, type RequesterTenant } from './requester-tenant'
 import * as cards from './cards'
@@ -433,7 +433,7 @@ async function showTurnList(s: Session, mode: 'fork' | 'back', userOpenId: strin
   }
   if (!messageId) {
     panelMap(s).delete(panel.id)
-    await feishu.sendTextRaw(s.chatId, `❌ ${mode === 'fork' ? 'fk' : 'bk'} 列表发送失败\n${formatFeishuError(failure)}`)
+    await feishu.sendTextRaw(s.chatId, `❌ ${mode === 'fork' ? 'fk' : 'bk'} 列表发送失败\n${formatChatFeishuError(failure)}`)
   }
 }
 
@@ -495,7 +495,7 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
   }
   if (!messageId) {
     panelMap(s).delete(panel.id)
-    await feishu.sendTextRaw(s.chatId, `❌ rs 历史列表发送失败\n${formatFeishuError(failure)}`)
+    await feishu.sendTextRaw(s.chatId, `❌ rs 历史列表发送失败\n${formatChatFeishuError(failure)}`)
   }
 }
 
@@ -518,7 +518,7 @@ async function sendTempNotice(
       return messageId
     } catch (error) {
       // 原地更新失败不再补发第二张卡：最终状态和诊断以原文回执发出。
-      await feishu.sendTextRaw(s.chatId, `${fallback}\n${formatFeishuError(error)}`)
+      await feishu.sendTextRaw(s.chatId, `${fallback}\n${formatChatFeishuError(error)}`)
       return null
     }
   }
@@ -529,7 +529,7 @@ async function sendTempNotice(
   } catch (error) {
     failure = error
   }
-  if (!sentId) await feishu.sendTextRaw(s.chatId, `${fallback}\n${formatFeishuError(failure)}`)
+  if (!sentId) await feishu.sendTextRaw(s.chatId, `${fallback}\n${formatChatFeishuError(failure)}`)
   return sentId
 }
 
@@ -576,7 +576,7 @@ async function reportToParentGroup(s: Session, message: string): Promise<void> {
   } catch (error) {
     failure = error
   }
-  if (!sentId) await feishu.sendTextRaw(parentChatId, `❌ ${s.sessionName}: ${body}\n${formatFeishuError(failure)}`)
+  if (!sentId) await feishu.sendTextRaw(parentChatId, `❌ ${s.sessionName}: ${body}\n${formatChatFeishuError(failure)}`)
 }
 
 export async function runBtwCommand(
@@ -696,14 +696,16 @@ export async function runBtwListCommand(s: Session): Promise<void> {
     }
     return a.chatName.localeCompare(b.chatName)
   })
-  let messageId: string | null = null
-  let failure: unknown
-  try {
-    messageId = await feishu.sendCard(s.chatId, cards.btwListCard({ projectName, entries: list }), error => { failure = error })
-  } catch (error) {
-    failure = error
+  for (const card of cards.btwListCards({ projectName, entries: list })) {
+    let messageId: string | null = null
+    let failure: unknown
+    try { messageId = await feishu.sendCard(s.chatId, card, error => { failure = error }) }
+    catch (error) { failure = error }
+    if (!messageId) {
+      await feishu.sendTextRaw(s.chatId, `❌ bl 列表发送失败\n${formatChatFeishuError(failure)}`)
+      break
+    }
   }
-  if (!messageId) await feishu.sendTextRaw(s.chatId, `❌ bl 列表发送失败\n${formatFeishuError(failure)}`)
 }
 
 export async function runByeCommand(s: Session, userOpenId = ''): Promise<void> {
@@ -848,9 +850,9 @@ export async function onBackSelect(s: Session, panelId: string, choiceId: string
     try {
       let failure: unknown
       const messageId = await feishu.sendCard(s.chatId, cards.writeLogCard({ projectName: panel.baseName, entries: choice.writes }), error => { failure = error })
-      if (!messageId) writeLogWarning = `；文件变更记录卡发送失败: ${formatFeishuError(failure)}`
+      if (!messageId) writeLogWarning = `；文件变更记录卡发送失败: ${formatChatFeishuError(failure)}`
     } catch (error) {
-      writeLogWarning = `；文件变更记录卡发送失败: ${formatFeishuError(error)}`
+      writeLogWarning = `；文件变更记录卡发送失败: ${formatChatFeishuError(error)}`
     }
     const ok = await s.rollbackTo(choice.launch, {
       anchors: choice.seedAnchors,

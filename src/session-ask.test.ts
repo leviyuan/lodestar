@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os'
 import * as cardkit from './cardkit'
 import * as feishu from './feishu'
 import { ELEMENTS } from './cards'
-import { addTool } from './session-tools'
-import { renderPermission } from './session-permission'
+import { addTool, completeTool } from './session-tools'
+import { onPermissionDecision, paintPermission, renderPermission } from './session-permission'
 import { onAskAnswer, onAskMessageAnswer, refreshPendingAsks } from './session-ask'
 import { __setStoreFileForTest, get, register, setReplyState } from './notify-callbacks'
 import type { Session } from './session'
@@ -50,7 +50,7 @@ function harness(provider: 'codex' | 'claude' | 'dsh') {
       cardId: 'card_ask', messageId: 'om_turn', userOpenId: 'ou_owner', provider,
       toolCount: 0, toolByUseId: new Map(), toolBatches: new Map(), openBatchI: null,
     },
-    maybeMidTurnRotate: () => {}, startWorkingFooter: () => {},
+    maybeMidTurnRotate: () => {}, startWorkingFooter: () => {}, startThinkingFooter: () => {}, hasPendingAgentTool: () => false,
     proc: { provider, sendPermissionResponse: (requestId: string, decision: string, options: any) => {
       answers.push({ requestId, decision, options })
     } },
@@ -80,6 +80,138 @@ function endReply() {
 const flushAnnouncements = () => new Promise<void>(resolve => setImmediate(resolve))
 
 describe('question presentation and backend handshakes', () => {
+  test('a rejected question remains answerable in chat and queued questions wait their turn', async () => {
+    const h = harness('claude')
+    const add = spyOn(cardkit, 'addElementChecked').mockResolvedValue(false)
+    const replace = spyOn(cardkit, 'replaceElementChecked').mockResolvedValue(false)
+    restore.push(() => add.mockRestore(), () => replace.mockRestore())
+    h.add('first', '选择区域')
+    h.add('second', '选择环境')
+    await flushAnnouncements()
+    expect(sentRawTexts).toHaveLength(1)
+    expect(sentRawTexts[0]).toContain('选择区域')
+    expect(sentRawTexts[0]).toContain('· A')
+    expect(sentRawTexts[0]).toContain('· B')
+    expect(sentRawTexts[0]).toContain('请直接在群里回复答案')
+    refreshPendingAsks(h.s)
+    await flushAnnouncements()
+    expect(sentRawTexts).toHaveLength(1)
+    await onAskMessageAnswer(h.s, 'A', 'ou_owner', 'om_answer')
+    await flushAnnouncements()
+    expect(sentRawTexts.filter(text => text.includes('选择环境'))).toHaveLength(1)
+    expect(sentRawTexts.filter(text => text.includes('请勿重复提交'))).toHaveLength(1)
+    expect(h.answers).toHaveLength(1)
+    expect(h.answers[0]!.options.updatedInput.answers).toEqual({ '选择区域': 'A' })
+  })
+
+  test('a delayed failure cannot overwrite a more recent question or send the stale prompt', async () => {
+    const h = harness('codex')
+    let release!: () => void
+    const wait = new Promise<boolean>(resolve => { release = () => resolve(false) })
+    const replace = spyOn(cardkit, 'replaceElementChecked').mockReturnValueOnce(wait).mockResolvedValue(true)
+    restore.push(() => replace.mockRestore())
+    const input = { questions: ['地点', '时间', '人数'].map(question => ({ question, options: [{ label: 'A' }] })) }
+    addTool(h.s, 'several', 'AskUserQuestion', input)
+    await onAskAnswer(h.s, 'several', 0, 0, 'ou_owner')
+    await onAskAnswer(h.s, 'several', 1, 0, 'ou_owner')
+    release()
+    await flushAnnouncements()
+    expect(sentRawTexts).toHaveLength(0)
+    expect(replace).toHaveBeenCalledTimes(2)
+  })
+
+  test('a question invisible on both channels is declined so further messages are not mistaken for answers', async () => {
+    const h = harness('dsh')
+    const add = spyOn(cardkit, 'addElementChecked').mockResolvedValue(false)
+    const send = spyOn(feishu, 'sendTextRaw').mockResolvedValue(null)
+    restore.push(() => add.mockRestore(), () => send.mockRestore())
+    h.add('invisible', '选择区域')
+    await flushAnnouncements()
+    expect(h.answers.map(answer => answer.decision)).toEqual(['deny'])
+    expect(h.s.pendingPermissions.size).toBe(0)
+    expect(h.s.pendingAsks.size).toBe(0)
+    expect(panels.get(ELEMENTS.tool(0)).header.title.content).toBe('❌ 提问已取消')
+  })
+
+  test('an invisible question releases chat input even if the backend cannot accept the denial', async () => {
+    const h = harness('dsh')
+    const add = spyOn(cardkit, 'addElementChecked').mockResolvedValue(false)
+    const send = spyOn(feishu, 'sendTextRaw').mockResolvedValue(null)
+    restore.push(() => add.mockRestore(), () => send.mockRestore())
+    h.s.proc!.sendPermissionResponse = () => { throw new Error('backend closed') }
+    h.add('invisible', '选择区域')
+    await flushAnnouncements()
+    expect(h.s.pendingAsks.size).toBe(0)
+    expect(h.s.pendingPermissions.size).toBe(0)
+    expect(JSON.stringify(panels.get(ELEMENTS.tool(0)))).toContain('拒绝请求也未送达')
+  })
+
+  test('a cancelled question loses its buttons and releases the next question, with no synthetic response', async () => {
+    const h = harness('dsh')
+    h.add('first', '选择区域')
+    h.add('second', '选择环境')
+    completeTool(h.s, 'first', 'Question cancelled', true)
+    await flushAnnouncements()
+    expect(h.answers).toHaveLength(0)
+    expect(h.s.pendingPermissions.has('permission_first')).toBe(false)
+    expect(h.s.pendingAsks.has('first')).toBe(false)
+    expect(panels.get(ELEMENTS.tool(0)).header.title.content).toBe('❌ 提问已取消')
+    expect(JSON.stringify(panels.get(ELEMENTS.tool(0)))).not.toContain('interactive_container')
+    expect(JSON.stringify(panels.get(ELEMENTS.tool(1)))).toContain('interactive_container')
+  })
+
+  test('a missing options array means a text question while an invalid question is never allowed with empty answers', async () => {
+    const h = harness('dsh')
+    const input = { questions: [{ question: '备注' }] }
+    addTool(h.s, 'free', 'AskUserQuestion', input)
+    renderPermission(h.s, { request_id: 'free', tool_use_id: 'free', tool_name: 'AskUserQuestion', input })
+    await onAskMessageAnswer(h.s, '说明', 'ou_owner', 'om_reply')
+    expect(h.answers[0]!.options.updatedInput.answers).toEqual({ '备注': '说明' })
+    addTool(h.s, 'broken', 'AskUserQuestion', { questions: [null] })
+    renderPermission(h.s, { request_id: 'broken', tool_use_id: 'broken', tool_name: 'AskUserQuestion', input: {} })
+    expect(h.answers.map(answer => answer.decision)).toEqual(['allow', 'deny'])
+    expect(h.s.pendingAsks.size).toBe(0)
+  })
+
+  function requestApproval(s: Session): void {
+    const input = { command: 'echo OK' }
+    s.currentTurn!.toolByUseId.set('tool', { name: 'Bash', input, i: 1 })
+    renderPermission(s, { request_id: 'request', tool_use_id: 'tool', tool_name: 'Bash', input })
+  }
+
+  test('an approval with no visible buttons is denied once and clears the blocked state', async () => {
+    const h = harness('codex')
+    const replace = spyOn(cardkit, 'replaceElementChecked').mockResolvedValue(false)
+    restore.push(() => replace.mockRestore())
+    requestApproval(h.s)
+    await flushAnnouncements()
+    expect(h.answers).toEqual([{ requestId: 'request', decision: 'deny', options: { denyMessage: '飞书未能显示审批按钮' } }])
+    expect(h.s.pendingPermissions.size).toBe(0)
+    expect(h.s.status).toBe('working')
+    expect(sentRawTexts.join('\n')).toContain('已拒绝本次')
+    expect((await onPermissionDecision(h.s, 'request', 'allow', 'ou_owner')).ok).toBe(false)
+    expect(h.answers).toHaveLength(1)
+  })
+
+  test.each([true, false])('a failed approval write cannot reject an approval visible on another page (old page succeeded=%s)', async oldLanded => {
+    const h = harness('codex')
+    const replace = spyOn(cardkit, 'replaceElementChecked').mockResolvedValue(oldLanded)
+    const add = spyOn(cardkit, 'addElementChecked').mockResolvedValue(!oldLanded)
+    restore.push(() => replace.mockRestore(), () => add.mockRestore())
+    let release!: () => void
+    h.s.currentTurn!.rotating = new Promise<void>(resolve => { release = resolve })
+    requestApproval(h.s)
+    await flushAnnouncements()
+    h.s.currentTurn!.cardId = 'next_page'
+    paintPermission(h.s, 'request', ELEMENTS.footer)
+    release()
+    await flushAnnouncements()
+    expect(h.answers).toHaveLength(0)
+    expect(h.s.pendingPermissions.size).toBe(1)
+    expect((await onPermissionDecision(h.s, 'request', 'allow', 'ou_owner')).ok).toBe(true)
+    expect(h.answers.map(answer => answer.decision)).toEqual(['allow'])
+  })
+
   test('a blocked-answer notice failure retains Feishu diagnostics without submitting the answer', async () => {
     const h = harness('codex')
     startReply()

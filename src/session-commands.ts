@@ -1,6 +1,6 @@
 import type { Session } from './session'
 import * as feishu from './feishu'
-import { formatFeishuError } from './feishu-errors'
+import { formatChatFeishuError } from './feishu-errors'
 import { logError } from './log'
 import { diagnosticIdLabel, messageOf } from './session-util'
 import type { RequesterTenant } from './requester-tenant'
@@ -194,15 +194,23 @@ export async function runCommand(
           ? await s.openStatusCard('hi', s.withModelAndAccount(`🚀 启动 ${backend}`, null))
           : null
         let lastStatus = s.withModelAndAccount(`🚀 启动 ${backend}`, null)
-        const ok = needsStart
-          ? await s.start({
+        let ok = true
+        if (needsStart) {
+          try {
+            ok = await s.start({
               announce: !statusCard,
               onStatus: status => {
                 lastStatus = status
                 s.setStatusCard(statusCard, status)
               },
             })
-          : true
+          } catch (error) {
+            if (!statusCard) throw error
+            logError('session-commands: hi start failed', error)
+            await s.closeStatusCard(statusCard, `❌ 启动失败：${messageOf(error)}`)
+            return true
+          }
+        }
         if (!ok) {
           await s.closeStatusCard(statusCard, lastStatus.startsWith('❌') ? lastStatus : '❌ 启动失败')
           return true
@@ -210,11 +218,11 @@ export async function runCommand(
         if (s.proc?.turnRetry?.reason === 'quota') {
           const waiting = s.withModelAndAccount('⏳ 等待额度恢复 · 可用后自动启动，stop 可取消', s.proc)
           if (statusCard) await s.closeStatusCard(statusCard, waiting)
-          else {
+          else if (!needsStart) { // 冷启动没有状态卡时，start({ announce: true }) 已发出等待提示。
             const { codexAccountCard } = await import('./cards/codex-account')
             let failure: unknown
             if (!await feishu.sendCard(s.chatId, codexAccountCard({ phase: 'checking', title: '等待额度', message: waiting }), error => { failure = error })) {
-              throw new Error(`额度等待卡片发送失败\n${formatFeishuError(failure)}`)
+              throw new Error(`额度等待卡片发送失败\n${formatChatFeishuError(failure)}\n${waiting}`)
             }
           }
           return true

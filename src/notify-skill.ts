@@ -69,16 +69,22 @@ Body (JSON):
 | \`title\` |   | Card header, defaults to \`project\` |
 | \`level\` |   | \`info\` (blue, default) / \`warn\` (yellow) / \`error\` (red) |
 | \`images\` |   | Array of local image paths \`["/abs/a.png"]\` — uploaded to the chat platform and embedded above the text (failed uploads surface inline in red, never dropped silently) |
-| \`buttons\` |   | Array of \`{id, text, type?}\` — renders one button per row (vertical stack, any count). \`id\`: \`^[A-Za-z0-9_-]{1,64}$\`, unique. \`text\`: ≤ 64 chars (a short phrase is fine — each button owns its full row). \`type\`: \`default\` / \`primary\` / \`danger\` (default \`default\`). |
+| \`buttons\` |   | Array of \`{id, text, type?}\` — renders one button per row. \`id\`: \`^[A-Za-z0-9_-]{1,64}$\`, unique. \`text\`: ≤ 64 chars (a short phrase is fine — each button owns its full row). \`type\`: \`default\` / \`primary\` / \`danger\` (default \`default\`). |
 | \`allow_reply\` |   | Boolean, default false. Selects the custom text reply type; cannot be combined with nonempty \`buttons\`. Only this type has a fixed 「回复」 button at the bottom. Clicking sends a separate 「等待用户输入」 card; the clicker's next text in that conversation is returned to the caller. |
 | \`callback\` |   | Optional loopback HTTP URL (e.g. \`http://127.0.0.1:9999/hook\`) — **push mode**: the daemon POSTs the button choice or submitted text here. Must be \`http://\` on \`127.0.0.1\` / \`localhost\` / \`::1\`. Omit for **pull mode** (see below). |
 
 Response: \`200 {ok, message_id, notify_id?, image_errors?}\` (notify_id returned
 when buttons are present or allow_reply is true) / \`400\` bad params / \`404\` project not
-bound to a conversation / \`413\` JSON body exceeds 4 MiB / \`502\` Feishu / Lark API rejected.
+bound to a conversation / \`502\` Feishu / Lark API rejected.
+A \`413\` means no card was sent. The request body must fit 4 MiB and the rendered
+card must fit 30 KiB and 200 components, including images and buttons. Shorten
+the message or reduce the number of images or buttons before retrying.
 \`image_errors\` (\`[{index, src, error}]\`, \`index\` = position in \`images\`) lists images that
 failed to upload; the card itself was sent and shows them in red, so do not resend it. Paths,
 emails and IM ids in \`src\` / \`error\` are redacted.
+If a \`500\` response includes \`sent:true\`, the card was delivered but the interaction
+could not be saved. Do not resend it. Report the failure and keep the returned
+\`notify_id\` for polling. The interaction may stop working after a restart.
 
 \`GET /notify/result/<notify_id>\` — pull the verdict with no callback
 server: \`{notify_id, project, message_id, resolved, unknown, button?,

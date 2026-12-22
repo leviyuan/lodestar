@@ -14,16 +14,18 @@ import {
   type AgentReasoningEffort,
 } from './agent-process'
 import * as cards from './cards'
+import { cardPageRows, serializedCardBytes, CARD_JSON_MAX_BYTES } from './cards/elements'
 import * as cardkit from './cardkit'
 import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
 import { messageOf, type ModelActionResult } from './session-util'
-import { formatFeishuError } from './feishu-errors'
+import { formatChatFeishuError } from './feishu-errors'
 
 export interface ModelPanelState {
   models: cards.ModelChoice[]
   messageId?: string
   catalog?: cards.ModelChoice[]
+  pages?: cards.ModelChoice[][]
   sourceId?: string
   mode?: 'select' | 'add'
   editable?: boolean
@@ -218,7 +220,7 @@ export async function showModelPanel(s: Session): Promise<void> {
   }), failure => { sendFailure = failure })
   if (!messageId) {
     s.modelPanels.delete(panelId)
-    await feishu.sendTextRaw(s.chatId, `❌ 模型面板发送失败：${formatFeishuError(sendFailure)}`)
+    await feishu.sendTextRaw(s.chatId, `❌ 模型面板发送失败：${formatChatFeishuError(sendFailure)}`)
   } else {
     const panel = s.modelPanels.get(panelId)
     if (panel) panel.messageId = messageId
@@ -324,27 +326,26 @@ export async function onProviderSelect(
 export async function onModelPage(s: Session, panelId: string, sourceId: string, page: number): Promise<ModelActionResult> {
   const panel = s.modelPanels.get(panelId)
   if (!panel?.catalog || panel.sourceId !== sourceId) return { ok: false, message: '模型面板已失效，请重新发送 model' }
-  const totalPages = Math.max(1, Math.ceil(panel.catalog.length / MODEL_PAGE_SIZE))
+  const currentModel = s.currentModelLabel()
+  const currentEffort = s.currentEffortLabel()
+  const allowCustom = !s.tokenSource(sourceId)?.relaySiteId
+  const render = (models: cards.ModelChoice[], index: number, totalPages: number) => cards.modelSelectionCard({
+    sessionName: s.sessionName, panelId, currentModel, currentEffort, models, sourceId,
+    editable: panel.editable, allowCustom, mode: panel.mode,
+    ...(totalPages > 1 ? { pagination: { sourceId, page: index, totalPages } } : {}),
+  })
+  // Size the actual callback payloads (including efforts) and reserve both
+  // navigation buttons. Keep the resulting boundaries for this snapshot.
+  panel.pages ??= cardPageRows(panel.catalog, MODEL_PAGE_SIZE, rows => render(rows, 1, 3))
+  const totalPages = panel.pages.length
   if (!Number.isInteger(page) || page < 0 || page >= totalPages) return { ok: false, message: '模型页码无效' }
-  panel.models = panel.catalog.slice(page * MODEL_PAGE_SIZE, (page + 1) * MODEL_PAGE_SIZE)
+  const models = panel.pages[page]!
+  const card = render(models, page, totalPages)
+  if (serializedCardBytes(card) > CARD_JSON_MAX_BYTES) return { ok: false, message: '模型信息过长，无法显示这一页。' }
+  panel.models = models
   panel.page = page
   panel.totalPages = totalPages
-  return {
-    ok: true,
-    message: '',
-    card: cards.modelSelectionCard({
-      sessionName: s.sessionName,
-      panelId,
-      currentModel: s.currentModelLabel(),
-      currentEffort: s.currentEffortLabel(),
-      models: panel.models,
-      sourceId,
-      editable: panel.editable,
-      allowCustom: !s.tokenSource(sourceId)?.relaySiteId,
-      mode: panel.mode,
-      ...(totalPages > 1 ? { pagination: { sourceId, page, totalPages } } : {}),
-    }),
-  }
+  return { ok: true, message: '', card }
 }
 
 /** 可编辑来源的完整候选目录；不接受回调自行传入候选项或来源。 */
@@ -470,10 +471,7 @@ export async function consumeModelCustomMessage(
         panel,
         { notifyCardFailure: false, onFailure: failure => { replaceFailure = failure } },
       )
-      if (!replaced) throw new Error(`model panel replace rejected: ${formatFeishuError(replaceFailure)}`)
-      let settingsFailure: unknown
-      closed = await cardkit.patchSettingsChecked(cardId, { config: { streaming_mode: false } }, failure => { settingsFailure = failure })
-      if (!closed) throw new Error(`model panel streaming-off rejected: ${formatFeishuError(settingsFailure)}`)
+      if (!replaced) throw new Error(`model panel replace rejected: ${formatChatFeishuError(replaceFailure)}`)
     } catch (e: any) {
       logError('session-model: card update failed', e)
       cardFailures.push(messageOf(e))
@@ -482,20 +480,18 @@ export async function consumeModelCustomMessage(
         // A failed replace can happen after CardKit reopened an expired static
         // card. Always make one checked close attempt, but only tombstone the
         // local state after streaming-off is confirmed.
-        if (!closed) {
-          try {
-            let settingsFailure: unknown
-            closed = await cardkit.patchSettingsChecked(cardId, { config: { streaming_mode: false } }, failure => { settingsFailure = failure })
-            if (!closed) cardFailures.push(`model panel streaming-off rejected: ${formatFeishuError(settingsFailure)}`)
-          } catch (e: any) {
-            logError('session-model: streaming close retry failed', e)
-            cardFailures.push(formatFeishuError(e))
-          }
+        try {
+          let settingsFailure: unknown
+          closed = await cardkit.patchSettingsChecked(cardId, { config: { streaming_mode: false } }, failure => { settingsFailure = failure })
+          if (!closed) cardFailures.push(`model panel streaming-off rejected: ${formatChatFeishuError(settingsFailure)}`)
+        } catch (e: any) {
+          logError('session-model: streaming close failed', e)
+          cardFailures.push(formatChatFeishuError(e))
         }
         if (replaced && closed) {
           try { await cardkit.dispose(cardId) }
           catch (e: any) { logError('session-model: card disposal failed', e) }
-        }
+        } else cardkit.disposeLater(cardId)
       }
     }
     return replaced && closed

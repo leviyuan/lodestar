@@ -602,7 +602,9 @@ function renderDetailBody(t: BgTaskEntry): string {
   // 字节按原文计，清洗时的转义会让它变大，说明与最近动作也不在预算内：整块超过上限时结果让出超出的部分，
   // 一行任务总能单独放进一张卡（约 30 KB）。
   const over = cardJsonBytes(content) - TASK_PANEL_MAX_BYTES
-  return over > 0 && resultBytes > TASK_MIN_PREVIEW_BYTES ? body(Math.max(TASK_MIN_PREVIEW_BYTES, resultBytes - over)) : content
+  if (over <= 0) return content
+  const reduced = body(Math.max(TASK_MIN_PREVIEW_BYTES, resultBytes - over))
+  return boundedResultBytes(reduced, TASK_PANEL_MAX_BYTES, undefined, '任务详情过长，已截断。')
 }
 
 export function backgroundTaskSummary(t: BgTaskEntry): string {

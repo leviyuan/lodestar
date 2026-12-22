@@ -71,6 +71,8 @@ import { recordClaudeSessionAccount } from './claude-session-accounts'
 import { enrollClaudeAccount } from './claude-account-selection'
 import { countActiveClaudeSessions } from './session-activity'
 import { codexAccountCard } from './cards/codex-account'
+import { consoleProjectContent, consoleUnifiedUsageContent } from './cards/console'
+import { accountUsageError } from './cards/account-usage'
 import {
   claudeTranscriptPath,
   type BgTaskStartedEvent,
@@ -82,7 +84,7 @@ import * as cardkit from './cardkit'
 import * as cards from './cards'
 import * as feishu from './feishu'
 import { withChatMessageOrder } from './chat-message-order'
-import { formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
+import { formatChatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { formatLogDiagnostic, log, logError, logDiagnostic } from './log'
 import { MANAGED_CLAUDE_PLUGIN_DIR } from './paths'
 import { RestartContinuationQuotaWaitError } from './daemon-session-recovery'
@@ -285,6 +287,11 @@ function timedStatus(status: string, startedAt: number): string {
   return `${status} (${liveElapsed(Date.now() - startedAt, liveElapsedMode()).label})`
 }
 
+/** 状态可能含上游原文。保留计时档位（如 <30s）的字面写法；数字不能作为标签名。 */
+function statusMarkdown(text: string): string {
+  return cards.sanitizeMarkdownForCardKit(text).replace(/&lt;(?=\d+[sm]\))/g, '<')
+}
+
 /** The Codex subscription account a live process actually runs on. Null for everything else: API relay
  * processes are never bound to an account, and a process still choosing one or waiting for quota has no
  * settled account to show. Never the chat's next-start selection. */
@@ -296,8 +303,8 @@ function liveCodexAccount(proc: AgentProcess): string | null {
 
 function cardFailureDetails(failures: cardkit.CardWriteFailure[]): string {
   return failures.length
-    ? failures.map(failure => `${failure.operation}: ${formatFeishuError(failure)}`).join('\n')
-    : formatFeishuError(undefined)
+    ? failures.map(failure => `${failure.operation}: ${formatChatFeishuError(failure)}`).join('\n')
+    : formatChatFeishuError(undefined)
 }
 
 /** One upstream outage can reject every tool on a card. Item IDs, request
@@ -408,7 +415,7 @@ export class Session {
    *  result 纯文本兜底。区别于 openingTurn(仅开卡 await 窗口)。后端这一轮仍在跑:
    *  新消息排队、stop 打断它(stopCardlessTurn)、cm 拒绝,与有卡的轮次一致。 */
   bgResumeCardless = false
-  pendingPermissions = new Map<string, { toolUseId: string; permissionSuggestions?: unknown }>()
+  pendingPermissions = new Map<string, { toolUseId: string; permissionSuggestions?: unknown; displayed?: boolean }>()
   /** Open AskUserQuestion tool calls — keyed by tool_use_id. Codex and
    * Claude both route AskUserQuestion through the can_use_tool flow;
    * we have to thread the permission `requestId` through here so the
@@ -438,6 +445,10 @@ export class Session {
     /** Send a phone notification only when this ask becomes answerable. */
     announced?: boolean
     announcementVersion?: number
+    /** 问题卡和续卡使用同一份问答状态，只有最新一次写入失败才需要文字提示。 */
+    panelVersion?: number
+    textPromptIdx?: number
+    displayedIdx?: number
   }>()
   /** Thread-scoped goal reported by Codex app-server. Pure progress
    * accounting updates refresh this snapshot without adding card elements;
@@ -1253,7 +1264,7 @@ export class Session {
     return {
       tag: 'markdown',
       element_id: cards.ELEMENTS.footer,
-      content: content.trim() || ' ',
+      content: statusMarkdown(content.trim()) || ' ',
     }
   }
 
@@ -1633,7 +1644,7 @@ export class Session {
     }
     logDiagnostic('session: model refusal notice card failed')
     await feishu.sendTextRaw(this.chatId,
-      `${cards.modelRefusalNoticeText(notice)}\n（提醒卡发送失败，改发文字：${formatFeishuError(failure)}）`)
+      `${cards.modelRefusalNoticeText(notice)}\n（提醒卡发送失败，改发文字：${formatChatFeishuError(failure)}）`)
   }
 
   /** 原生降级通知 uuid → 已发提醒卡的 message_id，供后续撤回它的通知原地改写；只留最近几条。 */
@@ -1657,21 +1668,22 @@ export class Session {
     const card = cards.statusCard({
       sessionName: this.sessionName,
       title,
-      status: timedStatus(initialStatus, startedAt),
+      status: statusMarkdown(timedStatus(initialStatus, startedAt)),
       template,
     })
     let sendFailure: unknown
     const messageId = await feishu.sendCard(this.chatId, card, error => { sendFailure = error })
     if (!messageId) {
       logDiagnostic('session: status card send failed')
-      await feishu.sendTextRaw(this.chatId, `❌ 创建状态卡片失败: ${title}\n${formatFeishuError(sendFailure)}`)
+      await feishu.sendTextRaw(this.chatId, `❌ 创建状态卡片失败: ${title}\n${formatChatFeishuError(sendFailure)}`)
       return null
     }
     let cardId: string
     try { cardId = await cardkit.convertMessageToCard(messageId) }
     catch (e) {
       logError('session: status card id_convert failed', e)
-      await feishu.sendTextRaw(this.chatId, `❌ 状态卡片初始化失败: ${title}\n${formatFeishuError(e)}`)
+      await feishu.closeUninitializedCard(messageId, `❌ 状态卡片初始化失败：${title}`)
+      await feishu.sendTextRaw(this.chatId, `❌ 状态卡片初始化失败: ${title}\n${formatChatFeishuError(e)}`)
       return null
     }
     cardkit.recordCardCreated(cardId, 1)
@@ -1696,26 +1708,40 @@ export class Session {
     const elapsed = handle.timer.elapsedSec()
     const content = cards.statusCardContent(handle.title, `${finalStatus} (${cards.formatDuration(elapsed)})`)
     await cardkit.flush(handle.cardId)
+    const result = await this.settleTerminalCard(handle.cardId, content,
+      cards.streamingOffSettings({ durationSec: elapsed, suffix: finalStatus }))
+    if (!result.ok) {
+      logError('session: status card terminal transaction incomplete', result.detail)
+      await feishu.sendTextRaw(this.chatId, `⚠️ 状态卡片终态写入失败 (${result.detail})：${finalStatus}\n${cardFailureDetails(result.failures)}`)
+    } else if (result.shortened) {
+      await feishu.sendTextRaw(this.chatId, `状态卡片空间不足，完整结果如下。\n${content}`)
+    }
+  }
+
+  /** 终态页脚和关闭设置各自只在飞书明确拒绝大小（200860）时换短文案一次。
+   * 禁止删正文腾空间。若仍未落地，保留原诊断与可修复状态，并安排到期回收。 */
+  private async settleTerminalCard(
+    cardId: string, footer: string | null, settings: object,
+    short = { footer: '结果见消息', summary: '已收尾' },
+  ) {
     const failures: cardkit.CardWriteFailure[] = []
     const onFailure = (failure: cardkit.CardWriteFailure) => { failures.push(failure) }
-    const footerLanded = await cardkit.replaceElementChecked(
-      handle.cardId,
-      cards.ELEMENTS.footer,
-      this.footerElement(content),
-      { onFailure },
-    )
-    cardkit.cancelSummary(handle.cardId)
-    const settingsLanded = await cardkit.patchSettingsChecked(handle.cardId, cards.streamingOffSettings({
-      durationSec: elapsed,
-      suffix: finalStatus,
-    }), onFailure)
-    if (footerLanded && settingsLanded) {
-      await cardkit.dispose(handle.cardId)
-    } else {
-      const detail = `footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'}`
-      logError('session: status card terminal transaction incomplete', detail)
-      await feishu.sendTextRaw(this.chatId, `⚠️ 状态卡片终态写入失败 (${detail})：${finalStatus}\n${cardFailureDetails(failures)}`)
+    const writeFooter = (text: string) => cardkit.replaceElementChecked(
+      cardId, cards.ELEMENTS.footer, this.footerElement(text), { notifyCardFailure: false, onFailure })
+    let footerLanded = footer === null || await writeFooter(footer)
+    const shortened = !footerLanded && failures.at(-1)?.code === 200860
+    if (shortened) footerLanded = await writeFooter(short.footer)
+    // 先清掉尚未发出的中间摘要，避免旧进度覆盖终态。
+    cardkit.cancelSummary(cardId)
+    const footerFailures = failures.length
+    let settingsLanded = await cardkit.patchSettingsChecked(cardId, settings, onFailure)
+    if (!settingsLanded && failures.length > footerFailures && failures.at(-1)?.code === 200860) {
+      settingsLanded = await cardkit.patchSettingsChecked(cardId, cards.streamingOffSettings({ suffix: short.summary }), onFailure)
     }
+    const ok = footerLanded && settingsLanded
+    if (ok) await cardkit.dispose(cardId)
+    else cardkit.disposeLater(cardId)
+    return { ok, shortened, failures, detail: `footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'}` }
   }
 
   private async runLifecycle<T>(_label: string, operation: () => Promise<T>): Promise<T> {
@@ -2127,7 +2153,8 @@ export class Session {
         let failure: unknown
         const sent = await feishu.sendCard(this.chatId, codexAccountCard({ phase: 'warning', title: '需要登录',
           hint: '默认：codex-login · 额外：codex-login 备注' }), error => { failure = error })
-        if (!sent) throw new Error(`Codex 登录引导卡片发送失败：${formatFeishuError(failure)}`)
+        if (!sent) await feishu.sendTextRaw(this.chatId,
+          `❌ Codex 未登录，请发送 codex-login 或 codex-login 备注。\n登录引导卡片发送失败：${formatChatFeishuError(failure)}`)
       }
       return false
     }
@@ -2255,8 +2282,13 @@ export class Session {
       this.startedAt = Date.now()
       this.opts.onLifecycleChange?.()
       report?.(this.withModelAndAccount('⏳ 账号额度用尽 · 自动等待恢复，可用后继续', proc))
-      if (announce) await feishu.sendCard(this.chatId, codexAccountCard({ phase: 'checking', title: '等待额度恢复',
-        message: '额度恢复后自动继续', hint: 'stop 可取消等待' }))
+      if (announce) {
+        let failure: unknown
+        const sent = await feishu.sendCard(this.chatId, codexAccountCard({ phase: 'checking', title: '等待额度恢复',
+          message: '额度恢复后自动继续', hint: 'stop 可取消等待' }), error => { failure = error })
+        if (!sent) await feishu.sendTextRaw(this.chatId,
+          `⏳ 等待额度恢复，可用后自动继续，stop 可取消等待。\n额度卡片发送失败：${formatChatFeishuError(failure)}`)
+      }
       return true
     }
     if (announce) {
@@ -3518,7 +3550,7 @@ export class Session {
       cards.consoleUsageElement(opts),
       { notifyCardFailure: false, onFailure: detail => { failure = detail } },
     )
-    if (!landed) throw new Error(`console usage element replace rejected: ${formatFeishuError(failure)}`)
+    if (!landed) throw new Error(`console usage element replace rejected: ${formatChatFeishuError(failure)}`)
   }
 
   /** Run a one-shot mutation on a static card, then close any streaming mode
@@ -3542,14 +3574,15 @@ export class Session {
     let closed = false
     try {
       closed = await cardkit.patchSettingsChecked(cardId, { config: { streaming_mode: false } }, failure => {
-        failures.push(formatFeishuError(failure))
+        failures.push(formatChatFeishuError(failure))
       })
     } catch (e) {
-      failures.push(formatFeishuError(e))
+      failures.push(formatChatFeishuError(e))
       logError('session: streaming-off failed', e)
     }
     if (!mutationLanded || !closed) {
-      await feishu.sendTextRaw(this.chatId, `⚠️ 卡片更新失败 (${label})。\n${failures.join('\n') || formatFeishuError(undefined)}`)
+      cardkit.disposeLater(cardId)
+      await feishu.sendTextRaw(this.chatId, `⚠️ 卡片更新失败 (${label})。\n${failures.join('\n') || formatChatFeishuError(undefined)}`)
       return false
     }
     try { await cardkit.dispose(cardId) }
@@ -3583,7 +3616,7 @@ export class Session {
       { type: 'insert_after', targetElementId: cards.ELEMENTS.footer, onFailure },
     )
     if (!projectLanded || !usageLanded) {
-      await feishu.sendTextRaw(this.chatId, `⚠️ 控制台卡片结构写入失败，请重新发送 hi。\n${cardFailureDetails(failures)}`)
+      await this.sendConsoleFallback(consoleOpts, cardFailureDetails(failures))
       await this.mutateStaticCard(handle.cardId, 'console structure', async () => {})
       return
     }
@@ -3599,7 +3632,23 @@ export class Session {
   async showConsole(): Promise<void> {
     // The first card already contains the current cached account snapshots.
     const opts = await this.buildConsoleOpts()
-    await feishu.sendCard(this.chatId, cards.consoleCard(opts))
+    let failure: unknown
+    if (!await feishu.sendCard(this.chatId, cards.consoleCard(opts), error => { failure = error })) {
+      await this.sendConsoleFallback(opts, formatChatFeishuError(failure))
+    }
+  }
+
+  private async sendConsoleFallback(opts: cards.ConsoleOpts, detail: string): Promise<void> {
+    // 复用本次 hi 已读取的本项目快照，不因卡片异常另查额度或发送其他群的信息。
+    const usage = opts.account?.usage
+    const text = [
+      consoleProjectContent(opts),
+      opts.account && `📊 账号额度\n${consoleUnifiedUsageContent(usage)}`,
+    ].filter(Boolean).join('\n').replace(/<\/?font\b[^>]*>|\*\*|`/g, '')
+      .replace(/&#(38|60|62|92|96|42|95|91|93|126);/g, (_, n) => String.fromCharCode(Number(n)))
+    await feishu.sendTextRaw(this.chatId, [
+      text, opts.account && accountUsageError(usage), '⚠️ 控制台卡片写入失败，改发文字。', detail,
+    ].filter(Boolean).join('\n'))
   }
 
   interrupt(): void {
@@ -5986,24 +6035,11 @@ export class Session {
     status: string,
     hasFooter: boolean,
   ): Promise<void> {
-    const failures: cardkit.CardWriteFailure[] = []
-    const onFailure = (failure: cardkit.CardWriteFailure) => { failures.push(failure) }
-    const footerLanded = hasFooter
-      ? await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.footer, this.footerElement(status), { onFailure })
-      : true
-    cardkit.cancelSummary(cardId)
-    const settingsLanded = await cardkit.patchSettingsChecked(
-      cardId,
-      cards.streamingOffSettings({ suffix: status }),
-      onFailure,
-    )
-    if (footerLanded && settingsLanded) {
-      await cardkit.dispose(cardId)
-      return
-    }
-    const detail = `footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'}`
-    logError('session: superseded card terminal transaction incomplete', detail)
-    await feishu.sendTextRaw(this.chatId, `⚠️ 已作废卡片未能正常关闭 (${detail})。\n${cardFailureDetails(failures)}`)
+    const result = await this.settleTerminalCard(cardId, hasFooter ? status : null,
+      cards.streamingOffSettings({ suffix: status }), { footer: '已作废', summary: '已作废' })
+    if (result.ok) return
+    logError('session: superseded card terminal transaction incomplete', result.detail)
+    await feishu.sendTextRaw(this.chatId, `⚠️ 已作废卡片未能正常关闭 (${result.detail})。\n${cardFailureDetails(result.failures)}`)
   }
 
   private async openTurnCard(
@@ -6040,6 +6076,9 @@ export class Session {
     // 「📥 收到 (N) 🚀」标题同样标注这次启动用的账号：开卡时先写计划中的分配
     // （订阅池写「选号中」），进程就绪后再用实际结果重绘。
     const startupAccountLabel = opts.startupAccount ? this.accountAssignmentLabel(null) ?? undefined : undefined
+    const deliveryHint = () => owner.backendTurnStarted
+      ? `${this.backendLabel()} 已开始处理，请先核实执行结果，避免重复提交。`
+      : `你这条消息尚未送给 ${this.backendLabel()}，请稍后重发。`
     const card = cards.mainConversationCard({
       sessionName: this.sessionName,
       turn,
@@ -6067,10 +6106,8 @@ export class Session {
     if (!messageId) {
       if (!this.ownsTurnOpen(owner)) return null
       logDiagnostic('session: openTurnCard sendCard failed')
-      // Transient failures have exhausted their retry budget; permanent
-      // API rejections fail immediately. The user just sent us a message and
-      // it's gone into a black hole — surface that explicitly so they
-      // know to resend instead of waiting for a reply that won't come.
+      // Eager opens happen before submission. SDK-initiated turns have
+      // already started and must not receive an unconditional retry prompt.
       // Use raw fetch (not sendText) because if the SDK is the broken
       // thing we'd be doomed to silence otherwise.
       // bg-resume 轮没有"用户这条消息",提示重发只会误导;其输出会走
@@ -6078,7 +6115,7 @@ export class Session {
       if (trigger === 'user_message') {
         await feishu.sendTextRaw(
           this.chatId,
-          `❌ 创建对话卡片失败。你这条消息尚未送给 ${this.backendLabel()},请稍后重发。\n${formatFeishuError(sendFailure)}`,
+          `❌ 创建对话卡片失败。${deliveryHint()}\n${formatChatFeishuError(sendFailure)}`,
         )
       }
       // currentTurn left null as the failure signal. Caller decides
@@ -6091,10 +6128,11 @@ export class Session {
     try { cardId = await cardkit.convertMessageToCard(messageId) }
     catch (e) {
       logError('session: id_convert failed', e)
+      await feishu.closeUninitializedCard(messageId, '❌ 对话卡片初始化失败，本卡已停用')
       if (trigger === 'user_message' && this.ownsTurnOpen(owner)) {
         await feishu.sendTextRaw(
           this.chatId,
-          `❌ 对话卡片初始化失败。你这条消息尚未送给 ${this.backendLabel()},请稍后重发。\n${formatFeishuError(e)}`,
+          `❌ 对话卡片初始化失败。${deliveryHint()}\n${formatChatFeishuError(e)}`,
         )
       }
       return null
@@ -6248,7 +6286,7 @@ export class Session {
     const operation = failure?.operation ?? 'unknown operation'
     const element = failure?.elementId ? ` element=${failure.elementId}` : ''
     void feishu.sendTextRaw(this.chatId,
-      `⚠️ 对话卡片写入失败(${operation}${element})。${handling}同类错误本轮合并提示，完整诊断保留在日志。\n${formatFeishuError({ ...failure, code })}`)
+      `⚠️ 对话卡片写入失败(${operation}${element})。${handling}同类错误本轮合并提示。\n${formatChatFeishuError({ ...failure, code })}`)
   }
 
   /** Reactive rotation is reserved for a confirmed card size or component ceiling.
@@ -6287,7 +6325,7 @@ export class Session {
           turn.cardCapacityFailures.set(fingerprint, true)
           void feishu.sendTextRaw(
             this.chatId,
-            `⚠️ 有一项内容换卡后仍超出飞书容量，写入失败(${failure.operation}, element=${failure.elementId ?? 'MISS'})；其余输出继续处理。\n${formatFeishuError({ ...failure, code })}`,
+            `⚠️ 有一项内容换卡后仍超出飞书容量，写入失败(${failure.operation}, element=${failure.elementId ?? 'MISS'})；其余输出继续处理。\n${formatChatFeishuError({ ...failure, code })}`,
           )
         }
         return
@@ -6367,7 +6405,7 @@ export class Session {
           }
           await feishu.sendTextRaw(
             this.chatId,
-            `${forSteering ? '⚠️ 追加消息已交给 Agent，但新卡片发送失败。' : '⚠️ 续卡发送失败，后续内容到达时会再次尝试。'}\n${formatFeishuError(sendFailure)}`,
+            `${forSteering ? '⚠️ 追加消息已交给 Agent，但新卡片发送失败。' : '⚠️ 续卡发送失败，后续内容到达时会再次尝试。'}\n${formatChatFeishuError(sendFailure)}`,
           )
           return
         }
@@ -6378,6 +6416,7 @@ export class Session {
         try { newCardId = await cardkit.convertMessageToCard(newMessageId) }
         catch (e) {
           logError('session: mid-turn rotate id_convert failed', e)
+          await feishu.closeUninitializedCard(newMessageId, '⚠️ 续卡初始化失败，本卡已停用')
           if (forSteering || this.currentTurn === turn) {
             if (!forSteering) {
               turn.cardRotationFailed = true
@@ -6385,7 +6424,7 @@ export class Session {
             }
             await feishu.sendTextRaw(
               this.chatId,
-              `${forSteering ? '⚠️ 追加消息已交给 Agent，但新卡片初始化失败。' : '⚠️ 续卡已发送，但 Card Kit 初始化失败；后续内容到达时会再次尝试。'}\n${formatFeishuError(e)}`,
+              `${forSteering ? '⚠️ 追加消息已交给 Agent，但新卡片初始化失败。' : '⚠️ 续卡已发送，但 Card Kit 初始化失败；后续内容到达时会再次尝试。'}\n${formatChatFeishuError(e)}`,
             )
           }
           return
@@ -6544,6 +6583,7 @@ export class Session {
           const oldRendered = turn.mathRendered?.get(oldCardId)
           for (const [segId, fullText] of oldSegmentTexts) {
             if (carrySegId && carryText && segId === carrySegId) continue
+            if (!fullText.trim()) continue
             if (cardkit.isDeadElement(oldCardId, segId)) continue
             if (oldRendered?.has(segId)) continue
             await cardkit.replaceElement(
@@ -6555,35 +6595,19 @@ export class Session {
           const compactNote = turn.contextCompactCount > 0
             ? ` · 🚨 压缩×${turn.contextCompactCount}`
             : ''
-          const failures: cardkit.CardWriteFailure[] = []
-          const onFailure = (failure: cardkit.CardWriteFailure) => { failures.push(failure) }
-          // Feishu can still expand markup beyond the local estimate. On a
-          // confirmed size rejection only, try a smaller continuation receipt
-          // once. Never remove a landed body element to make it fit.
-          const writeFooter = (text: string) => cardkit.replaceElementChecked(
-            oldCardId, cards.ELEMENTS.footer, this.footerElement(text), { notifyCardFailure: false, onFailure })
-          let footerLanded = await writeFooter(this.withModel(`📨 已续至下一张卡 ↓${compactNote}`))
-          if (!footerLanded && failures.at(-1)?.code === 200860) {
-            footerLanded = await writeFooter('下张继续 ↓')
-          }
-          cardkit.cancelSummary(oldCardId)
-          const writeSettings = (suffix: string) => cardkit.patchSettingsChecked(
-            oldCardId, cards.streamingOffSettings({ suffix }), onFailure)
-          const footerFailures = failures.length
-          let settingsLanded = await writeSettings('📨 转下一张')
-          if (!settingsLanded && failures.length > footerFailures && failures.at(-1)?.code === 200860) {
-            settingsLanded = await writeSettings('↓')
-          }
-          if (footerLanded && settingsLanded) await cardkit.dispose(oldCardId)
-          else {
-            cardkit.disposeLater(oldCardId)
+          const result = await this.settleTerminalCard(oldCardId,
+            this.withModel(`📨 已续至下一张卡 ↓${compactNote}`),
+            cards.streamingOffSettings({ suffix: '📨 转下一张' }),
+            { footer: '下张继续 ↓', summary: '↓' })
+          if (!result.ok) {
             logDiagnostic('session: rotate old-card terminal MISS')
             await feishu.sendTextRaw(
               this.chatId,
-              `⚠️ 上一张对话卡未能正常关闭 (footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'})，本轮输出已续到新卡。\n${cardFailureDetails(failures)}`,
+              `⚠️ 上一张对话卡未能正常关闭 (${result.detail})，本轮输出已续到新卡。\n${cardFailureDetails(result.failures)}`,
             )
           }
         } catch (e) {
+          cardkit.disposeLater(oldCardId)
           logError('session: mid-turn rotate close-old failed', e)
         }
       } finally {
@@ -7775,9 +7799,7 @@ export class Session {
       if (renderedHere?.has(segId)) continue
       await cardkit.replaceElement(cardId, segId, this.completedAssistantElement(segId, fullText))
     }
-    if (turn.cardRotationFailed) {
-      for (const [segId, fullText] of segmentTexts) fallbackSegments.set(segId, fullText)
-    }
+    // 续卡发送失败不代表旧卡上的正文失败。只补发未落地的段，避免重复发送已确认的内容。
 
     // State marker leads the footer (✅ for natural completion, or the
     // suffix verbatim for non-natural states like `🛑 打断`). The
@@ -7817,38 +7839,19 @@ export class Session {
           ))
       : ''
     const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
-    const failures: cardkit.CardWriteFailure[] = []
-    const onFailure = (failure: cardkit.CardWriteFailure) => { failures.push(failure) }
-    const footerLanded = await cardkit.replaceElementChecked(
-      cardId,
-      cards.ELEMENTS.footer,
-      this.footerElement(footer),
-      { onFailure },
-    )
-    // Final chat-list preview: clean finish shows "⏱ duration · NK tokens";
-    // interrupted shows the suffix instead (no usage event landed).
-    // cancelSummary kills any in-flight throttled write so a stale
-    // in-flight summary update can't clobber this terminal summary.
-    cardkit.cancelSummary(cardId)
-    const settingsLanded = await cardkit.patchSettingsChecked(cardId, cards.streamingOffSettings({
+    const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings({
       durationSec: elapsed,
       outputTokens: opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined,
       suffix,
-    }), onFailure)
-    if (footerLanded && settingsLanded) {
-      await cardkit.dispose(cardId)
-    } else {
-      // Keep CardKit state alive: disposing after a rejected terminal write
-      // would make the in-memory state claim success while Feishu still shows
-      // a streaming/running card, and would prevent any later repair attempt.
-      // 但不能永久驻留（onFailure 闭包引着这一轮与 Session）：到期后照常回收。
-      cardkit.disposeLater(cardId)
-      const detail = `footer=${footerLanded ? 'ok' : 'MISS'}, settings=${settingsLanded ? 'ok' : 'MISS'}`
-      logError('session: terminal card transaction incomplete', detail)
+    }), { footer: suffix ? '结果见消息' : '✅', summary: suffix ? '已结束' : '✅' })
+    if (!result.ok) {
+      logError('session: terminal card transaction incomplete', result.detail)
       await feishu.sendTextRaw(
         this.chatId,
-        `⚠️ 对话卡片终态写入失败 (${detail})。本轮已结束: ${stateMark}\n${cardFailureDetails(failures)}`,
+        `⚠️ 对话卡片终态写入失败 (${result.detail})。本轮已结束: ${footer}\n${cardFailureDetails(result.failures)}`,
       )
+    } else if (result.shortened) {
+      await feishu.sendTextRaw(this.chatId, `对话卡片空间不足，完整状态如下。\n${footer}`)
     }
 
     for (const text of fallbackSegments.values()) {

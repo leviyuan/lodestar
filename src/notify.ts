@@ -29,6 +29,8 @@
  *         (the card shows them in red); the card itself was sent
  *   → 400 bad/empty json or missing/invalid field
  *   → 404 project not bound to any Feishu group
+ *   → 413 request or resulting card too large, no message sent
+ *   → 500 {ok:false, sent:true, message_id, notify_id, error} card delivered, registration not saved
  *   → 502 feishu sendCard failed (network / API rejection)
  *
  *   GET /notify/result/<notify_id>
@@ -62,7 +64,9 @@ import * as feishu from './feishu'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 import { FeishuRequestError } from './feishu-retry'
 import { agentVisibleText, redactFeishuDiagnostic } from './agent-visible-text'
-import { downgradeExternalImagesForCardKit, sanitizeMarkdownForCardKit } from './cards/elements'
+import { CARD_JSON_MAX_BYTES, CARD_JSON_SAFE_BYTES, downgradeExternalImagesForCardKit, sanitizeMarkdownForCardKit, serializedCardBytes } from './cards/elements'
+import { escapeInlineMarkdown } from './cards/account-usage'
+import { boundedResultBytes } from './cards/task-content'
 import {
   buildNotifyResult,
   get as getCallback,
@@ -86,6 +90,7 @@ const BUTTON_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 const BUTTON_TEXT_MAX = 64
 const MIXED_INTERACTION_ERROR = '"buttons" and "allow_reply":true are mutually exclusive; choose button selection or text reply'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
+const MAX_CARD_COMPONENTS = 200
 
 export interface ParsedButton {
   id: string
@@ -156,6 +161,7 @@ export function buildNotifyCard(opts: {
   const d = new Date()
   const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   const elements: object[] = []
+  const failedImages: Array<{ content: string }> = []
   for (const img of opts.images ?? []) {
     if (img.key) {
       // Card JSON 2.0 图片组件 tag 固定为 "img"(非 "image"),alt 为必填 struct。
@@ -163,13 +169,16 @@ export function buildNotifyCard(opts: {
     } else {
       // No silent fallback: surface the failed upload inline so the caller
       // knows which local image never made it onto the card.
-      const detail = img.error ? `\n${sanitizeMarkdownForCardKit(img.error)}` : ''
-      elements.push({ tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${sanitizeMarkdownForCardKit(img.src)}${detail}</font>` })
+      const detail = img.error ? `\n${notifyPreview(img.error, 4_000)}` : ''
+      const note = { tag: 'markdown', content: `<font color='red'>📷 图片上传失败: ${notifyPreview(img.src, 2_000)}${detail}</font>` }
+      elements.push(note)
+      failedImages.push(note)
     }
   }
   // opts.text 用只降图片、不转义 HTML 的变体:notify 调用方会主动用 <font color='...'>
   // 做彩色强调(上面图片上传失败行就是这么渲染的),全量转义会把它变成字面文本。
-  elements.push({ tag: 'markdown', content: downgradeExternalImagesForCardKit(opts.text ?? '') || '_（空消息）_' })
+  const bodyText = { tag: 'markdown', content: downgradeExternalImagesForCardKit(opts.text ?? '') || '_（空消息）_' }
+  elements.push(bodyText)
 
   if (opts.resolution) {
     // Post-click status marker normally replaces the button row. A definite
@@ -177,7 +186,8 @@ export function buildNotifyCard(opts: {
     // retryable terminal states, so they keep the original controls below the
     // marker; processing/delivered/done/unknown remain non-interactive.
     const r = opts.resolution
-    const choice = r.kind === 'text' ? '已回复' : `已选择:${r.text}`
+    const label = r.kind === 'text' ? '' : escapeInlineMarkdown(r.text)
+    const choice = r.kind === 'text' ? '已回复' : `已选择:${label}`
     let marker: string
     if (r.status === 'processing') {
       marker = `<font color='blue'>⏳ ${choice} · 推送中…</font>`
@@ -186,7 +196,7 @@ export function buildNotifyCard(opts: {
       marker = `<font color='orange'>⚠️ 回复已失效${r.detail ? `（${sanitizeMarkdownForCardKit(r.detail)}）` : ''}，请重新点击「回复」 · ${hhmm}</font>`
     } else if (r.status === 'failed') {
       // 失败原因可能是飞书拒绝原文（如回复回执卡更新失败），群内展示前去掉回显的成员 ID。
-      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${r.text}`} · 回调失败:${sanitizeMarkdownForCardKit(redactMemberIds(r.detail ?? '未知'))} · ${hhmm}</font>`
+      marker = `<font color='red'>⚠️ ${r.kind === 'text' ? choice : `已选:${label}`} · 回调失败:${notifyPreview(redactMemberIds(r.detail ?? '未知'), 4_000)} · ${hhmm}</font>`
     } else if (r.status === 'delivered') {
       marker = `<font color='green'>✅ ${choice} · 反馈已送达 · ${hhmm}</font>`
     } else if (r.status === 'unknown') {
@@ -199,7 +209,7 @@ export function buildNotifyCard(opts: {
     // Caller's reply (push mode, delivered) — its own line below the
     // marker, so the caller can surface an outcome to the group.
     if (r.status === 'delivered' && r.reply) {
-      elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(r.reply) })
+      elements.push({ tag: 'markdown', content: notifyPreview(r.reply, 4_000) })
     }
   }
   const canAnswer = interactive
@@ -243,7 +253,7 @@ export function buildNotifyCard(opts: {
       }],
     }] })
   }
-  return {
+  const card = {
     schema: '2.0',
     // update_multi so the post-click resolved card propagates to every
     // member of the group, not just the clicker. Set only when the card
@@ -255,6 +265,45 @@ export function buildNotifyCard(opts: {
     },
     body: { elements },
   }
+  if (failedImages.length && serializedCardBytes(card) > CARD_JSON_MAX_BYTES) {
+    // The HTTP response still lists every failed upload and its diagnostic.
+    for (const note of failedImages) note.content = "<font color='red'>📷 图片上传失败，原因过长已省略</font>"
+  }
+  if (!opts.resolution || serializedCardBytes(card) <= CARD_JSON_MAX_BYTES) return card
+
+  // The original notification fit. Adding the result (especially an error
+  // beside retry buttons) may not. Keep the result and all live controls.
+  bodyText.content = ''
+  if (serializedCardBytes(card) > CARD_JSON_SAFE_BYTES && Buffer.byteLength(opts.title) > 1_000) {
+    card.header.title.content = `${emoji} 通知反馈（原标题过长，已省略）`
+  }
+  if (opts.images?.length && serializedCardBytes(card) > CARD_JSON_SAFE_BYTES) {
+    elements.splice(0, opts.images.length)
+    bodyText.content = '_卡片容量不足，原通知图片已省略。_\n'
+  }
+  const budget = CARD_JSON_SAFE_BYTES - serializedCardBytes(card)
+  if (budget >= 200) {
+    // Sanitize as an excerpt so a cut inside the caller's <font> markup
+    // cannot swallow the receipt or trigger a mention a second time.
+    bodyText.content += boundedResultBytes(opts.text, budget, sanitizeMarkdownForCardKit, '_通知原文过长，已截断。_')
+  } else {
+    bodyText.content += '_卡片容量不足，原文已省略。_'
+  }
+  if (canAnswer && serializedCardBytes(card) > CARD_JSON_MAX_BYTES) {
+    // Even with the body gone, the controls alone can fill a card. Restore
+    // the original question in full and put a short status in its footer.
+    const initial = buildNotifyCard({ ...opts, resolution: undefined }) as typeof card
+    const footer = initial.body.elements.at(opts.allowReply ? -2 : -1) as typeof bodyText
+    footer.content = opts.resolution.status === 'cancelled' ? '⚠️ 回复已失效，可重新回复' : '⚠️ 回调失败，可重新选择'
+    return initial
+  }
+  return card
+}
+
+/** Only the rendered preview is bounded. Dispatch and the stored result keep
+ * the complete input, even when escaping it would exceed Feishu's card limit. */
+function notifyPreview(text: string, bytes: number): string {
+  return boundedResultBytes(text, bytes, sanitizeMarkdownForCardKit, '_内容过长，卡片仅显示部分文字。_')
 }
 
 /** A separate message owns the input conversation; the notification itself
@@ -270,8 +319,8 @@ export function buildNotifyReplyCard(
     delivered: '回复已送达', done: '回复已记录', failed: '回复发送失败',
     cancelled: '已取消回复', unknown: '回复送达状态未知',
   }
-  const elements: object[] = [{ tag: 'markdown', content: `通知：${sanitizeMarkdownForCardKit(reg.title)}` }]
-  if (state.response) elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(state.response.text) })
+  const elements: object[] = [{ tag: 'markdown', content: `通知：${notifyPreview(reg.title, 2_000)}` }]
+  if (state.response) elements.push({ tag: 'markdown', content: notifyPreview(state.response.text, 17_000) })
   if (status === 'waiting') {
     const mention = state.openId ? `<at id=${state.openId}></at> ` : ''
     elements.push({ tag: 'markdown', content: `${mention}请在群里发送一条文字消息作为回复。\n你的下一条文字优先用于这条通知，完成后再回答 Agent 的提问。点击其他通知的「回复」会放弃本次回复；群控制命令仍然优先。` })
@@ -287,10 +336,10 @@ export function buildNotifyReplyCard(
     elements.push({ tag: 'markdown', content: '服务重启，本次回复已失效，尚未提交任何内容。请点击原通知的「回复」按钮后重新输入。' })
   }
   const detail = resolution?.detail ?? state.error
-  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${sanitizeMarkdownForCardKit(redactMemberIds(detail))}</font>` })
+  if (detail) elements.push({ tag: 'markdown', content: `<font color='red'>${notifyPreview(redactMemberIds(detail), 4_000)}</font>` })
   if (status === 'failed') elements.push({ tag: 'markdown', content: '请点击原通知的「回复」按钮后重新输入。' })
   if (status === 'unknown') elements.push({ tag: 'markdown', content: '无法确认是否已送达，请联系通知发起方核实；已禁止自动重试。' })
-  if (resolution?.reply) elements.push({ tag: 'markdown', content: sanitizeMarkdownForCardKit(resolution.reply) })
+  if (resolution?.reply) elements.push({ tag: 'markdown', content: notifyPreview(resolution.reply, 4_000) })
   return {
     schema: '2.0', config: { update_multi: true },
     header: {
@@ -310,9 +359,7 @@ export function parseButtons(raw: unknown): { buttons?: ParsedButton[]; error?: 
   if (raw === undefined || raw === null) return { buttons: [] }
   if (!Array.isArray(raw)) return { error: '"buttons" must be an array' }
   if (raw.length === 0) return { buttons: [] }
-  // No count cap: each button stacks on its own row, so any number the
-  // caller supplies renders. (Feishu's own element-count limit, if a
-  // pathological payload ever hits it, surfaces as a sendCard 502.)
+  // The complete card's component and byte limits are checked after parsing.
   const seen = new Set<string>()
   const out: ParsedButton[] = []
   for (const entry of raw) {
@@ -580,32 +627,63 @@ export async function handleNotifyRequest(
       `project "${project}" has no bound conversation — send a message in the intended Feishu conversation, then retry`)
   }
 
-  const imageInputs = Array.isArray(body.images) ? body.images : []
+  // 300305 counts plain_text too. Base: header title, Markdown, separator,
+  // footer. Images include alt, buttons include text. An interactive card
+  // also needs a column set, a column and space for a retry status row.
+  const components = 4 + (interactive ? 3 + 2 * (buttons?.length || 1) : 0)
+  const tooLarge = () => sendText(413,
+    '通知未发送。飞书卡片最多 30 KB 和 200 个组件，请精简正文、标题、图片或按钮后重试。')
+  if (components > MAX_CARD_COMPONENTS || Buffer.byteLength(title) + Buffer.byteLength(text) > CARD_JSON_MAX_BYTES) {
+    return tooLarge()
+  }
+  const imageInputs: Array<{ index: number; src: string }> = []
+  if (Array.isArray(body.images)) {
+    for (const [index, entry] of body.images.entries()) {
+      const src = String(entry ?? '').trim()
+      if (!src) continue
+      imageInputs.push({ index, src })
+      if (components + 2 * imageInputs.length > MAX_CARD_COMPONENTS) return tooLarge()
+    }
+  }
+  const notifyId = interactive ? `nf_${randomUUID()}` : ''
+  const common = { title, text, level, buttons, allowReply, notifyId }
+  // A one-byte stand-in counts at least the image component itself. The
+  // actual keys or failure notes are checked again once uploads settle.
+  const initial = buildNotifyCard({ ...common, images: imageInputs.map(() => ({ key: '?', src: '' })) })
+  if (serializedCardBytes(initial) > CARD_JSON_MAX_BYTES) return tooLarge()
   const images: Array<{ key: string; src: string; error?: string }> = []
   const imageErrors: Array<{ index: number; src: string; error: string }> = []
-  for (const [index, entry] of imageInputs.entries()) {
-    const src = String(entry ?? '').trim()
-    if (!src) continue
+  for (const { index, src } of imageInputs) {
     let failure: unknown
-    const key = await transport.uploadImageKey(src, error => { failure = error })
+    let key: string | null = null
+    try {
+      key = await transport.uploadImageKey(src, error => { failure = error })
+    } catch (error) {
+      logError('notify.image.upload_failed', error)
+      failure = error
+    }
     // 失败原因写在群卡片上：飞书拒绝原因可能回显成员 ID，按群内展示口径去掉。
     images.push({ key: key ?? '', src, ...(failure === undefined ? {} : { error: redactMemberIds(formatFeishuError(failure)) }) })
     // 调用方从响应里得知哪张图没上去（index 对应请求的 images 下标）；响应按 Agent 可见口径脱敏。
     if (!key) imageErrors.push({ index, src: agentVisibleText(src), error: notifyVisibleError(failure) })
   }
 
-  // notify_id is generated up-front so it can be baked into every
-  // button's `value` payload BEFORE sendCard. The registration (which
-  // needs message_id) is filled in after the card is accepted.
-  const notifyId = interactive ? `nf_${randomUUID()}` : ''
-  const card = buildNotifyCard({ title, text, level, images, buttons, allowReply, notifyId })
+  const card = images.length ? buildNotifyCard({ ...common, images }) : initial
+  if (images.length && serializedCardBytes(card) > CARD_JSON_MAX_BYTES) return tooLarge()
   let sendFailure: unknown
-  const messageId = await transport.sendCard(chatId, card, error => { sendFailure = error })
+  let messageId: string | null = null
+  try { messageId = await transport.sendCard(chatId, card, error => { sendFailure = error }) }
+  catch (error) { sendFailure = error }
   if (!messageId) {
     logError('notify.card.send_failed', sendFailure)
     return sendText(502, `feishu sendCard failed: ${notifyVisibleError(sendFailure)}`)
   }
 
+  const sent = {
+    message_id: messageId,
+    ...(notifyId ? { notify_id: notifyId } : {}),
+    ...(imageErrors.length ? { image_errors: imageErrors } : {}),
+  }
   if (interactive && notifyId) {
     const reg: NotifyRegistration = {
       notifyId,
@@ -621,18 +699,21 @@ export async function handleNotifyRequest(
       allowReply,
       createdAt: Date.now(),
     }
-    registerCallback(reg)
+    try { registerCallback(reg) }
+    catch {
+      // saveCallbacks logged the failure. Do not echo filesystem details or
+      // invite a second POST: the original card and its live binding exist.
+      return sendJson(500, {
+        ok: false, sent: true, ...sent,
+        error: '通知已发出，交互状态保存失败，服务重启后可能失效。请勿重复发送。',
+      })
+    }
   }
 
   // Never echo the conversation id: /notify is reachable by any local
   // process, including a backend Agent. The card is sent, so failed images
   // stay a 200 (a resend would duplicate the card) and are listed instead.
-  sendJson(200, {
-    ok: true,
-    message_id: messageId,
-    ...(notifyId ? { notify_id: notifyId } : {}),
-    ...(imageErrors.length ? { image_errors: imageErrors } : {}),
-  })
+  sendJson(200, { ok: true, ...sent })
 }
 
 // Daemon-side handle to rebuild a post-click card from a stored

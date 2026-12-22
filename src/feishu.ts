@@ -5,6 +5,7 @@ import {
   feishuRetryAfterMs, isTransientFeishuError, readFeishuResponse, withFeishuRetry,
 } from './feishu-retry'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
+import { PerKeyActor } from './card-action-runtime'
 import { withChatMessageOrder } from './chat-message-order'
 import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort } from './agent-process'
 /**
@@ -23,7 +24,7 @@ import { constants, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { config, type ProjectProfile } from './config'
-import { openApiBaseFor } from './feishu-endpoint'
+import { isFeishuPathId, openApiBaseFor } from './feishu-endpoint'
 import { isCodexReasoningEffort, resolveCodexBin } from './codex-process'
 import { buildCodexSpawnPath } from './codex-spawn-path'
 import {
@@ -49,7 +50,7 @@ import { scrubAgentHostEnv } from './agent-env'
 import { writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
 import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
-import { neutralizeMarkdownImagesInCard } from './cards/elements'
+import { CARD_JSON_MAX_BYTES, neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
   validateConversationLaunch,
   type ConversationBranchBase,
@@ -164,9 +165,16 @@ export function projectProfileForDirectory(workDir: string): ProjectProfile | un
 // Keep response headers until diagnostics have been extracted. The SDK's
 // default response interceptor otherwise discards header-only request IDs.
 type SdkHttp = NonNullable<ConstructorParameters<typeof lark.Client>[0]['httpInstance']>
-const sdkRecovery = new AsyncLocalStorage<FeishuRecoveryWindow>()
+const sdkRecovery = new AsyncLocalStorage<{ recovery: FeishuRecoveryWindow; signal?: AbortSignal }>()
 const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: Parameters<SdkHttp['request']>[0] & { data?: D }): Promise<R> => {
-  const recovery = sdkRecovery.getStore()
+  const { recovery, signal: cancel } = sdkRecovery.getStore() ?? {}
+  // Reserve at dispatch, after SDK token lookup. Use the same chat quota for
+  // all message types, retries, and the raw text fallback.
+  const chatId = (options.data as { receive_id?: unknown } | undefined)?.receive_id
+  if (recovery && options.method === 'POST' && options.url?.endsWith('/im/v1/messages') && typeof chatId === 'string') {
+    await waitForMessageSlot(chatId, recovery)
+    cancel?.throwIfAborted()
+  }
   const timeout = recovery?.timeoutMs(RAW_FETCH_TIMEOUT_MS)
   const signal = timeout === undefined ? undefined : AbortSignal.timeout(timeout)
   try {
@@ -178,8 +186,18 @@ const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: 
       $return_headers: true,
     } as any) as any
     const details = feishuErrorDetails({ data: response.data, headers: response.headers })
-    if (details.logId && response.data && typeof response.data === 'object' && !Array.isArray(response.data)) {
-      response.data.log_id = details.logId
+    if (response.data && typeof response.data === 'object' && !Array.isArray(response.data)) {
+      if (details.logId) response.data.log_id = details.logId
+      // Business rejections also arrive over HTTP 200. The SDK strips their
+      // headers before the generated method returns the body to sdkApiError.
+      if (details.retryAfter && response.data.code) response.data.retryAfter = details.retryAfter
+    }
+    // The SDK token manager turns a 200 business rejection into a plain
+    // Error with no code, request ID or cooldown. Preserve them here, before
+    // it sees a missing token, so the enclosing operation can recover.
+    if (recovery && options.url?.endsWith('/auth/v3/tenant_access_token/internal')
+      && response.data?.code !== undefined && response.data.code !== 0) {
+      throw sdkApiError('tenant token', response.data)
     }
     return ((options as any).$return_headers ? response : response.data) as R
   } catch (error) {
@@ -230,7 +248,7 @@ function withOutputRecovery<T>(
   // this async call tree so token acquisition and every transport request use
   // its remaining budget, without changing concurrent callers' timeouts.
   // `signal` cancels further attempts and retry waits; a request already sent completes.
-  return sdkRecovery.run(recovery, async () => {
+  return sdkRecovery.run({ recovery, signal }, async () => {
     try { return await withFeishuRetry(label, () => operation(recovery), { recovery, signal }) }
     catch (error) {
       // A definitive upstream rejection is not retried, but it does not need
@@ -249,7 +267,7 @@ function withAttachmentRecovery<T>(
   label: string, operation: (recovery: FeishuRecoveryWindow) => Promise<T>, signal?: AbortSignal,
 ): Promise<T> {
   const recovery = new FeishuRecoveryWindow(UPLOAD_RECOVERY_MS)
-  return sdkRecovery.run(recovery, () => withFeishuRetry(label, () => operation(recovery), { recovery, signal }))
+  return sdkRecovery.run({ recovery, signal }, () => withFeishuRetry(label, () => operation(recovery), { recovery, signal }))
 }
 
 function rawFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
@@ -1678,7 +1696,7 @@ function lookupWindow(deadlineAt: number | undefined): FeishuRecoveryWindow {
 }
 
 function inLookupWindow<T>(recovery: FeishuRecoveryWindow, label: string, request: () => Promise<T>): Promise<T> {
-  return sdkRecovery.run(recovery, () => withFeishuRetry(label, request, { recovery }))
+  return sdkRecovery.run({ recovery }, () => withFeishuRetry(label, request, { recovery }))
 }
 
 /**
@@ -1801,6 +1819,29 @@ export async function fetchChatName(chatId: string): Promise<string | null> {
 }
 
 // ── Outbound: text + card ──────────────────────────────────────────────
+// Feishu limits IM creation to five requests per second in one chat. Slots
+// expire lazily so a busy daemon keeps only the recent chats, without timers.
+const messageStarts = new Map<string, number[]>()
+let nextMessageSweep = 0
+async function waitForMessageSlot(chatId: string, recovery: FeishuRecoveryWindow): Promise<void> {
+  for (;;) {
+    const now = Date.now()
+    if (now >= nextMessageSweep) {
+      for (const [key, starts] of messageStarts) if (starts.at(-1)! <= now - 1000) messageStarts.delete(key)
+      nextMessageSweep = now + 1000
+    }
+    const starts = messageStarts.get(chatId) ?? []
+    while (starts.length && (starts[0]! <= now - 1000 || starts[0]! > now)) starts.shift()
+    if (starts.length < 5) {
+      starts.push(now)
+      messageStarts.set(chatId, starts)
+      return
+    }
+    const delay = recovery.timeoutMs(starts[0]! + 1000 - now)
+    await new Promise(resolve => setTimeout(resolve, delay))
+  }
+}
+
 async function sendViaSdkWithRetry(
   what: 'Text' | 'Card' | 'Image' | 'File',
   chatId: string,
@@ -1826,7 +1867,7 @@ async function sendViaSdkWithRetry(
         throw sdkApiError(`send${what}`, res)
       }
       const messageId = res?.data?.message_id
-      if (typeof messageId !== 'string' || !messageId.trim()) throw new Error(`send${what} message_id MISS`)
+      if (!isFeishuPathId(messageId)) throw new Error(`send${what} message_id MISS`)
       return messageId
     }, signal)
   } catch (error) {
@@ -1861,18 +1902,59 @@ export function neutralizeTextMentions(text: string): string {
   return text.replace(/<(?=at(?:[\s/>]|$))/gi, `<${String.fromCodePoint(0x200b)}`)
 }
 
+// A text fallback can contain a whole turn. Allow space below the 150 KB IM
+// limit and count the escaped JSON bytes, including invisible mention guards.
+// Keep every part in the same chat-order transaction. A partial delivery cannot
+// supply a completion/urgent id and must not replay the parts already posted.
+function* textContents(text: string): Generator<string> {
+  const safe = neutralizeTextMentions(text)
+  const maxBytes = 140_000
+  let start = 0, end = 0, bytes = 0
+  for (const character of safe) {
+    const code = character.codePointAt(0)!
+    const size = code < 32 || (code >= 0xd800 && code <= 0xdfff) ? JSON.stringify(character).length - 2
+      : code === 34 || code === 92 ? 2 : Buffer.byteLength(character)
+    if (bytes + size > maxBytes) {
+      yield JSON.stringify({ text: safe.slice(start, end) })
+      start = end
+      bytes = 0
+    }
+    bytes += size
+    end += character.length
+  }
+  yield JSON.stringify({ text: safe.slice(start) })
+}
+
+function sendTextParts(chatId: string, text: string, send: (content: string) => Promise<string | null>): Promise<string | null> {
+  return withChatMessageOrder(chatId, async () => {
+    let messageId: string | null = null
+    for (const content of textContents(text)) {
+      messageId = await send(content)
+      if (!messageId) return null
+    }
+    return messageId
+  })
+}
+
 export async function sendText(chatId: string, text: string, onFailure?: (error: unknown) => void): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Text', chatId, 'text', JSON.stringify({ text: neutralizeTextMentions(text) }), onFailure))
+  return sendTextParts(chatId, text, content => sendViaSdkWithRetry('Text', chatId, 'text', content, onFailure))
+}
+
+function cardContent(card: object): string {
+  const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
+  if (Buffer.byteLength(content) > CARD_JSON_MAX_BYTES) throw new Error('卡片 JSON 超过 30 KB，未提交飞书')
+  return content
 }
 
 export async function sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry(
-    'Card',
-    chatId,
-    'interactive',
-    JSON.stringify(neutralizeMarkdownImagesInCard(card)),
-    onFailure,
-  ))
+  let content: string
+  try { content = cardContent(card) }
+  catch (error) {
+    logError('feishu card preparation failed', error)
+    onFailure?.(error)
+    return null
+  }
+  return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('Card', chatId, 'interactive', content, onFailure))
 }
 
 /** Read the actual chat tail, including messages sent by users/other apps. */
@@ -1929,31 +2011,38 @@ export async function lastUserMessageSender(chatId: string): Promise<string | nu
   return null
 }
 
-export async function updateCard(messageId: string, card: object): Promise<void> {
-  const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
-  await withOutputRecovery(`message.patch message=${messageId}`, async () => {
-    const res: any = await client.im.v1.message.patch({
-      path: { message_id: messageId },
-      data: { content },
-    })
+// A slow retry of a processing card must never overwrite a newer result.
+const messagePatches = new PerKeyActor()
+function cardPatch(messageId: string, card: object): () => Promise<void> {
+  if (!isFeishuPathId(messageId)) throw new Error('feishu message.patch invalid message_id')
+  const content = cardContent(card)
+  return async () => {
+    const res = await client.im.v1.message.patch({ path: { message_id: messageId }, data: { content } })
     if (res?.code !== 0) throw sdkApiError('feishu message.patch', res)
-  })
+  }
 }
 
-/**
- * 单聊面板「刷新」原地更新被点的那张卡（`message.patch`）。与 `updateCard` 不同：飞书明确拒绝（消息太旧、已撤回等）
- * 立即抛出，不等满一分钟的输出宽限期，调用方马上改发新面板；已知瞬态错误只在 20 秒窗口内按既有退避重试，
- * 每次请求（含取令牌）的超时取单次上限与窗口剩余时间的较小值。标签与错误不带消息 ID。
- */
+export async function updateCard(messageId: string, card: object): Promise<void> {
+  const patch = cardPatch(messageId, card)
+  await messagePatches.enqueue(messageId, () => withOutputRecovery('feishu message.patch', patch))
+}
+
+/** 单聊刷新和失败收尾用短窗口。明确拒绝时立即交给调用方处理。 */
 export async function updateCardFailFast(messageId: string, card: object): Promise<void> {
-  const content = JSON.stringify(neutralizeMarkdownImagesInCard(card))
-  await inLookupWindow(lookupWindow(undefined), 'feishu message.patch', async () => {
-    const res: any = await client.im.v1.message.patch({
-      path: { message_id: messageId },
-      data: { content },
+  const patch = cardPatch(messageId, card)
+  await messagePatches.enqueue(messageId, () => inLookupWindow(lookupWindow(undefined), 'feishu message.patch', patch))
+}
+
+/** IM accepted the streaming shell, but id_convert failed. No Card Kit owner
+ * exists to close it. Never let a failed cleanup hide the original error. */
+export async function closeUninitializedCard(messageId: string, reason: string): Promise<void> {
+  try {
+    await updateCardFailFast(messageId, {
+      schema: '2.0',
+      config: { update_multi: true, streaming_mode: false, summary: { content: '⚠️ 卡片初始化失败' } },
+      body: { elements: [{ tag: 'markdown', content: sanitizeMarkdownForCardKit(reason) }] },
     })
-    if (res?.code !== 0) throw sdkApiError('feishu message.patch', res)
-  })
+  } catch (error) { logError('feishu uninitialized card cleanup failed', error) }
 }
 
 /** Last-resort text send that bypasses the lark SDK and uses raw fetch
@@ -1965,27 +2054,25 @@ export async function updateCardFailFast(messageId: string, card: object): Promi
  * use this as a general-purpose send; it's the failure-surfacing
  * channel, not a silent fallback. */
 export async function sendTextRaw(chatId: string, text: string): Promise<string | null> {
-  return withChatMessageOrder(chatId, () => sendTextRawOrdered(chatId, text))
-}
-
-async function sendTextRawOrdered(chatId: string, text: string): Promise<string | null> {
-  try {
-    const token = await getTenantToken()
-    const res = await rawFetch(`${OPEN_API_BASE}/im/v1/messages?receive_id_type=chat_id`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        receive_id: chatId,
-        msg_type: 'text',
-        content: JSON.stringify({ text: neutralizeTextMentions(text) }),
-      }),
-    })
-    const json = await readFeishuResponse(res, `sendTextRaw chat=${chatId}`)
-    return json.data?.message_id ?? null
-  } catch (e) {
-    logError('feishu text delivery failed', e)
-    return null
-  }
+  return sendTextParts(chatId, text, async content => {
+    const recovery = new FeishuRecoveryWindow(20_000, 2)
+    const body = JSON.stringify({ receive_id: chatId, msg_type: 'text', content, uuid: randomUUID() })
+    try {
+      return await withFeishuRetry('sendTextRaw', async () => {
+        const token = await getTenantToken(recovery)
+        await waitForMessageSlot(chatId, recovery)
+        const json = await fetchFeishuJson(`${OPEN_API_BASE}/im/v1/messages?receive_id_type=chat_id`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body,
+          signal: AbortSignal.timeout(recovery.timeoutMs(RAW_FETCH_TIMEOUT_MS)),
+        }, 'sendTextRaw')
+        const id = json.data?.message_id
+        if (!isFeishuPathId(id)) throw new Error('sendTextRaw message_id MISS')
+        return id
+      }, { recovery })
+    } catch { return null } // withFeishuRetry logs the final error.
+  })
 }
 
 // ── Reactions ──────────────────────────────────────────────────────────
@@ -2076,13 +2163,6 @@ export async function urgentApp(
     log(formatLogDiagnostic('feishu urgent delivery accepted', fields))
     return true
   } catch (e) { logError('feishu urgent delivery failed', e, fields); return false }
-}
-
-/** Message ids and resource keys (`om_…`, `img_v3_…`, `file_v3_…`) are opaque single
- * path segments of an authenticated request: anything else, including `.`/`..`, is
- * refused before a request is made. */
-function isFeishuPathId(value: string): boolean {
-  return /^[A-Za-z0-9_.-]{1,256}$/.test(value) && !/^\.+$/.test(value)
 }
 
 /** 飞书消息资源接口单次 Range 分片上限为 32 MB（超限返回 234046）；取 16 MiB 留足边界余量，单分片重试开销也小。 */

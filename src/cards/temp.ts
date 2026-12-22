@@ -10,6 +10,8 @@
  */
 
 import { agentProviderLabel, type AgentProvider } from '../agent-process'
+import { listCardPages } from './elements'
+import { diagnosticPreview } from './task-content'
 import { diagnosticIdLabel } from '../session-util'
 import { fencedCodeBlock, inlineCodeSpan, sliceWholeCharacters } from '../markdown-code'
 import { sessionWorkloadLabel, type SessionWorkload } from './task-kind'
@@ -269,7 +271,7 @@ export function selectionResultCard(opts: SelectionResultCardOpts): object {
     body: {
       elements: [{
         tag: 'markdown',
-        content: `${opts.ok ? '✅' : '❌'} ${escapeMarkdown(opts.message)}`,
+        content: `${opts.ok ? '✅' : '❌'} ${diagnosticPreview(opts.message, 18_000, escapeMarkdown)}`,
       }],
     },
   }
@@ -315,12 +317,12 @@ export function resumeSelectionResultCard(opts: ResumeSelectionResultCardOpts): 
       ].join('\n')
       : opts.bindingState === 'unchanged'
       ? [
-        `${escapeMarkdown(opts.message)}`,
+        `${diagnosticPreview(opts.message, 18_000, escapeMarkdown)}`,
         '',
         `本群原绑定 ${inlineCode(compactSessionId(opts.previousSessionId))}；源会话未修改。`,
       ].join('\n')
       : [
-        `${escapeMarkdown(opts.message)}`,
+        `${diagnosticPreview(opts.message, 18_000, escapeMarkdown)}`,
         '',
         `后端返回会话 ${inlineCode(compactSessionId(opts.newSessionId))}；当前绑定无法确认。`,
         '请发送 hi 或 rs 检查当前状态，不要把本卡视为成功回执。',
@@ -513,7 +515,11 @@ const BTW_LIST_STATUS: Record<string, { emoji: string; label: string }> = {
   stopped: { emoji: '⚪', label: '未运行' },
 }
 
-export function btwListCard(opts: BtwListCardOpts): object {
+export function btwListCards(opts: BtwListCardOpts): object[] {
+  return listCardPages(opts.entries, 200, (entries, page) => btwListCard({ ...opts, entries }, page))
+}
+
+export function btwListCard(opts: BtwListCardOpts, page = ''): object {
   const elements: object[] = []
   // 列表只含当前项目的临时群：项目名在说明行写一次，避免逐条重复，也避免读成整机列表少了别的项目。
   const scope = opts.projectName ? `项目 ${inlineCode(opts.projectName)}` : ''
@@ -524,7 +530,7 @@ export function btwListCard(opts: BtwListCardOpts): object {
     elements.push({
       tag: 'markdown',
       content: [
-        `共 **${opts.entries.length}** 个临时会话${running ? ` · 已启动 **${running}** 个` : ''}`,
+        `${page ? '本页' : '共'} **${opts.entries.length}** 个临时会话${running ? ` · 已启动 **${running}** 个` : ''}`,
         `_${scope ? `${scope} · ` : ''}按创建时间倒序；\`btw\` 创建，\`bye\` 自己退出，最后一人退出时解散。_`,
       ].join('\n'),
     })
@@ -538,7 +544,7 @@ export function btwListCard(opts: BtwListCardOpts): object {
     schema: '2.0',
     config: { update_multi: true },
     header: {
-      title: { tag: 'plain_text', content: '📋 bl · btw 列表' },
+      title: { tag: 'plain_text', content: '📋 bl · btw 列表' + page },
       template: 'turquoise',
     },
     body: { elements },

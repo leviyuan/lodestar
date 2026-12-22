@@ -11,7 +11,7 @@ import { AnswerNotRepresentableError } from './agent-process'
 import * as cardkit from './cardkit'
 import * as cards from './cards'
 import * as feishu from './feishu'
-import { formatFeishuError } from './feishu-errors'
+import { formatChatFeishuError } from './feishu-errors'
 import { logDiagnostic, logError } from './log'
 import { findPendingReply } from './notify-callbacks'
 
@@ -76,8 +76,7 @@ export function refreshPendingAsks(s: Session): void {
       pending.announced = false
       pending.announcementVersion = (pending.announcementVersion ?? 0) + 1
     }
-    void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i),
-      cards.askUserQuestionElement(meta.i, toolUseId, pending.questions, '🤔', state))
+    paintAsk(s, toolUseId, pending.questions, '🤔', state)
     announceAsk(s, toolUseId)
   }
 }
@@ -88,6 +87,22 @@ export function refreshPendingAsks(s: Session): void {
  * (routed to onAskMessageAnswer) instead of opening a new turn. */
 export function hasPendingAsk(s: Session): boolean {
   return currentAsk(s) !== undefined
+}
+
+/** 后端撤销（或卡片和文字都未送达）时收起按钮，下一条群消息不能再被这道题吃掉。 */
+export function cancelAsk(s: Session, toolUseId: string, reason: string): void {
+  const pending = s.pendingAsks.get(toolUseId)
+  if (!pending) return
+  s.pendingAsks.delete(toolUseId)
+  if (pending.requestId) s.pendingPermissions.delete(pending.requestId)
+  if (!s.pendingPermissions.size && s.status === 'awaiting_permission') s.status = 'working'
+  const meta = s.currentTurn?.toolByUseId.get(toolUseId)
+  if (meta) {
+    meta.output = reason
+    meta.isError = true
+    paintAsk(s, toolUseId, pending.questions, '❌', { answered: pending.answered, cancelled: reason })
+  }
+  refreshPendingAsks(s)
 }
 
 /** Funnel an arbitrary chat message into the *current* question
@@ -107,7 +122,7 @@ export async function onAskMessageAnswer(s: Session, text: string, user: string,
     const notice = `${blocked}。这条文字未提交，请稍后重新发送。`
     let failure: unknown
     if (!await feishu.sendText(s.chatId, notice, error => { failure = error })) {
-      throw new Error(`提问等待提示发送失败: ${notice}\n${formatFeishuError(failure)}`)
+      throw new Error(`提问等待提示发送失败: ${notice}\n${formatChatFeishuError(failure)}`)
     }
     return
   }
@@ -212,19 +227,72 @@ export function advanceAsk(
   return !declined
 }
 
-/** 写提问面板。终态面板只靠这一次写入落地：答案已经交给后端(回合会继续)，写入丢了卡片就会永远停在「等你确认」。
- * 写入改成可确认 + 一次重试，失败留固定类别诊断，不再 fire-and-forget。 */
-function paintAsk(s: Session, toolUseId: string, questions: cards.AskQuestion[], status: '🤔' | '✅' | '❌', state: cards.AskState): void {
+/** 新建、翻题、恢复和续卡都要确保用户能看到当前问题。Card Kit 自己负责重试；
+ * 在这里重新 PUT 会跨过后续答案，换卡后还可能覆盖编号相同的另一个工具。 */
+export function paintAsk(
+  s: Session, toolUseId: string, questions: cards.AskQuestion[], status: '🤔' | '✅' | '❌',
+  state: cards.AskState, insertBefore?: string,
+): void {
   const turn = s.currentTurn
   const meta = turn?.toolByUseId.get(toolUseId)
   if (!turn || !meta) return
+  const cardId = turn.cardId
+  const proc = s.proc
+  const pending = s.pendingAsks.get(toolUseId)
+  const version = (pending?.panelVersion ?? 0) + 1
+  if (pending) pending.panelVersion = version
+  const idx = state.currentIdx
   const el = cards.askUserQuestionElement(meta.i, toolUseId, questions, status, state)
   const elementId = cards.ELEMENTS.tool(meta.i)
   void (async () => {
-    const write = () => cardkit.replaceElementChecked(turn.cardId, elementId, el, { notifyCardFailure: false })
-    if (await write()) return
-    if (await write()) return
+    const landed = insertBefore
+      ? await cardkit.addElementChecked(cardId, el, { type: 'insert_before', targetElementId: insertBefore })
+      : await cardkit.replaceElementChecked(cardId, elementId, el, { notifyCardFailure: idx !== undefined })
+    if (landed) {
+      if (pending && pending.panelVersion === version) pending.displayedIdx = state.waitingFor ? undefined : idx
+      return
+    }
+    if (state.waitingFor) return
     logDiagnostic('session-ask: answer panel repaint failed')
+    if (idx === undefined) {
+      if (status === '✅') await feishu.sendTextRaw(s.chatId, '⚠️ 已收到回答，提问卡片更新失败，请勿重复提交。')
+      return
+    }
+    // 容量溢出时先让新卡重建按钮；新卡写入、切题或撤销后旧失败不能再提示回答。
+    if (turn.rotating) await turn.rotating
+    if (!pending) return
+    const active = () => s.currentTurn === turn && turn.cardId === cardId && s.proc === proc
+      && s.pendingAsks.get(toolUseId) === pending && pending.panelVersion === version
+      && pending.currentIdx === idx && !askBlockReason(s, toolUseId)
+    if (!active() || pending.textPromptIdx === idx) return
+    const q = questions[idx]
+    if (!q) return
+    pending.textPromptIdx = idx
+    const sent = await feishu.sendTextRaw(s.chatId, [
+      `❓ 提问卡片显示失败，问题 ${idx + 1}/${questions.length}`,
+      q.question,
+      ...q.options.map(opt => `· ${opt.label}${opt.description ? ` — ${opt.description}` : ''}`),
+      q.multiSelect ? '请直接在群里回答，多个选项用逗号分隔。' : '请直接在群里回复答案。',
+    ].join('\n'))
+    if (!sent) {
+      if (pending.textPromptIdx === idx) pending.textPromptIdx = undefined
+      logDiagnostic('session-ask: question text fallback failed')
+      if (!active() || pending.displayedIdx === idx) return
+      const reason = '提问卡片和文字均未能送达'
+      // can_use_tool 如果稍后到达，renderPermission 会拒绝已取消的请求。
+      try {
+        if (pending.requestId) proc?.sendPermissionResponse(pending.requestId, 'deny', { denyMessage: reason })
+      } catch (error) {
+        // Even a broken backend must not capture the next chat message as
+        // an answer to a question the user has never seen.
+        logError('session-ask: unavailable question denial failed', error)
+        const detail = `${reason}，拒绝请求也未送达，请发送 stop 停止等待。`
+        cancelAsk(s, toolUseId, detail)
+        await feishu.sendTextRaw(s.chatId, `⚠️ ${detail}`)
+        return
+      }
+      cancelAsk(s, toolUseId, reason)
+    }
   })().catch(error => logError('session-ask: answer panel repaint failed', error))
 }
 

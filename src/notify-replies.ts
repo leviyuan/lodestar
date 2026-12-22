@@ -55,6 +55,22 @@ export function createNotifyReplyRuntime(deps: {
     try { await deps.updateCard(messageId, card) }
     catch (error) { await report(reg.chatId, `${context}，卡片更新失败：${formatFeishuError(error)}`) }
   }
+  // 两张不同的消息。等待输入卡被撤回或写不进去，仍要更新通知本身。
+  // 放在结算之后一起写，合并报错。文字也发不出去时仍抛错，让重启恢复保留原记录。
+  const finishReply = async (
+    reg: NotifyRegistration, state: NotifyReplyState, resolution: NotifyResolution, context: string,
+  ) => {
+    const results = await Promise.allSettled([
+      (async () => deps.updateCard(state.promptMessageId, buildNotifyReplyCard(reg, state, resolution)))(),
+      (async () => deps.updateCard(reg.messageId, buildNotifyCardFromReg(reg, resolution)))(),
+    ])
+    const failures = results.flatMap((result, index) => result.status === 'rejected'
+      ? [`${index ? '原通知' : '回复卡'} ${formatFeishuError(result.reason)}`] : [])
+    if (failures.length) {
+      const reply = failures.length === 2 && resolution.reply ? `\n${resolution.reply}` : ''
+      await report(reg.chatId, `${context}，卡片更新失败：${failures.join('\n')}${reply}`)
+    }
+  }
 
   return {
     async recover(reg: NotifyRegistration): Promise<void> {
@@ -62,8 +78,7 @@ export function createNotifyReplyRuntime(deps: {
         const state = reg.replyState
         // The original card keeps its 回复 button under the expired marker.
         const resolution: NotifyResolution = { kind: 'text', status: 'cancelled', text: '', operatorOpenId: '', detail: '服务重启' }
-        await update(reg, state.promptMessageId, buildNotifyReplyCard(reg, state), '服务重启，回复已失效，请重新点击回复')
-        await update(reg, reg.messageId, buildNotifyCardFromReg(reg, resolution), '服务重启，回复已失效，请重新点击回复')
+        await finishReply(reg, state, resolution, '服务重启，回复已失效，请重新点击回复')
         markRestartRecovered(reg.notifyId)
         return
       }
@@ -83,8 +98,7 @@ export function createNotifyReplyRuntime(deps: {
         kind: 'text', status: 'unknown', text: state.response?.text ?? '',
         operatorOpenId: state.openId ?? '', detail: reg.unknownReason,
       }
-      await update(reg, state.promptMessageId, buildNotifyReplyCard(reg, state, resolution), '回复送达状态未知')
-      await update(reg, reg.messageId, buildNotifyCardFromReg(reg, resolution), '回复送达状态未知')
+      await finishReply(reg, state, resolution, '回复送达状态未知')
       // Only after the card update (or its failure notice) reached the chat;
       // a thrown presentation error leaves the record for the next boot.
       markUnknownRecovered(reg.notifyId)
@@ -116,7 +130,13 @@ export function createNotifyReplyRuntime(deps: {
           promptMessageId: '', openedAt: Date.now(), status: 'waiting',
         }
         let failure: unknown
-        const messageId = await deps.sendCard(reg.chatId, buildNotifyReplyCard(reg, state), error => { failure = error })
+        let messageId: string | null = null
+        try {
+          messageId = await deps.sendCard(reg.chatId, buildNotifyReplyCard(reg, state), error => { failure = error })
+        } catch (error) {
+          deps.logError('notify.reply.prompt_failed', error)
+          failure = error
+        }
         if (!messageId) return { ok: false, message: `等待输入卡片发送失败，未开始接收回复，请重新点击「回复」\n${redactMemberIds(formatFeishuError(failure))}` }
         state.promptMessageId = messageId
         try { setReplyState(notifyId, state) }
@@ -215,8 +235,7 @@ export function createNotifyReplyRuntime(deps: {
           : resolution.status === 'done' ? '回复已记录'
           : resolution.status === 'unknown' ? `回复送达状态未知：${resolution.detail}`
           : `回复未送达：${resolution.detail}`
-        await update(reg, state.promptMessageId, buildNotifyReplyCard(reg, sending, resolution), context)
-        await update(reg, reg.messageId, buildNotifyCardFromReg(reg, resolution), context)
+        await finishReply(reg, sending, resolution, context)
         return true
       } finally {
         clearDispatching(reg.notifyId)
