@@ -247,7 +247,17 @@ export function paintAsk(
   void (async () => {
     const landed = insertBefore
       ? await cardkit.addElementChecked(cardId, el, { type: 'insert_before', targetElementId: insertBefore })
-      : await cardkit.replaceElementChecked(cardId, elementId, el, { notifyCardFailure: idx !== undefined })
+      : await cardkit.replaceElementChecked(cardId, elementId, el, {
+          notifyCardFailure: idx !== undefined,
+          reinsertPlacement: () => ({
+            type: 'insert_before',
+            targetElementId: turn.planLiveInserted
+              ? cards.ELEMENTS.planLive
+              : turn.taskLiveInserted
+                ? cards.ELEMENTS.taskBoardLive
+                : cards.ELEMENTS.footer,
+          }),
+        })
     if (landed) {
       if (pending && pending.panelVersion === version) pending.displayedIdx = state.waitingFor ? undefined : idx
       return

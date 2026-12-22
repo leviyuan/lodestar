@@ -13,6 +13,7 @@ import * as cards from './cards'
 import * as feishu from './feishu'
 import { logError, logDiagnostic } from './log'
 import { finalizeAsk } from './session-ask'
+import * as sessionTools from './session-tools'
 
 /** 审批只能由按钮确认。沿用缺失工具时的拒绝策略，不能让后端一直等待不可见的按钮。
  * 换卡时只要任一页上的按钮已确认写入，就仍然可以在那一页作答。 */
@@ -27,7 +28,9 @@ export function paintPermission(s: Session, requestId: string, insertBefore?: st
   void (async () => {
     const landed = insertBefore
       ? await cardkit.addElementChecked(cardId, el, { type: 'insert_before', targetElementId: insertBefore })
-      : await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.tool(meta.i), el)
+      : await cardkit.replaceElementChecked(cardId, cards.ELEMENTS.tool(meta.i), el, {
+          reinsertPlacement: () => ({ type: 'insert_before', targetElementId: sessionTools.taskLiveAnchor(turn) }),
+        })
     if (landed) {
       pending.displayed = true
       return
@@ -96,14 +99,18 @@ export async function onPermissionDecision(
       const el = taskName
         ? cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: '❌' }, note)
         : cards.toolCallElement(meta.i, meta.name, meta.input, note, '❌')
-      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+        reinsertPlacement: () => ({ type: 'insert_before', targetElementId: sessionTools.taskLiveAnchor(turn) }),
+        allowDeleteReinsert: true,
+        fallbackText: () => cards.plainTextToolFallbackSummary(meta.name, meta.input, note, true),
+      })
     } else {
       const label = decision === 'allow_always' ? '始终允许' : '已允许'
       meta.resolvedNote = `✅ **${label}** by ${user || '匿名'}`
       const el = taskName
         ? cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: '⏳' }, meta.resolvedNote)
         : cards.toolCallElement(meta.i, meta.name, meta.input, null, '⏳', meta.resolvedNote)
-      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+      void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, { notifyCardFailure: false })
     }
   }
 

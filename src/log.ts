@@ -101,7 +101,7 @@ const ERROR_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
   'UND_ERR_SOCKET', 'ABORT_ERR', 'ERR_CANCELED', 'ERR_NETWORK', 'ConnectionRefused',
 ])
-const NUMERIC_FIELDS = new Set(['code', 'status', 'attempt', 'retryInMs', 'durationMs', 'timeoutMs', 'bytes'])
+const NUMERIC_FIELDS = new Set(['code', 'subcode', 'status', 'attempt', 'retryInMs', 'durationMs', 'timeoutMs', 'bytes'])
 const NOTICE_TYPES = ['completion', 'idle', 'reminder', 'cardless', 'error', 'quota', 'question', 'permission'] as const
 export type NoticeType = typeof NOTICE_TYPES[number]
 const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
@@ -110,6 +110,7 @@ const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
   trigger: new Set(['user_message', 'bg_task_resume', 'scheduled_wakeup']),
   blocker: new Set(['unbound_agent', 'subagent', 'shell', 'workflow', 'unknown']),
   method: new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+  op: new Set(['add_element', 'replace_element', 'delete_element', 'patch_settings', 'reopen_streaming', 'id_convert', 'create_card']),
   reason: new Set([...ERROR_CODES, 'cancelled', 'timeout', 'authentication', 'permission', 'rate_limit',
     'capacity', 'network', 'not_found', 'conflict', 'invalid_data', 'unavailable', 'server_error', 'unknown',
     'not_logged_in', 'not_available', 'no_data', 'SIGINT', 'SIGTERM', 'SIGBREAK',
@@ -150,6 +151,18 @@ export function errorLogFields(error: unknown): DiagnosticFields {
     for (const key of ['cause', 'error', 'response', 'data']) visit(get(key), depth + 1)
   }
   visit(error, 0)
+  if (fields.subcode === undefined) {
+    for (const msg of messages) {
+      for (const match of msg.matchAll(/(?:inner\s+code|err(?:or)?[_\s]*code|\bcode)\s*[:=]\s*(-?\d{4,8})\b/gi)) {
+        const subcode = Number(match[1])
+        if (Number.isSafeInteger(subcode) && Math.abs(subcode) >= 1000 && Math.abs(subcode) <= 99_999_999 && subcode !== fields.code) {
+          fields.subcode = subcode
+          break
+        }
+      }
+      if (fields.subcode !== undefined) break
+    }
+  }
   const text = messages.join(' ').toLowerCase()
   if (!fields.reason) {
     fields.reason = /abort|cancel|取消/.test(text) ? 'cancelled'
@@ -157,12 +170,12 @@ export function errorLogFields(error: unknown): DiagnosticFields {
       : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|未登录|认证/.test(text) ? 'authentication'
       : /forbidden|permission|eacces|eperm|权限/.test(text) ? 'permission'
       : /rate.?limit|too many requests|限流/.test(text) ? 'rate_limit'
-      : /capacity|too large|too long|超限|容量/.test(text) ? 'capacity'
+      : fields.code === 200860 || fields.code === 300305 || /capacity|too large|too long|over max size|number of card components[^\n.]{0,60}exceed|code\s*[:=]\s*(?:200860|300305)\b|超限|容量/.test(text) ? 'capacity'
       : /network|fetch failed|connect|socket|网络/.test(text) ? 'network'
-      : /not found|enoent|不存在/.test(text) ? 'not_found'
-      : /duplicate|conflict|重复|冲突/.test(text) ? 'conflict'
-      : /invalid|malformed|parse|json|无效|格式/.test(text) ? 'invalid_data'
-      : /unavailable|overloaded|不可用/.test(text) ? 'unavailable'
+      : fields.code === 300313 || /not found|does not exist|not exist|can'?t find element|code\s*[:=]\s*300313\b|enoent|不存在/.test(text) ? 'not_found'
+      : fields.code === 200770 || fields.code === 300317 || /duplicate|conflict|sequence number compare failed|recently consumed|code\s*[:=]\s*(?:200770|300317)\b|重复|冲突/.test(text) ? 'conflict'
+      : fields.code === 200570 || fields.code === 300301 || /invalid|malformed|parse|json|exceeds? maximum length|exceeds? the maximum|format error|code\s*[:=]\s*(?:200570|300301)\b|无效|格式/.test(text) ? 'invalid_data'
+      : fields.code === 300309 || fields.code === 200850 || /unavailable|overloaded|streaming mode is closed|streaming timeout|code\s*[:=]\s*(?:300309|200850)\b|不可用/.test(text) ? 'unavailable'
       : /internal.*error|服务.*错误/.test(text) ? 'server_error'
       : 'unknown'
   }

@@ -30,6 +30,7 @@ const MAX_CARD_REQUESTS_PER_SECOND = 10
 // upstream service is still recovering. Keep confirmation in the same queue
 // slot, and give the upstream time to recover before confirming the state.
 const MUTATION_CONFIRM_DELAY_MS = 5_000
+const OPAQUE_REPLACE_RETRY_DELAY_MS = 250
 
 const ID_CONVERT_RETRY_DELAYS_MS = [0, 250, 750, 1500]
 
@@ -91,8 +92,8 @@ class PageBudget {
     this.total += growth
     slot.reserved += growth
     slot.pending++
-    return (landed: boolean) => {
-      if (landed) slot.written = bytes
+    return (landed: boolean, landedBytes = bytes) => {
+      if (landed) slot.written = landedBytes
       if (--slot.pending > 0) return
       this.total += slot.written - slot.reserved
       slot.reserved = slot.written
@@ -168,6 +169,17 @@ export interface CardWriteFailure {
   /** Attempted body content, including the rejected element, independent of
    * card IDs, element renumbering and footer timers. Capacity failures only. */
   capacityFingerprint?: string
+  /** Optional plain-text summary included in the merged failure alert when
+   * card recovery could not land a terminal element. */
+  fallbackText?: string
+}
+
+export interface ReplaceElementOptions {
+  notifyCardFailure?: boolean
+  compactElement?: object | (() => object)
+  reinsertPlacement?: ElementPlacement | (() => ElementPlacement)
+  allowDeleteReinsert?: boolean
+  fallbackText?: string | (() => string)
 }
 
 export interface CardWriteResult {
@@ -189,9 +201,38 @@ export function isCardCapacityFailure(
   failure?: Pick<CardWriteFailure, 'message'>,
 ): boolean {
   if (code === 300305 || code === 200860) return true
-  if (code !== 300315) return false
+  if (code !== 300315 && code !== 300121) return false
   const message = failure?.message ?? ''
   return /(?:code\s*[:=]\s*(?:300305|200860)\b|number of card components[^\n.]{0,60}exceed|\bcard over max size\b)/i.test(message)
+}
+
+/** Remote target element is gone (direct 300313 or 300121 carrying missing-element diagnostics). */
+export function isMissingElementFailure(
+  code?: number,
+  failure?: Pick<CardWriteFailure, 'message' | 'apiMessage'>,
+): boolean {
+  if (code === 300313) return true
+  if (code !== 300121) return false
+  const combined = `${failure?.apiMessage ?? ''}\n${failure?.message ?? ''}`
+  return /(?:code\s*[:=]\s*300313\b|\belement(?:_id)?\b[^\n.]{0,40}\b(?:does not exist|not exist|not found|missing)\b|\bcan'?t find element\b)/i.test(combined)
+}
+
+/** Feishu's generic 300121 ("Failed to replace element" / "Failed to replace component")
+ * carries no inner subcode or specific validation message and often fires on rapid
+ * POST -> PUT transitions right after element insertion. Specific diagnostics
+ * (capacity, missing element, 300301/length/schema validation, corruption) return false. */
+export function isOpaqueReplaceFailure(
+  code?: number,
+  failure?: Pick<CardWriteFailure, 'message' | 'apiMessage'>,
+): boolean {
+  if (code !== 300121) return false
+  if (isCardCapacityFailure(code, failure) || isMissingElementFailure(code, failure)) return false
+  const extracted = failure?.apiMessage?.trim()
+    ?? /\bmessage=(.*?)(?:\s+log_id=\S+)?$/i.exec(failure?.message ?? '')?.[1]?.trim()
+    ?? failure?.message?.trim()
+    ?? ''
+  if (!extracted || extracted === 'MISS') return true
+  return /^(?:failed to replace (?:element|component)s?|替换(?:元素|组件)失败)[.!]?$/i.test(extracted)
 }
 
 export function isDuplicateElementFailure(
@@ -279,6 +320,11 @@ export function getWrittenContentElementIds(cardId: string): string[] {
 /** 最新版本未写入或元素已删除；换卡时据此保留尚未显示的内容。 */
 export function isDeadElement(cardId: string, elementId: string): boolean {
   return cards.get(cardId)?.deadElements.has(elementId) ?? false
+}
+
+/** True if this element's initial POST was confirmed on the card. */
+export function wasConfirmedAdded(cardId: string, elementId: string): boolean {
+  return cards.get(cardId)?.confirmedAdds.has(elementId) ?? false
 }
 
 /** A duplicate-id add may mean the element landed but the acknowledgement
@@ -511,7 +557,11 @@ async function withReopenOnStreamingClosed(
   op: (recovery: CardWriteWindow) => Promise<void>,
   onFailure?: (failure: CardWriteFailure) => void,
   silent: boolean | 'non-capacity' = false,
-  meta: Pick<CardWriteFailure, 'elementId' | 'targetElementId'> & { contentFingerprint?: string } = {},
+  meta: Pick<CardWriteFailure, 'elementId' | 'targetElementId'> & {
+    contentFingerprint?: string
+    op?: 'add_element' | 'replace_element' | 'delete_element' | 'patch_settings'
+    fallbackText?: string | (() => string)
+  } = {},
 ): Promise<void> {
   const { cardId } = s
   const recovery = new CardWriteWindow(s)
@@ -534,6 +584,12 @@ async function withReopenOnStreamingClosed(
       logId: requestError?.logId,
       message: error instanceof Error ? error.message : String(error),
       apiMessage: requestError?.apiMessage,
+    }
+    if (meta.fallbackText !== undefined) {
+      try {
+        const text = typeof meta.fallbackText === 'function' ? meta.fallbackText() : meta.fallbackText
+        if (text.trim()) failure.fallbackText = text
+      } catch {}
     }
     if (isCardCapacityFailure(failure.code, failure)) {
       failure.capacityFingerprint = attemptedContentFingerprint(
@@ -562,7 +618,7 @@ async function withReopenOnStreamingClosed(
     return
   } catch (e) {
     if (!isStreamingClosed(e)) {
-      logError('cardkit write failed', e)
+      logError('cardkit write failed', e, meta.op ? { op: meta.op } : undefined)
       await fail(e)
       return
     }
@@ -578,7 +634,7 @@ async function withReopenOnStreamingClosed(
   try {
     await op(recovery)
   } catch (e2) {
-    logError('cardkit write failed after reopen', e2)
+    logError('cardkit write failed after reopen', e2, meta.op ? { op: meta.op } : undefined)
     await fail(e2)
   }
 }
@@ -698,7 +754,7 @@ export function addElement(
       onFailure?.(failure.code, failure)
     },
     notifyCardFailure === 'capacity' ? 'non-capacity' : false,
-    { elementId, targetElementId: opts.targetElementId, contentFingerprint: fingerprint },
+    { elementId, targetElementId: opts.targetElementId, contentFingerprint: fingerprint, op: 'add_element' },
   ))
   return s.queue
 }
@@ -709,12 +765,34 @@ export function replaceElement(
   elementId: string,
   element: object,
   onFailure?: (code?: number, failure?: CardWriteFailure) => void,
-  notifyCardFailure = true,
+  notifyOrOpts: boolean | ReplaceElementOptions = true,
 ): Promise<void> {
   if (isDisposed(cardId)) return Promise.resolve()
   const s = state(cardId)
   if (s.closing) return Promise.resolve()
+  const opts: ReplaceElementOptions = typeof notifyOrOpts === 'boolean'
+    ? { notifyCardFailure: notifyOrOpts }
+    : notifyOrOpts
+  const notifyCardFailure = opts.notifyCardFailure !== false
   const safeElement = neutralizeMarkdownImagesInCard(element)
+  const safeElementJson = JSON.stringify(safeElement)
+  const bypassInlineRecovery = (err: unknown): boolean => {
+    const reqErr = err as CardKitRequestError
+    return isStreamingClosed(err)
+      || typeof reqErr?.code !== 'number'
+      || isCardCapacityFailure(reqErr?.code, reqErr)
+      || (err instanceof Error && err.name === 'AbortError')
+  }
+  const resolveCompact = (): object | null => {
+    if (!opts.compactElement) return null
+    const raw = typeof opts.compactElement === 'function' ? opts.compactElement() : opts.compactElement
+    const compact = neutralizeMarkdownImagesInCard(raw)
+    return JSON.stringify(compact) === safeElementJson ? null : compact
+  }
+  const resolvePlacement = (): ElementPlacement | undefined => {
+    if (!opts.reinsertPlacement) return undefined
+    return typeof opts.reinsertPlacement === 'function' ? opts.reinsertPlacement() : opts.reinsertPlacement
+  }
   const rejected = () => {
     markElementDead(s, elementId)
     s.failedReplacements.add(elementId)
@@ -734,19 +812,147 @@ export function replaceElement(
         settle?.(false)
         return
       }
+      let landedElement = safeElement
       if (missing) {
-        await addElementMutation(safeElement, missing, recovery)
+        try {
+          await addElementMutation(safeElement, missing, recovery)
+        } catch (err) {
+          if (bypassInlineRecovery(err)) throw err
+          const safeCompact = resolveCompact()
+          if (!safeCompact) throw err
+          try {
+            await addElementMutation(safeCompact, missing, recovery)
+            landedElement = safeCompact
+            const reqErr = err as CardKitRequestError
+            logDiagnostic('cardkit replace recovered', {
+              op: 'replace_element',
+              ...(typeof reqErr?.code === 'number' ? { code: reqErr.code } : {}),
+            })
+          } catch (e2) {
+            if (bypassInlineRecovery(e2)) throw e2
+            throw err
+          }
+        }
       } else {
-        await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
-          element: JSON.stringify(safeElement),
-        }, recovery)
+        try {
+          await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
+            element: safeElementJson,
+          }, recovery)
+        } catch (err) {
+          if (bypassInlineRecovery(err)) throw err
+          let activeErr: unknown = err
+          let reqErr = activeErr as CardKitRequestError
+          let recovered = false
+          if (isOpaqueReplaceFailure(reqErr?.code, reqErr)
+            && recovery.remainingMs() > OPAQUE_REPLACE_RETRY_DELAY_MS) {
+            await sleep(OPAQUE_REPLACE_RETRY_DELAY_MS)
+            if (isDisposed(cardId) || s.closing
+              || (s.deadElements.has(elementId) && !s.failedAdds.has(elementId) && !s.failedReplacements.has(elementId))) {
+              settle?.(false)
+              return
+            }
+            try {
+              await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
+                element: safeElementJson,
+              }, recovery)
+              landedElement = safeElement
+              recovered = true
+            } catch (retryErr) {
+              if (bypassInlineRecovery(retryErr)) throw retryErr
+              activeErr = retryErr
+              reqErr = retryErr as CardKitRequestError
+            }
+          }
+          if (!recovered) {
+            let compactResolved = false
+            let cachedCompact: object | null = null
+            const getCompact = (): object | null => {
+              if (!compactResolved) {
+                compactResolved = true
+                cachedCompact = resolveCompact()
+              }
+              return cachedCompact
+            }
+            const reinsert = async (placement: ElementPlacement, allowFull: boolean): Promise<boolean> => {
+              if (s.confirmedAdds.delete(elementId)) {
+                s.elementCount = Math.max(0, s.elementCount - 1)
+              }
+              s.failedAdds.set(elementId, placement)
+              if (allowFull) {
+                try {
+                  await addElementMutation(safeElement, placement, recovery)
+                  landedElement = safeElement
+                  return true
+                } catch (addErr) {
+                  if (bypassInlineRecovery(addErr)) throw addErr
+                }
+              }
+              const safeCompact = getCompact()
+              if (!safeCompact) return false
+              try {
+                await addElementMutation(safeCompact, placement, recovery)
+                landedElement = safeCompact
+                return true
+              } catch (e2) {
+                if (bypassInlineRecovery(e2)) throw e2
+                return false
+              }
+            }
+            if (isMissingElementFailure(reqErr?.code, reqErr)) {
+              const placement = resolvePlacement()
+              if (placement) recovered = await reinsert(placement, true)
+            } else {
+              const safeCompact = getCompact()
+              if (safeCompact) {
+                try {
+                  await callStateMutation('PUT', `/cards/${cardId}/elements/${elementId}`, {
+                    element: JSON.stringify(safeCompact),
+                  }, recovery)
+                  landedElement = safeCompact
+                  recovered = true
+                } catch (compactPutErr) {
+                  if (bypassInlineRecovery(compactPutErr)) throw compactPutErr
+                  activeErr = compactPutErr
+                  reqErr = compactPutErr as CardKitRequestError
+                  if (isMissingElementFailure(reqErr?.code, reqErr)) {
+                    const placement = resolvePlacement()
+                    if (placement) recovered = await reinsert(placement, false)
+                  }
+                }
+              }
+              if (!recovered && (opts.allowDeleteReinsert || isOpaqueReplaceFailure(reqErr?.code, reqErr))) {
+                const placement = resolvePlacement()
+                if (placement) {
+                  let deletedOrMissing = false
+                  try {
+                    await call('DELETE', `/cards/${cardId}/elements/${elementId}`, { sequence: recovery.nextSeq() }, recovery)
+                    deletedOrMissing = true
+                  } catch (delErr) {
+                    if (isStreamingClosed(delErr)) throw delErr
+                    if (isMissingElementFailure((delErr as CardKitRequestError)?.code, delErr as CardKitRequestError)) {
+                      deletedOrMissing = true
+                    }
+                  }
+                  if (deletedOrMissing) {
+                    recovered = await reinsert(placement, true)
+                  }
+                }
+              }
+            }
+          }
+          if (!recovered) throw activeErr
+          logDiagnostic('cardkit replace recovered', {
+            op: 'replace_element',
+            ...(typeof reqErr?.code === 'number' ? { code: reqErr.code } : {}),
+          })
+        }
       }
-      settle?.(true)
+      settle?.(true, Buffer.byteLength(JSON.stringify(landedElement)) + 1)
       s.deadElements.delete(elementId)
       s.failedAdds.delete(elementId)
       s.uncertainAdds.delete(elementId)
       s.failedReplacements.delete(elementId)
-      if (elementId !== ELEMENTS.footer) s.contentFingerprints.set(elementId, fingerprint)
+      if (elementId !== ELEMENTS.footer) s.contentFingerprints.set(elementId, contentFingerprint(landedElement))
     },
     failure => {
       // 工具已完成不代表结果已写入。标记失败的更新，避免换卡时把最新结果
@@ -756,7 +962,7 @@ export function replaceElement(
       onFailure?.(failure.code, failure)
     },
     !notifyCardFailure,
-    { elementId, contentFingerprint: fingerprint },
+    { elementId, contentFingerprint: fingerprint, op: 'replace_element', fallbackText: opts.fallbackText },
   ))
   return s.queue
 }
@@ -770,18 +976,19 @@ export async function replaceElementChecked(
   cardId: string,
   elementId: string,
   element: object,
-  opts: { notifyCardFailure?: boolean; onFailure?: (failure: CardWriteFailure) => void } = {},
+  opts: ReplaceElementOptions & { onFailure?: (failure: CardWriteFailure) => void } = {},
 ): Promise<boolean> {
   if (isDisposed(cardId)) return false
   const s = state(cardId)
   if (s.closing) return false
   let failed = false
+  const { onFailure, ...replaceOpts } = opts
   await replaceElement(
     cardId,
     elementId,
     element,
-    (_code, failure) => { failed = true; if (failure) opts.onFailure?.(failure) },
-    opts.notifyCardFailure !== false,
+    (_code, failure) => { failed = true; if (failure) onFailure?.(failure) },
+    replaceOpts,
   )
   return !failed && !s.deadElements.has(elementId)
 }
@@ -863,7 +1070,7 @@ export function deleteElement(
     },
     failure => onFailure?.(failure.code, failure),
     true,
-    { elementId },
+    { elementId, op: 'delete_element' },
   ))
   return s.queue
 }
@@ -976,6 +1183,7 @@ export async function patchSettingsChecked(
     },
     failure => { failed = true; onFailure?.(failure) },
     true,
+    { op: 'patch_settings' },
   ))
   await s.queue
   return landed && !failed && !isDisposed(cardId)

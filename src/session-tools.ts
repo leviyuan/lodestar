@@ -215,7 +215,7 @@ export function addTool(s: Session, toolUseId: string, name: string, input: any)
       batch.items.push({ toolUseId, input, output: null, isError: false })
       s.currentTurn.toolByUseId.set(toolUseId, { i: batchI, name, input, batchSlot: slot })
       const el = batchElement(batchKind, batchI, batch.items)
-      void cardkit.replaceElement(s.currentTurn.cardId, cards.ELEMENTS.tool(batchI), el)
+      void cardkit.replaceElement(s.currentTurn.cardId, cards.ELEMENTS.tool(batchI), el, undefined, { notifyCardFailure: false })
       toolSummaryToPreview(s.currentTurn, name, shownInput)
       return
     }
@@ -253,7 +253,7 @@ export function addTool(s: Session, toolUseId: string, name: string, input: any)
     const el = cards.taskBoardElement(ti, s.taskBoard, { name: taskName, status: '⏳' })
     void (isFirst
       ? cardkit.addElement(turn.cardId, el, { type: 'insert_before', targetElementId: taskLiveAnchor(turn) })
-      : cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(ti), el))
+      : cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(ti), el, undefined, { notifyCardFailure: false }))
     toolSummaryToPreview(turn, name, shownInput)
     return
   }
@@ -376,12 +376,36 @@ export function completeTool(s: Session, toolUseId: string, content: any, isErro
   // to `toolCallElement` for batched file tools — single or batched, the
   // panel only ever lists file paths (+ edit counts), not contents.
   if (meta.batchSlot != null) {
-    const batch = s.currentTurn.toolBatches.get(meta.i)
+    const turn = s.currentTurn
+    const batch = turn.toolBatches.get(meta.i)
     if (batch) {
       const row = batch.items[meta.batchSlot]
       if (row) { row.output = output; row.isError = isError }
       const el = batchElement(batch.kind, meta.i, batch.items)
-      void cardkit.replaceElement(s.currentTurn.cardId, cards.ELEMENTS.tool(meta.i), el)
+      const allSettled = batch.items.every(item => item.output !== null)
+      if (!allSettled && !isError) {
+        void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, { notifyCardFailure: false })
+      } else {
+        const batchName = batch.kind === 'read' ? 'Read' : 'Edit'
+        const batchPaths = batch.items
+          .map(item => String(item.input?.file_path ?? item.input?.path ?? item.input?.notebook_path ?? '').trim())
+          .filter(Boolean)
+          .join(', ')
+        const batchInput = { file_path: batchPaths || meta.input?.file_path || meta.input?.path || '' }
+        const batchHasError = batch.items.some(item => item.isError)
+        const batchStatus: '⏳' | '✅' | '❌' = batchHasError ? '❌' : allSettled ? '✅' : '⏳'
+        const batchSummary = batch.kind === 'read' ? null : (batchPaths || null)
+        void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+          compactElement: () => cards.compactToolFallbackElement(
+            meta.i, batchName, batchInput, batchStatus, batchSummary,
+          ),
+          reinsertPlacement: () => ({ type: 'insert_before', targetElementId: taskLiveAnchor(turn) }),
+          allowDeleteReinsert: true,
+          fallbackText: () => cards.plainTextToolFallbackSummary(
+            batchName, batchInput, batchSummary, batchHasError,
+          ),
+        })
+      }
     }
     startThinkingIfNoToolsRunning(s)
     return
@@ -393,8 +417,16 @@ export function completeTool(s: Session, toolUseId: string, content: any, isErro
     completeTaskTool(s, meta, taskName, output, isError, structured)
     return
   }
+  const turn = s.currentTurn
   const el = cards.toolCallElement(meta.i, meta.name, meta.input, output, isError ? '❌' : '✅', meta.resolvedNote)
-  void cardkit.replaceElement(s.currentTurn.cardId, cards.ELEMENTS.tool(meta.i), el)
+  void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+    compactElement: () => cards.compactToolFallbackElement(
+      meta.i, meta.name, meta.input, isError ? '❌' : '✅', output, meta.resolvedNote,
+    ),
+    reinsertPlacement: () => ({ type: 'insert_before', targetElementId: taskLiveAnchor(turn) }),
+    allowDeleteReinsert: true,
+    fallbackText: () => cards.plainTextToolFallbackSummary(meta.name, meta.input, output, isError),
+  })
   startThinkingIfNoToolsRunning(s)
 }
 
@@ -522,8 +554,15 @@ function completeTaskTool(
   if (!turn) return
   const previousBoard = s.taskBoard
   applyTaskResult(s, { name: taskName, input: meta.input, output, structured, isError })
-  const el = cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status: isError ? '❌' : '✅' }, meta.resolvedNote)
-  void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el)
+  const status = isError ? '❌' : '✅'
+  const el = cards.taskBoardElement(meta.i, s.taskBoard, { name: taskName, status }, meta.resolvedNote)
+  void cardkit.replaceElement(turn.cardId, cards.ELEMENTS.tool(meta.i), el, undefined, {
+    compactElement: () => cards.compactTaskBoardFallbackElement(
+      meta.i, s.taskBoard, { name: taskName, status }, meta.resolvedNote,
+    ),
+    reinsertPlacement: () => ({ type: 'insert_before', targetElementId: taskLiveAnchor(turn) }),
+    fallbackText: () => cards.plainTextToolFallbackSummary(taskName, meta.input, output, isError),
+  })
   // 实时任务总览区同步:列表有了任务就建立,已建立的随最新 board 刷新(isError 不动
   // board,总览维持上次有效态,不显示坏结果)。
   showTaskLive(s, turn, previousBoard)
