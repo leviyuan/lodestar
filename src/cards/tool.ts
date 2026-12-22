@@ -9,6 +9,8 @@ import { shellCommandPresentation, shellCommandDescription } from './shell-comma
 import { TASK_LIST_VISIBLE_LIMIT, taskListLine } from './task-board'
 import { boundedResultBytes } from './task-content'
 import { closeOpenMarkdownFence, fencedCodeBlock, sliceWholeCharacters } from '../markdown-code'
+import { redactUrlCredentials } from '../agent-visible-text'
+import { redactMemberIds } from '../feishu-errors'
 
 const SHELL_PREVIEW_CHARS = 300
 // A tool must fit on a continuation page together with its title, live panels and footer.
@@ -1273,6 +1275,77 @@ export function toolCallElement(
       }] : []),
     ],
   }
+}
+
+function redactToolFallbackSecrets(text: string): string {
+  return redactMemberIds(redactUrlCredentials(text))
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{8,}\b/g, 'sk-ant-***')
+    .replace(/\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, 'sk-***')
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g, 'gh***')
+    .replace(/\b[tu]-g[A-Za-z0-9_-]{16,}\b/g, '***')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
+    .replace(
+      /((?:["']?(?:access_token|refresh_token|id_token|claudeAiOauth|api[_-]?key|app_secret|client_secret|session[_-]?key|cookie|password|passwd|secret)["']?\s*[:=]\s*["']?))([^\s"',;}\]]{6,})/gi,
+      '$1***',
+    )
+}
+
+/** 终态工具面板原位替换或重插被飞书以非容量原因拒绝时使用的极简降级面板：
+ *  保持相同 element_id，不含图片、column_set 或多行代码围栏；Read 工具不展开内容。 */
+export function compactToolFallbackElement(
+  i: number,
+  name: string,
+  input: any,
+  status: '⏳' | '✅' | '❌' = '✅',
+  output?: string | null,
+  resolvedNote?: string,
+): object {
+  const rawSummary = isWebSearchTool(name) && output != null
+    ? summarizeWebSearchOutput(input, output)
+    : summarizeToolInput(name, input)
+  const summary = truncate(redactToolFallbackSecrets(rawSummary), 80)
+  const toolName = truncate(displayToolName(name), 120)
+  const headerText = summary
+    ? `${status} 🔧 ${toolName}: ${summary}`
+    : `${status} 🔧 ${toolName}`
+  const lines: string[] = []
+  if (resolvedNote?.trim()) {
+    lines.push(sanitizeMarkdownForCardKit(oneLine(redactToolFallbackSecrets(resolvedNote), 160)))
+  }
+  if (output != null && output.trim() && !isFileReadTool(name)) {
+    lines.push(`**结果摘要**: ${sanitizeMarkdownForCardKit(oneLine(redactToolFallbackSecrets(output).replace(/`/g, "'"), 240))}`)
+  }
+  lines.push('_详细内容因飞书卡片组件限制已精简。_')
+  return {
+    tag: 'collapsible_panel',
+    element_id: ELEMENTS.tool(i),
+    header: { title: { tag: 'plain_text', content: headerText } },
+    expanded: false,
+    elements: [
+      { tag: 'markdown', content: lines.join('\n\n') },
+    ],
+  }
+}
+
+/** 工具卡片彻底无法恢复时拼入合并告警的纯文本兜底摘要；Read 工具不展开内容。 */
+export function plainTextToolFallbackSummary(
+  name: string,
+  input: any,
+  output: string | null,
+  isError: boolean,
+): string {
+  const rawSummary = isWebSearchTool(name) && output != null
+    ? summarizeWebSearchOutput(input, output)
+    : summarizeToolInput(name, input)
+  const summary = truncate(oneLine(redactToolFallbackSecrets(rawSummary), 80), 80)
+  const toolName = truncate(displayToolName(name), 80)
+  const lines = [
+    `📄 工具结果降级展示：${isError ? '❌' : '✅'} ${toolName}${summary ? `: ${summary}` : ''}`,
+  ]
+  if (!isFileReadTool(name) && output != null && output.trim()) {
+    lines.push(`结果摘要：${oneLine(redactToolFallbackSecrets(output), 240)}`)
+  }
+  return lines.join('\n')
 }
 
 /** Panel for one or more consecutive edit-family tool calls

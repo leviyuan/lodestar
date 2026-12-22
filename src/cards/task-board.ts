@@ -18,7 +18,7 @@
  */
 
 import { closeOpenMarkdownFence, sliceWholeCharacters } from '../markdown-code'
-import { ELEMENTS } from './elements'
+import { ELEMENTS, sanitizeMarkdownForCardKit } from './elements'
 
 /** 待办列表在卡片里最多显示的条目数。整块待办是单个 markdown 元素，条目数不增加
  * 卡片元素数；上限按整卡约 30KB 的 JSON 预算与可读长度取值 —— 每条中文待办约 66
@@ -701,7 +701,33 @@ export function taskBoardElement(
     header: { title: { tag: 'plain_text', content: headerText } },
     expanded: false,
     elements: [
-      { tag: 'markdown', content: renderTaskBoardBody(board, resolvedNote) },
+      { tag: 'markdown', content: sanitizeMarkdownForCardKit(renderTaskBoardBody(board, resolvedNote)) },
+    ],
+  }
+}
+
+/** 任务板快照原位替换失败时的极简降级面板：只保留统计摘要与引导说明，不展开完整条目列表。 */
+export function compactTaskBoardFallbackElement(
+  i: number,
+  board: TaskBoardEntry[],
+  op: TaskBoardOp,
+  resolvedNote?: string,
+): object {
+  const toolName = OP_LABEL[op.name]
+  const summary = summarizeTaskBoard(board)
+  const headerText = `${op.status} 🔧 ${toolName}: ${summary}`
+  const lines = [`**待办**: ${summary}`]
+  if (resolvedNote?.trim()) {
+    lines.push(sanitizeMarkdownForCardKit(resolvedNote.trim().replace(/\s+/g, ' ').slice(0, 160)))
+  }
+  lines.push('_完整任务列表见卡片底部实时总览。_')
+  return {
+    tag: 'collapsible_panel',
+    element_id: ELEMENTS.tool(i),
+    header: { title: { tag: 'plain_text', content: headerText } },
+    expanded: false,
+    elements: [
+      { tag: 'markdown', content: lines.join('\n\n') },
     ],
   }
 }
@@ -721,7 +747,7 @@ export function taskBoardLiveElement(board: TaskBoardEntry[]): object {
     header: { title: { tag: 'plain_text', content: `📋 任务总览 · ${summarizeTaskBoard(board)}` } },
     expanded: true,
     elements: [
-      { tag: 'markdown', content: renderTaskLiveBody(board) },
+      { tag: 'markdown', content: sanitizeMarkdownForCardKit(renderTaskLiveBody(board)) },
     ],
   }
 }

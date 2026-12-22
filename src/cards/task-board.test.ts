@@ -11,6 +11,7 @@ import {
   applyTaskToolToList,
   asTaskToolName,
   bindTaskList,
+  compactTaskBoardFallbackElement,
   newTaskListMirror,
   retireCompletedTasks,
   settleTaskList,
@@ -580,5 +581,50 @@ describe('长待办按字符上限截断', () => {
         expect(bytes, `${kind} ${panel}`).toBeLessThan(kind === '控制字符' ? 30_000 : 15_000)
       }
     }
+  })
+})
+
+describe('任务板 Markdown 净化与降级面板', () => {
+  test('taskBoardElement 与 taskBoardLiveElement 净化 HTML/实体/外链图片并保留行内代码', () => {
+    const board: TaskBoardEntry[] = [
+      {
+        id: '1',
+        subject: '检查 <tag> & <at id=all> ![img](https://example.com/a.png) `a & b`',
+        activeForm: '处理 <tag> & <at id=all> ![img](https://example.com/a.png) `x < y`',
+        status: 'in_progress',
+      },
+    ]
+    const timeline = taskBoardElement(3, board, { name: 'TaskUpdate', status: '✅' }, '注：<warn> & `ok`') as any
+    const timelineContent: string = timeline.elements[0].content
+    expect(timelineContent).toContain('&lt;tag&gt; &amp; &lt;at id=all&gt;')
+    expect(timelineContent).toContain('🖼️ img (https://example.com/a.png)')
+    expect(timelineContent).toContain('`x < y`')
+    expect(timelineContent).toContain('注：&lt;warn&gt; &amp; `ok`')
+    expect(timelineContent).not.toContain('![img]')
+
+    const live = taskBoardLiveElement(board) as any
+    const liveContent: string = live.elements[0].content
+    expect(liveContent).toContain('&lt;tag&gt; &amp; &lt;at id=all&gt;')
+    expect(liveContent).toContain('🖼️ img (https://example.com/a.png)')
+    expect(liveContent).toContain('`x < y`')
+    expect(liveContent).not.toContain('![img]')
+  })
+
+  test('compactTaskBoardFallbackElement 渲染精简摘要并保持 element_id', () => {
+    const board: TaskBoardEntry[] = [
+      { id: '1', subject: '超长详细条目内容', status: 'in_progress' },
+      { id: '2', subject: '另一条待办', status: 'pending' },
+    ]
+    const compact = compactTaskBoardFallbackElement(7, board, { name: 'TaskUpdate', status: '✅' }, '备注 <x> & y') as any
+    expect(compact.tag).toBe('collapsible_panel')
+    expect(compact.element_id).toBe('tool_7')
+    expect(compact.expanded).toBe(false)
+    expect(compact.header.title.content).toBe('✅ 🔧 更新任务: 2 项 · 进行中 1 · 待办 1')
+    const body: string = compact.elements[0].content
+    expect(body).toContain('**待办**: 2 项 · 进行中 1 · 待办 1')
+    expect(body).toContain('备注 &lt;x&gt; &amp; y')
+    expect(body).toContain('完整任务列表见卡片底部实时总览')
+    expect(body).not.toContain('超长详细条目内容')
+    expect(body).not.toContain('另一条待办')
   })
 })

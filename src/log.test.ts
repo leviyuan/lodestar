@@ -127,6 +127,35 @@ describe('operational log privacy', () => {
     ], 'private-owner'))).toBe('request failed code=300308 status=500 reason=server_error')
   })
 
+  test('extracts CardKit numeric subcodes and classifies reasons without leaking raw text', () => {
+    expect(formatLogError('cardkit write failed', Object.assign(
+      new Error('replaceElement tool_19 HTTP 200: code=300121 message=Failed to replace element: inner code: 200860, card over max size'),
+      { code: 300121, status: 200 },
+    ))).toBe('cardkit write failed code=300121 status=200 subcode=200860 reason=capacity')
+
+    const invalid = formatLogError('cardkit write failed', Object.assign(
+      new Error('code=300121 markdown element content exceeds maximum length; code: 300301 /private/path ou_secret'),
+      { code: 300121 },
+    ))
+    expect(invalid).toBe('cardkit write failed code=300121 subcode=300301 reason=invalid_data')
+    expect(invalid).not.toContain('/private/path')
+    expect(invalid).not.toContain('ou_secret')
+
+    expect(formatLogError('cardkit write failed', Object.assign(
+      new Error('element does not exist'),
+      { code: 300121 },
+    ))).toBe('cardkit write failed code=300121 reason=not_found')
+
+    expect(formatLogError('cardkit write failed', Object.assign(
+      new Error('sequence number compare failed'),
+      { code: 300121 },
+    ))).toBe('cardkit write failed code=300121 reason=conflict')
+
+    expect(formatLogDiagnostic('cardkit write failed', {
+      op: 'replace_element', code: 300121, subcode: 200860, reason: 'capacity',
+    })).toBe('cardkit write failed op=replace_element code=300121 subcode=200860 reason=capacity')
+  })
+
   test('does not accept identity fields or arbitrary strings disguised as enums', () => {
     expect(formatLogDiagnostic('request failed', {
       chatId: 'oc_private-chat', sessionId: 'private-session', user: 'private-person',

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { channelInstructions } from './instructions'
 import { FileDeliveryBatch } from './file-delivery'
 import type { CardWriteFailure } from './cardkit'
+import { compactToolFallbackElement } from './cards'
 import type { FileDeliverySnapshot } from './file-delivery-types'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
@@ -7738,6 +7739,304 @@ describe('Session optional progress presentation', () => {
       expect(sentRawTexts).toHaveLength(1)
       expect(sentRawTexts[0]).toContain('snapshot rejected')
     } finally { globalThis.fetch = normalFetch; session.stopFooterStatus(turn); await cardkit.dispose(turn.cardId); session.dispose() }
+  })
+
+  test('completeTool rotates on 300121 wrapping 200860 and deletes the confirmed stale placeholder on old card', async () => {
+    const session = new Session('tool-replace-300121-size', 'chat_id') as any
+    session.proc = new FakeAgentProc('claude', 'claude-300121-size')
+    const oldCardId = 'card_300121_size_old'
+    const newCardId = 'card_300121_size_new'
+    const turn = turnState(oldCardId)
+    turn.userOpenId = ''
+    session.currentTurn = turn
+    cardkit.recordCardCreated(oldCardId, 2, (code, failure) => {
+      session.onCardWriteFailure(turn, oldCardId, code, failure)
+    })
+    const normalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      if (path === '/cards/id_convert') {
+        return Response.json({ code: 0, data: { card_id: newCardId } })
+      }
+      if (method === 'PUT' && path === `/cards/${oldCardId}/elements/tool_0`) {
+        return Response.json({ code: 300121, msg: 'Failed to replace element: inner code: 200860, card over max size' })
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(session, 'tool-300121', 'Bash', { command: '# desc: 跑构建\nnpm run build' })
+      await cardkit.flush(oldCardId)
+      expect(cardkit.wasConfirmedAdded(oldCardId, 'tool_0')).toBe(true)
+
+      sessionTools.completeTool(session, 'tool-300121', 'build succeeded output', false)
+      await cardkit.flush(oldCardId)
+      if (turn.rotating) await turn.rotating
+      await cardkit.flush(newCardId)
+
+      expect(turn.cardId).toBe(newCardId)
+      expect(turn.failureRotateCount).toBe(1)
+      expect(calls.some(c => c.method === 'DELETE' && c.path === `/cards/${oldCardId}/elements/tool_0`)).toBe(true)
+      const migrated = JSON.stringify(calls.filter(c => c.method === 'POST' && c.path === `/cards/${newCardId}/elements`))
+      expect(migrated).toContain('tool_0')
+      expect(migrated).toContain('build succeeded output')
+      expect(sentRawTexts.join('\n')).not.toContain('不是卡片元素上限')
+    } finally {
+      if (turn.rotating) await turn.rotating
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(oldCardId)
+      await cardkit.dispose(newCardId)
+      globalThis.fetch = normalFetch
+      session.dispose()
+    }
+  })
+
+  test('completeTool recovers via compact PUT silently and falls back to plain text summary with member ID redaction', async () => {
+    const normalFetch = globalThis.fetch
+
+    const recoverSession = new Session('tool-300121-compact-ok', 'chat_id') as any
+    recoverSession.proc = new FakeAgentProc('claude', 'claude-300121-compact')
+    const recoverTurn = turnState('card_300121_compact_ok')
+    recoverTurn.userOpenId = ''
+    recoverSession.currentTurn = recoverTurn
+    cardkit.recordCardCreated(recoverTurn.cardId, 2, (code, failure) => {
+      recoverSession.onCardWriteFailure(recoverTurn, recoverTurn.cardId, code, failure)
+    })
+    let putCount = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : null })
+      if (method === 'PUT' && path === `/cards/${recoverTurn.cardId}/elements/tool_0` && ++putCount === 1) {
+        return Response.json({ code: 300121, msg: 'markdown element content exceeds maximum length; code: 300301' })
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(recoverSession, 't-compact', 'Bash', { command: '# desc: 导出\necho ok' })
+      await cardkit.flush(recoverTurn.cardId)
+      sessionTools.completeTool(recoverSession, 't-compact', 'full output line', false)
+      await cardkit.flush(recoverTurn.cardId)
+      expect(putCount).toBe(2)
+      expect(sentRawTexts).toHaveLength(0)
+      expect(cardkit.isDeadElement(recoverTurn.cardId, 'tool_0')).toBe(false)
+    } finally {
+      recoverSession.stopFooterStatus(recoverTurn)
+      await cardkit.dispose(recoverTurn.cardId)
+      recoverSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+
+    sentRawTexts.length = 0
+    const failSession = new Session('tool-300121-fallback', 'chat_id') as any
+    failSession.proc = new FakeAgentProc('claude', 'claude-300121-fallback')
+    const failTurn = turnState('card_300121_fallback')
+    failTurn.userOpenId = ''
+    failSession.currentTurn = failTurn
+    cardkit.recordCardCreated(failTurn.cardId, 2, (code, failure) => {
+      failSession.onCardWriteFailure(failTurn, failTurn.cardId, code, failure)
+    })
+    const fakeOpenId = 'ou_0123456789abcdef0123456789abcdef'
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = String(init?.method ?? 'GET')
+      if (method === 'PUT' || method === 'DELETE') {
+        return Response.json(
+          { code: 300121, msg: 'markdown element content exceeds maximum length; code: 300301' },
+          { headers: { 'x-tt-logid': 'tool-fail-log' } },
+        )
+      }
+      return normalFetch(input, init)
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(failSession, 't-fail', 'Bash', { command: '# desc: 校验\nexit 1' })
+      await cardkit.flush(failTurn.cardId)
+      sessionTools.completeTool(
+        failSession,
+        't-fail',
+        `critical failure output ${fakeOpenId} sk-ant-oat01-secret1234567890 Bearer eyJhbGciOiJIUzI1NiJ9 https://user:pw123@proxy.example/v1 "access_token":"tok_secret_999"`,
+        true,
+      )
+      await cardkit.flush(failTurn.cardId)
+      expect(sentRawTexts).toHaveLength(1)
+      const notice = sentRawTexts[0] ?? ''
+      expect(notice).toContain('code=300121')
+      expect(notice).toContain('log_id=tool-fail-log')
+      expect(notice).toContain('📄 工具结果降级展示')
+      expect(notice).toContain('critical failure output')
+      expect(notice).toContain('sk-ant-***')
+      expect(notice).toContain('Bearer ***')
+      expect(notice).toContain('https://<credentials>@proxy.example/v1')
+      expect(notice).not.toContain('secret1234567890')
+      expect(notice).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+      expect(notice).not.toContain('pw123')
+      expect(notice).not.toContain('tok_secret_999')
+      expect(notice).not.toContain(fakeOpenId)
+      const compactJson = JSON.stringify(
+        compactToolFallbackElement(0, 'Bash', { command: 'curl https://user:pw123@proxy.example' }, '❌', 'token=sk-ant-api03-abcdef123456'),
+      )
+      expect(compactJson).not.toContain('pw123')
+      expect(compactJson).not.toContain('abcdef123456')
+    } finally {
+      failSession.stopFooterStatus(failTurn)
+      await cardkit.dispose(failTurn.cardId)
+      failSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+  })
+
+  test('completeTaskTool recovers silently from transient and persistent opaque 300121 Failed to replace element', async () => {
+    const normalFetch = globalThis.fetch
+
+    // 1. Transient opaque 300121: retries full PUT once and keeps full task board panel.
+    const transientSession = new Session('task-opaque-transient', 'chat_id') as any
+    transientSession.proc = new FakeAgentProc('claude', 'claude-task-opaque-transient')
+    const transientTurn = turnState('card_task_opaque_transient')
+    transientTurn.userOpenId = ''
+    transientSession.currentTurn = transientTurn
+    cardkit.recordCardCreated(transientTurn.cardId, 2, (code, failure) => {
+      transientSession.onCardWriteFailure(transientTurn, transientTurn.cardId, code, failure)
+    })
+    let transientPuts = 0
+    const transientPutBodies: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      if (method === 'PUT' && path === `/cards/${transientTurn.cardId}/elements/tool_1`) {
+        transientPuts++
+        transientPutBodies.push(String(init?.body ?? ''))
+        if (transientPuts === 1) return Response.json({ code: 300121, msg: 'Failed to replace element' })
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(transientSession, 'tc-1', 'TaskCreate', { subject: '验证瞬态重试' })
+      sessionTools.completeTool(
+        transientSession,
+        'tc-1',
+        JSON.stringify({ task: { id: '1', subject: '验证瞬态重试', status: 'pending' } }),
+        false,
+      )
+      await cardkit.flush(transientTurn.cardId)
+      sessionTools.addTool(transientSession, 'tu-1', 'TaskUpdate', { taskId: '1', status: 'in_progress' })
+      await cardkit.flush(transientTurn.cardId)
+      sessionTools.completeTool(
+        transientSession,
+        'tu-1',
+        JSON.stringify({ task: { id: '1', subject: '验证瞬态重试', status: 'in_progress' } }),
+        false,
+      )
+      await cardkit.flush(transientTurn.cardId)
+      expect(transientPuts).toBe(2)
+      expect(transientPutBodies[1]).toContain('验证瞬态重试')
+      expect(transientPutBodies[1]).not.toContain('完整任务列表见卡片底部实时总览')
+      expect(sentRawTexts).toHaveLength(0)
+      expect(cardkit.isDeadElement(transientTurn.cardId, 'tool_1')).toBe(false)
+    } finally {
+      transientSession.stopFooterStatus(transientTurn)
+      await cardkit.dispose(transientTurn.cardId)
+      transientSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+
+    // 2. Persistent opaque 300121 on PUT: falls through compact PUT then DELETE+POST reinsert with zero alert.
+    sentRawTexts.length = 0
+    const persistSession = new Session('task-opaque-persist', 'chat_id') as any
+    persistSession.proc = new FakeAgentProc('claude', 'claude-task-opaque-persist')
+    const persistTurn = turnState('card_task_opaque_persist')
+    persistTurn.userOpenId = ''
+    persistSession.currentTurn = persistTurn
+    cardkit.recordCardCreated(persistTurn.cardId, 2, (code, failure) => {
+      persistSession.onCardWriteFailure(persistTurn, persistTurn.cardId, code, failure)
+    })
+    const persistMethods: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      if (path.startsWith(`/cards/${persistTurn.cardId}/elements`)) {
+        const bodyStr = String(init?.body ?? '')
+        if (path.endsWith('/tool_1') || bodyStr.includes('tool_1')) {
+          persistMethods.push(method)
+        }
+        if (method === 'PUT' && path.endsWith('/tool_1')) {
+          return Response.json({ code: 300121, msg: 'Failed to replace element' })
+        }
+      }
+      return Response.json({ code: 0, data: {} })
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(persistSession, 'tc-2', 'TaskCreate', { subject: '验证删后重插' })
+      sessionTools.completeTool(
+        persistSession,
+        'tc-2',
+        JSON.stringify({ task: { id: '2', subject: '验证删后重插', status: 'pending' } }),
+        false,
+      )
+      await cardkit.flush(persistTurn.cardId)
+      sessionTools.addTool(persistSession, 'tu-2', 'TaskUpdate', { taskId: '2', status: 'in_progress' })
+      await cardkit.flush(persistTurn.cardId)
+      persistMethods.length = 0
+      sessionTools.completeTool(
+        persistSession,
+        'tu-2',
+        JSON.stringify({ task: { id: '2', subject: '验证删后重插', status: 'in_progress' } }),
+        false,
+      )
+      await cardkit.flush(persistTurn.cardId)
+      expect(persistMethods).toEqual(['PUT', 'PUT', 'PUT', 'DELETE', 'POST'])
+      expect(sentRawTexts).toHaveLength(0)
+      expect(cardkit.isDeadElement(persistTurn.cardId, 'tool_1')).toBe(false)
+    } finally {
+      persistSession.stopFooterStatus(persistTurn)
+      await cardkit.dispose(persistTurn.cardId)
+      persistSession.dispose()
+      globalThis.fetch = normalFetch
+    }
+  })
+
+  test('non-critical intermediate tool batch and Task placeholder updates stay silent on 300121', async () => {
+    const session = new Session('tool-intermediate-silent', 'chat_id') as any
+    session.proc = new FakeAgentProc('claude', 'claude-intermediate-silent')
+    const turn = turnState('card_intermediate_silent')
+    turn.userOpenId = ''
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 2, (code, failure) => {
+      session.onCardWriteFailure(turn, turn.cardId, code, failure)
+    })
+    const normalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PUT' && /\/elements\/tool_\d+$/.test(String(input))) {
+        return Response.json({ code: 300121, msg: 'intermediate replace rejected' })
+      }
+      return normalFetch(input, init)
+    }) as typeof fetch
+
+    try {
+      sessionTools.addTool(session, 'read-1', 'Read', { file_path: '/tmp/a.ts' })
+      sessionTools.addTool(session, 'read-2', 'Read', { file_path: '/tmp/b.ts' })
+      await cardkit.flush(turn.cardId)
+      expect(sentRawTexts).toHaveLength(0)
+
+      sessionTools.completeTool(session, 'read-1', 'file a content', false)
+      await cardkit.flush(turn.cardId)
+      expect(sentRawTexts).toHaveLength(0)
+
+      sessionTools.addTool(session, 'task-1', 'TaskCreate', { subject: 'step 1' })
+      sessionTools.addTool(session, 'task-2', 'TaskCreate', { subject: 'step 2' })
+      await cardkit.flush(turn.cardId)
+      expect(sentRawTexts).toHaveLength(0)
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+      session.dispose()
+      globalThis.fetch = normalFetch
+    }
   })
 })
 
