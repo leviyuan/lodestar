@@ -124,6 +124,25 @@ describe('cardkit card operations', () => {
     expect(cardkit.isCardCapacityFailure(300315, {
       message: 'Failed to add element: inner code: 300305, element exceeds limit',
     })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(11310, { message: 'card table number over limit' })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(230099, {
+      message: 'Failed to create card content, ext=ErrCode: 11310; ErrMsg: card table number over limit; ErrorValue: table;',
+    })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(230099, {
+      message: 'Failed to create card content, ext=ErrCode: 200860; ErrMsg: card over max size;',
+    })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(300315, {
+      message: 'Failed to add element: ErrCode: 11310; ErrMsg: card table number over limit;',
+    })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(300121, {
+      message: 'Failed to replace element: ErrCode: 11310; ErrMsg: card table number over limit;',
+    })).toBe(true)
+    expect(cardkit.isCardCapacityFailure(230099, {
+      message: 'Failed to create card content, ext=ErrCode: 200570; ErrMsg: invalid image;',
+    })).toBe(false)
+    expect(cardkit.isCardCapacityFailure(230099, {
+      message: 'Failed to create card content, ext=ErrCode: 300301; ErrMsg: schema invalid;',
+    })).toBe(false)
     expect(cardkit.isCardCapacityFailure(300315, {
       message: 'Duplicate ID, inner code: 300301',
     })).toBe(false)
@@ -961,5 +980,86 @@ describe('disposed card write guard (review #3)', () => {
     expect(await first).toBe(true)
     await disposing
     expect(cardkit.isDisposed(cardId)).toBe(true)
+  })
+
+  test('enforces cumulative 5-table budget across add/replace/delete on a card', async () => {
+    const mdTable = (n: number) => `| H${n} | V${n} |\n| --- | --- |\n| a${n} | b${n} |`
+    const cardId = 'card_table_budget_stream'
+    cardkit.recordCardCreated(cardId, 0)
+    try {
+      await cardkit.addElementChecked(cardId, {
+        tag: 'markdown', element_id: 'el_1', content: [1, 2, 3].map(mdTable).join('\n\n'),
+      })
+      await cardkit.addElementChecked(cardId, {
+        tag: 'markdown', element_id: 'el_2', content: [4, 5, 6].map(mdTable).join('\n\n'),
+      })
+      const post2 = JSON.parse(calls[1]!.body.elements)[0].content as string
+      expect(post2).toContain(mdTable(4))
+      expect(post2).toContain(mdTable(5))
+      expect(post2).toContain('```text\n' + mdTable(6) + '\n```')
+
+      // Replacing el_2 with 2 tables stays within 5 total (3 from el_1 + 2 from el_2).
+      await cardkit.replaceElementChecked(cardId, 'el_2', {
+        tag: 'markdown', element_id: 'el_2', content: [4, 5].map(mdTable).join('\n\n'),
+      })
+      const put2 = JSON.parse(calls[2]!.body.element).content as string
+      expect(put2).not.toContain('```text')
+
+      // Deleting el_1 frees its 3 tables so el_3 can carry 3 native tables.
+      await cardkit.deleteElementChecked(cardId, 'el_1')
+      await cardkit.addElementChecked(cardId, {
+        tag: 'markdown', element_id: 'el_3', content: [7, 8, 9].map(mdTable).join('\n\n'),
+      })
+      const post3 = JSON.parse(calls[4]!.body.elements)[0].content as string
+      expect(post3).not.toContain('```text')
+    } finally {
+      await cardkit.dispose(cardId)
+    }
+  })
+
+  test('ConversationPage defers replayable table overflow and fences in place when not deferrable', async () => {
+    const mdTable = (n: number) => `| H${n} | V${n} |\n| --- | --- |\n| a${n} | b${n} |`
+    const cardId = 'card_table_page_budget'
+    const deferred: string[] = []
+    cardkit.recordCardCreated(cardId, {
+      card: {
+        body: {
+          elements: [
+            { tag: 'markdown', element_id: 'assistant_0', content: [1, 2, 3].map(mdTable).join('\n\n') },
+            { tag: 'markdown', element_id: 'footer', content: 'working' },
+          ],
+        },
+      },
+      deferOverflow: id => {
+        if (id === 'assistant_1') {
+          deferred.push(id)
+          return true
+        }
+        return false
+      },
+    })
+    try {
+      expect(cardkit.needsPageForFinalElement(cardId, {
+        tag: 'markdown', element_id: 'assistant_2', content: [4, 5, 6].map(mdTable).join('\n\n'),
+      })).toBe(true)
+
+      await cardkit.addElement(cardId, {
+        tag: 'markdown', element_id: 'assistant_1', content: [4, 5, 6].map(mdTable).join('\n\n'),
+      })
+      expect(deferred).toEqual(['assistant_1'])
+      expect(calls).toHaveLength(0)
+
+      // Non-deferrable element stays on this card with excess table fenced.
+      await cardkit.addElement(cardId, {
+        tag: 'markdown', element_id: 'tool_0', content: [4, 5, 6].map(mdTable).join('\n\n'),
+      })
+      expect(calls).toHaveLength(1)
+      const sent = JSON.parse(calls[0]!.body.elements)[0].content as string
+      expect(sent).toContain(mdTable(4))
+      expect(sent).toContain(mdTable(5))
+      expect(sent).toContain('```text\n' + mdTable(6) + '\n```')
+    } finally {
+      await cardkit.dispose(cardId)
+    }
   })
 })

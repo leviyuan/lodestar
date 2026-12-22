@@ -16,7 +16,11 @@
  *                       `Working...(Ns)` while tools/non-text work run; at
  *                       turn close it becomes the terminal status line.
  */
-import { delimitedSpans, transformMarkdownProse } from '../markdown-code'
+import { delimitedSpans, fencedCodeBlock, findMarkdownFenceRanges, inlineCodeSpans, transformMarkdownProse } from '../markdown-code'
+
+/** Feishu Card JSON 2.0 compiles each GFM Markdown table into a `table`
+ *  component and enforces a hard ceiling of 5 per entire card (ErrCode 11310). */
+export const FEISHU_CARD_MAX_TABLES = 5
 
 /** 给飞书渲染时增加的样式留余量。计算净化后的 JSON，中文和转义后的字节都计入。 */
 export const CARD_JSON_SAFE_BYTES = 28_000
@@ -117,27 +121,217 @@ function downgradeExternalImagesInProse(s: string): string {
   return downgraded.replace(/!\[/g, '🖼️ [')
 }
 
-/** Final Card JSON safety boundary. Templates have many Markdown sinks
- * (plan/goal/task/Ask/tool fields); recursively neutralize images in every
- * markdown element while preserving intentional Card Kit HTML such as
- * `<font>` and `<at id=…>` in prose. A `<at` tag inside a code range is broken
- * up, which also covers code that templates build with `inlineCodeSpan` /
- * `fencedCodeBlock`. Formula and notification images use structured `tag: 'img'`
- * elements and are untouched. */
-export function neutralizeMarkdownImagesInCard<T>(value: T): T {
+interface TableBudget {
+  remaining: number
+  count: number
+}
+
+export interface NeutralizeCardOptions {
+  maxTables?: number
+}
+
+function splitLinesWithEol(text: string): Array<{ text: string; eol: string }> {
+  const lines: Array<{ text: string; eol: string }> = []
+  let start = 0
+  while (start < text.length) {
+    const lf = text.indexOf('\n', start)
+    if (lf === -1) {
+      lines.push({ text: text.slice(start), eol: '' })
+      break
+    }
+    const hasCr = lf > start && text[lf - 1] === '\r'
+    lines.push({
+      text: text.slice(start, hasCr ? lf - 1 : lf),
+      eol: hasCr ? '\r\n' : '\n',
+    })
+    start = lf + 1
+  }
+  return lines
+}
+
+function stripBlockquotePrefix(line: string): { prefix: string; rest: string } {
+  const match = /^(?: {0,3}(?:> ?|&gt; ?))+/.exec(line)
+  if (!match) return { prefix: '', rest: line }
+  return { prefix: match[0], rest: line.slice(match[0].length) }
+}
+
+function isUnescapedAt(text: string, index: number): boolean {
+  let backslashes = 0
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++
+  return backslashes % 2 === 0
+}
+
+function hasUnescapedTablePipe(rest: string): boolean {
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === '|' && isUnescapedAt(rest, i)) return true
+  }
+  return false
+}
+
+function parseTableDelimiterCells(rest: string): number {
+  if (!hasUnescapedTablePipe(rest)) return 0
+  let trimmed = rest.trim()
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
+  if (trimmed.endsWith('|') && isUnescapedAt(trimmed, trimmed.length - 1)) {
+    trimmed = trimmed.slice(0, -1)
+  }
+  if (!trimmed) return 0
+  const cells = trimmed.split('|')
+  for (const cell of cells) {
+    if (!/^\s*:?-+:?\s*$/.test(cell)) return 0
+  }
+  return cells.length
+}
+
+function decodeHtmlOutsideInlineCode(line: string): string {
+  const decode = (s: string): string =>
+    s.replace(/&(lt|gt|amp);/g, m => (m === '&lt;' ? '<' : m === '&gt;' ? '>' : '&'))
+  const spans = inlineCodeSpans(line)
+  let out = ''
+  if (!spans.length) {
+    out = decode(line)
+  } else {
+    let last = 0
+    for (const span of spans) {
+      if (span.start > last) out += decode(line.slice(last, span.start))
+      out += line.slice(span.start, span.end)
+      last = Math.max(last, span.end)
+    }
+    if (last < line.length) out += decode(line.slice(last))
+  }
+  return neutralizeMentionsInCode(out)
+}
+
+function capMarkdownTablesInProse(prose: string, budget: TableBudget): string {
+  if (!prose.includes('|')) return prose
+  const lines = splitLinesWithEol(prose)
+  if (lines.length < 2) return prose
+  let out = ''
+  let changed = false
+  let i = 0
+  while (i < lines.length) {
+    const cur = stripBlockquotePrefix(lines[i]!.text)
+    if (i + 1 < lines.length && /\S/.test(cur.rest) && !/^\s{0,3}#{1,6}(?:\s|$)/.test(cur.rest) && parseTableDelimiterCells(cur.rest) === 0) {
+      const next = stripBlockquotePrefix(lines[i + 1]!.text)
+      const delimCells = parseTableDelimiterCells(next.rest)
+      if (Boolean(cur.prefix) === Boolean(next.prefix) && delimCells > 0 && (hasUnescapedTablePipe(cur.rest) || delimCells === 1)) {
+        let end = i + 2
+        while (end < lines.length) {
+          const row = stripBlockquotePrefix(lines[end]!.text)
+          if (!/\S/.test(row.rest) || Boolean(row.prefix) !== Boolean(cur.prefix) || /^\s{0,3}#{1,6}(?:\s|$)/.test(row.rest) || !hasUnescapedTablePipe(row.rest)) {
+            break
+          }
+          end++
+        }
+        budget.count++
+        if (budget.remaining > 0) {
+          budget.remaining--
+          for (let j = i; j < end; j++) out += lines[j]!.text + lines[j]!.eol
+        } else {
+          changed = true
+          const decodedLines = lines.slice(i, end).map(line => decodeHtmlOutsideInlineCode(line.text))
+          out += fencedCodeBlock(decodedLines.join('\n'), 'text') + lines[end - 1]!.eol
+        }
+        i = end
+        continue
+      }
+    }
+    out += lines[i]!.text + lines[i]!.eol
+    i++
+  }
+  return changed ? out : prose
+}
+
+function capMarkdownTables(text: string, budget: TableBudget): string {
+  if (!text || !text.includes('|')) return text
+  const fences = findMarkdownFenceRanges(text)
+  if (!fences.length) return capMarkdownTablesInProse(text, budget)
+  let out = ''
+  let last = 0
+  let changed = false
+  for (const fence of fences) {
+    if (fence.start > last) {
+      const prose = text.slice(last, fence.start)
+      const next = capMarkdownTablesInProse(prose, budget)
+      if (next !== prose) changed = true
+      out += next
+    }
+    out += text.slice(fence.start, fence.end)
+    last = Math.max(last, fence.end)
+  }
+  if (last < text.length) {
+    const prose = text.slice(last)
+    const next = capMarkdownTablesInProse(prose, budget)
+    if (next !== prose) changed = true
+    out += next
+  }
+  return changed ? out : text
+}
+
+function neutralizeCardNode<T>(value: T, budget: TableBudget): T {
   if (Array.isArray(value)) {
-    return value.map(item => neutralizeMarkdownImagesInCard(item)) as T
+    return value.map(item => neutralizeCardNode(item, budget)) as T
   }
   if (value == null || typeof value !== 'object') return value
   const source = value as Record<string, unknown>
+  if (source.tag === 'table') {
+    budget.count++
+    budget.remaining = Math.max(0, budget.remaining - 1)
+  }
   const out: Record<string, unknown> = {}
   for (const [key, child] of Object.entries(source)) {
-    out[key] = neutralizeMarkdownImagesInCard(child)
+    out[key] = neutralizeCardNode(child, budget)
   }
   if (source.tag === 'markdown' && typeof source.content === 'string') {
-    out.content = source.content.trim() ? downgradeExternalImagesForCardKit(source.content) : '—'
+    if (!source.content.trim()) {
+      out.content = '—'
+    } else {
+      const imageSafe = downgradeExternalImagesForCardKit(source.content)
+      out.content = capMarkdownTables(imageSafe, budget)
+    }
   }
   return out as T
+}
+
+function countTablesNode(value: unknown, budget: TableBudget): void {
+  if (Array.isArray(value)) {
+    for (const item of value) countTablesNode(item, budget)
+    return
+  }
+  if (value == null || typeof value !== 'object') return
+  const source = value as Record<string, unknown>
+  if (source.tag === 'table') {
+    budget.count++
+  }
+  for (const child of Object.values(source)) {
+    countTablesNode(child, budget)
+  }
+  if (source.tag === 'markdown' && typeof source.content === 'string') {
+    capMarkdownTables(source.content, budget)
+  }
+}
+
+/** Count structured `tag: 'table'` nodes and prose GFM Markdown tables inside a card or element. */
+export function countTablesInCardElement(value: unknown): number {
+  const budget: TableBudget = { remaining: Infinity, count: 0 }
+  countTablesNode(value, budget)
+  return budget.count
+}
+
+/** Final Card JSON safety boundary. Templates have many Markdown sinks
+ * (plan/goal/task/Ask/tool fields); recursively neutralize images in every
+ * markdown element while preserving intentional Card Kit HTML such as
+ * `<font>` and `<at id=…>` in prose, and cap total tables per card at
+ * `FEISHU_CARD_MAX_TABLES` (5) by fencing overflow tables as plain-text code
+ * blocks. A `<at` tag inside a code range is broken up, which also covers code
+ * that templates build with `inlineCodeSpan` / `fencedCodeBlock`. Formula and
+ * notification images use structured `tag: 'img'` elements and are untouched. */
+export function neutralizeMarkdownImagesInCard<T>(value: T, opts?: NeutralizeCardOptions): T {
+  const budget: TableBudget = {
+    remaining: Math.max(0, opts?.maxTables ?? FEISHU_CARD_MAX_TABLES),
+    count: 0,
+  }
+  return neutralizeCardNode(value, budget)
 }
 
 /** 代码区按字面量显示：2026-11-30 用真实飞书卡片实测，行内代码与代码块里 HTML 实体不解码（`&lt;` 原样
