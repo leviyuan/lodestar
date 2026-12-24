@@ -9,8 +9,8 @@ import {
   isLodestarConfigFile,
   normalizeOutboundPath,
   openMarkerTail,
-  renderAgentNotices,
   scanSendMarkerPaths,
+  stripAgentNotices,
 } from './outbound-markers'
 import { CONFIG_FILE } from './paths'
 
@@ -294,12 +294,16 @@ describe('agent notify tags', () => {
     expect(agentNoticeText('[[notify: 一二三四五六七八九🎉🎉]]')).toBe('一二三四五六七八九🎉…')
   })
 
-  test('the card shows the full text without the marker syntax and leaves everything else alone', () => {
-    expect(renderAgentNotices('完成。\n\n[[notify: 一二三四五六七八九十多出来的]]\n尾注'))
-      .toBe('完成。\n\n🔔 一二三四五六七八九十多出来的\n尾注')
-    expect(renderAgentNotices('[[notify: 甲]]\n[[notify: 乙]]')).toBe('🔔 甲\n🔔 乙')
-    for (const text of ['普通正文', '用 `[[notify: 已完成]]` 通知', '```\n[[notify: 已完成]]\n```', '[[send: /tmp/a.png]]']) {
-      expect(renderAgentNotices(text)).toBe(text)
+  test('the tag line is left out of the shown text, without a doubled blank line, and everything else stays', () => {
+    expect(stripAgentNotices('完成。\n\n[[notify: 已完成]]').trim()).toBe('完成。')
+    for (const gap of ['\n[[notify: 已完成]]\n\n', '\n\n[[notify: 已完成]]\n', '\n\n`[[notify: 已完成]]`\n\n', '\n\n[[notify: 甲]]\n\n[[notify: 乙]]\n\n']) {
+      expect(stripAgentNotices(`完成。${gap}尾注`)).toBe('完成。\n\n尾注')
+    }
+    expect(stripAgentNotices('完成。\n[[notify: 已完成]]\n尾注')).toBe('完成。\n尾注')
+    expect(stripAgentNotices('[[notify: 甲]]\n\n正文')).toBe('正文')
+    expect(stripAgentNotices('[[notify: 甲]]\n[[notify: 乙]]')).toBe('')
+    for (const text of ['普通正文', '两段\n\n\n之间', '用 `[[notify: 已完成]]` 通知', '```\n[[notify: 已完成]]\n```', '[[send: /tmp/a.png]]']) {
+      expect(stripAgentNotices(text)).toBe(text)
     }
   })
 
@@ -307,6 +311,7 @@ describe('agent notify tags', () => {
     const text = '`x` [[notify: a\n[[notify: 甲]]\n'.repeat(20_000)
     const started = performance.now()
     expect(agentNoticeText(text)).toBe('甲')
+    expect(stripAgentNotices(text)).toBe('`x` [[notify: a\n'.repeat(20_000))
     expect(performance.now() - started).toBeLessThan(1_000)
   })
 })

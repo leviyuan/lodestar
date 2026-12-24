@@ -104,8 +104,8 @@ import {
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
-  renderAgentNotices,
   scanSendMarkerPaths,
+  stripAgentNotices,
 } from './outbound-markers'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
@@ -4332,6 +4332,7 @@ export class Session {
     // 期间已收尾则由收尾推送，又写了新标签则由新的计时推送。
     if (this.currentTurn !== turn || turn.agentNotice !== text) return
     turn.agentNotice = undefined
+    turn.agentNoticeSent = true
     if (recipient) await feishu.urgentApp(turn.messageId, [recipient], () => !this.stoppingProc && !this.blockedProc,
       { notice: 'agent', provider: turn.provider, trigger: turn.trigger })
   }
@@ -6917,10 +6918,12 @@ export class Session {
     const text = this.takeOrphanAssistantText()
     if (!text) return null
     const display = this.cleanAssistantTextForDisplay(text).trim()
-    if (!display) return null
     const notice = agentNoticeText(text)
-    const messageId = await feishu.sendText(this.chatId,
-      `${notice ? `${agentNoticeLabel(notice)}\n` : ''}📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`)
+    if (!display && !notice) return null
+    const messageId = await feishu.sendText(this.chatId, [
+      ...(notice ? [agentNoticeLabel(notice)] : []),
+      ...(display ? [`📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`] : []),
+    ].join('\n'))
     return messageId ? { messageId, notice: notice !== undefined } : null
   }
 
@@ -7050,7 +7053,10 @@ export class Session {
     const segId = turn.currentAssistantSegmentId
     const text = turn.currentAssistantText ?? ''
     if (segId && text.trim()) {
-      void this.addCompletedAssistantSegment(turn, segId, text)
+      // 通知标签不进正文；只有标签的段与空白段一样不建元素，收尾重绘也跳过。
+      const shown = stripAgentNotices(text)
+      turn.segmentTexts.set(segId, shown)
+      if (shown.trim()) void this.addCompletedAssistantSegment(turn, segId, shown)
       this.startWorkingFooter(turn)
       const notice = agentNoticeText(text)
       if (notice) this.queueAgentNotice(turn, notice)
@@ -7076,7 +7082,7 @@ export class Session {
   private cleanAssistantTextForDisplay(text: string): string {
     // sanitize 把外链图片降级、HTML 实体转义 —— LLM 正文里出现 ![alt](url)
     // 会让该 assistant 段 CardKit 更新失败(ErrCode 200570),必须先清掉。
-    return cards.sanitizeMarkdownForCardKit(renderAgentNotices(text))
+    return cards.sanitizeMarkdownForCardKit(stripAgentNotices(text))
   }
 
   sendOutboundPath(rawPath: string, _source: string): void {
@@ -7416,7 +7422,7 @@ export class Session {
     // the final paragraph unqueued. This turn no longer owns currentTurn, so
     // the normal write callback cannot start a rotation on its behalf.
     if (!suffix && !this.currentTurn && !turn.cardRotationFailed && turn.turnNo === this.turnCounter
-      && turn.currentAssistantSegmentId && turn.currentAssistantText.trim()
+      && turn.currentAssistantSegmentId && stripAgentNotices(turn.currentAssistantText).trim()
       && cardkit.needsPageForFinalElement(turn.cardId,
         this.completedAssistantElement(turn.currentAssistantSegmentId, turn.currentAssistantText))) {
       this.startMidTurnRotate(turn)
@@ -7462,8 +7468,9 @@ export class Session {
       const segId = turn.currentAssistantSegmentId
       const text = turn.currentAssistantText
       turn.agentNotice = agentNoticeText(text) ?? turn.agentNotice
-      const added = await this.addCompletedAssistantSegment(turn, segId, text)
-      if (!added) fallbackSegments.set(segId, text)
+      const shown = stripAgentNotices(text)
+      segmentTexts.set(segId, shown)
+      if (shown.trim() && !await this.addCompletedAssistantSegment(turn, segId, shown)) fallbackSegments.set(segId, shown)
       turn.currentAssistantSegmentId = null
       turn.currentAssistantText = ''
     }
@@ -7526,6 +7533,9 @@ export class Session {
     }
     if (turn.contextCompactCount > 0) line1Parts.push(`🚨 压缩×${turn.contextCompactCount}`)
     if (turn.outboundSentPaths.size > 0) line1Parts.push(`📎 ${turn.outboundSentPaths.size}`)
+    // 加急接口不带文字，手机显示的是卡片摘要：模型要求通知时摘要只写它给的那几个字，卡片上只在页脚留一个 🔔。
+    const notice = endsNormally(suffix) && turn.agentNotice ? agentNoticeLabel(turn.agentNotice) : undefined
+    if (notice || turn.agentNoticeSent) line1Parts.push('🔔')
     const modelLabel = this.modelLine(turn)
     if (modelLabel) line1Parts.push(modelLabel)
     const footerLine1 = line1Parts.join(' ｜ ')
@@ -7542,8 +7552,6 @@ export class Session {
           ))
       : ''
     const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
-    // 加急接口不带文字，手机显示的是卡片摘要：模型要求通知时摘要只写它给的那几个字。
-    const notice = endsNormally(suffix) && turn.agentNotice ? agentNoticeLabel(turn.agentNotice) : undefined
     const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(notice ? { suffix: notice } : {
       durationSec: elapsed,
       outputTokens: opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined,

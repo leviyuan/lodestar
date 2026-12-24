@@ -35,6 +35,8 @@ export interface TurnState {
   turnNo?: number
   /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已截到 10 个字）。 */
   agentNotice?: string
+  /** 收尾之前已经推送过通知标签；页脚据此显示 🔔。 */
+  agentNoticeSent?: boolean
   /** 标签写完后这一轮迟迟不收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
   agentNoticeTimer?: ReturnType<typeof setTimeout>
   /** 冷启动首轮「📥 收到 (N) 🚀」面板的输入原文与标题里的账号标注。进程就绪后

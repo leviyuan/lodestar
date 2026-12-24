@@ -121,18 +121,19 @@ export function agentNoticeText(text: string): string | undefined {
   return clipped
 }
 
-/** 通知文字在卡片摘要（即手机通知与群列表预览）和正文里的统一写法。 */
+/** 通知文字的写法：卡片摘要（即手机通知与群列表预览），以及没能建卡时纯文本消息的首行。 */
 export function agentNoticeLabel(text: string): string {
   return `🔔 ${text}`
 }
 
-/** 正文里的通知标签显示成 `🔔 文字`，不露标记语法。 */
-export function renderAgentNotices(text: string): string {
+/** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */
+export function stripAgentNotices(text: string): string {
   let out = ''
   let last = 0
   for (const tag of notifyTags(text)) {
-    out += text.slice(last, tag.start) + agentNoticeLabel(tag.text)
-    last = tag.end
+    out += text.slice(last, tag.start)
+    last = tag.end + 1
+    if (!out || out.endsWith('\n\n')) while (text[last] === '\n') last++
   }
   return last ? out + text.slice(last) : text
 }

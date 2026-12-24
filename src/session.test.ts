@@ -11102,6 +11102,12 @@ describe('Session phone notifications', () => {
     .map(call => JSON.parse(call.body.settings).config.summary?.content)
     .filter(content => content !== undefined)
 
+  /** 卡片最后一次写入的页脚。 */
+  const footerOf = (cardId: string) => calls
+    .filter(call => call.method === 'PUT' && call.path === `/cards/${cardId}/elements/footer`)
+    .map(call => JSON.stringify(call.body))
+    .at(-1) ?? ''
+
   test('an ordinary end never pushes by itself, whatever is still running', async () => {
     const { session, proc, say, settled, ask } = wiredClaude('probe-quiet')
     try {
@@ -11160,15 +11166,19 @@ describe('Session phone notifications', () => {
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
       // 一轮写了几个标签以最后一个为准。
       expect(summaryAtPush).toEqual(['🔔 测试全部通过'])
-      const written = JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${cardId}/elements`)).map(call => call.body))
-      expect(written).toContain('🔔 测试全部通过')
-      expect(written).not.toContain('[[notify')
-      // 推送过的标签不留到下一轮。
-      await ask('再问一句')
+      // 卡片上只在页脚留一个铃铛，标签那一行不显示。
+      const written = (id: string) => JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${id}/elements`)).map(call => call.body))
+      expect(written(cardId)).toContain('全部通过。')
+      expect(written(cardId)).toContain(' ｜ 🔔 ｜ ')
+      for (const hidden of ['[[notify', '先别看', '测试全部通过']) expect(written(cardId)).not.toContain(hidden)
+      // 推送过的标签不留到下一轮，页脚也没有铃铛。
+      const next = await ask('再问一句')
       say('普通回答')
       proc.emit('result', {})
       await settled()
       expect(urgentPushes).toHaveLength(1)
+      expect(written(next.cardId)).toContain('普通回答')
+      expect(written(next.cardId)).not.toContain('🔔')
     } finally {
       push.mockRestore()
       session.dispose()
@@ -11186,6 +11196,32 @@ describe('Session phone notifications', () => {
       expect(summaries(turn.cardId).at(-1)).toBe('🔔 可以验收了')
     } finally {
       session.dispose()
+    }
+  })
+
+  test('a segment that is only the tag adds no blank element and is never sent as text, whether or not its block stop arrived', async () => {
+    for (const blockStop of [true, false]) {
+      urgentPushes.length = 0
+      sentTexts.length = 0
+      const { session, proc, say, settled, ask } = wiredClaude(`probe-tag-only-${blockStop}`)
+      try {
+        const turn = await ask('公式')
+        say('结论是 $x$。')
+        proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'true' }, parentToolUseId: null })
+        proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
+        if (blockStop) say('[[notify: 已完成]]')
+        else proc.emit('assistant_text', { text: '[[notify: 已完成]]\n', parentToolUseId: null })
+        proc.emit('result', {})
+        await settled()
+        const writes = calls.filter(call => call.path.startsWith(`/cards/${turn.cardId}/elements`))
+        expect(JSON.stringify(writes)).toContain('assistant_0')
+        expect(JSON.stringify(writes)).not.toContain('assistant_1')
+        expect(JSON.stringify(writes)).toContain(' ｜ 🔔 ｜ ')
+        expect(sentTexts).toEqual([])
+        expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+      } finally {
+        session.dispose()
+      }
     }
   })
 
@@ -11240,6 +11276,7 @@ describe('Session phone notifications', () => {
       await settled()
       expect(urgentPushes).toHaveLength(1)
       expect(summaries(turn.cardId).at(-1)).toStartWith('✅')
+      expect(footerOf(turn.cardId)).toContain('🔔')
     } finally {
       timers.mockRestore()
       session.dispose()
@@ -11271,6 +11308,8 @@ describe('Session phone notifications', () => {
         await session.closeTurnCard('🛑 打断')
         await settled()
         expect(urgentPushes).toHaveLength(1)
+        expect(footerOf(turn.cardId)).toContain('🛑 打断')
+        expect(footerOf(turn.cardId)).not.toContain('🔔')
       } finally {
         session.dispose()
       }
@@ -11290,6 +11329,8 @@ describe('Session phone notifications', () => {
       await closeWith(session, tagged('failed'), '⚠️ Claude Code 撞限额', { hasFreshResult: true, forcePush: true })
       expect(urgentPushes).toEqual([['om_failed', ['ou_user']]])
       expect(summaries('failed').at(-1)).toStartWith('⚠️ Claude Code 撞限额')
+      // 作废的标签不留铃铛；出错推送由错误状态说明。
+      for (const cardId of ['stopped', 'exited', 'intervened', 'failed']) expect(footerOf(cardId)).not.toContain('🔔')
     } finally {
       session.dispose()
     }
@@ -11301,6 +11342,7 @@ describe('Session phone notifications', () => {
       await closeWith(session, { ...turnState('card_handoff'), agentNotice: '请看结论' }, '📨 转交新卡')
       expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
       expect(summaries('card_handoff').at(-1)).toBe('🔔 请看结论')
+      expect(footerOf('card_handoff')).toContain('🔔')
     } finally {
       session.dispose()
     }
@@ -11328,10 +11370,15 @@ describe('Session phone notifications', () => {
   })
 
   test('a resume turn that continues without a card pushes its text report only when tagged', async () => {
-    for (const tagged of [true, false]) {
+    const plain = '📄 后台轮输出(未能建卡,纯文本兜底):\n\n编译完成'
+    for (const [report, sent, tagged] of [
+      ['编译完成\n[[notify: 可以看了]]', `🔔 可以看了\n${plain}`, true],
+      ['编译完成', plain, false],
+      ['[[notify: 可以看了]]', '🔔 可以看了', true],
+    ] as const) {
       urgentPushes.length = 0
       sentTexts.length = 0
-      const { session, proc, say, settled } = wiredClaude(`probe-cardless-${tagged}`)
+      const { session, proc, say, settled } = wiredClaude('probe-cardless')
       session.lastUserOpenId = 'ou_user'
       const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementation(async () => { throw new Error('id_convert failed') })
       try {
@@ -11341,11 +11388,11 @@ describe('Session phone notifications', () => {
         proc.emit('init', { session_id: 'claude-session-1' }) // SDK 自发恢复轮，开卡失败
         await waitUntil(() => !session.openingTurn)
         expect(session.bgResumeCardless).toBe(true)
-        say(tagged ? '编译完成\n[[notify: 编译完成]]' : '编译完成')
+        say(report)
         proc.emit('result', {})
         await settled()
         expect(session.bgResumeCardless).toBe(false)
-        expect(sentTexts).toEqual([`${tagged ? '🔔 编译完成\n' : ''}📄 后台轮输出(未能建卡,纯文本兜底):\n\n编译完成${tagged ? '\n🔔 编译完成' : ''}`])
+        expect(sentTexts).toEqual([sent])
         expect(urgentPushes).toEqual(tagged ? [['om_text', ['ou_user']]] : [])
       } finally {
         convert.mockRestore()
