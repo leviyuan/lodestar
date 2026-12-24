@@ -1859,6 +1859,7 @@ async function boot(): Promise<void> {
   stopAgentAutoUpdates = startAgentAutoUpdates(message => {
     if (message.includes('自动更新未完成:')) logError('daemon.agent_update.failed', message)
     else if (message.includes('已更新，新进程使用新版')) log('daemon.agent_update.completed')
+    else if (message.includes('npm 跳过了')) log('daemon.agent_update.install_scripts_skipped')
   }, { enabled: config.runtime.agent_auto_update })
   startWs(ws, 'daemon.websocket.start_failed', 'initial start failed', false)
   log('daemon.ready')

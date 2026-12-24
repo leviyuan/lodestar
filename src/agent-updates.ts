@@ -3,7 +3,7 @@ import { networkFetch } from './network'
 import { createHash, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { join, isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
@@ -22,6 +22,14 @@ const PACKAGES: Record<UpdatedAgent, string[]> = {
   codex: ['@openai/codex'],
   claude: ['@anthropic-ai/claude-code', '@anthropic-ai/claude-agent-sdk', '@anthropic-ai/sdk'],
   dsh: ['@deepseek-ai/dsh', '@deepseek-ai/dsh-llm-pi-ai', '@deepseek-ai/dsh-tool-ask-user'],
+}
+/** Install scripts a runtime relies on: Claude Code swaps its placeholder command for the native
+ * binary, DSH's terminal and FFI modules build theirs where no prebuilt one fits. npm 12 skips
+ * dependency install scripts unless the project manifest allows them; older npm ignores the field.
+ * Names only, because Agents follow latest. */
+const INSTALL_SCRIPTS: Partial<Record<UpdatedAgent, readonly string[]>> = {
+  claude: ['@anthropic-ai/claude-code'],
+  dsh: ['@deepseek-ai/dsh-subprocess-local', 'koffi', 'node-pty', 'protobufjs'],
 }
 interface Manifest {
   name: string
@@ -59,7 +67,7 @@ export interface AgentUpdateOptions {
   report?: (message: string) => void
   /** Injectable registry and installer for isolated, offline lifecycle tests. */
   metadata?: (name: string, version: string) => Promise<Manifest>
-  install?: (directory: string, signal?: AbortSignal) => Promise<void>
+  install?: (directory: string, signal?: AbortSignal) => Promise<readonly string[] | void>
   /** Process table used to keep installations a live Agent still runs from. */
   runningCommands?: () => Promise<string[] | null>
 }
@@ -117,9 +125,30 @@ export function agentPackagePath(agent: UpdatedAgent, name: string): string {
 }
 
 export function agentBin(agent: UpdatedAgent, command: string): string {
-  const bin = join(agentRuntimeRoot(agent), 'node_modules', '.bin', `${command}${process.platform === 'win32' ? '.cmd' : ''}`)
+  const root = agentRuntimeRoot(agent)
+  const bin = join(root, 'node_modules', '.bin', `${command}${process.platform === 'win32' ? '.cmd' : ''}`)
   if (!existsSync(bin)) throw new Error(`${agent} executable missing: ${bin}`)
-  return bin
+  return (agent === 'claude' && command === 'claude' ? claudeBinaryBehindPlaceholder(root) : undefined) ?? bin
+}
+
+/** The placeholder is a ~1 KB shell script, the native binary hundreds of MB. */
+const CLAUDE_PLACEHOLDER_MAX_BYTES = 64 * 1024
+
+/** `claude` stays a placeholder that only prints an error when npm skipped Claude Code's install
+ * script (`ignore-scripts`, or npm 12 with a runtime installed before Lodestar allowed it). The
+ * script merely links the platform package's binary there, so run that binary directly. */
+function claudeBinaryBehindPlaceholder(root: string): string | undefined {
+  const scope = join(root, 'node_modules', '@anthropic-ai')
+  const command = statSync(join(scope, 'claude-code', 'bin', 'claude.exe'), { throwIfNoEntry: false })
+  if (!command || command.size > CLAUDE_PLACEHOLDER_MAX_BYTES) return undefined
+  const binary = process.platform === 'win32' ? 'claude.exe' : 'claude'
+  // npm installs the one matching the system's libc; an npm that ignores `libc` leaves both.
+  const suffixes = process.platform !== 'linux' ? ['']
+    : (process.report?.getReport() as { header?: { glibcVersionRuntime?: string } } | undefined)?.header?.glibcVersionRuntime
+      ? ['', '-musl'] : ['-musl', '']
+  return ['claude-code', 'claude-agent-sdk']
+    .flatMap(name => suffixes.map(suffix => join(scope, `${name}-${process.platform}-${process.arch}${suffix}`, binary)))
+    .find(path => existsSync(path))
 }
 
 export async function loadClaudeSdk(): Promise<typeof import('@anthropic-ai/claude-agent-sdk')> {
@@ -725,9 +754,13 @@ export async function updateAgentRuntime(agent: UpdatedAgent, options: AgentUpda
     const security = { ...manifest.overrides, ...manifest.agentRuntimeOverrides?.[agent] }
     // Format 4 installs through a canonical npm root so security overrides also
     // apply when the state directory is reached through a filesystem alias.
+    // Allowed scripts are part of what was installed: npm 12 skipped them all before this list
+    // existed, and such a runtime must not pass for the current one. Codex has none.
+    const installScripts = INSTALL_SCRIPTS[agent]
     const fingerprint = createHash('sha256').update(JSON.stringify({ installFormat: 4, versions: Object.entries(versions).sort(), security,
-      platform: process.platform, arch: process.arch })).digest('hex').slice(0, 20)
+      platform: process.platform, arch: process.arch, installScripts })).digest('hex').slice(0, 20)
     const destination = join(directory, fingerprint)
+    let skippedScripts: readonly string[] = []
     if (!existsSync(destination)) {
       staging = await mkdtemp(join(directory, '.install-'))
       // Resolved versions are an installation snapshot, never a compatibility whitelist.
@@ -737,8 +770,9 @@ export async function updateAgentRuntime(agent: UpdatedAgent, options: AgentUpda
       // (such as `@deepseek-ai/cordis`), while `validateInstalledPackages` verifies exact versions.
       await writeFile(join(staging, 'package.json'), JSON.stringify({ name: `lodestar-runtime-${agent}`, version: versions[PACKAGES[agent][0]], private: true, type: 'module',
         dependencies: Object.fromEntries(PACKAGES[agent].map(name => [name, versions[name]])),
+        ...(installScripts ? { allowScripts: Object.fromEntries(installScripts.map(name => [name, true])) } : {}),
         overrides: { ...security, ...(agent === 'dsh' ? (versions as ResolvedAgentPackages)[FAMILY_RANGE_OVERRIDES] : {}) } }) + '\n', { mode: 0o600 })
-      await (options.install ?? installAgentPackages)(staging, options.signal)
+      skippedScripts = await (options.install ?? installAgentPackages)(staging, options.signal) ?? []
       await validateInstalledPackages(agent, staging, versions)
       options.signal?.throwIfAborted()
       const completedInstall = staging
@@ -753,6 +787,7 @@ export async function updateAgentRuntime(agent: UpdatedAgent, options: AgentUpda
     const unchanged = previous?.directory === destination
     await writeState(directory, state)
     options.report?.(`${agent}: ${PACKAGES[agent][0]}@${versions[PACKAGES[agent][0]]}${unchanged ? ' 已是 latest' : ' 已更新，新进程使用新版'}`)
+    if (skippedScripts.length) options.report?.(`⚠️ ${agent}: npm 跳过了这些包的安装脚本，相关功能可能不可用: ${skippedScripts.join('、')}`)
     await pruneAgentRuntimes(agent, directory, destination, options)
     // This update's own staging was renamed into place; any left is foreign.
     await pruneStaleStaging(agent, directory, options)

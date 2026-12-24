@@ -4,7 +4,7 @@ import { chmod, copyFile, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFi
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_UPDATE_INTERVAL_MS, retryAgentFileOperation, resolveAgentPackages, startAgentAutoUpdates, updateAgentRuntime, updateAgentRuntimes, updateLockForTest } from './agent-updates'
+import { AGENT_UPDATE_INTERVAL_MS, agentBin, retryAgentFileOperation, resolveAgentPackages, startAgentAutoUpdates, updateAgentRuntime, updateAgentRuntimes, updateLockForTest } from './agent-updates'
 import { writeStateFileAtomic } from './state-store'
 import * as pidGuard from './pid-guard'
 import { processStartId } from './pid-guard'
@@ -78,6 +78,62 @@ test.each(['codex', 'claude', 'dsh'] as const)('%s installs shared and runtime-s
     expect(manifest.overrides[name]).toBe(agent === 'dsh' ? host.agentRuntimeOverrides.dsh[name] : undefined)
   }
 }, 15_000)
+
+test('runtime manifests allow the install scripts npm 12 would skip, and newly skipped ones are reported', async () => {
+  const root = await scratch()
+  const reports: string[] = []
+  const allowed: Record<string, unknown> = {}
+  for (const agent of ['codex', 'claude', 'dsh'] as const) {
+    await updateAgentRuntime(agent, { root, metadata: async name => ({ name, version: '9.0.0' }), report: message => reports.push(message),
+      install: async directory => {
+        allowed[agent] = JSON.parse(await readFile(join(directory, 'package.json'), 'utf8')).allowScripts
+        await install(directory)
+        return agent === 'dsh' ? ['new-helper@1.0.0'] : []
+      },
+    })
+  }
+  expect(allowed).toEqual({
+    codex: undefined,
+    claude: { '@anthropic-ai/claude-code': true },
+    dsh: { '@deepseek-ai/dsh-subprocess-local': true, koffi: true, 'node-pty': true, protobufjs: true },
+  })
+  expect(reports.filter(message => message.includes('npm 跳过了'))).toEqual([
+    '⚠️ dsh: npm 跳过了这些包的安装脚本，相关功能可能不可用: new-helper@1.0.0',
+  ])
+  // Skipped scripts do not undo the update.
+  expect(JSON.parse(await readFile(join(root, 'dsh/current.json'), 'utf8')).versions['@deepseek-ai/dsh']).toBe('9.0.0')
+}, 15_000)
+
+test('the claude command runs the platform binary when npm left only the placeholder', async () => {
+  const root = await scratch()
+  const scope = join(root, 'node_modules/@anthropic-ai')
+  const command = join(root, 'node_modules/.bin', process.platform === 'win32' ? 'claude.cmd' : 'claude')
+  const binary = process.platform === 'win32' ? 'claude.exe' : 'claude'
+  const platform = (name: string) => join(scope, `${name}-${process.platform}-${process.arch}`)
+  const saved = process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+  await mkdir(join(scope, 'claude-code/bin'), { recursive: true })
+  await mkdir(join(root, 'node_modules/.bin'), { recursive: true })
+  await writeFile(command, '')
+  try {
+    process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = root
+    // Another layout without the placeholder file keeps the linked command.
+    expect(agentBin('claude', 'claude')).toBe(command)
+    await writeFile(join(scope, 'claude-code/bin/claude.exe'), 'echo "Error: claude native binary not installed." >&2\nexit 126\n')
+    // Nothing better to run: the placeholder still explains itself.
+    expect(agentBin('claude', 'claude')).toBe(command)
+    for (const name of ['claude-agent-sdk', 'claude-code']) {
+      await mkdir(platform(name), { recursive: true })
+      await writeFile(join(platform(name), binary), 'native')
+      expect(agentBin('claude', 'claude')).toBe(join(platform(name), binary))
+    }
+    // The install script ran: the command itself is the native binary.
+    await writeFile(join(scope, 'claude-code/bin/claude.exe'), Buffer.alloc(80 * 1024))
+    expect(agentBin('claude', 'claude')).toBe(command)
+  } finally {
+    if (saved === undefined) delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    else process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = saved
+  }
+})
 
 test.each(['codex', 'claude', 'dsh'] as const)('%s auto-update alone starts at the six-hour tick, avoids overlap, and cancels on stop', async agent => {
   let tick!: () => void

@@ -9,8 +9,8 @@ const args = process.argv.slice(2)
 const tarballIndex = args.indexOf('--tarball')
 assert.ok(tarballIndex >= 0 && args[tarballIndex + 1],
   '用法：bun scripts/test-codex-plugin-upgrade.ts --tarball /abs/package.tgz [--keep]')
-const tarball = args[tarballIndex + 1]!
-assert.ok(isAbsolute(tarball) && statSync(tarball).isFile(), '--tarball 必须是已构建发布包的绝对路径')
+assert.ok(isAbsolute(args[tarballIndex + 1]!) && statSync(args[tarballIndex + 1]!).isFile(), '--tarball 必须是已构建发布包的绝对路径')
+const tarball = realpathSync(args[tarballIndex + 1]!)
 assert.ok(args.every((arg, index) => index === tarballIndex || index === tarballIndex + 1 || arg === '--keep'), '未知参数')
 const keep = args.includes('--keep')
 const expected = JSON.parse(readFileSync(join(import.meta.dir, '../package.json'), 'utf8'))
@@ -111,7 +111,9 @@ try {
   }
   assert.equal(new Set(homes.map(home => realpathSync(join(home, 'plugins/cache')))).size, 1, '旧版共享缓存场景未建立')
   // Seed an old installation before npm replaces it with the actual new release archive.
-  put(join(prefix, 'package.json'), JSON.stringify({ private: true, dependencies: { [expected.name]: '0.0.0' } }))
+  // npm 12 起默认不执行依赖的安装脚本，本地 tarball 只能按路径放行；旧版 npm 忽略该字段。
+  put(join(prefix, 'package.json'), JSON.stringify({ private: true, dependencies: { [expected.name]: '0.0.0' },
+    allowScripts: { [`file:${tarball}`]: true, protobufjs: true } }))
   put(join(prefix, 'node_modules', expected.name, 'package.json'), JSON.stringify({ name: expected.name, version: '0.0.0' }))
   await npm('npm-install', ['install', tarball, '--omit=dev', '--no-audit'])
   const installed = JSON.parse(readFileSync(join(prefix, 'node_modules', expected.name, 'package.json'), 'utf8'))

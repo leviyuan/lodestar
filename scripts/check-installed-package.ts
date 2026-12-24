@@ -46,7 +46,9 @@ try {
     import { queryDshRuntime } from ${JSON.stringify(join(import.meta.dir, '../src/dsh-runtime.ts'))}
     import { AGENTS, updateAgentRuntimes, agentRuntimeState, agentBin, loadClaudeSdk } from ${JSON.stringify(join(import.meta.dir, '../src/agent-updates.ts'))}
     const root = process.argv[2]
-    await updateAgentRuntimes({ report: console.log })
+    const reports: string[] = []
+    await updateAgentRuntimes({ report: message => { console.log(message); reports.push(message) } })
+    assert.ok(!reports.some(message => message.includes('npm 跳过了')), 'Agent 运行目录有未放行的安装脚本')
     assert.equal(typeof (await loadClaudeSdk()).query, 'function')
     for (const agent of AGENTS) {
       const state = agentRuntimeState(agent)

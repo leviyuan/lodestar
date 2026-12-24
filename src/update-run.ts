@@ -1,6 +1,6 @@
 /** `lodestar update` flow, separated from the command entry so tests never spawn real installers. */
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { PID_FILE } from './paths'
 import { updateAgentRuntimes } from './agent-updates'
@@ -12,14 +12,22 @@ const UPDATE_PACKAGES = [
   '@leviyuan/lodestar@latest',
 ] as const
 
+/** npm 12 skips dependency install scripts by default, and a global install can only allow them
+ * on the command line; earlier npm does not know the option. Lodestar's own script cleans up after
+ * older versions and prints the upgrade notes, protobufjs's only checks a version. */
+export function npmInstallArgs(npmVersion: string): string[] {
+  return ['install', '-g', '--include=optional',
+    ...(Number.parseInt(npmVersion, 10) >= 12 ? ['--allow-scripts=@leviyuan/lodestar,protobufjs'] : []),
+    ...UPDATE_PACKAGES]
+}
+
 function runNpmInstall(): Promise<number> {
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  const shell = process.platform === 'win32'
+  // Without a readable version the install runs as before; a missing npm is reported there.
+  const version = spawnSync(npm, ['--version'], { encoding: 'utf8', shell, windowsHide: true, timeout: 30_000 }).stdout ?? ''
   return new Promise((resolve) => {
-    const child = spawn(
-      npm,
-      ['install', '-g', '--include=optional', ...UPDATE_PACKAGES],
-      { stdio: 'inherit', shell: process.platform === 'win32' },
-    )
+    const child = spawn(npm, npmInstallArgs(version), { stdio: 'inherit', shell })
     child.on('exit', (code) => resolve(code ?? 1))
     child.on('error', (e) => {
       console.error(`${C.red}spawn npm 失败:${C.reset} ${e.message}`)

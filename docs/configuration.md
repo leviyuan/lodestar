@@ -13,6 +13,8 @@ npm i -g @leviyuan/lodestar
 lodestar
 ```
 
+npm 12 起默认不执行依赖包的安装脚本，装完会提示 `@leviyuan/lodestar` 和 `protobufjs` 的脚本被拦截。这不影响使用：Lodestar 的安装脚本只清理旧版残留并打印升级提示，清理在 daemon 启动和使用账号时也会做。想让它执行，安装时加 `--allow-scripts=@leviyuan/lodestar,protobufjs`；`lodestar update` 会自动加上。
+
 向导会配置 Claude Code、可选的 GLM API key、飞书应用和项目目录，并启动 daemon；也可以同时配置 Codex 登录。GLM Key 不是安装必填项，Codex 订阅也不依赖它。
 
 填写 GLM Key 后，向导先验证凭据和模型目录，通过后才写入配置；失败会显示原因并保留已有配置，可重新输入或直接回车跳过。安装完成后可在群内用 `glm-setup <api_key>` 补配智谱国内站账号；Z.ai 用 `glm-setup https://api.z.ai/api/anthropic <api_key>`。其他账号命令见[模型与账号](models.md#配置-api-key)。
@@ -69,7 +71,7 @@ lodestar version                                      # 3. 确认新版本已生
 
 - 用旧版 `lodestar-update` 升级时，新包会装好，但随后的 Agent 更新必然失败：旧版装完后要重新执行它自己的旧入口，新包里已经没有了。装好后再运行一次 `lodestar update --agents-only` 即可。
 - 按旧文档配置的系统服务（systemd unit、launchd plist、Windows 任务计划）如果仍执行 `lodestar-daemon`，升级后服务起不来：把命令改成 `lodestar start`（npm 全局 bin 目录下的 `lodestar`），再按上一节由服务管理器重启。
-- npm 安装完成时会打印同样的提示。
+- npm 安装完成时会打印同样的提示（npm 12 拦截了安装脚本时不打印）。
 
 ## Agent 更新
 
@@ -80,6 +82,8 @@ daemon 启动时不检查 Agent 版本，也不安装或更新 Agent。自动更
 Codex、Claude、DSH 在 `[runtime.agent_auto_update]` 下分别设置 `codex`、`claude`、`dsh` 开关，未设置的项均为 `false`。设为 `true` 的 Agent 在 daemon 运行满 6 小时后首次检查，之后每 6 小时独立检查，启动阶段仍不检查；一个 Agent 更新较慢或失败不阻塞其他 Agent。daemon 停止时在停机时限内等待进行中的自动更新结束。旧版布尔总开关按原值兼容映射为三项并提示迁移，不可与新配置表混用。
 
 运行文件放在 Lodestar 数据目录的 `agent-runtimes/` 下，每个版本使用独立目录；更新只切换新进程所用的目录，保留正在运行任务的程序和 SDK。更新成功后保留最近 3 个版本目录（当前选中版本始终保留），更旧的目录在没有运行中进程使用时删除。Windows 下也不覆盖、重命名或删除正在使用的旧版 EXE/DLL。取消安装时按安装器 PID 终止其进程树，并等待退出；若无法确认终止，保留可能被占用的临时目录并报告错误。
+
+npm 12 起默认不执行依赖的安装脚本。Claude Code 和 DSH 需要的几个已由 Lodestar 在安装清单里放行，不用另外设置；上游新增了没放行的，更新结果会用 `⚠️` 列出包名，更新本身照常完成。你自己在 npm 里设置了 `ignore-scripts=true` 时照样不执行，`lodestar claude` 改用安装包自带的原生程序，仍可使用。0.25.36 及更早版本在 npm 12 下装出的 Claude Code，运行 `lodestar claude` 会报 `claude native binary not installed`，升级 Lodestar 后恢复。
 
 中断或取消的安装留下的临时目录（`.install-*`）和失效的更新锁，由该 Agent 下一次成功更新时一并清理，仍被运行中进程使用的目录保留；记录了安装进程的临时目录只在该进程确认退出后删除（无法确认就一直保留），没有安装记录的（安装器启动前就中断，或旧版遗留）满 24 小时后删除；无法读取进程列表的平台跳过清理。清理失败只在更新输出中提示，不影响更新结果。更新程序在创建锁后、写入 PID 前退出时，该锁 30 秒后可被回收，不会阻塞之后的更新。
 

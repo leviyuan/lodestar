@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import type { spawn } from 'node:child_process'
 import { disableColor, forceColor } from './cli-output'
-import { runInstalledAgentUpdate, runLodestarUpdate } from './update-run'
+import { npmInstallArgs, runInstalledAgentUpdate, runLodestarUpdate } from './update-run'
 
 function deps(overrides: Parameters<typeof runLodestarUpdate>[1] = {}) {
   const calls: string[] = []
@@ -21,6 +21,14 @@ test('after upgrading the package, Agents are updated by the newly installed upd
   const run = deps()
   expect(await runLodestarUpdate([], run.deps)).toBe(0)
   expect(run.calls).toEqual(['npm', 'installed agents'])
+})
+
+test('only npm 12 and later is told to run the install scripts of the global install', () => {
+  const plain = ['install', '-g', '--include=optional', '@leviyuan/lodestar@latest']
+  for (const version of ['10.9.4', '11.6.2\n', '', 'unknown']) expect(npmInstallArgs(version)).toEqual(plain)
+  for (const version of ['12.0.0', '12.2.1\n', '13.0.0-pre.1']) {
+    expect(npmInstallArgs(version)).toEqual(['install', '-g', '--include=optional', '--allow-scripts=@leviyuan/lodestar,protobufjs', '@leviyuan/lodestar@latest'])
+  }
 })
 
 test('--agents-only updates in process without upgrading the package', async () => {

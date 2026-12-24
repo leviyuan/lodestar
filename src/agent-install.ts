@@ -24,13 +24,24 @@ export function terminateWindowsInstaller(pid: number): Promise<void> {
   })
 }
 
+/** npm 12 names each package whose install scripts it skipped, on a successful install too:
+ * `npm warn install-scripts   koffi@3.1.1 (install: …)`. */
+const SKIPPED_SCRIPTS = /^npm warn install-scripts\s+(\S+@\d\S*) \(/gm
+
+/** `allow-scripts` in the environment is meant for global installs; npm 12 rejects every
+ * project install that sees it. This install states its approvals in its own manifest. */
+function installerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/^npm_config_allow[-_]scripts$/i.test(name)))
+}
+
+/** Resolves to the packages whose install scripts npm skipped. */
 export async function installAgentPackages(directory: string, signal?: AbortSignal, options: {
   platform?: NodeJS.Platform
   spawn?: typeof spawn
   terminateWindows?: (pid: number) => Promise<void>
   timeoutMs?: number
   terminationTimeoutMs?: number
-} = {}): Promise<void> {
+} = {}): Promise<string[]> {
   signal?.throwIfAborted()
   // npm 10 can treat an aliased --prefix (for example /var vs /private/var)
   // as a linked project and silently drop root overrides. Use one physical
@@ -41,7 +52,7 @@ export async function installAgentPackages(directory: string, signal?: AbortSign
   const terminationTimeoutMs = options.terminationTimeoutMs ?? 10_000
   return await new Promise((resolve, reject) => {
     const child = (options.spawn ?? spawn)('npm', ['install', '--prefix', directory, '--include=optional', '--no-fund', '--no-audit', `--registry=${REGISTRY}`],
-      { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true })
+      { cwd: directory, env: installerEnv(process.env), stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true })
     let output = ''
     let failure: Error | undefined
     let termination: Promise<void> | undefined
@@ -59,7 +70,7 @@ export async function installAgentPackages(directory: string, signal?: AbortSign
       if (terminationTimer) clearTimeout(terminationTimer)
       signal?.removeEventListener('abort', onAbort)
       if (error) reject(error)
-      else resolve()
+      else resolve([...new Set(Array.from(output.matchAll(SKIPPED_SCRIPTS), match => match[1]!))])
     }
     const unconfirmed = (detail: string) => new AgentInstallTerminationError(
       `${failure?.message ?? 'Agent runtime install failed'}; npm installer PID ${child.pid ?? 'MISS'} termination unconfirmed: ${detail}; partial directory retained: ${directory}\n${output}`,
