@@ -388,6 +388,38 @@ describe('bare Codex account commands', () => {
     expect(cardViews.at(-1)?.message).toContain('native auth failed')
     expect(store.preferred(s.sessionName)).toBeNull(); expect(s.codexStartAccountOverride).toBeUndefined()
   })
+  test('rs with a remark restarts onto that account, also when it is the one in use; an unknown remark leaves the process alone', async () => {
+    const account = store.ensure('next')
+    const s = session()
+    const old = new Proc(); procs.push(old); bindProcessCodexAccount(old, 'default'); s.proc = old; s.wireProc(old)
+    const launches: Array<{ account: string; thread?: string }> = []
+    s.spawnAgent = (ref: any) => {
+      launches.push({ account: s.codexStartAccountOverride, thread: ref?.sessionId })
+      const proc = new Proc(); procs.push(proc); bindProcessCodexAccount(proc, s.codexStartAccountOverride)
+      return proc
+    }
+    spies.push(spyOn(s, 'showConsole').mockResolvedValue(undefined))
+    // hi 备注：账号已在使用时只展示状态，不重启。
+    await runAndSettle(s, 'hi default', 'owner')
+    expect(old.killCalls).toBe(0); expect(launches).toEqual([])
+    // rs 备注：同一个账号也重启，并恢复原 thread。
+    expect(await runAndSettle(s, 'rs default', 'owner')).toBe(true)
+    expect(old.killCalls).toBe(1)
+    expect(launches).toEqual([{ account: 'default', thread: 'shared-thread' }])
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'current', title: '已重启到指定账号', current: store.get('default').name })
+    const second = s.proc
+    expect(await runAndSettle(s, 'RS  next', 'owner')).toBe(true)
+    expect(second.killCalls).toBe(1)
+    expect(launches.at(-1)).toEqual({ account: account.id, thread: 'shared-thread' })
+    expect(s.codexAccountId()).toBe(account.id)
+    expect(store.preferred(s.sessionName)).toBeNull(); expect(s.codexStartAccountOverride).toBeUndefined()
+    const live = s.proc
+    await runAndSettle(s, 'rs unknown', 'owner')
+    expect(cardViews.at(-1)?.phase).toBe('error')
+    expect(live.killCalls).toBe(0); expect(s.proc).toBe(live)
+    expect(s.codexAccountId()).toBe(account.id)
+    await s.stop('cleanup', { announce: false })
+  })
   test('hi named resumes the stopped conversation without clearing its history or turn anchors', async () => {
     const account = store.ensure('next')
     const s = session()

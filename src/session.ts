@@ -1378,10 +1378,13 @@ export class Session {
     return created.process
   }
 
-  /** A named hi authorizes this launch only; automatic choice resumes next time. */
-  async startWithClaudeAccount(name: string, opts: LifecycleProgressOpts = {}): Promise<boolean> {
-    return this.runLifecycle('hi-claude-account', async () => {
-      if (this.proc?.isAlive() && this.proc.tokenSourceId === 'claude-sub') {
+  /** A named hi authorizes this launch only; automatic choice resumes next time.
+   * `restart` (`rs 备注`) is the same one-launch choice with restart semantics: a running task is
+   * interrupted and the same conversation resumes on that account, also when it is the account
+   * already in use. The account is verified first, so a wrong name leaves the task running. */
+  async startWithClaudeAccount(name: string, opts: LifecycleProgressOpts & { restart?: boolean } = {}): Promise<boolean> {
+    return this.runLifecycle(opts.restart ? 'rs-claude-account' : 'hi-claude-account', async () => {
+      if (!opts.restart && this.proc?.isAlive() && this.proc.tokenSourceId === 'claude-sub') {
         const running = processClaudeAccount(this.proc)
         const selected = running && claudeAccounts.get(running)
         let requested: string | undefined
@@ -1391,15 +1394,22 @@ export class Session {
           return true
         }
       }
-      if (this.currentTurn || this.openingTurn || this.pendingUserMessageCount > 0
+      if (!opts.restart && (this.currentTurn || this.openingTurn || this.pendingUserMessageCount > 0
         || this.pendingMidTurnMsgs.length > 0 || this.pendingTurnInputs.length > 0
-        || cards.hasActiveBgTask(this.backgroundTasks) || this.modelSettingsChange?.phase === 'pending') {
-        throw new Error('当前任务尚未结束；请结束或停止任务后再指定 Claude 账号')
+        || cards.hasActiveBgTask(this.backgroundTasks) || this.modelSettingsChange?.phase === 'pending')) {
+        throw new Error('当前任务尚未结束；请结束或停止任务后再指定 Claude 账号，或发送 rs 备注 打断并重启到该账号')
       }
       const root = getTokenSource('claude-sub')
       if (!root) throw new Error('Claude 订阅来源尚未初始化')
       if (config.token_sources?.['claude-sub']?.enabled === false) {
         throw new Error('Claude 订阅已禁用；请先发送 claude-sub on')
+      }
+      // A launcher source (reclaude) keeps this conversation in its own directory, where a
+      // subscription account cannot resume it. Say so before the running task is interrupted.
+      const current = opts.restart && this.selectedProvider === 'claude' && this.selectedTokenSourceId !== 'claude-sub'
+        ? this.currentTokenSource() : undefined
+      if (current?.claudeHistoryDir && (this.proc?.isAlive() || this.lastSessionRef)) {
+        throw new Error(`当前会话在 ${current.display} 上，它的会话记录与 Claude 订阅各自独立，订阅账号无法续接这段会话；未重启，当前任务不受影响`)
       }
       opts.onStatus?.(`🔎 检查 Claude 订阅账号「${name}」`)
       const accountId = await enrollClaudeAccount(name, phase => opts.onStatus?.(phase === 'syncing'
@@ -1407,6 +1417,8 @@ export class Session {
         : `🔎 验证 Claude 订阅账号「${name}」`))
       const source = getTokenSourceForAccount('claude-sub', accountId)
       if (!source) throw new Error('Claude 账号目录未就绪')
+      // rs 备注：与 restart() 一样，进行中的模型目录刷新随这次重启作废。账号已核实，之后才动旧进程。
+      if (opts.restart) this.modelPanelRefreshEpoch++
       if (this.selectedProvider !== 'claude' || this.selectedTokenSourceId !== 'claude-sub') {
         await this.applyModelSelectionUnlocked('claude', source.defaultModel,
           tokenSourceRuntimeModel(source, source.defaultModel)?.defaultEffort ?? null, 'claude-sub')
@@ -2085,11 +2097,13 @@ export class Session {
     return false
   }
 
-  /** hi <name> is an explicit, one-start account override. Native errors remain authoritative. */
-  async startWithCodexAccount(accountId: string, opts: LifecycleProgressOpts = {}): Promise<boolean> {
-    return this.runLifecycle('hi-account', async () => {
+  /** hi <name> is an explicit, one-start account override. Native errors remain authoritative.
+   * `restart` (`rs 备注`) restarts and resumes on that account even when it is the one in use. */
+  async startWithCodexAccount(accountId: string, opts: LifecycleProgressOpts & { restart?: boolean } = {}): Promise<boolean> {
+    return this.runLifecycle(opts.restart ? 'rs-account' : 'hi-account', async () => {
       if (this.pausedCodexLogin) return this.reportPendingLogin(opts)
       codexAccounts.get(accountId)
+      if (opts.restart) this.modelPanelRefreshEpoch++
       if (this.selectedProvider !== 'codex' || this.currentTokenSource()?.codexApiProvider) {
         if (this.proc?.isAlive()) await this.stopUnlocked('切换到 Codex', { ...opts, announce: false })
         const source = getTokenSourceForAccount('codex-sub', accountId)
@@ -2113,7 +2127,7 @@ export class Session {
       this.pendingConversationLaunch ??= this.codexQuotaWaitLaunch
       try {
         // 中转站进程（`codex-account` 只改选择、来源被移出配置时仍在运行）不绑定订阅账号，不算「正在使用」默认账号。
-        if (this.proc?.isAlive() && this.proc.provider === 'codex' && boundCodexAccount(this.proc) === accountId
+        if (!opts.restart && this.proc?.isAlive() && this.proc.provider === 'codex' && boundCodexAccount(this.proc) === accountId
           && this.proc.turnRetry?.reason !== 'quota') {
           opts.onStatus?.(`✅ 正在使用「${codexAccounts.get(accountId).name}」`)
           return true

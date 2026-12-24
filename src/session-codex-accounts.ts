@@ -74,16 +74,19 @@ async function finishLogin(card: CodexAccountCard, view: CodexAccountCardView,
   await card.finish(view)
 }
 
-/** Explicit account selection bypasses quota/model catalog gates; uses the regular Session lifecycle. */
-export async function runCodexNamedHi(s: Session, name: string): Promise<void> {
-  const card = await CodexAccountCard.open(s.chatId, { phase: 'checking', name, message: '正在启动指定账号…' })
+/** Explicit account selection bypasses quota/model catalog gates; uses the regular Session lifecycle.
+ * `restart` (`rs 备注`) restarts even when that account is already the one in use. */
+export async function runCodexNamedHi(s: Session, name: string, opts: { restart?: boolean } = {}): Promise<void> {
+  const card = await CodexAccountCard.open(s.chatId, { phase: 'checking', name,
+    message: opts.restart ? '正在重启到指定账号…' : '正在启动指定账号…' })
   try {
     const account = codexAccounts.find(name)
     let status = ''
-    const ok = await s.startWithCodexAccount(account.id, { announce: false, onStatus: value => { status = value } })
-    if (!ok) throw new Error(status || '指定账号启动失败')
+    const ok = await s.startWithCodexAccount(account.id, { announce: false,
+      ...(opts.restart ? { restart: true } : {}), onStatus: value => { status = value } })
+    if (!ok) throw new Error(status || (opts.restart ? '重启到指定账号失败' : '指定账号启动失败'))
     await card.finish({ phase: 'current', name: account.name, current: account.name,
-      title: '已指定账号', hint: '本次手动指定 · 不参与自动排序' })
+      title: opts.restart ? '已重启到指定账号' : '已指定账号', hint: '本次手动指定 · 不参与自动排序' })
     await s.showConsole()
   } catch (error) { await card.finish(errorView(error, name)) }
 }

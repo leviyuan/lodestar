@@ -17,6 +17,11 @@ const CONTROL_COMMAND_ALIASES = new Map<string, ControlCommand>([
   ['model', 'model'], ['md', 'model'],
 ])
 
+/** `rs 备注`: restart onto the named subscription account. One line only, like `hi 备注`.
+ * Only the short form: an instruction or an answer to a question that begins with the
+ * word "restart" has to stay an ordinary message. */
+const NAMED_RESTART = /^rs[ \t]+([^\r\n]+)$/i
+
 /** `compact` holds its chat's queue until the native compaction ends, so a stop, kill,
  * restart or clear sent meanwhile would wait behind the very thing it is meant to end.
  * Called as an inbound message arrives, before it is queued: such a command cancels the
@@ -28,7 +33,9 @@ export function cancelCompactionOnArrival(
   if (!s?.manualContextCompactionPending || messageType !== 'text' || typeof content !== 'string') return false
   let text: unknown
   try { text = JSON.parse(content)?.text } catch { return false }
-  const command = typeof text === 'string' ? CONTROL_COMMAND_ALIASES.get(text.trim().toLowerCase()) : undefined
+  const line = typeof text === 'string' ? text.trim() : ''
+  // A restart onto a named account is still a restart.
+  const command = NAMED_RESTART.test(line) ? 'restart' : CONTROL_COMMAND_ALIASES.get(line.toLowerCase())
   if (command !== 'stop' && command !== 'kill' && command !== 'restart' && command !== 'clear') return false
   s.cancelManualCompaction(command !== 'stop')
   return true
@@ -103,6 +110,25 @@ export async function runCommand(
     }
     const { runCodexNamedHi } = await import('./session-codex-accounts')
     await runCodexNamedHi(s, namedHi[1].trim())
+    return true
+  }
+  // rs 备注 = hi 备注 的账号规则 + rs 的重启语义：任务进行中也打断，在指定账号下恢复同一会话；
+  // 账号先核实再停旧进程，备注写错时原任务不受影响。
+  const namedRestart = raw.trim().match(NAMED_RESTART)
+  if (namedRestart) {
+    // hi 备注 在别的后端上会改用 Codex 订阅；重启不能把正在跑的任务换到另一个后端的旧对话上。
+    if (s.currentProvider() !== 'claude' && s.currentProvider() !== 'codex') {
+      await feishu.sendText(s.chatId, `⚪ ${s.backendLabel()} 没有可指定的订阅账号，rs 备注 只用于 Claude Code 与 Codex 会话；未重启，当前任务不受影响`)
+      return true
+    }
+    s.abandonModelCustomPrompt()
+    if (s.currentProvider() === 'claude') {
+      const { runClaudeNamedHi } = await import('./session-claude-accounts')
+      backgroundSourceCommand(s, runClaudeNamedHi(s, namedRestart[1].trim(), { restart: true }))
+      return true
+    }
+    const { runCodexNamedHi } = await import('./session-codex-accounts')
+    await runCodexNamedHi(s, namedRestart[1].trim(), { restart: true })
     return true
   }
   const accountCommand = raw.trim().match(/^codex-(login-cancel|login|accounts|account-delete|account|auto|reset)(?:[ \t]+([^\r\n]+))?$/i)

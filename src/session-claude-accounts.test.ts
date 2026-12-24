@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { resetFeishuMock } from './feishu-test-mock'
+import { resetFeishuMock, sentTexts } from './feishu-test-mock'
 import { Session } from './session'
 import { bindProcessClaudeAccount, claudeAccounts, ClaudeAccounts, processClaudeAccount } from './claude-accounts'
 import * as selection from './claude-account-selection'
@@ -238,6 +238,148 @@ describe('Claude named hi integration', () => {
     await expect(s.startWithClaudeAccount('B')).rejects.toThrow('退出未确认')
     expect(s.claudeStartAccountOverride).toBeUndefined()
     expect(s.lastSessionRef).toEqual(original)
+  })
+  test('rs with a remark routes to the restart form; restart with text and a multi-line message stay messages', async () => {
+    const s = session()
+    const claude = spyOn(commands, 'runClaudeNamedHi').mockResolvedValue(undefined)
+    const codex = spyOn(codexCommands, 'runCodexNamedHi').mockResolvedValue(undefined)
+    spies.push(claude, codex)
+    expect(await s.runCommand('rs B')).toBe(true)
+    expect(await s.runCommand(' RS \t B ')).toBe(true)
+    await Promise.all(pendingSourceCommands())
+    expect(claude.mock.calls).toEqual([[s, 'B', { restart: true }], [s, 'B', { restart: true }]])
+    expect(codex).not.toHaveBeenCalled()
+    expect(await s.runCommand('rs B\n然后继续')).toBe(false)
+    expect(await s.runCommand('restart B')).toBe(false)
+    expect(claude).toHaveBeenCalledTimes(2)
+    s.selectedProvider = 'codex'
+    expect(await s.runCommand('rs 工作')).toBe(true)
+    expect(codex).toHaveBeenCalledWith(s, '工作', { restart: true })
+    // 没有订阅账号的后端：说明原因，不换后端、不动任务（hi 备注 在这里会改用 Codex）。
+    s.selectedProvider = 'agy'
+    expect(await s.runCommand('rs 工作')).toBe(true)
+    expect(codex).toHaveBeenCalledTimes(1)
+    expect(claude).toHaveBeenCalledTimes(2)
+    expect(sentTexts.at(-1)).toContain('rs 备注 只用于 Claude Code 与 Codex 会话')
+  })
+  test('rs with a remark interrupts queued work and resumes the same conversation on that account', async () => {
+    const s = session()
+    Object.defineProperty(s, 'workDir', { value: root, configurable: true })
+    const old = running(s, accountA), next = new Proc()
+    const launches: unknown[] = []
+    const spawn = spyOn(s, 'spawnAgent').mockImplementation((ref: unknown) => {
+      launches.push(ref, s.claudeStartAccountOverride)
+      bindProcessClaudeAccount(next as any, s.claudeStartAccountOverride)
+      return next
+    })
+    spies.push(spawn, spyOn(selection, 'enrollClaudeAccount').mockResolvedValue(accountB))
+    s.pendingUserMessageCount = 1
+    const statuses: string[] = []
+    try {
+      expect(await s.startWithClaudeAccount('B', { announce: false, restart: true, onStatus: (value: string) => statuses.push(value) })).toBe(true)
+      expect(old.killCalls).toBe(1)
+      expect(launches).toEqual([{ provider: 'claude', sessionId: 'test-shared-session', cwd: root }, accountB])
+      expect(s.proc).toBe(next)
+      expect(processClaudeAccount(s.proc)).toBe(accountB)
+      expect(s.pendingUserMessageCount).toBe(0)
+      expect(s.claudeStartAccountOverride).toBeUndefined()
+      expect(statuses[0]).toBe('🔎 检查 Claude 订阅账号「B」')
+      expect(statuses.find(value => value.startsWith('🔁 恢复上一会话'))).toContain('账号 Claude·B')
+      expect(statuses.at(-1)).toContain('恢复上一会话')
+      expect(statuses.at(-1)).toContain('账号 Claude·B')
+    } finally { await next.kill() }
+  })
+  test('rs with a remark restarts the account already in use, also while a task is running', async () => {
+    const s = session(); running(s, accountA)
+    s.currentTurn = {} as any
+    const enroll = spyOn(selection, 'enrollClaudeAccount').mockResolvedValue(accountA)
+    const restart = spyOn(s, 'restartUnlocked').mockImplementation(async (resume: unknown) => {
+      expect(resume).toBe(true)
+      expect(s.claudeStartAccountOverride).toBe(accountA)
+      return true
+    })
+    spies.push(enroll, restart)
+    try {
+      expect(await s.startWithClaudeAccount('A', { restart: true })).toBe(true)
+      expect(enroll).toHaveBeenCalledTimes(1)
+      expect(restart).toHaveBeenCalledTimes(1)
+      expect(s.claudeStartAccountOverride).toBeUndefined()
+    } finally { s.currentTurn = null }
+  })
+  test('rs with a wrong remark leaves the running task alone', async () => {
+    const s = session(), proc = running(s, accountA)
+    s.currentTurn = {} as any
+    const restart = spyOn(s, 'restartUnlocked').mockResolvedValue(true)
+    const card = { title: 'Claude 订阅账号', cardId: 'wrong-remark-status-card' }
+    const close = spyOn(s, 'closeStatusCard').mockResolvedValue(undefined)
+    spies.push(restart, close,
+      spyOn(s, 'openStatusCard').mockResolvedValue(card),
+      spyOn(s, 'setStatusCard').mockImplementation(() => {}),
+      spyOn(selection, 'enrollClaudeAccount').mockRejectedValue(new Error('未找到 Claude 账号「missing」')))
+    try {
+      await commands.runClaudeNamedHi(s, 'missing', { restart: true })
+      expect(close).toHaveBeenCalledWith(card, '❌ 未找到 Claude 账号「missing」')
+      expect(restart).not.toHaveBeenCalled()
+      expect(proc.killCalls).toBe(0)
+      expect(s.claudeStartAccountOverride).toBeUndefined()
+    } finally { s.currentTurn = null }
+  })
+  test('rs with a remark reports the restart on its card and keeps a failure status as reported', async () => {
+    const s = session(), proc = running(s, accountA)
+    const card = { title: 'Claude 订阅账号', cardId: 'named-restart-status-card' }
+    const close = spyOn(s, 'closeStatusCard').mockResolvedValue(undefined)
+    const restart = spyOn(s, 'restartUnlocked').mockImplementation(async () => {
+      bindProcessClaudeAccount(proc as any, accountB)
+      return true
+    })
+    spies.push(close, restart,
+      spyOn(s, 'openStatusCard').mockResolvedValue(card),
+      spyOn(s, 'setStatusCard').mockImplementation(() => {}),
+      spyOn(s, 'showConsole').mockResolvedValue(undefined),
+      spyOn(selection, 'enrollClaudeAccount').mockResolvedValue(accountB))
+    await commands.runClaudeNamedHi(s, 'B', { restart: true })
+    expect(close).toHaveBeenLastCalledWith(card, '✅ 已重启到 Claude 订阅「B」 · 本次指定 · claude · opus/high · 账号 Claude·B')
+    restart.mockImplementation(async (_resume: unknown, opts: any) => {
+      opts.onStatus('❌ 旧 Claude Code 进程停止/清理失败: kill=timeout')
+      return false
+    })
+    await commands.runClaudeNamedHi(s, 'B', { restart: true })
+    expect(close).toHaveBeenLastCalledWith(card, '❌ 旧 Claude Code 进程停止/清理失败: kill=timeout')
+  })
+  test('rs with a remark moves a busy third-party Claude session onto the subscription account', async () => {
+    const s = session(), proc = running(s, accountA)
+    registerTokenSource({ ...source(), id: 'glm', kind: 'glm', display: 'GLM', accountId: undefined } as TokenSource)
+    proc.tokenSourceId = 'glm'; s.selectedTokenSourceId = 'glm'
+    s.pendingUserMessageCount = 1
+    const restart = spyOn(s, 'restartUnlocked').mockImplementation(async (resume: unknown) => {
+      expect(resume).toBe(true)
+      expect(s.selectedTokenSourceId).toBe('claude-sub')
+      expect(s.claudeStartAccountOverride).toBe(accountB)
+      expect(proc.killCalls).toBe(0)
+      return true
+    })
+    spies.push(restart, spyOn(selection, 'enrollClaudeAccount').mockResolvedValue(accountB))
+    try {
+      expect(await s.startWithClaudeAccount('B', { restart: true })).toBe(true)
+      expect(restart).toHaveBeenCalledTimes(1)
+    } finally { s.pendingUserMessageCount = 0 }
+  })
+  test('rs with a remark refuses a source that keeps its own conversation records, before touching the task', async () => {
+    const s = session(), proc = running(s, accountA)
+    registerTokenSource({ ...source(), id: 'reclaude', kind: 'reclaude', display: 'reclaude', accountId: undefined,
+      claudeHistoryDir: join(root, 'reclaude-history') } as TokenSource)
+    proc.tokenSourceId = 'reclaude'; s.selectedTokenSourceId = 'reclaude'
+    s.currentTurn = {} as any
+    const enroll = spyOn(selection, 'enrollClaudeAccount').mockResolvedValue(accountB)
+    const restart = spyOn(s, 'restartUnlocked').mockResolvedValue(true)
+    spies.push(enroll, restart)
+    try {
+      await expect(s.startWithClaudeAccount('B', { restart: true })).rejects.toThrow('会话记录与 Claude 订阅各自独立')
+      expect(enroll).not.toHaveBeenCalled()
+      expect(restart).not.toHaveBeenCalled()
+      expect(proc.killCalls).toBe(0)
+      expect(s.selectedTokenSourceId).toBe('reclaude')
+    } finally { s.currentTurn = null }
   })
   test('current account source and peer label follow the actual process, not the default account', () => {
     const s = session(); running(s, accountB)

@@ -96,6 +96,7 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
     border: { color: 'grey-100', corner_radius: '8px' }, padding: '8px', elements: [md([
       '`hi` · 打开控制台；未运行时启动',
       '`hi 备注` · 本次指定账号；换号时重启并续跑',
+      '`rs 备注` · 打断并重启到指定账号，恢复原对话',
       '`codex-login [备注]` · 设备码登录；省略备注为默认账号',
       '`codex-login-cancel [备注]` · 取消本人在本群的登录；仅一个任务时可省略备注',
       '`codex-accounts [页码]` · 查看账号、额度与调度顺序',

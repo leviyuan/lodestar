@@ -2269,10 +2269,12 @@ describe('Session compact command cancellation', () => {
       expect(session.manualContextCompactionPending).toBe(true)
       // Only the control commands end a compaction; ordinary messages wait their turn.
       for (const [type, content] of [['text', text('please continue')], ['text', text('cm')], ['text', text('hi')],
+        ['text', text('hi 工作')], ['text', text('rs 工作\n然后继续')], ['text', text('restart 工作')],
         ['post', text('stop')], ['text', 'not json'], ['text', undefined]] as const) {
         expect(cancelCompactionOnArrival(session, type, content)).toBe(false)
       }
-      for (const word of ['kill', 'kl', 'restart', 'rs', 'clear', 'cl']) {
+      // `rs 备注` restarts onto a named account: still a restart.
+      for (const word of ['kill', 'kl', 'restart', 'rs', 'clear', 'cl', 'rs 工作', ' RS \t工作 ']) {
         expect(cancelCompactionOnArrival(session, 'text', text(word))).toBe(true)
       }
       proc.emit('exit')
