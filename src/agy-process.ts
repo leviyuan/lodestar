@@ -34,7 +34,7 @@ import type { ConversationLaunch } from './conversation'
 import { validateConversationLaunch } from './conversation'
 import { ensureDataDir, logDiagnostic, logError } from './log'
 import { DATA_DIR } from './paths'
-import { sendMarkerTail } from './outbound-markers'
+import { openMarkerTail } from './outbound-markers'
 
 /**
  * agy 本身没有分叉或回退：实测 1.5.20 无头模式（`-p`）以退出码 2 拒绝 `/fork`、`/branch`、`/rewind`、`/undo`
@@ -1479,7 +1479,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
   private armQuiet(turn: AgyTurn): void {
     if (!turn.autonomous || turn.settled || turn.prompts.length) return
     if (turn.quietTimer) clearTimeout(turn.quietTimer)
-    // 只有本轮刚交给后台的工作能接手通知。普通工具之间、仅有常驻服务时都可能还在等下一步模型输出。
+    // 本轮刚交给后台的工作结束后会另行唤醒汇报，可以先收卡。普通工具之间、仅有常驻服务时都可能还在等下一步模型输出。
     const waiting = [...this.backgroundCommands].some(([id, task]) => !task.daemon && turn.tools.has(id))
       || [...this.subagents.values()].some(task => !task.settled && task.wakeSeq === turn.seq)
     const quiet = waiting ? Math.min(this.timing.backgroundQuietMs, this.timing.autonomousQuietMs) : this.timing.autonomousQuietMs
@@ -2099,7 +2099,6 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
     // 只延续正在等待的汇报。不能让很久以后的 cron 思考重新激活过期的命令提示。
     const now = Date.now()
     if (this.wakeHint && now - this.wakeHint.at <= AGY_WAKE_GRACE_MS) this.wakeHint.at = now
-    this.safeEmit('background_wake_activity')
     if (![...this.subagents.values()].some(subagent => !subagent.settled && subagent.wakeSeq !== null)) return
     this.clearSubagentQuiet()
     this.subagentQuietTimer = setTimeout(() => {
@@ -2145,7 +2144,7 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.markBatchEnd(turn)
       turn.textBlock = `agy:${turn.seq}:text${++turn.blockSeq}`
     }
-    turn.markerTail = sendMarkerTail(turn.markerTail + text)
+    turn.markerTail = openMarkerTail(turn.markerTail + text)
     this.safeEmit('assistant_text', { uuid: turn.textBlock, text, parentToolUseId: null })
     this.armTextFlush(turn)
   }

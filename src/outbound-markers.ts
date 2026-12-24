@@ -1,18 +1,22 @@
 import { realpathSync, statSync, type Stats } from 'node:fs'
+import { findMarkdownCodeRanges } from './markdown-code'
 import { CONFIG_FILE } from './paths'
 
 const SEND_MARKER = '[[send:'
+const NOTIFY_MARKER = '[[notify:'
 
-/** 定时冲刷不能截断标记。跨增量只记匹配到的前缀和可能的第一个右括号，不重复累计或扫描文件路径。 */
-export function sendMarkerTail(text: string): string {
+/** 定时冲刷不能截断标记。跨增量只记匹配到的前缀和可能的第一个右括号，不重复累计或扫描标记内容。 */
+export function openMarkerTail(text: string): string {
   const close = text.lastIndexOf(']]')
   const line = text.slice(Math.max(text.lastIndexOf('\n') + 1, close < 0 ? 0 : close + 2))
-  if (line.includes(SEND_MARKER)) return line.endsWith(']') ? SEND_MARKER + ']' : SEND_MARKER
-  for (let length = SEND_MARKER.length - 1; length > 0; length--) {
-    const prefix = SEND_MARKER.slice(0, length)
-    if (line.endsWith(prefix)) return prefix
+  let tail = ''
+  for (const marker of [SEND_MARKER, NOTIFY_MARKER]) {
+    if (line.includes(marker)) return line.endsWith(']') ? marker + ']' : marker
+    for (let length = marker.length - 1; length > tail.length; length--) {
+      if (line.endsWith(marker.slice(0, length))) tail = marker.slice(0, length)
+    }
   }
-  return ''
+  return tail
 }
 
 export interface SendMarkerScan {
@@ -56,6 +60,69 @@ export function scanSendMarkerPaths(text: string, startOffset = 0): SendMarkerSc
 /** Paths of `[[send: …]]` markers, matched exactly as `/\[\[send:([^\n]*?)\]\]/g` and trimmed. */
 export function extractSendMarkerPaths(text: string): string[] {
   return scanSendMarkerPaths(text, 0).paths
+}
+
+/** 通知文字上限 10 个字：半角字符（英文、数字、空格）两个算一个字。 */
+const NOTIFY_MAX_COLUMNS = 20
+
+/** 整行就是一个 `[[notify: 文字]]` 时返回其中的文字；提示词把标签写在反引号里，照抄反引号的也算。 */
+function notifyLineText(line: string): string {
+  let tag = line.trim()
+  if (tag.startsWith('`') && tag.endsWith('`')) tag = tag.slice(1, -1).trim()
+  const head = /^\[\[notify[:：]/.exec(tag)
+  if (!head || !tag.endsWith(']]')) return ''
+  const text = tag.slice(head[0].length, -2).trim()
+  return text.includes(']]') ? '' : text
+}
+
+/** 正文里独占一行的通知标签。围栏代码块里的是在讲解或引用，不算。 */
+function notifyTags(text: string): Array<{ start: number; end: number; text: string }> {
+  if (!text.includes('[[notify')) return []
+  const tags: Array<{ start: number; end: number; text: string }> = []
+  let start = 0
+  for (const line of text.split('\n')) {
+    const body = notifyLineText(line)
+    if (body) tags.push({ start, end: start + line.length, text: body })
+    start += line.length + 1
+  }
+  if (!tags.length) return tags
+  // 围栏从更早的行开始；行内代码不跨行，只可能是标签自己的反引号。两边都按位置递增，各走一遍。
+  const ranges = findMarkdownCodeRanges(text)
+  let next = 0
+  return tags.filter(tag => {
+    while (next < ranges.length && ranges[next]!.end <= tag.start) next++
+    return !(next < ranges.length && ranges[next]!.start < tag.start)
+  })
+}
+
+/** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 10 个字截断。没有为 undefined。 */
+export function agentNoticeText(text: string): string | undefined {
+  const notice = notifyTags(text).at(-1)?.text
+  if (!notice) return undefined
+  let columns = 0
+  let clipped = ''
+  for (const char of notice) {
+    columns += char.codePointAt(0)! < 0x100 ? 1 : 2
+    if (columns > NOTIFY_MAX_COLUMNS) return `${clipped.trimEnd()}…`
+    clipped += char
+  }
+  return clipped
+}
+
+/** 通知文字在卡片摘要（即手机通知与群列表预览）和正文里的统一写法。 */
+export function agentNoticeLabel(text: string): string {
+  return `🔔 ${text}`
+}
+
+/** 正文里的通知标签显示成 `🔔 文字`，不露标记语法。 */
+export function renderAgentNotices(text: string): string {
+  let out = ''
+  let last = 0
+  for (const tag of notifyTags(text)) {
+    out += text.slice(last, tag.start) + agentNoticeLabel(tag.text)
+    last = tag.end
+  }
+  return last ? out + text.slice(last) : text
 }
 
 const MSYS_DRIVE_PREFIX_RE = /^\/([a-zA-Z])\//

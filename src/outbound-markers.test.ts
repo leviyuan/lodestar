@@ -3,21 +3,41 @@ import { existsSync, linkSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { extractSendMarkerPaths, isLodestarConfigFile, normalizeOutboundPath, scanSendMarkerPaths, sendMarkerTail } from './outbound-markers'
+import {
+  agentNoticeText,
+  extractSendMarkerPaths,
+  isLodestarConfigFile,
+  normalizeOutboundPath,
+  openMarkerTail,
+  renderAgentNotices,
+  scanSendMarkerPaths,
+} from './outbound-markers'
 import { CONFIG_FILE } from './paths'
 
 describe('outbound send markers', () => {
   test('timer flush waits for a marker split at any character and forgets an incomplete line', () => {
     let tail = ''
     for (const character of '[[send: /tmp/report[1].pdf]') {
-      tail = sendMarkerTail(tail + character)
+      tail = openMarkerTail(tail + character)
       expect(tail).not.toBe('')
       expect(tail.length).toBeLessThanOrEqual(8)
     }
-    expect(sendMarkerTail(tail + ']')).toBe('')
-    expect(sendMarkerTail(tail + '\nnext')).toBe('')
-    expect(sendMarkerTail('first [[send: /a]] then [[se')).toBe('[[se')
-    expect(sendMarkerTail('[[ordinary]]')).toBe('')
+    expect(openMarkerTail(tail + ']')).toBe('')
+    expect(openMarkerTail(tail + '\nnext')).toBe('')
+    expect(openMarkerTail('first [[send: /a]] then [[se')).toBe('[[se')
+    expect(openMarkerTail('[[ordinary]]')).toBe('')
+  })
+
+  test('timer flush waits for a notify tag the same way', () => {
+    let tail = ''
+    for (const character of '[[notify: 测试通过]') {
+      tail = openMarkerTail(tail + character)
+      expect(tail).not.toBe('')
+      expect(tail.length).toBeLessThanOrEqual(10)
+    }
+    expect(openMarkerTail(tail + ']')).toBe('')
+    expect(openMarkerTail(tail + '\nnext')).toBe('')
+    expect(openMarkerTail('done [[send: /a]]\n[[no')).toBe('[[no')
   })
 
   test('extracts paths that contain square brackets', () => {
@@ -185,5 +205,60 @@ describe('isLodestarConfigFile', () => {
   test('defaults to the config file the daemon reads (LODESTAR_CONFIG in tests)', () => {
     expect(CONFIG_FILE).toBe(process.env.LODESTAR_CONFIG!)
     expect(isLodestarConfigFile(CONFIG_FILE)).toBe(true)
+  })
+})
+
+describe('agent notify tags', () => {
+  test('a tag alone on its line gives the notice text, the last one wins', () => {
+    expect(agentNoticeText('改完了，测试都过。\n\n[[notify: 测试全部通过]]')).toBe('测试全部通过')
+    expect(agentNoticeText('[[notify:先看方案]]\n后来又跑了一遍\n  [[notify： 可以发布了 ]]  \n')).toBe('可以发布了')
+    // 提示词把标签写在反引号里，照抄反引号的也算。
+    expect(agentNoticeText('完成。\n`[[notify: 已完成]]`')).toBe('已完成')
+    expect(agentNoticeText('完成。\r\n[[notify: 已完成]]\r\n')).toBe('已完成')
+  })
+
+  test('mentions, code samples, empty and incomplete tags are not requests', () => {
+    for (const text of [
+      '',
+      '没有标签',
+      '用 `[[notify: 已完成]]` 就能通知。',
+      '说明：[[notify: 已完成]]',
+      '[[notify: 已完成]] 之后继续',
+      '[[notify: 一]] [[notify: 二]]',
+      '```\n[[notify: 已完成]]\n```',
+      '```text\n[[notify: 流到一半的围栏]]\n',
+      '~~~\n`[[notify: 已完成]]`\n~~~\n后文',
+      '[[notify:   ]]',
+      '[[notify: 已完成',
+      '[[notify: 已完成\n]]',
+      '[[notified: 已完成]]',
+    ]) expect([text, agentNoticeText(text)]).toEqual([text, undefined])
+    // 围栏之后的真标签照常生效。
+    expect(agentNoticeText('```\n[[notify: 示例]]\n```\n[[notify: 真的完成]]')).toBe('真的完成')
+  })
+
+  test('the text is limited to 10 characters, two half-width ones count as one', () => {
+    expect(agentNoticeText('[[notify: 一二三四五六七八九十]]')).toBe('一二三四五六七八九十')
+    expect(agentNoticeText('[[notify: 一二三四五六七八九十多]]')).toBe('一二三四五六七八九十…')
+    expect(agentNoticeText('[[notify: v0.26.0 已发布上线]]')).toBe('v0.26.0 已发布上线')
+    expect(agentNoticeText('[[notify: all 1234 tests passed]]')).toBe('all 1234 tests passe…')
+    // 按字符截断，不拆开表情。
+    expect(agentNoticeText('[[notify: 一二三四五六七八九🎉🎉]]')).toBe('一二三四五六七八九🎉…')
+  })
+
+  test('the card shows the full text without the marker syntax and leaves everything else alone', () => {
+    expect(renderAgentNotices('完成。\n\n[[notify: 一二三四五六七八九十多出来的]]\n尾注'))
+      .toBe('完成。\n\n🔔 一二三四五六七八九十多出来的\n尾注')
+    expect(renderAgentNotices('[[notify: 甲]]\n[[notify: 乙]]')).toBe('🔔 甲\n🔔 乙')
+    for (const text of ['普通正文', '用 `[[notify: 已完成]]` 通知', '```\n[[notify: 已完成]]\n```', '[[send: /tmp/a.png]]']) {
+      expect(renderAgentNotices(text)).toBe(text)
+    }
+  })
+
+  test('a long reply full of tags and code spans is scanned in linear time', () => {
+    const text = '`x` [[notify: a\n[[notify: 甲]]\n'.repeat(20_000)
+    const started = performance.now()
+    expect(agentNoticeText(text)).toBe('甲')
+    expect(performance.now() - started).toBeLessThan(1_000)
   })
 })

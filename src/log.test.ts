@@ -132,7 +132,7 @@ describe('operational log privacy', () => {
       chatId: 'oc_private-chat', sessionId: 'private-session', user: 'private-person',
       count: 17, groups: 3, path: '/private/customer', payload: '{"owner":"private-person"}',
       reason: 'private-person', method: 'GET/oc_private-chat', provider: 'private-provider',
-      notice: 'private-notice', trigger: 'private-trigger', blocker: 'private-task',
+      notice: 'private-notice', trigger: 'private-trigger',
       status: 503, attempt: 2,
     })).toBe('request failed status=503 attempt=2')
   })

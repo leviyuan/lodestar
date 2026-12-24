@@ -48,13 +48,11 @@ export interface BgTaskEntry {
   isBackgrounded?: boolean
   /** SDK 明确声明为前台阻塞执行（is_backgrounded: false），主线程推进时不误提升为后台，仅允许 task_updated 显式后台化。 */
   explicitForeground?: boolean
-  /** 常驻后台进程或监控器（不预期随当前任务结束自行退出，不阻塞完成加急通知）。 */
+  /** 常驻后台进程或监控器（不预期随当前任务结束自行退出，没有人在等它）。 */
   daemon?: boolean
   /** 子 Agent 结束了一轮、在等它自己启动的后台工作（Claude：原生之后会唤醒它，同一任务再次汇报）：
    *  任务没有结束，行保持运行中；它剩下的工作是一条可能不会结束的后台命令。 */
   waiting?: boolean
-  /** 启动/激活该任务时的会话 turnNo，用于区分本轮新发起的子任务与跨轮遗留的旧后台进程。 */
-  originTurnNo?: number
   /** 终态时刻(ms);终态时长 = endTime - startedAt。 */
   endTime?: number
   /** 子 agent 逐步工具调用(按 parent_tool_use_id 归属),trim 到最近 ~1000 字。 */
@@ -147,34 +145,10 @@ export function hasActiveBgTask(tasks: BgTaskEntry[]): boolean {
   return tasks.some(t => !isBgTerminal(t))
 }
 
-/** 子 Agent 与工作流会结束并回来汇报（主 Agent 随后续跑）；后台命令结束与否没有保证。 */
-function reportsBackWhenDone(t: BgTaskEntry): boolean {
-  return t.type === 'subagent' || t.type === 'workflow'
-}
-
-/** 可能不会自行结束的后台工作：后台命令（开发服务器、卡死的脚本），以及停下来等自己后台工作的子 Agent。
- *  正在执行的子 Agent 与工作流不在此列：它们有动静就说明任务没完，结束后会回来汇报。 */
-export function isOpenEndedBgTask(t: BgTaskEntry): boolean {
-  return t.waiting === true || !reportsBackWhenDone(t)
-}
-
-/** 该后台任务是否仍应阻塞完成加急通知：
- *  - 已终态、Codex 停泊待续输入（paused）不阻塞；
- *  - 常驻任务（daemon=true 或 monitor）按设计持续运行、不预期退出，不阻塞；
- *  - 给出当前收尾 turnNo 时，更早请求遗留的后台命令不阻塞当前请求（可能是开发服务器这类不会结束的进程）；
- *    子 Agent 与工作流不论哪一轮启动都阻塞到结束（含停下来等自己后台工作的）：它们没结束，任务就没有完工。
- *    调用方拿不准子 Agent 还会不会结束时（`subagentEndUncertain`：后端报不出结束、靠推断结算，或后台
- *    长时间没有任何动静）沿用跨轮不阻塞，免得一条等不到结束的行一直拦着之后的通知。 */
-export function isNoticeBlockingBgTask(
-  t: BgTaskEntry,
-  turnNo?: number,
-  opts: { subagentEndUncertain?: boolean } = {},
-): boolean {
-  if (isBgTerminal(t) || t.status === 'paused') return false
-  if (t.daemon === true || t.type === 'monitor') return false
-  if (turnNo !== undefined && t.originTurnNo !== undefined && t.originTurnNo < turnNo
-    && (opts.subagentEndUncertain === true || !reportsBackWhenDone(t))) return false
-  return true
+/** 还在跑、用户在等它结束的后台工作：不含 Codex 停泊待续输入（paused）的子 Agent 和按设计持续运行的常驻任务
+ *  （daemon 或 monitor）。会话空闲时进程意外退出，据此判断用户是否还在等结果。 */
+export function isAwaitedBgTask(t: BgTaskEntry): boolean {
+  return !isBgTerminal(t) && t.status !== 'paused' && t.daemon !== true && t.type !== 'monitor'
 }
 
 // ── 累积器(纯函数,不可变更新;now 默认 Date.now()) ────────────────────
@@ -203,7 +177,7 @@ export function applyBgTaskStarted(
         summary: undefined, error: undefined, usage: undefined, steps: [],
         isBackgrounded: confirmedBackground ? true : undefined,
         explicitForeground: explicitForeground ? true : undefined,
-        daemon: daemon || undefined, originTurnNo: undefined,
+        daemon: daemon || undefined,
       } : {
         ...(confirmedBackground
           ? { isBackgrounded: true, explicitForeground: undefined }

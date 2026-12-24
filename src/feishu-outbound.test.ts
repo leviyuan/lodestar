@@ -387,7 +387,7 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
       return response()
     }
     const send = check => feishu.urgentApp('om_urgent', ['ou_user'], check, {
-      notice: 'completion', provider: 'claude', trigger: 'bg_task_resume', chatId: 'oc_private',
+      notice: 'agent', provider: 'claude', trigger: 'bg_task_resume', chatId: 'oc_private',
     })
     response = () => requests.length < 3 ? new Response('busy', { status: 503 }) : Response.json({ code: 0 })
     assert.equal(await send(), true)
@@ -408,7 +408,7 @@ test('urgent delivery confirms acceptance, bounds transient retries, and drops o
     assert.equal(await send(), false)
     assert.equal(requests.length, 6)
   `)
-  const context = 'notice=completion provider=claude trigger=bg_task_resume'
+  const context = 'notice=agent provider=claude trigger=bg_task_resume'
   expect(logs).toContain('feishu urgent delivery accepted ' + context + ' attempt=3')
   expect(logs).toContain('feishu urgent delivery failed ' + context + ' attempt=1 code=230052')
   expect(logs).toContain('feishu urgent delivery partially rejected ' + context + ' attempt=1')

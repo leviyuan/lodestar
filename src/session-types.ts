@@ -15,9 +15,9 @@ export interface TurnState {
   effort: AgentReasoningEffort | null
   /** 本轮已提醒过的子 Agent 局部降级（原模型→降级模型），同一对只发一次提醒卡。 */
   localRefusalNotices?: Set<string>
-  /** Feishu message_id of the card — needed for urgent_app push on clean
-   * turn close. Kept separate from cardId because cardkit's stream APIs
-   * operate on card_id but the urgent_app endpoint takes message_id. */
+  /** Feishu message_id of the card — the target of urgent_app pushes.
+   * Kept separate from cardId because cardkit's stream APIs operate on
+   * card_id but the urgent_app endpoint takes message_id. */
   messageId: string
   /** open_id of the user who started this turn. Used to scope the
    * urgent_app push so only the initiator gets pinged (in case there
@@ -33,12 +33,10 @@ export interface TurnState {
   trigger: AgentTurnTrigger
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
-  /** 完成加急判断「本任务的后台工作是否都结束」时的起点 turn：用户消息轮是它自己；
-   *  后台任务结算触发的续跑轮沿用发起这批工作的那个用户消息轮，同一任务链里还在跑的后台工作照样挡住加急。 */
-  noticeTurnNo?: number
-  /** Claude：本轮最后一次请求之后才结算的后台任务，其通知在原生侧排队，回合结束后会立刻开续跑轮汇报，
-   *  本轮收尾不抢先加急，交给续跑轮（没有续跑轮时按欠账补发到本卡）。 */
-  claudeResumeExpected?: boolean
+  /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已截到 10 个字）。 */
+  agentNotice?: string
+  /** 标签写完后这一轮迟迟不收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
+  agentNoticeTimer?: ReturnType<typeof setTimeout>
   /** 冷启动首轮「📥 收到 (N) 🚀」面板的输入原文与标题里的账号标注。进程就绪后
    *  用实际分配结果重绘这块面板，其他 turn 不带账号标注。 */
   userInputs?: string[]

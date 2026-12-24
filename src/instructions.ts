@@ -15,6 +15,7 @@ export function channelInstructions(provider: AgentProvider): string {
     '- 收到的消息中，`[file: /abs/path]` 表示附件，有需要可以直接读取',
     '- 需要交付文件时，检查文件后独占一行输出 `[[send: /实际绝对路径]]`',
     QUESTION_INSTRUCTIONS[provider],
+    '- 任务全部完成或需要用户处理时，在回复末尾独占一行输出 `[[notify: <10 字以内说明>]]`，手机会收到加急通知；简单问答、阶段汇报、还在等后台任务时不要输出',
     '- Bash / shell 命令首行写 `# desc: <一句中文说明>`',
     '- 所有飞书 / Lark 相关的内容由通道插件处理，除了以上约定，你不需要做任何额外的事情',
   ].join('\n')

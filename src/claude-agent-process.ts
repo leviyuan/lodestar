@@ -598,7 +598,7 @@ export interface BgTaskStartedEvent {
   workflow_name?: string
   prompt?: string
   is_backgrounded?: boolean
-  /** 常驻后台进程（如 Antigravity IsDaemon=true 命令）：不预期随本轮工作结束退出，不阻塞完成加急通知。 */
+  /** 常驻后台进程（如 Antigravity IsDaemon=true 命令）：不预期随本轮工作结束退出，没有人在等它。 */
   daemon?: boolean
 }
 

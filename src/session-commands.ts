@@ -294,9 +294,8 @@ export async function runCommand(
       // but the daemon can't reach into it directly; in practice the
       // sendInterrupt() control_request causes the SDK to discard
       // queued input alongside the in-flight call.
-      // 主动停止不补发：欠下的完成通知在这里作废，打断的续跑轮收尾后也不会再计时推送；
-      // 仍在跑的后台任务不受 stop 影响，结束时照常补发。
-      const backgroundContinues = s.dropCompletionNoticeForStop()
+      // stop 只打断当前回合，真正后台化的工作照常跑完，结束后后端会自己续一轮汇报。
+      const backgroundContinues = s.hasBackgroundedWork()
       s.clearStaleIdleQueueState('stop')
       s.clearMultiMsgBuffer('stop command')
       // 卡片还没落地（openTurnCard 在途）时 stop 同样打断这一轮：开卡方落地后以「🛑 打断」收尾、
@@ -343,7 +342,7 @@ export async function runCommand(
       s.pendingUserMessageCount = 0
       s.pendingMidTurnMsgs = []
       s.pendingTurnInputs = []
-      // 后台任务还在跑时留着发送者：它们结束时的补发要推给这个人。
+      // 后台任务还在跑时留着发送者：它们结束后续跑的那一轮要通知这个人。
       if (!backgroundContinues) s.lastUserOpenId = ''
       s.pendingReactionIds = new Map()
       s.currentBatchReactionIds = new Map()

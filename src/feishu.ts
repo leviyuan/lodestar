@@ -2149,7 +2149,7 @@ export async function urgentApp(
     const body = JSON.stringify({ user_id_list: openIds })
     const json = await withFeishuRetry('urgentApp', async () => {
       const token = await getTenantToken()
-      // 等待令牌或重试期间，后续轮次可能已经接手汇报。过时的加急不再发送。
+      // 等待令牌或重试期间，问题可能已答完、会话可能已停止。过时的加急不再发送。
       if (stillRelevant && !stillRelevant()) return null
       fields.attempt++
       return fetchFeishuJson(url, {

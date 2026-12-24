@@ -10,8 +10,7 @@ import {
   applyBgToolResult,
   isBgTerminal,
   hasActiveBgTask,
-  isNoticeBlockingBgTask,
-  isOpenEndedBgTask,
+  isAwaitedBgTask,
   backgroundTaskPanel,
   backgroundTaskSummary,
   emptyBgStore,
@@ -406,52 +405,17 @@ describe('isBgTerminal / hasActiveBgTask', () => {
   })
 })
 
-describe('isNoticeBlockingBgTask / isOpenEndedBgTask — 完成加急被哪些后台任务拦着', () => {
-  const running = (over: Partial<BgTaskEntry> = {}) => mk({ id: 'x', status: 'running', ...over })
-
-  test('已结束、已暂停、常驻任务与监控不拦', () => {
+describe('isAwaitedBgTask — 用户还在等的后台工作', () => {
+  test('已结束、已暂停、常驻任务与监控没有人在等，其余都算', () => {
+    const running = (over: Partial<BgTaskEntry> = {}) => mk({ id: 'x', status: 'running', ...over })
     for (const status of ['completed', 'failed', 'killed', 'paused'] as const) {
-      expect(isNoticeBlockingBgTask(mk({ id: 'x', status }))).toBe(false)
+      expect(isAwaitedBgTask(mk({ id: 'x', status }))).toBe(false)
     }
-    expect(isNoticeBlockingBgTask(running({ type: 'shell', daemon: true }))).toBe(false)
-    expect(isNoticeBlockingBgTask(running({ type: 'monitor' }))).toBe(false)
-    expect(isNoticeBlockingBgTask(running({ type: 'shell' }))).toBe(true)
-    expect(isNoticeBlockingBgTask(running())).toBe(true)
-  })
-
-  test('更早请求遗留的后台命令不拦之后的请求，本请求启动的照拦', () => {
-    const shell = running({ type: 'shell', originTurnNo: 3 })
-    expect(isNoticeBlockingBgTask(shell, 3)).toBe(true)
-    expect(isNoticeBlockingBgTask(shell, 4)).toBe(false)
-    expect(isNoticeBlockingBgTask(running({ type: 'unknown', originTurnNo: 3 }), 4)).toBe(false)
-    // 不知道哪一轮启动的，按本请求的算。
-    expect(isNoticeBlockingBgTask(running({ type: 'shell' }), 4)).toBe(true)
-  })
-
-  test('子 Agent 与工作流不论哪一轮启动，都拦到结束', () => {
-    for (const type of ['subagent', 'workflow'] as const) {
-      const task = running({ type, originTurnNo: 3 })
-      expect(isNoticeBlockingBgTask(task, 3)).toBe(true)
-      expect(isNoticeBlockingBgTask(task, 9)).toBe(true)
-      expect(isNoticeBlockingBgTask({ ...task, status: 'completed' }, 9)).toBe(false)
+    expect(isAwaitedBgTask(running({ type: 'shell', daemon: true }))).toBe(false)
+    expect(isAwaitedBgTask(running({ type: 'monitor' }))).toBe(false)
+    for (const task of [running(), running({ waiting: true }), running({ type: 'shell' }), running({ type: 'workflow' })]) {
+      expect(isAwaitedBgTask(task)).toBe(true)
     }
-    // 停下来等自己后台工作的子 Agent 同样没有结束。
-    expect(isNoticeBlockingBgTask(running({ waiting: true, originTurnNo: 3 }), 9)).toBe(true)
-  })
-
-  test('子 Agent 的结束靠推断的后端，更早请求遗留的子 Agent 不拦之后的请求', () => {
-    const task = running({ originTurnNo: 3 })
-    expect(isNoticeBlockingBgTask(task, 9, { subagentEndUncertain: true })).toBe(false)
-    expect(isNoticeBlockingBgTask(task, 3, { subagentEndUncertain: true })).toBe(true)
-    expect(isNoticeBlockingBgTask(task, undefined, { subagentEndUncertain: true })).toBe(true)
-  })
-
-  test('可能不会自行结束的只有后台命令和转入等待的子 Agent', () => {
-    expect(isOpenEndedBgTask(running({ type: 'shell' }))).toBe(true)
-    expect(isOpenEndedBgTask(running({ type: 'unknown' }))).toBe(true)
-    expect(isOpenEndedBgTask(running({ waiting: true }))).toBe(true)
-    expect(isOpenEndedBgTask(running())).toBe(false)
-    expect(isOpenEndedBgTask(running({ type: 'workflow' }))).toBe(false)
   })
 })
 

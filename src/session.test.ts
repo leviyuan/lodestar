@@ -6136,7 +6136,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     expect(proc.sentTexts).toEqual([])
   })
 
-  test('settle 后的自发 init 开 bg_task_resume 卡,终报告落卡、正常收尾并加急推送', async () => {
+  test('settle 后的自发 init 开 bg_task_resume 卡,终报告落卡、正常收尾,按通知标签加急', async () => {
     const { session, proc } = wiredClaudeSession()
     expect(session.currentTurn).toBeNull()
 
@@ -6148,12 +6148,12 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       expect(session.currentTurn.trigger).toBe('bg_task_resume')
       expect(session.status).toBe('working')
 
-      proc.emit('assistant_text', { text: '双盲 review 合并终报告', parentToolUseId: null })
+      proc.emit('assistant_text', { text: '双盲 review 合并终报告\n[[notify: 已完成]]', parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null)
-      // closeTurnCard 是 fire-and-forget:等终态 settings patch 落地再断言
-      await waitFor(() => calls.some(c => c.method === 'PATCH' && c.path.includes('/settings')))
+      // closeTurnCard 是 fire-and-forget:等收尾末尾的推送发出再断言
+      await waitFor(() => urgentPushes.length > 0)
 
       const wroteReport = calls.some(c =>
         c.method === 'POST' &&
@@ -6624,11 +6624,12 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(session.userInterrupted).toBe(false)
       expect(urgentPushes).toEqual([])
-      // 下一条消息照常开卡、收尾并推送：打断标记没有吞掉它的 result。
+      // 下一条消息照常开卡、收尾并按标签推送：打断标记没有吞掉它的 result。
       open.restore()
       await session.onUserMessage('下一条', [], 'ou_user', 'om_next')
       expect(session.proc).toBe(proc)
       await waitFor(() => session.currentTurn !== null)
+      proc.emit('assistant_text', { text: '[[notify: 已完成]]', parentToolUseId: null })
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null && urgentPushes.length === 1)
       expect(urgentPushes).toHaveLength(1)
@@ -8690,8 +8691,8 @@ describe('Session lifecycle reliability', () => {
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
 
-  test('the restart continuation finishes with a push to the restored last sender', async () => {
-    // 重启后进程里没有发送者：续接轮收尾时也必须把完成通知发到原来那个人手机上。
+  test('the restart continuation notifies the restored last sender', async () => {
+    // 重启后进程里没有发送者：续接轮的通知标签也必须发到原来那个人手机上。
     const session = new Session('daemon-continue-notify', 'chat_id') as any
     const proc = new FakeAgentProc('codex', 'saved-thread')
     session.selectedProvider = 'codex'
@@ -8710,6 +8711,7 @@ describe('Session lifecycle reliability', () => {
       expect(turn).not.toBeNull()
       // 续接轮的发送者（也是它交付大文件时的发起人）来自会话尾部的那条用户消息。
       expect(turn.userOpenId).toBe('ou_restored')
+      turn.agentNotice = '已完成'
       await session.closeTurnCard(undefined, { hasFreshResult: true })
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_restored']]])
       // 收尾时已有接收人，不再重复查询。
@@ -8719,7 +8721,7 @@ describe('Session lifecycle reliability', () => {
 
   test('a host-started turn without an in-memory sender pushes to the chat\'s last real sender', async () => {
     const session = new Session('probe-restored-aware', 'chat_id') as any
-    const turn = { ...turnState('card_restored_wakeup'), userOpenId: '', trigger: 'scheduled_wakeup' }
+    const turn = { ...turnState('card_restored_wakeup'), userOpenId: '', trigger: 'scheduled_wakeup', agentNotice: '已完成' }
     session.currentTurn = turn
     cardkit.recordCardCreated(turn.cardId, 1)
     setLastUserMessageSender('ou_restored')
@@ -8735,7 +8737,7 @@ describe('Session lifecycle reliability', () => {
 
   test('a failed last-sender lookup is logged and never blocks the close', async () => {
     const session = new Session('probe-restored-lookup-failed', 'chat_id') as any
-    const turn = { ...turnState('card_restored_lookup_failed'), userOpenId: '', trigger: 'bg_task_resume' }
+    const turn = { ...turnState('card_restored_lookup_failed'), userOpenId: '', trigger: 'bg_task_resume', agentNotice: '已完成' }
     session.currentTurn = turn
     cardkit.recordCardCreated(turn.cardId, 1)
     setLastUserMessageSenderError(new Error('message.list unavailable'))
@@ -8755,7 +8757,7 @@ describe('Session lifecycle reliability', () => {
   test('a restart continuation on Claude Code pings the restored sender after its native init opens the card', async () => {
     // Claude 的 init 与 sessionId 要到首条原生消息才出现：续接轮的卡由 init 路径
     // 用 `lastUserOpenId` 打开，所以找回来的发送者必须在提交续接请求前就位，
-    // 收尾的完成加急才会落到原来那个人手机上。
+    // 收尾的加急才会落到原来那个人手机上。
     const session = new Session('daemon-continue-claude-notify', 'chat_id') as any
     const ref = { provider: 'claude' as const, sessionId: 'saved-claude-session', cwd: session.workDir }
     session.selectedProvider = 'claude'
@@ -8776,6 +8778,7 @@ describe('Session lifecycle reliability', () => {
       await waitUntil(() => session.currentTurn !== null)
       const turn = session.currentTurn
       expect(turn.userOpenId).toBe('ou_restored')
+      turn.agentNotice = '已完成'
       await session.closeTurnCard(undefined, { hasFreshResult: true })
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_restored']]])
     } finally { await session.stop('测试收尾', { announce: false }) }
@@ -11034,19 +11037,7 @@ describe('Session workload shown by hi and bl', () => {
   })
 })
 
-describe('Session task-end notifications', () => {
-  function task(status: 'running' | 'completed') {
-    return {
-      id: 't1', type: 'shell' as const, description: '后台命令', status,
-      startedAt: Date.now(), ...(status === 'completed' ? { endTime: Date.now() } : {}), steps: [],
-    }
-  }
-
-  /** 真正后台化的命令行（run_in_background 提升入卡后带 isBackgrounded），不随 stop 停下。 */
-  function backgroundedTask(status: 'running' | 'completed') {
-    return { ...task(status), isBackgrounded: true }
-  }
-
+describe('Session phone notifications', () => {
   async function closeWith(session: any, turn: any, suffix?: string, opts: any = { hasFreshResult: true }) {
     session.currentTurn = turn
     cardkit.recordCardCreated(turn.cardId, 1)
@@ -11057,6 +11048,311 @@ describe('Session task-end notifications', () => {
       await cardkit.dispose(turn.cardId)
     }
   }
+
+  /** 一个接好 Claude 进程、处于空闲的会话。 */
+  function wiredClaude(name: string) {
+    const session = new Session(name, 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
+    session.proc = proc
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    proc.emit('init', { session_id: 'claude-session-1' })
+    const say = (text: string) => {
+      proc.emit('assistant_text', { text, parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+    }
+    const settled = () => waitUntil(() => session.currentTurn === null && !session.openingTurn && session.turnCloseInflight.size === 0)
+    const ask = async (text: string): Promise<any> => {
+      await session.onUserMessage(text, [], 'ou_user', `om_${text}`)
+      await waitUntil(() => session.currentTurn !== null)
+      proc.emit('init', { session_id: 'claude-session-1' }) // 每一轮开始原生都发 init
+      return session.currentTurn
+    }
+    return { session, proc, say, settled, ask }
+  }
+
+  /** 按发生顺序记下摘要写入与加急；手机显示的是加急那一刻的卡片摘要。 */
+  const summaries = (cardId: string) => calls
+    .filter(call => call.method === 'PATCH' && call.path === `/cards/${cardId}/settings`)
+    .map(call => JSON.parse(call.body.settings).config.summary?.content)
+    .filter(content => content !== undefined)
+
+  test('an ordinary end never pushes by itself, whatever is still running', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-quiet')
+    try {
+      await ask('普通问答')
+      say('答完了')
+      proc.emit('result', {})
+      await settled()
+      // 启动后台命令的一轮、后台结束、续跑轮汇报：没写标签就都不推送。
+      await ask('后台编译')
+      proc.emit('bg_task_started', { task_id: 'build', description: '编译', task_type: 'local_bash' })
+      proc.emit('bg_task_updated', { task_id: 'build', patch: { is_backgrounded: true } })
+      say('已在后台编译')
+      proc.emit('result', {})
+      await settled()
+      proc.emit('bg_task_settled', { task_id: 'build', status: 'completed' })
+      proc.emit('init', { session_id: 'claude-session-1' })
+      await waitUntil(() => session.currentTurn !== null)
+      expect(session.currentTurn.trigger).toBe('bg_task_resume')
+      say('编译完成')
+      proc.emit('result', {})
+      await settled()
+      // 换卡失败、因排队消息转交新卡的收尾也一样。
+      const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+      try { await closeWith(session, { ...turnState('card_rotation_failed'), cardRotationFailed: true }) }
+      finally { sendSpy.mockRestore() }
+      await closeWith(session, turnState('card_handoff'), '📨 转交新卡')
+      expect(urgentPushes).toEqual([])
+      // 不推送的收尾不去读聊天记录找接收人。
+      await closeWith(session, { ...turnState('card_no_sender'), userOpenId: '', trigger: 'bg_task_resume' })
+      expect(lastUserMessageSenderCalls).toEqual([])
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('a tagged reply is pushed once the turn has closed, with the text as the card summary', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-tagged')
+    const summaryAtPush: string[] = []
+    const push = spyOn(feishu, 'urgentApp').mockImplementation(async (messageId: string, openIds: string[]) => {
+      urgentPushes.push([messageId, openIds])
+      summaryAtPush.push(summaries(cardId).at(-1))
+      return true
+    })
+    let cardId = ''
+    try {
+      const turn = await ask('跑测试')
+      cardId = turn.cardId
+      // 后台任务还在跑也照模型的判断推送。
+      proc.emit('bg_task_started', { task_id: 'srv', description: '开发服务器', task_type: 'local_bash' })
+      proc.emit('bg_task_updated', { task_id: 'srv', patch: { is_backgrounded: true } })
+      say('先跑一遍\n[[notify: 先别看]]')
+      say('全部通过。\n\n[[notify: 测试全部通过]]')
+      expect(urgentPushes).toEqual([])
+      proc.emit('result', {})
+      await settled()
+      expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+      // 一轮写了几个标签以最后一个为准。
+      expect(summaryAtPush).toEqual(['🔔 测试全部通过'])
+      const written = JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${cardId}/elements`)).map(call => call.body))
+      expect(written).toContain('🔔 测试全部通过')
+      expect(written).not.toContain('[[notify')
+      // 推送过的标签不留到下一轮。
+      await ask('再问一句')
+      say('普通回答')
+      proc.emit('result', {})
+      await settled()
+      expect(urgentPushes).toHaveLength(1)
+    } finally {
+      push.mockRestore()
+      session.dispose()
+    }
+  })
+
+  test('a tag in a final paragraph that never got its block stop still pushes', async () => {
+    const { session, proc, settled, ask } = wiredClaude('probe-unfinished-block')
+    try {
+      const turn = await ask('收尾')
+      proc.emit('assistant_text', { text: '完成。\n[[notify: 可以验收了]]', parentToolUseId: null })
+      proc.emit('result', {})
+      await settled()
+      expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+      expect(summaries(turn.cardId).at(-1)).toBe('🔔 可以验收了')
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('a tagged reply with a file is pushed after the file arrived', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-notify-file-'))
+    const file = join(dir, 'report.txt')
+    writeFileSync(file, 'report')
+    const { session, proc, say, settled, ask } = wiredClaude('probe-tagged-file')
+    let release!: () => void
+    const uploaded = new Promise<void>(resolve => { release = resolve })
+    const upload = spyOn(feishu, 'uploadAndSend').mockImplementation(async () => { await uploaded; return true })
+    try {
+      const turn = await ask('把文件发我')
+      say(`这是报告\n[[send: ${file}]]\n[[notify: 报告已发出]]`)
+      proc.emit('result', {})
+      await waitUntil(() => upload.mock.calls.length === 1)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(urgentPushes).toEqual([])
+      release()
+      await settled()
+      expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+    } finally {
+      release()
+      upload.mockRestore()
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('a turn that keeps going after the tag is notified without waiting for its end, and only once', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-mid-turn')
+    // 只缩短等待收尾的那 5 秒，其余计时照旧。
+    const realSetTimeout = globalThis.setTimeout
+    const delays: number[] = []
+    const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((run: any, ms?: number, ...args: any[]) => {
+      if (ms === 5_000) delays.push(ms)
+      return realSetTimeout(run, ms === 5_000 ? 30 : ms, ...args)
+    }) as any)
+    try {
+      const turn = await ask('部署')
+      say('先备份了，需要你确认窗口。\n[[notify: 请确认窗口]]')
+      proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'sleep 1' }, parentToolUseId: null })
+      expect(delays).toEqual([5_000])
+      await waitUntil(() => urgentPushes.length === 1)
+      expect(session.currentTurn).toBe(turn)
+      expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+      expect(summaries(turn.cardId).at(-1)).toBe('🔔 请确认窗口')
+      // 之后正常收尾：已经推过，不重复，摘要恢复成普通终态。
+      proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
+      say('继续完成了')
+      proc.emit('result', {})
+      await settled()
+      expect(urgentPushes).toHaveLength(1)
+      expect(summaries(turn.cardId).at(-1)).toStartWith('✅')
+    } finally {
+      timers.mockRestore()
+      session.dispose()
+    }
+  })
+
+  test('a tag followed by a question or an approval leaves the push to that prompt', async () => {
+    for (const kind of ['question', 'approval'] as const) {
+      urgentPushes.length = 0
+      const { session, proc, say, settled, ask } = wiredClaude(`probe-tag-${kind}`)
+      try {
+        const turn = await ask('发布')
+        say('准备好了。\n[[notify: 请选环境]]')
+        if (kind === 'question') {
+          const input = { questions: [{ question: '发到哪个环境？', header: '环境', options: [{ label: '预发', description: '' }, { label: '生产', description: '' }] }] }
+          proc.emit('tool_use', { id: 'ask-1', name: 'AskUserQuestion', input, parentToolUseId: null })
+          proc.emit('can_use_tool', { request_id: 'req-1', tool_name: 'AskUserQuestion', input, tool_use_id: 'ask-1' })
+        } else {
+          proc.emit('tool_use', { id: 'bash-1', name: 'Bash', input: { command: 'rm -rf dist' }, parentToolUseId: null })
+          proc.emit('can_use_tool', { request_id: 'req-1', tool_name: 'Bash', input: { command: 'rm -rf dist' }, tool_use_id: 'bash-1' })
+        }
+        await waitUntil(() => urgentPushes.length === 1)
+        // 计时到点：提问或审批正等着用户，它已经推过，摘要也是它的。
+        clearTimeout(turn.agentNoticeTimer)
+        await session.pushAgentNotice(turn)
+        expect(turn.agentNotice).toBeUndefined()
+        expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
+        expect(summaries(turn.cardId)).not.toContain('🔔 请选环境')
+        await session.closeTurnCard('🛑 打断')
+        await settled()
+        expect(urgentPushes).toHaveLength(1)
+      } finally {
+        session.dispose()
+      }
+    }
+  })
+
+  test('a tag does not push when the turn was interrupted, failed or exited; an error pushes exactly once', async () => {
+    const session = new Session('probe-abnormal', 'chat_id') as any
+    session.lastUserOpenId = 'ou_user'
+    const tagged = (cardId: string) => ({ ...turnState(cardId), messageId: `om_${cardId}`, agentNotice: '已完成' })
+    try {
+      await closeWith(session, tagged('stopped'), '🛑 打断', {})
+      await closeWith(session, tagged('exited'), '🛑 Claude Code 已退出', {})
+      await closeWith(session, tagged('intervened'), '⚠️ Claude Code 出错,用户已介入')
+      expect(urgentPushes).toEqual([])
+      expect(lastUserMessageSenderCalls).toEqual([])
+      await closeWith(session, tagged('failed'), '⚠️ Claude Code 撞限额', { hasFreshResult: true, forcePush: true })
+      expect(urgentPushes).toEqual([['om_failed', ['ou_user']]])
+      expect(summaries('failed').at(-1)).toStartWith('⚠️ Claude Code 撞限额')
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('a reply that hands over to queued messages still pushes its tag', async () => {
+    const session = new Session('probe-handoff', 'chat_id') as any
+    try {
+      await closeWith(session, { ...turnState('card_handoff'), agentNotice: '请看结论' }, '📨 转交新卡')
+      expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
+      expect(summaries('card_handoff').at(-1)).toBe('🔔 请看结论')
+    } finally {
+      session.dispose()
+    }
+  })
+
+  test('a notice is dropped while the session is being stopped', async () => {
+    const session = new Session('probe-stopping', 'chat_id') as any
+    const wanted: Array<boolean | undefined> = []
+    const push = spyOn(feishu, 'urgentApp').mockImplementation(async (_messageId: string, _openIds: string[], stillRelevant?: () => boolean) => {
+      wanted.push(stillRelevant?.())
+      return true
+    })
+    try {
+      await closeWith(session, { ...turnState('card_running'), agentNotice: '已完成' })
+      session.stoppingProc = new FakeAgentProc('codex', 'codex-thread')
+      await closeWith(session, { ...turnState('card_stopping'), agentNotice: '已完成' })
+      // 报错推送不受停止影响，与之前一致。
+      await closeWith(session, turnState('card_failed'), '⚠️ Codex 出错', { hasFreshResult: true, forcePush: true })
+      expect(wanted).toEqual([true, false, undefined])
+    } finally {
+      session.stoppingProc = null
+      push.mockRestore()
+      session.dispose()
+    }
+  })
+
+  test('a resume turn that continues without a card pushes its text report only when tagged', async () => {
+    for (const tagged of [true, false]) {
+      urgentPushes.length = 0
+      sentTexts.length = 0
+      const { session, proc, say, settled } = wiredClaude(`probe-cardless-${tagged}`)
+      session.lastUserOpenId = 'ou_user'
+      const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementation(async () => { throw new Error('id_convert failed') })
+      try {
+        proc.emit('bg_task_started', { task_id: 'sh-1', description: 'build', task_type: 'local_bash' })
+        proc.emit('bg_task_updated', { task_id: 'sh-1', patch: { is_backgrounded: true } })
+        proc.emit('bg_task_settled', { task_id: 'sh-1', status: 'completed' })
+        proc.emit('init', { session_id: 'claude-session-1' }) // SDK 自发恢复轮，开卡失败
+        await waitUntil(() => !session.openingTurn)
+        expect(session.bgResumeCardless).toBe(true)
+        say(tagged ? '编译完成\n[[notify: 编译完成]]' : '编译完成')
+        proc.emit('result', {})
+        await settled()
+        expect(session.bgResumeCardless).toBe(false)
+        expect(sentTexts).toEqual([`${tagged ? '🔔 编译完成\n' : ''}📄 后台轮输出(未能建卡,纯文本兜底):\n\n编译完成${tagged ? '\n🔔 编译完成' : ''}`])
+        expect(urgentPushes).toEqual(tagged ? [['om_text', ['ou_user']]] : [])
+      } finally {
+        convert.mockRestore()
+        session.dispose()
+      }
+    }
+  })
+
+  test('stop keeps the sender in memory only while backgrounded work goes on', async () => {
+    // 真正后台化的命令不随 stop 停下，结束后续跑的那一轮还要通知这个人；前台子 Agent 随这一轮一起被打断。
+    for (const [provider, isBackgrounded, sender] of [['claude', true, 'ou_user'], ['claude', false, ''], ['codex', false, '']] as const) {
+      const session = new Session('probe-stop-sender', 'chat_id') as any
+      session.lastUserOpenId = 'ou_user'
+      session.backgroundTasks = [{
+        id: 't1', type: isBackgrounded ? 'shell' : 'subagent', description: '任务', status: 'running', startedAt: Date.now(), steps: [],
+        ...(isBackgrounded ? { isBackgrounded } : {}),
+      }]
+      const turn = { ...turnState('card_stopped'), provider, agentNotice: '已完成' }
+      session.currentTurn = turn
+      cardkit.recordCardCreated(turn.cardId, 1)
+      try {
+        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+        expect(session.currentTurn).toBeNull()
+        expect(session.lastUserOpenId).toBe(sender)
+        expect(urgentPushes).toEqual([])
+      } finally {
+        session.stopFooterStatus(turn)
+        await cardkit.dispose(turn.cardId)
+        session.dispose()
+      }
+    }
+  })
 
   test('switching source while idle settles the killed process\'s background tasks', async () => {
     const session = new Session('probe-bg-idle-switch', 'chat_bg_idle_switch') as any
@@ -11086,74 +11382,16 @@ describe('Session task-end notifications', () => {
     expect(session.backgroundTasks.filter((entry: any) => entry.status === 'running')).toHaveLength(0)
     expect(session.hasActiveConversationWork()).toBe(false)
     expect(session.activeSubagents()).toBe(0)
-
-    const turn = turnState('card_after_idle_switch')
-    session.currentTurn = turn
-    cardkit.recordCardCreated(turn.cardId, 1)
-    try {
-      await session.closeTurnCard()
-      // A later clean turn pushes its completion again.
-      expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-    } finally {
-      session.stopFooterStatus(turn)
-      await cardkit.dispose(turn.cardId)
-      session.dispose()
-    }
-  })
-
-  test('a closed turn keeps the phone push until the background work ends', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundTasks = [task('running')]
-    session.currentTurn = turnState('card_bg_running')
-    cardkit.recordCardCreated('card_bg_running', 1)
-    try {
-      await session.closeTurnCard(undefined, { hasFreshResult: true })
-      expect(urgentPushes).toHaveLength(0)
-      // 回合关掉时后台还在跑：这次完成通知欠着，不能因为卡已收尾就丢掉。
-      expect(session.completionPushPending).toMatchObject({ messageId: 'om_session_turn', userOpenId: 'ou_user' })
-
-      session.backgroundTasks = [task('completed')]
-      session.noteBackgroundWorkSettled()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toHaveLength(1)
-    } finally {
-      await cardkit.dispose('card_bg_running')
-      session.dispose()
-    }
-  })
-
-  test('the last task settling late still delivers the owed completion push', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.lastClosedTurnMessageId = 'om_previous_turn'
-    session.backgroundTasks = [task('completed')]
-    // 结算发生在别的收尾里（或没有回合接手）时，欠下的推送必须留着。
-    session.markCompletionPending()
-    session.currentTurn = turnState('card_busy')
-    cardkit.recordCardCreated('card_busy', 1)
-    try {
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toHaveLength(0)
-      expect(session.completionPushPending).toEqual({ messageId: 'om_previous_turn', userOpenId: 'ou_user' })
-    } finally {
-      session.currentTurn = null
-      await cardkit.dispose('card_busy')
-    }
-    await session.deliverCompletionNotice()
-    expect(urgentPushes).toEqual([['om_previous_turn', ['ou_user']]])
     session.dispose()
   })
 
   test('a backend-started continuation turn pings the user who asked for the work', async () => {
-    // resume、⏰ 唤醒、DSH「继续执行」的卡没有自己的发送者，完成时不能静默。
+    // resume、⏰ 唤醒、DSH「继续执行」的卡没有自己的发送者，通知发给最后发消息的人。
     for (const trigger of ['bg_task_resume', 'scheduled_wakeup'] as const) {
       urgentPushes.length = 0
       const session = new Session('probe', 'chat_id') as any
       session.lastUserOpenId = 'ou_user'
-      const turn = { ...turnState(`card_${trigger}`), userOpenId: '', trigger }
+      const turn = { ...turnState(`card_${trigger}`), userOpenId: '', trigger, agentNotice: '已完成' }
       session.currentTurn = turn
       cardkit.recordCardCreated(turn.cardId, 1)
       try {
@@ -11166,527 +11404,7 @@ describe('Session task-end notifications', () => {
     }
   })
 
-  test('a mid-turn handoff keeps the push owed when no follow-up turn opens', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.currentTurn = turnState('card_handoff')
-    cardkit.recordCardCreated('card_handoff', 1)
-    try {
-      await session.closeTurnCard('📨 转交新卡', { hasFreshResult: true })
-      expect(urgentPushes).toHaveLength(0)
-      expect(session.completionPushPending).toMatchObject({ messageId: 'om_session_turn' })
-    } finally {
-      await cardkit.dispose('card_handoff')
-    }
-    // 排队的下一轮没开起来时，欠下的通知仍要在空闲后补发。
-    await session.deliverCompletionNotice()
-    expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-    session.dispose()
-  })
-
-  test('an interrupted turn owes no completion push', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.currentTurn = turnState('card_interrupted')
-    cardkit.recordCardCreated('card_interrupted', 1)
-    try {
-      await session.closeTurnCard('🛑 打断', { hasFreshResult: true })
-      expect(urgentPushes).toHaveLength(0)
-      expect(session.completionPushPending).toBeNull()
-    } finally {
-      await cardkit.dispose('card_interrupted')
-      session.dispose()
-    }
-  })
-
-  test('an open turn takes over the task-end push and the resume turn does not repeat it', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.lastClosedTurnMessageId = 'om_previous_turn'
-    session.backgroundTasks = [task('completed')]
-    session.currentTurn = turnState('card_next_turn')
-    cardkit.recordCardCreated('card_next_turn', 1)
-    try {
-      // 后台已结束但新一轮正在进行：这一轮收尾负责推送。
-      session.noteBackgroundWorkSettled()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toHaveLength(0)
-
-      session.currentTurn.trigger = 'bg_task_resume'
-      await session.closeTurnCard(undefined, { hasFreshResult: true })
-      expect(urgentPushes).toHaveLength(1)
-    } finally {
-      await cardkit.dispose('card_next_turn')
-    }
-
-    // 新一代后台任务结束后没有回合接手：空闲补发推了上一张卡。紧接着报告同一轮的
-    // SDK 恢复轮不再重复推送，只跳过这一次；之后的 ⏰ 唤醒与恢复轮照常推送。
-    urgentPushes.length = 0
-    try {
-      session.backgroundWorkGeneration = 2
-      session.noteBackgroundWorkSettled()
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-      await closeWith(session, { ...turnState('card_late_resume'), messageId: 'om_late_resume', trigger: 'bg_task_resume' })
-      expect(urgentPushes).toHaveLength(1)
-      await closeWith(session, { ...turnState('card_wakeup'), messageId: 'om_wakeup', userOpenId: '', trigger: 'scheduled_wakeup' })
-      await closeWith(session, { ...turnState('card_resume_again'), messageId: 'om_resume_again', userOpenId: '', trigger: 'bg_task_resume' })
-      expect(urgentPushes).toEqual([
-        ['om_session_turn', ['ou_user']], ['om_wakeup', ['ou_user']], ['om_resume_again', ['ou_user']],
-      ])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('work started and settled inside an open turn never pushes the previous card', async () => {
-    // 本轮启动、又在本轮内结束的后台任务由本轮收尾决定推送；本轮不推送（换卡失败、终态收尾）时不能改推上一轮的旧卡。
-    for (const cardRotationFailed of [false, true]) {
-      urgentPushes.length = 0
-      const session = new Session('probe', 'chat_id') as any
-      session.lastUserOpenId = 'ou_user'
-      try {
-        await closeWith(session, { ...turnState('card_previous'), messageId: 'om_previous_turn' })
-        expect(urgentPushes).toEqual([['om_previous_turn', ['ou_user']]])
-        const turn = { ...turnState('card_open'), messageId: 'om_open_turn', cardRotationFailed }
-        session.currentTurn = turn
-        session.applyBgStore({ active: [task('running')], pending: [] })
-        session.backgroundTasks = [task('completed')]
-        session.noteBackgroundWorkSettled()
-        expect(session.completionPushPending).toBeNull()
-        await closeWith(session, turn, '⚠️ Codex 出错,用户已介入')
-        session.clearCompletionNoticeTimer()
-        await session.deliverCompletionNotice()
-        expect(urgentPushes).toEqual([['om_previous_turn', ['ou_user']]])
-      } finally {
-        session.dispose()
-      }
-    }
-  })
-
-  test('a push owed by an earlier close survives a settle inside the next turn', async () => {
-    // 上一轮收尾时后台还在跑而欠下的推送是显式意图：任务在下一轮进行中结束时照样保留并记下这一代。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundTasks = [task('running')]
-    try {
-      await closeWith(session, { ...turnState('card_owing'), messageId: 'om_owing_turn' })
-      expect(session.completionPushPending).toEqual({ messageId: 'om_owing_turn', userOpenId: 'ou_user' })
-      session.currentTurn = { ...turnState('card_next'), messageId: 'om_next_turn' }
-      session.backgroundTasks = [task('completed')]
-      session.noteBackgroundWorkSettled()
-      expect(session.completionPushPending).toEqual({ messageId: 'om_owing_turn', userOpenId: 'ou_user', taskEndGeneration: 0 })
-      await closeWith(session, session.currentTurn, '⚠️ Codex 出错,用户已介入')
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_owing_turn', ['ou_user']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a session that already pushed once still pushes continuation turns that finish', async () => {
-    // 常态是会话此前已推送过：⏰ 唤醒、DSH「继续执行」与恢复轮完成时仍要推给最后发送者。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    try {
-      await closeWith(session, turnState('card_first'))
-      for (const trigger of ['scheduled_wakeup', 'bg_task_resume'] as const) {
-        await closeWith(session, { ...turnState(`card_${trigger}`), messageId: `om_${trigger}`, userOpenId: '', trigger })
-      }
-      expect(urgentPushes).toEqual([
-        ['om_session_turn', ['ou_user']], ['om_scheduled_wakeup', ['ou_user']], ['om_bg_task_resume', ['ou_user']],
-      ])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a mid-turn handoff after an earlier push is still delivered once idle', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    try {
-      await closeWith(session, turnState('card_first'))
-      await closeWith(session, { ...turnState('card_handoff'), messageId: 'om_handoff' }, '📨 转交新卡')
-      expect(session.completionPushPending).toEqual({ messageId: 'om_handoff', userOpenId: 'ou_user' })
-      session.clearCompletionNoticeTimer()
-      // 之前推过一次不代表这次已宣告：排队那一轮没开起来时空闲后补发。
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']], ['om_handoff', ['ou_user']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a settle with no sender in memory keeps the owed recipient and still times the push', async () => {
-    // daemon 重启后（未开续接）内存里没有发送者：收尾实时回读到接收人并记为欠账，
-    // 后台结束时沿用欠账里的接收人照常计时，不能只记 missing recipient 就不管。
-    const session = new Session('probe', 'chat_id') as any
-    setLastUserMessageSender('ou_from_tail')
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [task('running')]
-    try {
-      await closeWith(session, { ...turnState('card_tail'), messageId: 'om_tail', userOpenId: '', trigger: 'scheduled_wakeup' })
-      expect(session.completionPushPending).toEqual({ messageId: 'om_tail', userOpenId: 'ou_from_tail' })
-      session.backgroundTasks = [task('completed')]
-      session.noteBackgroundWorkSettled()
-      expect(session.completionNoticeTimer).not.toBeNull()
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_tail', ['ou_from_tail']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('stopping the resume turn that took over an owed push drops it', async () => {
-    // 收尾时后台在跑 → 欠下推送；后台结束后 SDK 在宽限内开了续跑轮；用户 stop 打断它。
-    // 主动停止不补发：续跑轮收尾后不能重新计时，再给前一张卡发加急。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [task('running')]
-    try {
-      await closeWith(session, { ...turnState('card_owing'), messageId: 'om_owing' })
-      expect(session.completionPushPending).toEqual({ messageId: 'om_owing', userOpenId: 'ou_user' })
-      session.backgroundTasks = [task('completed')]
-      session.noteBackgroundWorkSettled()
-      // 续跑轮开卡只停定时器、保留欠账。
-      session.clearCompletionNoticeTimer()
-      const resume = { ...turnState('card_resume'), messageId: 'om_resume', userOpenId: '', trigger: 'bg_task_resume' }
-      session.currentTurn = resume
-      cardkit.recordCardCreated(resume.cardId, 1)
-      try {
-        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
-      } finally {
-        session.stopFooterStatus(resume)
-        await cardkit.dispose(resume.cardId)
-      }
-      expect(session.currentTurn).toBeNull()
-      expect(session.completionPushPending).toBeNull()
-      expect(session.completionNoticeTimer).toBeNull()
-      // 之后零星的任务事件也不能把这一代重新记成欠账。
-      session.noteBackgroundWorkSettled()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a close that will not push never reads the chat tail for a recipient', async () => {
-    // 被打断、进程退出这类收尾本就不推送：没有发送者时也不实时回读（stop/kill 要等这次收尾）。
-    const session = new Session('probe', 'chat_id') as any
-    setLastUserMessageSender('ou_from_tail')
-    try {
-      await closeWith(session, { ...turnState('card_stopped'), userOpenId: '', trigger: 'bg_task_resume' }, '🛑 打断', {})
-      await closeWith(session, { ...turnState('card_exited'), userOpenId: '' }, '⚠️ Codex 异常退出 (code=1, signal=null)', {})
-      expect(lastUserMessageSenderCalls).toEqual([])
-      expect(urgentPushes).toEqual([])
-      // 确实要推送时才回读。
-      await closeWith(session, { ...turnState('card_done'), userOpenId: '', trigger: 'bg_task_resume' })
-      expect(lastUserMessageSenderCalls).toEqual(['chat_id'])
-      expect(urgentPushes).toEqual([['om_session_turn', ['ou_from_tail']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a card open that never lands re-arms the owed push it paused', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    try {
-      await closeWith(session, { ...turnState('card_handoff'), messageId: 'om_handoff' }, '📨 转交新卡')
-      // 排队批次开卡只停计时、保留欠账。
-      const owner = session.beginTurnOpen(session.proc, session.procEpoch)
-      expect(session.completionNoticeTimer).toBeNull()
-      // 开卡失败释放 owner：重新计时，空闲后照常补发。
-      session.releaseTurnOpen(owner)
-      expect(session.completionPushPending).toEqual({ messageId: 'om_handoff', userOpenId: 'ou_user' })
-      expect(session.completionNoticeTimer).not.toBeNull()
-      // 开卡被作废（进程更换、停止）同理。
-      session.clearCompletionNoticeTimer()
-      session.beginTurnOpen(session.proc, session.procEpoch)
-      session.invalidateTurnOpen()
-      expect(session.completionNoticeTimer).not.toBeNull()
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a queued batch whose card fails after the handoff card landed still times the owed push', async () => {
-    // 真实顺序：一轮以「📨 转交新卡」收尾欠下推送，排队批次随即开卡；开卡失败晚于上一张卡收尾落地
-    // （收尾时开卡在途、没能计时），欠账也不能就此没人计时。
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
-    session.proc = proc
-    session.selectedProvider = 'claude'
-    session.wireProc(proc)
-    proc.emit('init', { session_id: 'claude-session-1' })
-    session.lastUserOpenId = 'ou_user'
-    await session.onUserMessage('第一条', [], 'ou_user', 'om_first')
-    await waitUntil(() => session.currentTurn !== null)
-    session.pendingMidTurnMsgs.push({ text: '第二条', wireText: '第二条', userOpenId: 'ou_user', msgId: 'om_second' })
-    const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementation(async () => {
-      await waitUntil(() => session.turnCloseInflight.size === 0)
-      await new Promise(resolve => setTimeout(resolve, 20))
-      throw new Error('id_convert failed late')
-    })
-    try {
-      proc.emit('result', {})
-      await waitUntil(() => session.currentTurn === null && !session.openingTurn && session.turnCloseInflight.size === 0)
-      expect(proc.sentTexts).toEqual(['第一条'])
-      expect(session.completionPushPending).not.toBeNull()
-      expect(session.completionNoticeTimer).not.toBeNull()
-    } finally {
-      convert.mockRestore()
-      session.dispose()
-    }
-  })
-
-  test('a stop with backgrounded work still running leaves its end push owed to the same person', async () => {
-    // 收尾时后台化的命令在跑 → 欠下推送；用户又开一轮并 stop 打断它，后台任务不受 stop 影响继续跑：
-    // 它结束时照常补发给原来的人。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [backgroundedTask('running')]
-    try {
-      await closeWith(session, { ...turnState('card_owing'), messageId: 'om_owing' })
-      expect(session.completionPushPending).toEqual({ messageId: 'om_owing', userOpenId: 'ou_user' })
-      const stopped = { ...turnState('card_stopped'), messageId: 'om_stopped' }
-      session.currentTurn = stopped
-      cardkit.recordCardCreated(stopped.cardId, 1)
-      try {
-        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
-      } finally {
-        session.stopFooterStatus(stopped)
-        await cardkit.dispose(stopped.cardId)
-      }
-      expect(session.completionPushPending).not.toBeNull()
-      session.backgroundTasks = [backgroundedTask('completed')]
-      session.noteBackgroundWorkSettled()
-      expect(session.completionNoticeTimer).not.toBeNull()
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_stopped', ['ou_user']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a stop with backgrounded work still running keeps the sender for a settle that owes nothing yet', async () => {
-    // 被打断的这一轮自己起的后台化命令还在跑：stop 时没有欠账，结束时也要找得到接收人。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [backgroundedTask('running')]
-    const stopped = { ...turnState('card_stopped'), messageId: 'om_stopped' }
-    session.currentTurn = stopped
-    cardkit.recordCardCreated(stopped.cardId, 1)
-    try {
-      try {
-        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
-      } finally {
-        session.stopFooterStatus(stopped)
-        await cardkit.dispose(stopped.cardId)
-      }
-      expect(session.completionPushPending).toBeNull()
-      session.backgroundTasks = [backgroundedTask('completed')]
-      session.noteBackgroundWorkSettled()
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_stopped', ['ou_user']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('backgrounded work running at stop that then ends killed owes no push', async () => {
-    // 后台化的命令也随这次打断被停掉（killed/failed）：仍按主动停止处理，不补发。
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [backgroundedTask('running')]
-    const stopped = { ...turnState('card_stopped'), messageId: 'om_stopped' }
-    session.currentTurn = stopped
-    cardkit.recordCardCreated(stopped.cardId, 1)
-    try {
-      try {
-        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
-      } finally {
-        session.stopFooterStatus(stopped)
-        await cardkit.dispose(stopped.cardId)
-      }
-      session.backgroundTasks = [{ ...backgroundedTask('completed'), status: 'killed' }]
-      session.noteBackgroundWorkSettled()
-      expect(session.completionPushPending).toBeNull()
-      expect(session.completionNoticeTimer).toBeNull()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  for (const [provider, taskType, settledAs] of [
-    ['claude', 'local_agent', 'stopped'],
-    ['codex', 'local_agent', 'completed'],
-    ['dsh', 'agent', 'stopped'],
-  ] as const) {
-    test(`${provider} stop that also ends the turn's foreground subagent sends no completion push`, async () => {
-      // 前台子 Agent 一启动就进 active 池，但属于被打断的这一轮：打断随即把它停掉（Claude/DSH 结算为
-      // stopped，Codex 子任务随父轮取消后可能直接 idle），之后都不能给被 stop 的那张卡补发加急。
-      const session = new Session('probe', 'chat_id') as any
-      const proc = new FakeAgentProc(provider, `${provider}-session`) as any
-      session.proc = proc
-      session.selectedProvider = provider
-      session.wireProc(proc)
-      proc.emit('init', { session_id: `${provider}-session` })
-      try {
-        await session.onUserMessage('审查一下', [], 'ou_user', 'om_user')
-        await waitUntil(() => session.currentTurn !== null)
-        proc.emit('bg_task_started', { task_id: 'agent-1', tool_use_id: 'tool-1', description: '审查', task_type: taskType })
-        expect(session.hasActiveBackgroundWork()).toBe(true)
-        expect(await session.runCommand('stop', 'ou_user')).toBe(true)
-        proc.emit('bg_task_settled', { task_id: 'agent-1', status: settledAs })
-        proc.emit('result', {})
-        await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-        await new Promise(resolve => setTimeout(resolve, 20))
-        expect(session.completionPushPending).toBeNull()
-        expect(session.completionNoticeTimer).toBeNull()
-        await session.deliverCompletionNotice()
-        expect(urgentPushes).toEqual([])
-      } finally {
-        session.dispose()
-      }
-    })
-  }
-
-  test('a kill that takes a while never delivers an owed push while the process is stopping', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('codex', 'codex-thread') as any
-    let releaseKill!: () => void
-    const killGate = new Promise<void>(resolve => { releaseKill = resolve })
-    proc.kill = async () => {
-      proc.killCalls++
-      await killGate
-      proc.alive = false
-      proc.emit('exit', { code: 0, signal: null, expected: true })
-    }
-    session.proc = proc
-    session.selectedProvider = 'codex'
-    session.wireProc(proc)
-    session.lastUserOpenId = 'ou_user'
-    try {
-      await closeWith(session, { ...turnState('card_handoff'), messageId: 'om_handoff' }, '📨 转交新卡')
-      // 排队批次开卡在途（开卡只停计时），这时 kill：作废开卡不能在 kill 等待期间重新计时推送。
-      session.beginTurnOpen(proc, session.procEpoch)
-      const stopping = session.stop('测试停止', { announce: false })
-      await waitUntil(() => proc.killCalls === 1)
-      expect(session.completionPushPending).toBeNull()
-      expect(session.completionNoticeTimer).toBeNull()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([])
-      releaseKill()
-      await stopping
-      expect(urgentPushes).toEqual([])
-    } finally {
-      releaseKill()
-      session.dispose()
-    }
-  })
-
-  test('a resume turn continuing without a card holds the owed push until its result', async () => {
-    // 后台结束时空闲 → 欠下推送并等 SDK 恢复轮；恢复轮开卡失败改为无卡续写，补发不能早于这轮回复结束。
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
-    session.proc = proc
-    session.selectedProvider = 'claude'
-    session.wireProc(proc)
-    proc.emit('init', { session_id: 'claude-session-1' })
-    session.lastUserOpenId = 'ou_user'
-    session.lastClosedTurnMessageId = 'om_prev'
-    try {
-      proc.emit('bg_task_started', { task_id: 'sh-1', description: 'build', task_type: 'local_bash' })
-      proc.emit('bg_task_updated', { task_id: 'sh-1', patch: { is_backgrounded: true } })
-      proc.emit('bg_task_settled', { task_id: 'sh-1', status: 'completed' })
-      session.clearCompletionNoticeTimer()
-      const convert = spyOn(cardkit, 'convertMessageToCard').mockImplementation(async () => { throw new Error('id_convert failed') })
-      try {
-        proc.emit('init', { session_id: 'claude-session-1' }) // SDK 自发恢复轮，开卡失败
-        await waitUntil(() => !session.openingTurn)
-      } finally {
-        convert.mockRestore()
-      }
-      expect(session.bgResumeCardless).toBe(true)
-      expect(session.completionPushPending).not.toBeNull()
-      expect(session.completionNoticeTimer).toBeNull()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([])
-      // 这一轮的 result 到达：续窗结束，这时才计时补发。
-      proc.emit('result', {})
-      await waitUntil(() => session.completionNoticeTimer !== null)
-      expect(session.bgResumeCardless).toBe(false)
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_prev', ['ou_user']]])
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('a settle after the close already pushed owes nothing for the same generation', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.backgroundWorkGeneration = 1
-    session.backgroundTasks = [task('completed')]
-    try {
-      await closeWith(session, turnState('card_done'))
-      expect(urgentPushes).toHaveLength(1)
-      // 同一代际的迟到结算事件不能再欠一次推送。
-      session.noteBackgroundWorkSettled()
-      expect(session.completionPushPending).toBeNull()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toHaveLength(1)
-    } finally {
-      session.dispose()
-    }
-  })
-
-  test('the task-end notice is skipped while the turn close is still in flight', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    session.lastUserOpenId = 'ou_user'
-    session.lastClosedTurnMessageId = 'om_previous_turn'
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
-    session.backgroundTasks = [task('completed')]
-    session.currentTurn = turnState('card_closing')
-    cardkit.recordCardCreated('card_closing', 1)
-    const close = session.closeTurnCard(undefined, { hasFreshResult: true })
-    session.markCompletionPending()
-    session.turnCloseInflight.add(gate)
-    await session.deliverCompletionNotice()
-    expect(urgentPushes).toHaveLength(0)
-    // 收尾在飞时不丢意图：等它落地后再补一次。
-    expect(session.completionPushPending).not.toBeNull()
-    release()
-    session.turnCloseInflight.delete(gate)
-    await close
-    // closeTurnCard 结束时没有活跃后台任务，正常推送一次。
-    await waitUntil(() => urgentPushes.length === 1)
-    expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-    await cardkit.dispose('card_closing')
-    session.dispose()
-  })
-
   test('rate-limit or turn error pushes immediately even with active background tasks and cleans up foreground Claude subagents', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-notify-err-'))
-    const file = join(dir, 'report.txt')
-    const fd = openSync(file, 'w')
-    ftruncateSync(fd, 16)
-    closeSync(fd)
     const session = new Session('probe', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'claude-session-1') as any
     session.proc = proc
@@ -11705,71 +11423,15 @@ describe('Session task-end notifications', () => {
       proc.lastResult = { is_error: true, subtype: 'error_during_execution' }
       proc.emit('result', { is_error: true, error: "You've hit your limit · resets 3pm" })
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      // 撞限额立即推加急，不被后台任务吞成 skipped for a terminal turn；前台子 Agent 已随错误轮结算。
+      // 撞限额立即推加急，不看后台任务；前台子 Agent 已随错误轮结算。
       expect(urgentPushes).toEqual([[firstMsgId, ['ou_user']]])
       expect(session.backgroundTasks.find((entry: any) => entry.id === 'sub-1')?.status).toBe('failed')
-
-      // 第二轮附带 [[send: ...]] 交付文件（上一轮的 bg-bash-1 仍在跨轮运行）：交付文件并立即发完成加急。
-      urgentPushes.length = 0
-      await session.onUserMessage('把文件发我', [], 'ou_user', 'om_u2')
-      await waitUntil(() => session.currentTurn !== null)
-      const secondMsgId = session.currentTurn.messageId
-      proc.emit('assistant_text', { text: `这是报告\n[[send: ${file}]]\n`, parentToolUseId: null })
-      proc.emit('assistant_block_stop', { parentToolUseId: null })
-      proc.lastResult = { is_error: false, subtype: 'success' }
-      proc.emit('result', { is_error: false })
-      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      expect(sentLocalFiles).toContainEqual(['chat_id', file])
-      expect(urgentPushes).toEqual([[secondMsgId, ['ou_user']]])
-
-      // 稍后第一轮遗留的跨轮后台脚本结束且无恢复轮：仍能补发它的任务结束通知。
-      urgentPushes.length = 0
-      proc.emit('bg_task_settled', { task_id: 'bg-bash-1', status: 'completed' })
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([[secondMsgId, ['ou_user']]])
     } finally {
       session.dispose()
-      rmSync(dir, { recursive: true, force: true })
     }
   })
 
-  test('daemon tasks (IsDaemon / Monitor) and paused Codex subagents do not block completion pushes on file-delivery turns', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lodestar-notify-daemon-'))
-    const file = join(dir, 'bundle.zip')
-    const fd = openSync(file, 'w')
-    ftruncateSync(fd, 32)
-    closeSync(fd)
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'claude-session-1') as any
-    session.proc = proc
-    session.selectedProvider = 'claude'
-    session.wireProc(proc)
-    proc.emit('init', { session_id: 'claude-session-1' })
-    try {
-      await session.onUserMessage('启动常驻监听并交付文件', [], 'ou_user', 'om_u1')
-      await waitUntil(() => session.currentTurn !== null)
-      const turnMsgId = session.currentTurn.messageId
-      proc.emit('bg_task_started', { task_id: 'mon-1', description: 'Monitor build', task_type: 'monitor' })
-      proc.emit('bg_task_started', { task_id: 'daemon-1', description: 'Dev server', task_type: 'local_bash', daemon: true })
-      proc.emit('bg_task_updated', { task_id: 'daemon-1', patch: { is_backgrounded: true, daemon: true } })
-      proc.emit('bg_task_started', { task_id: 'sub-paused', description: '待命子 Agent', task_type: 'subagent' })
-      proc.emit('bg_task_updated', { task_id: 'sub-paused', patch: { status: 'paused' } })
-      proc.emit('assistant_text', { text: `产物已打包\n[[send: ${file}]]`, parentToolUseId: null })
-      proc.emit('assistant_block_stop', { parentToolUseId: null })
-      proc.lastResult = { is_error: false, subtype: 'success' }
-      proc.emit('result', { is_error: false })
-      await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      expect(sentLocalFiles).toContainEqual(['chat_id', file])
-      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
-      expect(session.completionPushPending).toBeNull()
-    } finally {
-      session.dispose()
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  test('Claude bg_tasks_level reconciles disappeared background tasks and unlocks owed completion pushes', async () => {
+  test('Claude bg_tasks_level settles background tasks that disappeared from the live list', async () => {
     const session = new Session('probe', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'claude-session-1') as any
     session.proc = proc
@@ -11779,22 +11441,16 @@ describe('Session task-end notifications', () => {
     try {
       await session.onUserMessage('后台编译', [], 'ou_user', 'om_u1')
       await waitUntil(() => session.currentTurn !== null)
-      const turnMsgId = session.currentTurn.messageId
       proc.emit('bg_task_started', { task_id: 'bg-compile', description: '编译', task_type: 'local_bash' })
       proc.emit('bg_task_updated', { task_id: 'bg-compile', patch: { is_backgrounded: true } })
       proc.lastResult = { is_error: false, subtype: 'success' }
       proc.emit('result', { is_error: false })
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      // 本轮自己启动的非常驻后台任务仍在跑：先延后。
-      expect(urgentPushes).toEqual([])
-      expect(session.completionPushPending).toMatchObject({ messageId: turnMsgId, userOpenId: 'ou_user' })
+      expect(session.backgroundTasks.find((entry: any) => entry.id === 'bg-compile')?.status).toBe('running')
 
-      // task_notification 未到达，但 background_tasks_changed 权威列表已清空：自动对账结算并触发补发。
+      // task_notification 未到达，但 background_tasks_changed 权威列表已清空：自动对账结算。
       proc.emit('bg_tasks_level', { activeTaskIds: [] })
       expect(session.backgroundTasks.find((entry: any) => entry.id === 'bg-compile')?.status).toBe('completed')
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
     } finally {
       session.dispose()
     }
@@ -11889,12 +11545,12 @@ describe('Session task-end notifications', () => {
       }
     }
 
-    // 3. 中途续卡失败（cardRotationFailed = true）不再屏蔽本轮完成加急
+    // 3. 中途续卡失败（cardRotationFailed = true）不屏蔽模型要求的通知
     urgentPushes.length = 0
     {
       const session = new Session('probe-rot-failed', 'chat_id') as any
       session.lastUserOpenId = 'ou_user'
-      const turn = { ...turnState('card_rot_failed'), messageId: 'om_rot_failed', cardRotationFailed: true }
+      const turn = { ...turnState('card_rot_failed'), messageId: 'om_rot_failed', cardRotationFailed: true, agentNotice: '已完成' }
       const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue(null)
       try {
         await closeWith(session, turn)
@@ -11967,7 +11623,7 @@ describe('Session task-end notifications', () => {
     }
   })
 
-  test('Claude parallel foreground Bash + Monitor tool (local_bash) never block urgent completion push, while custom async subagents defer until their final report card', async () => {
+  test('Claude Monitor (local_bash) is a standing task, parallel foreground Bash stays off the card, and a custom async subagent runs on until its report', async () => {
     urgentPushes.length = 0
     const session = new Session('probe-claude-real-bg', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'claude-session-1') as any
@@ -11980,7 +11636,6 @@ describe('Session task-end notifications', () => {
       await session.onUserMessage('启动监控并检查状态', [], 'ou_user', 'om_u1')
       await waitUntil(() => session.currentTurn !== null)
       proc.emit('init', { session_id: 'claude-session-1' })
-      const turn1MsgId = session.currentTurn.messageId
 
       proc.emit('tool_use', { id: 'tu_bash_1', name: 'Bash', input: { command: '# desc: 检查\ngit status' }, parentToolUseId: null })
       proc.emit('bg_task_started', {
@@ -12000,11 +11655,9 @@ describe('Session task-end notifications', () => {
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       proc.emit('result', {})
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      // Monitor is recognized as daemon monitor despite local_bash task_type, so Turn 1 pushes immediately!
-      expect(urgentPushes).toEqual([[turn1MsgId, ['ou_user']]])
+      expect(session.backgroundTasks).toMatchObject([{ id: 'b_mon_1', type: 'monitor', daemon: true, status: 'running' }])
 
       // Turn 2: Custom background Agent (no run_in_background in input, SDK reports is_backgrounded: true)
-      urgentPushes.length = 0
       await session.onUserMessage('派异步工人制作角色', [], 'ou_user', 'om_u2')
       await waitUntil(() => session.currentTurn !== null)
       proc.emit('init', { session_id: 'claude-session-1' })
@@ -12020,18 +11673,18 @@ describe('Session task-end notifications', () => {
       proc.emit('tool_result', { tool_use_id: 'tu_agent_1', content: 'Async agent launched', is_error: false, parentToolUseId: null })
       proc.emit('result', {})
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
-      // Custom async subagent must NOT be falsely settled at parent turn end; push is deferred!
-      expect(urgentPushes).toEqual([])
+      // Custom async subagent must NOT be falsely settled at parent turn end.
       expect(session.backgroundTasks.find((t: any) => t.id === 'a_worker_1')?.status).toBe('running')
 
-      // Custom async subagent finishes -> SDK starts bg_task_resume turn -> final report card pushes!
+      // Custom async subagent finishes -> SDK starts bg_task_resume turn -> the tagged final report pushes.
       proc.emit('bg_task_settled', { task_id: 'a_worker_1', tool_use_id: 'tu_agent_1', status: 'completed', summary: '野猪怪完成' })
       expect(session.bgResumePending).toBe(true)
       proc.emit('init', { session_id: 'claude-session-1' })
       await waitUntil(() => session.currentTurn !== null)
       const resumeMsgId = session.currentTurn.messageId
       expect(session.currentTurn.trigger).toBe('bg_task_resume')
-      proc.emit('assistant_text', { text: '角色已验收完毕。', parentToolUseId: null })
+      expect(urgentPushes).toEqual([])
+      proc.emit('assistant_text', { text: '角色已验收完毕。\n[[notify: 角色已验收]]', parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       proc.emit('result', {})
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
@@ -12074,7 +11727,7 @@ describe('Session task-end notifications', () => {
       expect(session.openingTurn).toBe(true)
       proc.emit('tool_use', { id: 'tu_auto_1', name: 'Bash', input: { command: '# desc: 打包\nls' }, parentToolUseId: null })
       proc.emit('tool_result', { tool_use_id: 'tu_auto_1', content: 'ok', is_error: false, parentToolUseId: null })
-      proc.emit('assistant_text', { text: `打包完成，立即交付：\n[[send: ${bigZip}]]`, parentToolUseId: null })
+      proc.emit('assistant_text', { text: `打包完成，立即交付：\n[[send: ${bigZip}]]\n[[notify: 安装包已交付]]`, parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       await waitUntil(() => session.currentTurn !== null)
       const autoCardMsgId = session.currentTurn.messageId
@@ -13040,47 +12693,21 @@ describe('Session with Antigravity CLI', () => {
         { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '检查结果' } },
         { delayMs: 300 }, acpText('检查渲染输出'), { sessionUpdate: 'usage_update', used: 110, size: 1000 },
         { delayMs: 300 }, acpTool('check', 'run_command', check), acpToolDone('check', 'run_command', check, 'ok'),
-        { delayMs: 300 }, acpText('最终报告'),
+        { delayMs: 300 }, acpText('最终报告\n[[notify: 渲染完成]]'),
       ],
     }] } }), { detachGraceMs: 40, backgroundQuietMs: 100, autonomousQuietMs: 800, backgroundTextFlushMs: 50 })
     try {
       await session.onUserMessage('启动', [], 'ou_user', 'om_start')
-      await waitUntil(() => session.completionNoticeTimer !== null, 5_000)
-      expect(session.completionNoticeGraceMs).toBe(120_000)
-      expect(urgentPushes).toHaveLength(1)
-      await waitUntil(() => session.currentTurn?.trigger === 'bg_task_resume', 5_000)
+      // 渲染命令结束后的那次唤醒才是汇报；之前「开始渲染」那次唤醒另有自己的卡。
+      await waitUntil(() => session.backgroundTasks.some((task: any) => task.id === 'render' && task.status === 'completed')
+        && session.currentTurn?.trigger === 'bg_task_resume', 5_000)
       const report = session.currentTurn
-      expect(session.completionNoticeTimer).toBeNull()
       await waitUntil(() => idle() && JSON.stringify(calls).includes('最终报告'), 5_000)
       expect(insertedInto(report.cardId).join('')).toContain('检查渲染输出')
       expect(insertedInto(report.cardId).join('')).toContain('最终报告')
-      expect(urgentPushes).toHaveLength(2)
-      expect(urgentPushes[1]).toEqual([report.messageId, ['ou_user']])
+      expect(urgentPushes).toEqual([[report.messageId, ['ou_user']]])
     } finally { await session.stop('测试收尾', { announce: false }) }
   }, 15_000)
-
-  test('even after an idle fallback an Antigravity wake delivers its own report', async () => {
-    const { session, proc } = agySession('agy-late-wake')
-    session.proc = proc
-    session.lastUserOpenId = 'ou_user'
-    session.lastClosedTurnMessageId = 'om_waiting'
-    session.wireProc(proc)
-    session.status = 'idle'
-    try {
-      session.noteBackgroundWorkSettled()
-      session.clearCompletionNoticeTimer()
-      await session.deliverCompletionNotice()
-      expect(urgentPushes).toEqual([['om_waiting', ['ou_user']]])
-      proc.emit('scheduled_turn_input', { text: '后台命令结束', promptId: 'agy:2', trigger: 'bg_task_resume' })
-      proc.emit('turn_started', { turn_id: 'agy:2' })
-      await waitUntil(() => session.currentTurn !== null)
-      const report = session.currentTurn.messageId
-      proc.emit('assistant_text', { uuid: 'agy:2:text1', text: '最终报告', parentToolUseId: null })
-      proc.emit('result', { subtype: 'success', is_error: false })
-      await session.waitForTurnCloses()
-      expect(urgentPushes).toEqual([['om_waiting', ['ou_user']], [report, ['ou_user']]])
-    } finally { session.dispose() }
-  })
 
   test('an Antigravity interim reply after launching a non-daemon background command lands on the Feishu card immediately without waiting for stop or command exit', async () => {
     const watch = {
@@ -13094,7 +12721,8 @@ describe('Session with Antigravity CLI', () => {
         acpTool('call_watch', 'run_command', watch),
         { delayMs: 650 },
         acpText('我已在后台挂好 12 小时静默监听，'),
-        acpText('过审后第一时间通知你！'),
+        acpText('过审后第一时间通知你！\n[[not'),
+        acpText('ify: 已挂好监听]]'),
         { sessionUpdate: 'usage_update', used: 15_145, size: 1_048_576 },
         { waitForCancel: true },
       ],
@@ -13109,12 +12737,12 @@ describe('Session with Antigravity CLI', () => {
       // 此时后台监听命令仍在运行、本轮并未结束，但过渡回复已经先插入飞书卡片（排在命令面板之后）。
       expect(idle()).toBe(false)
       expect(prompts()).toEqual(['现在啥状态？'])
-      expect(session.backgroundWaitReminderTimer).not.toBeNull()
-      session.clearBackgroundWaitReminder()
-      await session.deliverBackgroundWaitReminder()
-      await session.deliverBackgroundWaitReminder()
+      // 后台命令占着这一轮、迟迟不收尾：通知标签到时先推送，收尾不重复。
+      expect(session.currentTurn.agentNotice).toBe('已挂好监听')
+      clearTimeout(session.currentTurn.agentNoticeTimer)
+      await session.pushAgentNotice(session.currentTurn)
+      await session.pushAgentNotice(session.currentTurn)
       expect(urgentPushes).toEqual([[session.currentTurn.messageId, ['ou_user']]])
-      expect(session.completionPushPending).toBeNull()
       const beforeStop = insertedInto(cardId)
       const toolIdx = beforeStop.findIndex(el => el.includes('"element_id":"tool_0"'))
       const msgIdx = beforeStop.findIndex(el => el.includes('"element_id":"assistant_0"'))
