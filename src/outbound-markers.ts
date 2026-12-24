@@ -128,14 +128,18 @@ export function agentNoticeLabel(text: string): string {
 
 /** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */
 export function stripAgentNotices(text: string): string {
-  let out = ''
+  const kept: string[] = []
+  // 只记已保留内容的最后两个字符。对拼接中的长字符串查结尾，每次都会整段复制一遍，标签多时是平方级。
+  let tail = ''
   let last = 0
   for (const tag of notifyTags(text)) {
-    out += text.slice(last, tag.start)
+    const piece = text.slice(last, tag.start)
+    kept.push(piece)
+    tail = (tail + piece.slice(-2)).slice(-2)
     last = tag.end + 1
-    if (!out || out.endsWith('\n\n')) while (text[last] === '\n') last++
+    if (!tail || tail === '\n\n') while (text[last] === '\n') last++
   }
-  return last ? out + text.slice(last) : text
+  return last ? kept.join('') + text.slice(last) : text
 }
 
 const MSYS_DRIVE_PREFIX_RE = /^\/([a-zA-Z])\//

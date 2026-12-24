@@ -308,10 +308,10 @@ describe('agent notify tags', () => {
   })
 
   test('a long reply full of tags and code spans is scanned in linear time', () => {
-    const text = '`x` [[notify: a\n[[notify: 甲]]\n'.repeat(20_000)
+    const text = '`x` [[notify: a\n[[notify: 甲]]\n'.repeat(60_000)
     const started = performance.now()
     expect(agentNoticeText(text)).toBe('甲')
-    expect(stripAgentNotices(text)).toBe('`x` [[notify: a\n'.repeat(20_000))
+    expect(stripAgentNotices(text)).toBe('`x` [[notify: a\n'.repeat(60_000))
     expect(performance.now() - started).toBeLessThan(1_000)
   })
 })
