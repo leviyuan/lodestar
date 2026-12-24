@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
-import { CodexLogins, requireDefaultCodexLogin } from './codex-login'
-import { DEFAULT_CODEX_ACCOUNT, reserveCodexLogin } from './codex-accounts'
+import { CodexLogins, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
+import { bindProcessCodexAccount, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 
 class Client extends EventEmitter {
   alive = true
@@ -12,6 +12,8 @@ class Client extends EventEmitter {
   initError: Error | null = null
   accountError: Error | null = null
   initialAuthUpdate = false
+  logoutError: Error | null = null
+  logoutIgnored = false
   account: any = { type: 'chatgpt', email: 'test@example.test', planType: 'pro' }
   async initialize() {
     if (this.initError) throw this.initError
@@ -33,6 +35,12 @@ class Client extends EventEmitter {
     if (method === 'account/login/cancel') {
       this.emit('notification', 'account/login/completed', { loginId: 'login-1', success: false, error: 'canceled' })
       return { status: 'canceled' }
+    }
+    if (method === 'account/logout') {
+      if (this.logoutError) throw this.logoutError
+      this.accountError = null
+      if (!this.logoutIgnored) this.account = null
+      return {}
     }
     throw new Error(`unexpected method ${method}`)
   }
@@ -91,6 +99,61 @@ describe('default account prerequisite for named login', () => {
       if (signedOut) expect(error?.message).toContain('请先发送不带备注的 codex-login')
       expect(client.alive).toBe(true)
     }
+  })
+})
+
+describe('deleting the default account', () => {
+  const methods = (client: Client) => client.calls.map(([method]) => method)
+
+  test('signs the device out natively and holds the login lease until its process ends', async () => {
+    const client = new Client()
+    let pending = false
+    await logoutDefaultCodexAccount(id => { expect(id).toBe(DEFAULT_CODEX_ACCOUNT); pending = isCodexLoginPending(id); return client })
+    expect(pending).toBe(true)
+    expect(methods(client)).toEqual(['account/read', 'account/logout', 'account/read'])
+    expect(client.alive).toBe(false)
+    expect(isCodexLoginPending(DEFAULT_CODEX_ACCOUNT)).toBe(false)
+  })
+
+  test('an expired login that can no longer be read is still removed', async () => {
+    const client = new Client(); client.accountError = new Error('Your access token could not be refreshed. Please log out and sign in again.')
+    await logoutDefaultCodexAccount(() => client)
+    expect(methods(client)).toEqual(['account/read', 'account/logout', 'account/read'])
+  })
+
+  test('a signed-out default and other login types are left alone', async () => {
+    for (const [account, message] of [[null, '未登录'], [{ type: 'apiKey' }, '不是 ChatGPT 订阅登录']] as const) {
+      const client = new Client(); client.account = account
+      await expect(logoutDefaultCodexAccount(() => client)).rejects.toThrow(message)
+      expect(methods(client)).toEqual(['account/read'])
+      expect(client.alive).toBe(false)
+    }
+  })
+
+  test('an account in use or being signed in is refused before a process starts', async () => {
+    const proc = Object.assign(new EventEmitter(), { alive: true, isAlive() { return this.alive } })
+    bindProcessCodexAccount(proc, DEFAULT_CODEX_ACCOUNT)
+    let created = false
+    const create = () => { created = true; return new Client() }
+    await expect(logoutDefaultCodexAccount(create)).rejects.toThrow('账号正在使用中')
+    proc.alive = false; proc.emit('exit')
+    const release = reserveCodexLogin(DEFAULT_CODEX_ACCOUNT)
+    try { await expect(logoutDefaultCodexAccount(create)).rejects.toThrow('账号正在登录；先发送 codex-login-cancel default') }
+    finally { release() }
+    expect(created).toBe(false)
+  })
+
+  test('native failures stay errors, and a process that will not close keeps the lease', async () => {
+    const rejected = new Client(); rejected.logoutError = new Error('native logout rejected')
+    await expect(logoutDefaultCodexAccount(() => rejected)).rejects.toThrow('native logout rejected')
+    const ignored = new Client(); ignored.logoutIgnored = true
+    await expect(logoutDefaultCodexAccount(() => ignored)).rejects.toThrow('退出登录后仍显示已登录')
+    expect(isCodexLoginPending(DEFAULT_CODEX_ACCOUNT)).toBe(false)
+    const stuck = new Client(); stuck.closeError = new Error('SIGTERM rejected')
+    await expect(logoutDefaultCodexAccount(() => stuck)).rejects.toThrow('退出登录进程关闭失败：SIGTERM rejected')
+    expect(isCodexLoginPending(DEFAULT_CODEX_ACCOUNT)).toBe(true)
+    stuck.emit('closed', new Error('exited'))
+    expect(isCodexLoginPending(DEFAULT_CODEX_ACCOUNT)).toBe(false)
   })
 })
 

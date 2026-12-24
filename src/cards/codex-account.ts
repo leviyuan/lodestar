@@ -104,8 +104,8 @@ export function codexAccountPanel(view: CodexAccountCardView): object {
       '`codex-account` · 查看当前账号与下次启动策略',
       '`codex-account 备注` · 持久指定账号，下次启动生效',
       '`codex-auto` · 清除指定，下次启动自动选择',
-      '`codex-account-delete 备注` · 删除额外账号',
-    ].join('\n')), muted('备注可用 default 指定设备默认账号；默认账号不可删除。')] })
+      '`codex-account-delete [备注]` · 删除账号；省略备注为默认账号，会退出本机 Codex 登录',
+    ].join('\n')), muted('备注可用 default 指定设备默认账号。')] })
   if (view.hint) elements.push(muted(view.hint))
   if (view.details) elements.push({ tag: 'collapsible_panel', expanded: false,
     header: { title: { tag: 'plain_text', content: '查看详情' } }, elements: [md(diagnosticPreview(view.details, view.total ? 2_000 : 12_000, text))] })

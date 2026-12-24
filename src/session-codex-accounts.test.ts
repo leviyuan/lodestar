@@ -133,7 +133,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'session-codex-account-'))
   mkdirSync(join(root, 'native'))
   store = new CodexAccounts(join(root, 'native'), join(root, 'accounts'), join(root, 'state.json'))
-  for (const key of ['list', 'get', 'find', 'ensure', 'remove', 'selected', 'preferred', 'selectAuto', 'select', 'recordLogin', 'home', 'revision'] as const) {
+  for (const key of ['list', 'get', 'find', 'ensure', 'remove', 'forgetDefaultLogin', 'selected', 'preferred', 'selectAuto', 'select', 'recordLogin', 'home', 'revision'] as const) {
     spies.push(spyOn(codexAccounts, key).mockImplementation((...args: any[]) => (store[key] as any)(...args)))
   }
   previous = listTokenSources(); resetTokenSourceRegistry()
@@ -1062,19 +1062,66 @@ describe('bare Codex account commands', () => {
     expect(sentTexts).toHaveLength(0)
   })
 
-  test('deletion requires a named account and rejects native, unknown, active, and login accounts', async () => {
+  test('deletion without a name signs the device out of the default account and keeps named accounts', async () => {
+    for (const raw of ['codex-account-delete', 'codex-account-delete default', 'codex-account-delete 默认']) {
+      const s = session()
+      const named = store.ensure('工作 订阅')
+      const namedHome = store.prepareHome(named.id)
+      const native = join(store.defaultHome, 'config.toml')
+      store.select('default-group', 'default'); store.select('named-group', named.id)
+      await refreshUsageFromConnection(async () => ({ rateLimits: { primary: { usedPercent: 15, windowDurationMins: 300 } } }), 'default')
+      expect(peekSuccessfulUsage('default')).not.toBeNull()
+      const revision = store.revision('default')
+      const logout = spyOn(loginModule, 'logoutDefaultCodexAccount').mockResolvedValue(undefined)
+      const rebuild = spyOn(builtins, 'buildTokenSourcesFromConfig').mockReturnValue(1)
+      try {
+        expect(await runAndSettle(s, raw, 'owner')).toBe(true)
+        expect(logout).toHaveBeenCalledTimes(1)
+        expect(rebuild).toHaveBeenCalledTimes(1)
+      } finally { logout.mockRestore(); rebuild.mockRestore() }
+      expect(cardViews.at(-1)).toMatchObject({ phase: 'deleted', name: '默认' })
+      expect(cardViews.at(-1)?.message).toContain('已退出本机 Codex 登录')
+      expect(cardViews.at(-1)?.hint).toBe('已清除 1 个群的指定，下次启动自动选号 · codex-login 重新登录默认账号')
+      expect(store.preferred('default-group')).toBeNull()
+      expect(store.preferred('named-group')).toBe(named.id)
+      expect(store.revision('default')).not.toBe(revision)
+      expect(peekUsage('default')).toBeNull()
+      expect(existsSync(native) && existsSync(namedHome)).toBe(true)
+      store.remove(named.id)
+    }
+  })
+
+  test('a default account that could not be signed out keeps its selections and quota', async () => {
+    const s = session()
+    store.select('default-group', 'default')
+    const logout = spyOn(loginModule, 'logoutDefaultCodexAccount').mockRejectedValue(new Error('账号正在使用中；请先结束使用该账号的会话'))
+    try { await runAndSettle(s, 'codex-account-delete', 'owner') } finally { logout.mockRestore() }
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'error', name: '默认', message: '账号正在使用中' })
+    expect(store.preferred('default-group')).toBe('default')
+  })
+
+  test('a signed-out default account is no longer listed next to named accounts', async () => {
+    const native = listTokenSources()[0]!
+    Object.assign(native, { enabled: false, modelCatalogState: { status: 'disabled', updatedAt: 1, error: 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权' } })
+    const only = await accountUsageModule.readAllCodexUsage()
+    expect(only.entries.map(entry => [entry.account.id, entry.usage.state])).toEqual([['default', 'no_credentials']])
+    const named = store.ensure('工作 订阅')
+    expect((await accountUsageModule.readAllCodexUsage()).entries.map(entry => entry.account.id)).toEqual([named.id])
+    const s = session()
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(cardViews.at(-1)?.total?.entries.map(entry => entry.account.id)).toEqual([named.id])
+    store.remove(named.id)
+    // Without named accounts the only row says that nobody is signed in, not that a read is pending.
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(cardViews.at(-1)?.total?.entries.map(entry => [entry.account.id, entry.usage.state])).toEqual([['default', 'no_credentials']])
+  })
+
+  test('deletion rejects unknown, active, and login accounts', async () => {
     const s = session()
     const account = store.ensure('受保护')
-    for (const [raw, message] of [
-      ['codex-account-delete', '请指定'],
-      ['codex-account-delete default', '默认账号'],
-      ['codex-account-delete 默认', '默认账号'],
-      ['codex-account-delete missing', '不存在'],
-    ]) {
-      await runAndSettle(s, raw, 'owner')
-      expect(cardViews.at(-1)?.phase).toBe('error')
-      expect(cardViews.at(-1)?.message).toContain(message)
-    }
+    await runAndSettle(s, 'codex-account-delete missing', 'owner')
+    expect(cardViews.at(-1)?.phase).toBe('error')
+    expect(cardViews.at(-1)?.message).toContain('不存在')
     // A native child can belong to another group or a delegated task, without being this Session's proc.
     const proc = new Proc(); procs.push(proc); bindProcessCodexAccount(proc, account.id)
     await runAndSettle(s, 'codex-account-delete 受保护', 'owner')

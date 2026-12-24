@@ -136,7 +136,7 @@ export async function runCommand(
     const { runCodexAccountCommand } = await import('./session-codex-accounts')
     const command = accountCommand[1].toLowerCase()
     const work = runCodexAccountCommand(s, command, (accountCommand[2] ?? '').trim(), userOpenId, messageId)
-    if (command === 'login' || command === 'reset') backgroundSourceCommand(s, work)
+    if (command === 'login' || command === 'reset' || command === 'account-delete') backgroundSourceCommand(s, work)
     else await work
     return true
   }

@@ -2,18 +2,18 @@ import type { Session } from './session'
 import { createHash } from 'node:crypto'
 import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
-import { boundCodexAccount, codexAccounts, codexAccountInUse } from './codex-accounts'
-import { codexLogins, requireDefaultCodexLogin } from './codex-login'
+import { boundCodexAccount, codexAccounts, codexAccountInUse, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
+import { codexLogins, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
 import { getTokenSource, getTokenSourceForAccount } from './token-source'
 import { buildTokenSourcesFromConfig } from './token-source-builtins'
 import { removeCachedTokenSourceAccount } from './token-source-cache'
-import { aggregateCodexUsage, readAllCodexUsage, readCodexAccountEmails } from './codex-account-usage'
-import { codexAccountScheduler } from './codex-account-scheduler'
+import { aggregateCodexUsage, listedCodexAccounts, readAllCodexUsage, readCodexAccountEmails, type CodexUsageTotal } from './codex-account-usage'
+import { codexAccountScheduler, type CodexAccountCandidate } from './codex-account-scheduler'
 import { codexActivation } from './codex-activation'
 import { CodexAccountCard } from './codex-account-card'
 import { codexAccountCard, type CodexAccountCardView } from './cards/codex-account'
 import { logError } from './log'
-import { consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, type CodexResetOutcome } from './usage'
+import { consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, readUsageForDisplay, type CodexResetOutcome, type UsageSnapshot } from './usage'
 import { tokenSourceUsageAccount } from './account-usage'
 
 const loginReceipts = new Map<string, Promise<void>>()
@@ -52,6 +52,22 @@ async function sendErrorCard(s: Session, error: unknown): Promise<void> {
   if (!await feishu.sendCard(s.chatId, codexAccountCard(errorView(error)), error => { failure = error })) {
     throw new Error(`Codex 错误卡片发送失败\n${formatChatFeishuError(failure)}\n${error instanceof Error ? error.message : error}`)
   }
+}
+
+/** Account panel rows of one scheduling decision. */
+async function scheduledUsage(candidates: CodexAccountCandidate[]): Promise<CodexUsageTotal> {
+  const listed = new Set((await listedCodexAccounts()).map(account => account.id))
+  return aggregateCodexUsage((await Promise.all(candidates.map(async c => {
+    if (!c.usage || !listed.has(c.account.id)) return []
+    let usage: UsageSnapshot = c.usage
+    if (usage.state === 'network' || usage.state === 'rate_limited') usage = peekSuccessfulUsage(c.account.id) ?? usage
+    // The scheduler only knows that no quota is cached; tell a signed-out account from a pending read.
+    if (usage.state === 'network') {
+      const shown = await readUsageForDisplay(c.account.id)
+      if (shown.state === 'no_credentials') usage = shown
+    }
+    return [{ account: c.account, usage, fingerprint: c.identity.startsWith('record:') ? null : c.identity }]
+  }))).flat())
 }
 
 /** A login result and a conversation resume can fail independently. Keep the
@@ -118,7 +134,8 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
 
   const loginProc = s.proc
   let resume: (() => Promise<boolean>) | undefined
-  const name = command === 'login' ? argument || '默认' : command === 'account' || command === 'account-delete' ? argument || undefined : undefined
+  // Like codex-login, codex-account-delete without a name means the device's default account.
+  const name = command === 'login' || command === 'account-delete' ? argument || '默认' : command === 'account' ? argument || undefined : undefined
   const namedLogin = command === 'login' && !!argument.trim() && !['default', '默认'].includes(argument.normalize('NFC').trim().toLowerCase())
   const card = await CodexAccountCard.open(s.chatId, { phase: command === 'login' ? 'connecting' : 'checking', name,
     ...(command === 'login' ? { flow: 'login' as const } : {}),
@@ -126,15 +143,20 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
       : command === 'login' ? '正在获取设备码…' : '正在核对账号…' })
   try {
     if (command === 'account-delete') {
-      if (!argument) throw new Error('请指定要删除的账号；使用 codex-account-delete 备注')
       const account = codexAccounts.find(argument)
       if (loginReceipts.has(account.id)) throw new Error('账号登录或结果更新尚未结束；请先完成或取消登录后重试')
-      const { clearedSelections } = codexAccounts.remove(account.id)
+      const isDefault = account.id === DEFAULT_CODEX_ACCOUNT
+      if (isDefault) await logoutDefaultCodexAccount()
+      const { clearedSelections } = isDefault ? codexAccounts.forgetDefaultLogin() : codexAccounts.remove(account.id)
       removeCachedTokenSourceAccount(getTokenSource('codex-sub'), account.id)
       invalidateCodexUsage(account.id)
+      // The default account is the source itself: rebuild it so its catalog and quota are read again as signed out.
+      if (isDefault) buildTokenSourcesFromConfig()
+      const cleared = clearedSelections ? `已清除 ${clearedSelections} 个群的指定，下次启动自动选号 · ` : ''
       await card.finish({ phase: 'deleted', name: account.name,
-        message: '已删除本地账号记录与独立凭据，共享会话历史保留。',
-        hint: clearedSelections ? `已清除 ${clearedSelections} 个群的指定，下次启动自动选号 · codex-accounts 查看` : 'codex-accounts 查看剩余账号' })
+        message: isDefault ? '已退出本机 Codex 登录，终端里的 codex 也需要重新登录。会话历史、配置和备注账号保留。'
+          : '已删除本地账号记录与独立凭据，共享会话历史保留。',
+        hint: cleared + (isDefault ? 'codex-login 重新登录默认账号' : cleared ? 'codex-accounts 查看' : 'codex-accounts 查看剩余账号') })
       return
     }
     if (command === 'accounts') {
@@ -161,12 +183,7 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
       const decision = model ? await codexAccountScheduler.choose({ model, effort }) : null
       // The scheduler still receives the live failure and must not rank from
       // stale data; only the account panel gets the last successful rows.
-      const total = decision ? aggregateCodexUsage(decision.candidates.flatMap(c => {
-        const stale = c.usage?.state === 'network' || c.usage?.state === 'rate_limited'
-          ? peekSuccessfulUsage(c.account.id) : null
-        const usage = stale ?? c.usage
-        return usage ? [{ account: c.account, usage, fingerprint: c.identity.startsWith('record:') ? null : c.identity }] : []
-      })) : await readAllCodexUsage()
+      const total = decision ? await scheduledUsage(decision.candidates) : await readAllCodexUsage()
       if (catalogError) logError('session-codex-accounts: scheduling MISS', catalogError)
       await card.finish({ phase: 'accounts', total: await readCodexAccountEmails(total),
         ...(liveRelayCodexName(s) === null ? { currentId: accountId } : {}),

@@ -115,12 +115,39 @@ export class CodexAccounts {
     writeJsonStateAtomic(this.stateFile, state)
     return account
   }
+  /** Nothing may be using or signing in to an account whose credentials are about to go. */
+  assertRemovable(id: string): CodexAccount {
+    const account = this.get(id)
+    if (isCodexLoginPending(id)) {
+      throw new Error(`账号正在登录；先发送 codex-login-cancel ${id === DEFAULT_CODEX_ACCOUNT ? 'default' : account.name}`)
+    }
+    if (codexAccountInUse(id, true)) throw new Error('账号正在使用中；请先结束使用该账号的会话或委派任务，额度及模型查询结束后重试')
+    return account
+  }
+  /** Drop every group's explicit choice of an account; those groups return to automatic selection. */
+  private clearSelections(state: AccountState, id: string): number {
+    let cleared = 0
+    for (const [sessionName, selectedId] of Object.entries(state.selections)) {
+      if (selectedId !== id) continue
+      delete state.selections[sessionName]
+      cleared++
+    }
+    return cleared
+  }
+  /** The device was signed out natively (`logoutDefaultCodexAccount`). Its home stays: named accounts share the
+   * history and configuration kept there. A new revision retires everything cached for the old login. */
+  forgetDefaultLogin(): { account: CodexAccount; clearedSelections: number } {
+    this.loginEmails.delete(DEFAULT_CODEX_ACCOUNT)
+    this.defaultLoginRevision = randomUUID()
+    const state = this.read()
+    const clearedSelections = this.clearSelections(state, DEFAULT_CODEX_ACCOUNT)
+    if (clearedSelections) writeJsonStateAtomic(this.stateFile, state)
+    return { account: this.get(DEFAULT_CODEX_ACCOUNT), clearedSelections }
+  }
   /** Remove only a managed account home; recursive removal unlinks shared paths without following them. */
   remove(id: string): { account: CodexAccount; clearedSelections: number } {
-    const account = this.get(id)
-    if (id === DEFAULT_CODEX_ACCOUNT) throw new Error('默认账号由设备原生 Codex 管理，不能用此命令删除')
-    if (isCodexLoginPending(id)) throw new Error(`账号正在登录；先发送 codex-login-cancel ${account.name}`)
-    if (codexAccountInUse(id, true)) throw new Error('账号正在使用中；请先结束使用该账号的会话或委派任务，额度及模型查询结束后重试')
+    if (id === DEFAULT_CODEX_ACCOUNT) throw new Error('默认账号使用设备原生目录，只能退出登录，不能删除目录')
+    const account = this.assertRemovable(id)
     const state = this.read()
     const home = this.home(id)
     let stat
@@ -138,12 +165,7 @@ export class CodexAccounts {
     }
     this.loginEmails.delete(id)
     state.accounts = state.accounts.filter(a => a.id !== id)
-    let clearedSelections = 0
-    for (const [sessionName, selectedId] of Object.entries(state.selections)) {
-      if (selectedId !== id) continue
-      delete state.selections[sessionName]
-      clearedSelections++
-    }
+    const clearedSelections = this.clearSelections(state, id)
     try { writeJsonStateAtomic(this.stateFile, state) }
     catch (error) { throw new Error(`账号文件已移除，但账号记录保存失败；请重试 codex-account-delete ${account.name}；${error}`) }
     return { account, clearedSelections }

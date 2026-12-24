@@ -1,4 +1,4 @@
-import { codexAccounts, type CodexAccount } from './codex-accounts'
+import { codexAccounts, DEFAULT_CODEX_ACCOUNT, type CodexAccount } from './codex-accounts'
 import { readUsageForDisplay, type UsageSnapshot, type UsageWindow } from './usage'
 import { peekCodexAccountEmail } from './codex-account-info'
 import { codexQuotaAccess } from './codex-quota'
@@ -60,9 +60,17 @@ export async function readCodexAccountEmails(total: CodexUsageTotal): Promise<Co
   }) }
 }
 
+/** The accounts shown to the user. Once there are named accounts, a default account that is signed out
+ * (`codex-account-delete` without a name, or a native logout) is no longer listed next to them. */
+export async function listedCodexAccounts(): Promise<CodexAccount[]> {
+  const accounts = codexAccounts.list()
+  if (accounts.length <= 1 || (await readUsageForDisplay(DEFAULT_CODEX_ACCOUNT)).state !== 'no_credentials') return accounts
+  return accounts.filter(account => account.id !== DEFAULT_CODEX_ACCOUNT)
+}
+
 export async function readAllCodexUsage(current?: { id: string; usage: UsageSnapshot }): Promise<CodexUsageTotal> {
   const reads = new Map<string, Promise<UsageSnapshot>>()
-  const entries = await Promise.all(codexAccounts.list().map(async account => {
+  const entries = await Promise.all((await listedCodexAccounts()).map(async account => {
     let fingerprint: string | null = null
     try { fingerprint = codexAccounts.fingerprint(account.id) }
     catch (error) {

@@ -1,7 +1,7 @@
 import { AppServerOnce, invalidateCodexUsage, requestCodexControlWithRetry } from './usage'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 import { observeCodexAccountEmail } from './codex-account-info'
-import { log } from './log'
+import { log, logError } from './log'
 
 export interface CodexLoginClient {
   initialize(name: string): Promise<void>
@@ -44,6 +44,43 @@ export async function requireDefaultCodexLogin(
       failure = new Error([failure?.message, `默认账号检查进程关闭失败：${asError(error).message}`].filter(Boolean).join('；'), { cause: error })
     }
   }
+  if (failure) throw failure
+}
+
+/** Delete the default account: native Codex signs the device out, wherever it keeps the login (file or OS keyring).
+ * An API key is a different kind of login that Lodestar never uses, so it is left alone. */
+export async function logoutDefaultCodexAccount(
+  createClient: (accountId: string) => CodexLoginClient = accountId => new AppServerOnce({ accountId, login: true }),
+): Promise<void> {
+  codexAccounts.assertRemovable(DEFAULT_CODEX_ACCOUNT)
+  // The login lease keeps a new Codex process from starting on credentials that are being removed.
+  const release = reserveCodexLogin(DEFAULT_CODEX_ACCOUNT)
+  let client: CodexLoginClient | undefined
+  let failure: Error | undefined
+  try {
+    client = createClient(DEFAULT_CODEX_ACCOUNT)
+    await client.initialize('lodestar-logout')
+    let current: any
+    // An expired or revoked login can no longer be read, yet it is exactly the one to remove.
+    try { current = await client.request('account/read', { refreshToken: false }) }
+    catch (error) { logError('codex default account read before logout failed', error) }
+    if (current?.account === null) throw new Error('默认账号未登录，无需删除')
+    if (current && current.account?.type !== 'chatgpt') {
+      throw new Error('默认账号不是 ChatGPT 订阅登录，未做改动')
+    }
+    await client.request('account/logout', undefined, 30_000)
+    const after = await client.request('account/read', { refreshToken: false })
+    if (after?.account !== null) throw new Error('默认账号退出登录后仍显示已登录')
+  } catch (error) { failure = asError(error) }
+  if (client) {
+    try { await client.close() }
+    catch (error) {
+      failure = new Error([failure?.message, `退出登录进程关闭失败：${asError(error).message}`].filter(Boolean).join('；'), { cause: error })
+    }
+  }
+  // Never permit a second credential writer while a process that failed to close is still alive.
+  if (client?.isAlive()) client.on('closed', release)
+  else release()
   if (failure) throw failure
 }
 
