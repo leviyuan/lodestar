@@ -30,7 +30,7 @@ function section(card: any, id: string): any {
   return card.body.elements.find((element: any) => element.element_id === id)
 }
 
-/** Every project block of the active-projects section, in display order. */
+/** Every project block of the active-projects section, in display order: the project first, one row per derived session. */
 function blocks(card: any): string[] {
   return section(card, 'console_projects').elements.flatMap((element: any) => element.content.split('\n\n'))
 }
@@ -66,11 +66,12 @@ describe('1:1 read-only panel card', () => {
   test('the panel shows projects with accounts and models, every account quota and the host, without any reader gating', () => {
     const card = p2pConsoleCard({ peers, sysinfo, accountUsages }) as any
     expect(card.header.title.content).toBe('🌟 Lodestar')
-    expect(card.header.subtitle.content).toBe('2 个项目运行中')
+    // One project with its temporary session, and three Agents: both sessions plus the running subagent.
+    expect(card.header.subtitle.content).toBe('1 个项目 · 3 个 Agent 运行中')
     // Only what needs attention becomes a header tag.
     expect(card.header.text_tag_list).toEqual([{ tag: 'text_tag', text: { tag: 'plain_text', content: '工作中 1' }, color: 'blue' }])
     expect(card.header.template).toBe('blue')
-    expect(card.config.summary.content).toBe('Lodestar · 2 个项目运行中 · 工作中 1')
+    expect(card.config.summary.content).toBe('Lodestar · 1 个项目 · 3 个 Agent 运行中 · 工作中 1')
     expect(ids(card)).toEqual(['console_projects', 'console_usage', 'console_host', undefined])
     // Smaller body text and tighter spacing keep the whole overview compact.
     expect(card.body.padding).toBe('8px')
@@ -80,14 +81,16 @@ describe('1:1 read-only panel card', () => {
     expect(projects.padding).toBe('6px')
     expect(projects.vertical_spacing).toBe('4px')
     expect(projects.elements[0].text_size).toBe('notation')
-    expect(projects.header.title.content).toBe('🗂 活跃项目 (2)')
-    // Sorted by name, so a group's temp and wt groups sit next to it; the status dot leads each block
-    // and already says idle/working, so the row carries no status words; the counts and the uptime keep
-    // their own line, and the account shares one line with the model the project actually runs.
-    expect(blocks(card)).toEqual([
-      "⚙️ **`foo`**\n<font color='grey'>🤖1·⏳2 · 已运行 1m</font>\n<font color='grey'>Codex·工作订阅 · gpt-5.2-codex/high</font>",
-      "🟢 **`foo*x`**\n<font color='grey'>Claude·备用账号 · claude-opus-5-5/high</font>",
-    ])
+    expect(projects.header.title.content).toBe('🗂 活跃项目 (1) · 3 个 Agent')
+    // The status dot leads and already says idle/working, so no row carries status words; the project's own
+    // session keeps the counts and the uptime on one line, the account with the model it runs on the next.
+    // The temporary session is one row under the project, not a project of its own.
+    expect(blocks(card)).toEqual([[
+      '⚙️ **`foo`**',
+      "<font color='grey'>🤖1·⏳2 · 已运行 1m</font>",
+      "<font color='grey'>Codex·工作订阅 · gpt-5.2-codex/high</font>",
+      "　· 🟢 `*x` <font color='grey'>Claude·备用账号 · claude-opus-5-5/high</font>",
+    ].join('\n')])
     const usage = section(card, 'console_usage')
     expect(usage.expanded).toBe(true)
     expect(usage.header.title.content).toBe('📊 账号额度')
@@ -99,6 +102,12 @@ describe('1:1 read-only panel card', () => {
     expect(host.header.title.content).toBe('🖥 主机')
     // 硬盘按工作目录所在的磁盘显示占用与剩余。
     expect(host.elements[0].content).toContain('**硬盘**　占用 80% · 剩余 15G')
+    // The service list starts folded: only its count shows until someone opens it.
+    expect(host.elements[0].content).not.toContain('服务')
+    expect(host.elements).toHaveLength(2)
+    expect(host.elements[1]).toMatchObject({ tag: 'collapsible_panel', expanded: false,
+      header: { title: { content: '服务 cc-* / codex-* (1)' } },
+      elements: [{ tag: 'markdown', text_size: 'notation', content: '🟢 `codex-probe-runner` · 已运行 2m' }] })
     expectFooter(card)
     expect(JSON.stringify(card)).not.toContain('当前')
     // The refresh is the panel's only button; nothing on it acts on a project.
@@ -143,26 +152,75 @@ describe('1:1 read-only panel card', () => {
       ['等审批 1', 'orange'], ['工作中 1', 'blue'], ['服务失败 1', 'red'],
     ])
     expect(blocks(card)[0]).toBe("🔐 **`bar`**\n<font color='grey'>已运行 8s</font>")
-    expect(section(card, 'console_host').header.title.content).toBe('🖥 主机')
+    const host = section(card, 'console_host')
+    expect(host.header.title.content).toBe('🖥 主机')
+    // The folded service list names its failures in the title and stays folded.
+    expect(host.elements[1].header.title.content).toBe('服务 cc-* / codex-* (2) · 失败 1')
+    expect(host.elements[1].expanded).toBe(false)
     expect(section(card, 'console_usage').elements[0].content).toBe("<font color='grey'>暂无已配置账号</font>")
   })
 
-  test('a project\'s temp and wt groups stay next to it, even beside other projects sharing its prefix', () => {
+  test('temp and wt sessions are rows of their project, never projects, even beside projects sharing its prefix', () => {
     const names = ['feishu-web*x', 'feishu*btw', 'feishu_v2', 'feishu[wt]*x', 'feishu-web', 'feishu', 'feishu[wt]', 'alpha']
     const card = p2pConsoleCard({ peers: names.map(name => ({ name, status: 'idle' as const })) }) as any
-    const shown = blocks(card).map(block => block.match(/`([^`]+)`/)![1])
-    expect(shown).toHaveLength(names.length)
-    expect(shown[0]).toBe('alpha')
-    // Each project's own groups form one contiguous run, the project itself first.
-    const run = (project: string) => shown.map((name, index) => [name, index] as const)
-      .filter(([name]) => name === project || name.startsWith(`${project}*`) || name.startsWith(`${project}[`))
-      .map(([, index]) => index)
-    for (const [project, size] of [['feishu', 4], ['feishu_v2', 1], ['feishu-web', 2]] as const) {
-      const indexes = run(project)
-      expect(indexes).toHaveLength(size)
-      expect(indexes.at(-1)! - indexes[0]!).toBe(size - 1)
-      expect(shown[indexes[0]!]).toBe(project)
-    }
+    expect(blocks(card)).toEqual([
+      '🟢 **`alpha`**',
+      // The project itself first, then its sessions by name, each on one row with the suffix of its group name.
+      '🟢 **`feishu`**\n　· 🟢 `[wt]`\n　· 🟢 `[wt]*x`\n　· 🟢 `*btw`',
+      '🟢 **`feishu_v2`**',
+      '🟢 **`feishu-web`**\n　· 🟢 `*x`',
+    ])
+    expect(card.header.subtitle.content).toBe('4 个项目 · 8 个 Agent 运行中')
+    expect(section(card, 'console_projects').header.title.content).toBe('🗂 活跃项目 (4) · 8 个 Agent')
+  })
+
+  test('the Agent total counts every session once plus the subagents it still runs', () => {
+    const card = p2pConsoleCard({ peers: [
+      { name: 'foo', status: 'working', workload: { subagents: 2, background: 5 } },
+      { name: 'foo*x', status: 'idle', workload: { subagents: 1, background: null } },
+      { name: 'foo*y', status: 'idle', workload: { subagents: 0, background: 0 } },
+      { name: 'bar', status: 'awaiting_permission' },
+    ] }) as any
+    // Four sessions and three subagents; background processes are not Agents.
+    expect(card.header.subtitle.content).toBe('2 个项目 · 7 个 Agent 运行中')
+    expect(card.config.summary.content).toBe('Lodestar · 2 个项目 · 7 个 Agent 运行中 · 等审批 1 · 工作中 1')
+    // Every counted subagent is shown on the row of the session running it.
+    expect(blocks(card)[1]).toBe([
+      '⚙️ **`foo`**', "<font color='grey'>🤖2·⏳5</font>",
+      "　· 🟢 `*x` <font color='grey'>🤖1·⏳MISS</font>", '　· 🟢 `*y`',
+    ].join('\n'))
+  })
+
+  test('a derived session writes its account and model only when they differ from the project\'s own session', () => {
+    const own = { claudeAccountName: '默认', model: 'claude-opus-5-5', effort: 'max' }
+    const card = p2pConsoleCard({ peers: [
+      { name: 'foo', status: 'idle', uptimeMs: 7_200_000, ...own },
+      { name: 'foo*a', status: 'working', uptimeMs: 60_000, workload: { subagents: 1, background: 1 }, ...own },
+      { name: 'foo*b', status: 'idle', uptimeMs: 60_000, ...own, claudeAccountName: '备用' },
+      { name: 'foo*c', status: 'idle', uptimeMs: 60_000, ...own, effort: 'high' },
+      { name: 'foo*d', status: 'starting' },
+    ] }) as any
+    expect(blocks(card)[0]!.split('\n').slice(3)).toEqual([
+      "　· ⚙️ `*a` <font color='grey'>🤖1·⏳1 · 已运行 1m</font>",
+      "　· 🟢 `*b` <font color='grey'>已运行 1m · Claude·备用 · claude-opus-5-5/max</font>",
+      "　· 🟢 `*c` <font color='grey'>已运行 1m · Claude·默认 · claude-opus-5-5/high</font>",
+      // Unknown is not the same as shared: say so instead of letting it read like the project's.
+      "　· 🚀 `*d` <font color='grey'>账号、模型 MISS</font>",
+    ])
+  })
+
+  test('a project with only derived sessions is a plain heading, without claiming a status for the project itself', () => {
+    const card = p2pConsoleCard({ peers: [
+      { name: 'foo[wt]*x', status: 'working', accountLabel: 'GLM', model: 'glm-5.3', effort: 'high' },
+      { name: 'foo*y', status: 'idle', accountLabel: 'GLM', model: 'glm-5.3', effort: 'high' },
+    ] }) as any
+    // Nothing above them carries the account and model, so each row writes its own.
+    expect(blocks(card)).toEqual([[
+      '📁 **`foo`**',
+      "　· ⚙️ `[wt]*x` <font color='grey'>GLM · glm-5.3/high</font>",
+      "　· 🟢 `*y` <font color='grey'>GLM · glm-5.3/high</font>",
+    ].join('\n')])
+    expect(card.header.subtitle.content).toBe('1 个项目 · 2 个 Agent 运行中')
   })
 
   test('an empty list renders and a lookup note goes first', () => {
@@ -190,7 +248,7 @@ describe('1:1 read-only panel card', () => {
     // 原因完整放进折叠面板，并且按行内文本转义，不注入卡片标签。
     expect(details.elements[0].content).toContain('GLM')
     expect(details.elements[0].content).toContain('upstream &#60;offline&#62;')
-    // 主机读不到服务列表时也只留 MISS，原因折叠。
+    // 主机读不到服务列表时没有可折叠的列表，正文只留 MISS，原因折叠。
     const hostCard = p2pConsoleCard({ peers: [], accountUsages: [], sysinfo: { ...sysinfo, servicesError: 'launchctl MISS' } }) as any
     const host = section(hostCard, 'console_host')
     expect(host.elements[0].content).toContain("<font color='red'>MISS</font>")
@@ -223,7 +281,8 @@ describe('1:1 read-only panel card', () => {
     expect(text).toContain('MISS')
     expect(text).toContain('已省略 24 条额度错误详情')
     expect(text).toContain('DeepSeek')
-    expect(blocks(card)).toHaveLength(2)
+    expect(blocks(card)).toHaveLength(1)
+    expect(blocks(card)[0]).toContain('`*x`')
     expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
   })
 
@@ -237,13 +296,30 @@ describe('1:1 read-only panel card', () => {
       notice: '部分项目已隐藏', chatId: 'oc_panel',
     }) as any
     expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
-    expect(card.header.subtitle.content).toBe('502 个项目运行中')
+    expect(card.header.subtitle.content).toBe('501 个项目 · 503 个 Agent 运行中')
     expect(JSON.stringify(card)).toContain('部分项目已隐藏')
     expect(JSON.stringify(section(card, 'console_usage'))).toContain('已省略 1 项')
     expect(JSON.stringify(section(card, 'console_usage'))).toContain('DeepSeek')
     expect(JSON.stringify(section(card, 'console_host'))).toContain('已省略')
     expect(JSON.stringify(section(card, 'console_projects'))).toContain('已省略')
     expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
+  })
+
+  test('a project with too many sessions keeps itself and the rows that fit, and says how many are left out', () => {
+    const total = 600
+    const card = p2pConsoleCard({ sysinfo, accountUsages, peers: [
+      { name: 'foo', status: 'working', model: 'glm-5.3' },
+      ...Array.from({ length: total }, (_, i) => ({ name: `foo*t${String(i).padStart(3, '0')}`, status: 'idle' as const, model: 'glm-5.3', uptimeMs: 60_000 })),
+      { name: 'zoo', status: 'idle' },
+    ] }) as any
+    expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
+    expect(card.header.subtitle.content).toBe(`2 个项目 · ${total + 2} 个 Agent 运行中`)
+    const text = blocks(card).join('\n')
+    expect(text).toContain('⚙️ **`foo`**')
+    expect(text).toContain('`*t000`')
+    const shown = text.match(/^(?:\S+ \*\*|　· )/gm)!.length
+    expect(shown).toBeGreaterThan(100)
+    expect(text).toContain(`已省略 ${total + 2 - shown} 项`)
   })
 
   test('element ids stay within the Card Kit limit and unique', () => {

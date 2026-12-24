@@ -1,7 +1,8 @@
 /**
  * 单聊（1:1）只读面板：全局总览，以清晰为先。群里的 `hi` 只看本项目，全部项目、主机与全部账号额度都在这里。
- * 标题副标题写运行中的项目数，标签写出等审批、工作中的项目数和挂掉的服务数；活跃项目每个多行，
- * 账号与当前模型同一行，账号额度每个账号一块、每个窗口一行。模板不判断可见性，只渲染调用方给的行，
+ * 标题副标题写运行中的项目数与 Agent 总数（含子 Agent），标签写出等审批、工作中的会话数和挂掉的服务数；
+ * 活跃项目按主项目归并：项目自己的会话多行（账号与当前模型同一行），名下的临时群、WT 群会话各占一行；
+ * 账号额度每个账号一块、每个窗口一行。模板不判断可见性，只渲染调用方给的行，
  * 也不区分读者：谁能拿到这张面板就看到同样的账号、模型、主机和额度。正文用辅助字号、间距收紧，整张卡更紧凑。
  * 唯一的按钮是结尾的「刷新」：只重读这张面板（`p2p_panel_refresh`），不碰任何项目；结果只用飞书 toast 提示，不写在卡上。
  */
@@ -39,57 +40,98 @@ const grey = (text: string): string => `<font color='grey'>${text}</font>`
 /** 面板正文用更小的辅助字号，整张卡更紧凑。 */
 const md = (content: string): object => ({ tag: 'markdown', content, text_size: 'notation' })
 
-/** 多个块合进一个 markdown，块之间空一行；超过上限再开下一个元素。 */
-function blockElements(blocks: string[], perElement: number, budget?: number): object[] {
-  if (budget !== undefined && Number.isFinite(budget)) {
-    // 只省略完整条目，超长的单个账号或模型不能把后面所有条目挤掉。
-    const kept: string[] = []
-    for (const block of blocks) {
-      const bytes = serializedCardBytes(md(block)) + 4
-      if (bytes > budget) continue
-      budget -= bytes
-      kept.push(block)
+/** 一块正文：首段（可以多行）和它下面各占一行的附属行。 */
+interface TextBlock {
+  readonly head: string
+  readonly rows?: readonly string[]
+}
+
+/** 多个块合进一个 markdown，块之间空一行；超过上限再开下一个元素。
+ * 预算不够时只省略完整的首段或附属行（首段放不下就连同附属行一起省略），超长的单个条目不能把后面的挤掉。 */
+function blockElements(blocks: readonly TextBlock[], perElement: number, budget = Infinity): object[] {
+  let omitted = 0
+  const fits = (text: string): boolean => {
+    const bytes = serializedCardBytes(md(text)) + 4
+    if (bytes > budget) {
+      omitted++
+      return false
     }
-    if (kept.length < blocks.length) kept.push(grey(`超出卡片容量，已省略 ${blocks.length - kept.length} 项`))
-    blocks = kept
+    budget -= bytes
+    return true
   }
+  const texts: string[] = []
+  for (const { head, rows = [] } of blocks) {
+    if (fits(head)) texts.push([head, ...rows.filter(fits)].join('\n'))
+    else omitted += rows.length
+  }
+  if (omitted) texts.push(grey(`超出卡片容量，已省略 ${omitted} 项`))
   const elements: object[] = []
-  for (let index = 0; index < blocks.length; index += perElement) {
-    elements.push(md(blocks.slice(index, index + perElement).join('\n\n')))
+  for (let index = 0; index < texts.length; index += perElement) {
+    elements.push(md(texts.slice(index, index + perElement).join('\n\n')))
   }
   return elements
 }
 
-/** 项目按所属主项目、再按名称排序：主群和它的 `名*` 临时群、`名[` wt 群总排在一起，
- * 不会被同前缀的其他项目（`名_v2`、`名-web`）隔开；每次顺序相同。 */
-function byName(a: ConsolePeer, b: ConsolePeer): number {
-  return mainSessionName(a.name).localeCompare(mainSessionName(b.name), 'zh-Hans-CN')
-    || a.name.localeCompare(b.name, 'zh-Hans-CN')
+/** 一个项目：它自己的会话（没在运行或读者看不到时为空），以及名下 `名*…` 临时群、`名[…]` WT 群的会话。 */
+interface ProjectGroup {
+  readonly name: string
+  main?: ConsolePeer
+  readonly derived: ConsolePeer[]
 }
 
-/** 项目一块多行，一行只放一类信息：首行状态圆点打头（各行对齐，一眼扫完），只写项目名——
- * 空闲、工作中、等审批这些状态已经由圆点表达，不再重复文字；其下灰字一行写仍在运行的子 Agent
- * 与后台进程数、运行时长，再一行写实际账号和当前模型。项目名再长也只在首行换行，不会把后面的
- * 计数与账号挤成回绕的长句。 */
-function projectBlock(peer: ConsolePeer): string {
-  const head = `${sessionStatusEmoji(peer.status)} **\`${peer.name}\`**`
-  // 圆点只说明主线程的状态；后台进程和子 Agent 仍在跑时写出数量，读不到后台集合时写 MISS。
-  const workload = sessionWorkloadLabel(peer.workload)
+const byZhName = (a: { name: string }, b: { name: string }): number => a.name.localeCompare(b.name, 'zh-Hans-CN')
+
+/** 会话按所属主项目归并，临时群、WT 群不单独算项目；同前缀的其他项目（`名_v2`、`名-web`）各算各的。
+ * 项目之间、项目名下都按名称排序，每次顺序相同。 */
+function projectGroups(peers: readonly ConsolePeer[]): ProjectGroup[] {
+  const groups = new Map<string, ProjectGroup>()
+  for (const peer of [...peers].sort(byZhName)) {
+    const name = mainSessionName(peer.name)
+    const group: ProjectGroup = groups.get(name) ?? { name, derived: [] }
+    groups.set(name, group)
+    if (peer.name === name && !group.main) group.main = peer
+    else group.derived.push(peer)
+  }
+  return [...groups.values()].sort(byZhName)
+}
+
+/** 圆点只说明主线程的状态；后台进程和子 Agent 仍在跑时写出数量，读不到后台集合时写 MISS。其后接运行时长。 */
+function activityText(peer: ConsolePeer): string {
   const uptime = peer.uptimeMs != null && peer.uptimeMs > 0 ? `已运行 ${fmtUptime(peer.uptimeMs)}` : ''
-  const running = [workload, uptime].filter(Boolean).join(' · ')
+  return [sessionWorkloadLabel(peer.workload), uptime].filter(Boolean).join(' · ')
+}
+
+/** 实际账号和当前模型写在一起，一眼看到这个会话在用谁、跑哪个模型；两项都不知道时为空。 */
+function identityText(peer: ConsolePeer): string {
   // 实际账号：GLM、中转站等来源写来源名（与启动卡同口径，优先），订阅写 `Claude·备注` / `Codex·备注`。
   const account = peer.accountLabel ? escapeInlineMarkdown(peer.accountLabel)
     : peer.claudeAccountName !== undefined ? `Claude·${escapeInlineMarkdown(peer.claudeAccountName)}`
     : peer.codexAccountName !== undefined ? `Codex·${escapeInlineMarkdown(peer.codexAccountName)}`
     : null
-  // 当前模型与账号同一行：一眼看到这个项目在用谁、跑哪个模型。
   const model = peer.model
     ? `${escapeInlineMarkdown(peer.model)}${peer.effort ? `/${escapeInlineMarkdown(peer.effort)}` : ''}`
     : null
-  const identity = [account, model].filter(Boolean).join(' · ') || null
-  return [head, running ? grey(running) : null, identity ? grey(identity) : null]
-    .filter((line): line is string => line !== null)
-    .join('\n')
+  return [account, model].filter(Boolean).join(' · ')
+}
+
+/** 项目自己的会话占几行，一行只放一类信息：首行状态圆点打头（各行对齐，一眼扫完），只写项目名——
+ * 空闲、工作中、等审批这些状态已经由圆点表达，不再重复文字；其下灰字一行写计数与运行时长，再一行写账号和模型。
+ * 项目名再长也只在首行换行，不会把后面的计数与账号挤成回绕的长句。
+ * 只有名下会话时首行仅作分组标题：项目自己的会话可能没在运行，也可能读者看不到，所以不写状态。 */
+function projectHead({ name, main }: ProjectGroup): string {
+  const title = `**\`${name}\`**`
+  if (!main) return `📁 ${title}`
+  const details = [activityText(main), identityText(main)].filter(Boolean).map(grey)
+  return [`${sessionStatusEmoji(main.status)} ${title}`, ...details].join('\n')
+}
+
+/** 名下会话各占一行：状态圆点、群名后缀（`*备注`、`[分支]`）、计数与运行时长。
+ * 账号、模型和项目自己的会话相同时不重复写，不同或无从比较时写全，读不到写 MISS。 */
+function derivedRow(peer: ConsolePeer, { name, main }: ProjectGroup): string {
+  const identity = identityText(peer)
+  const shared = main !== undefined && identity === identityText(main)
+  const details = [activityText(peer), shared ? '' : identity || '账号、模型 MISS'].filter(Boolean).join(' · ')
+  return `　· ${sessionStatusEmoji(peer.status)} \`${peer.name.slice(name.length) || name}\`${details ? ` ${grey(details)}` : ''}`
 }
 
 function section(elementId: string, title: string, elements: object[]): object {
@@ -101,15 +143,15 @@ function section(elementId: string, title: string, elements: object[]): object {
   }
 }
 
-function projectsSection(peers: ConsolePeer[], budget?: number): object {
-  const blocks = [...peers].sort(byName).map(peer => projectBlock(peer))
-  return section(ELEMENTS.consoleProjects, `🗂 活跃项目 (${peers.length})`,
+function projectsSection(groups: ProjectGroup[], agents: number, budget?: number): object {
+  const blocks = groups.map(group => ({ head: projectHead(group), rows: group.derived.map(peer => derivedRow(peer, group)) }))
+  return section(ELEMENTS.consoleProjects, `🗂 活跃项目 (${groups.length})${agents ? ` · ${agents} 个 Agent` : ''}`,
     blocks.length ? blockElements(blocks, PROJECTS_PER_MARKDOWN, budget) : [md(grey('暂无运行中的项目'))])
 }
 
 function usageSection(rows: AccountUsage[] | undefined, budget?: number): object {
   const elements: object[] = rows === undefined ? [md('加载中…')]
-    : rows.length ? blockElements(rows.map(accountUsageBlock), ACCOUNTS_PER_MARKDOWN, budget)
+    : rows.length ? blockElements(rows.map(row => ({ head: accountUsageBlock(row) })), ACCOUNTS_PER_MARKDOWN, budget)
     : [md(grey('暂无已配置账号'))]
   // 失败账号行内只留 MISS，原因收进默认折叠的错误详情，长错误不挤坏版面。
   const failures = (rows ?? []).flatMap(row => {
@@ -145,14 +187,17 @@ function footerElement(chatId?: string): object {
   }
 }
 
-/** 单聊（1:1）只读面板：没有会话名和全局当前模型，唯一的按钮是结尾的刷新；每个项目的账号行带它的当前模型。 */
+/** 单聊（1:1）只读面板：没有会话名和全局当前模型，唯一的按钮是结尾的刷新；账号与当前模型写在各会话自己的行里。 */
 export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   const count = (status: ConsolePeer['status']) => opts.peers.filter(peer => peer.status === status).length
   const awaiting = count('awaiting_permission')
   const working = count('working')
   const failed = failedServiceCount(opts.sysinfo)
-  const subtitle = opts.peers.length ? `${opts.peers.length} 个项目运行中` : ''
-  // 标题标签只写要留意的：等审批、工作中的项目数与挂掉的服务数（飞书最多显示 3 个）。
+  const groups = projectGroups(opts.peers)
+  // 每个会话自己算一个 Agent，再加上它正在跑的子 Agent（正文里的 🤖）。
+  const agents = opts.peers.reduce((sum, peer) => sum + 1 + (peer.workload?.subagents ?? 0), 0)
+  const subtitle = groups.length ? `${groups.length} 个项目 · ${agents} 个 Agent 运行中` : ''
+  // 标题标签只写要留意的：等审批、工作中的会话数与挂掉的服务数（飞书最多显示 3 个）。
   const tags = [
     ...(awaiting ? [{ text: `等审批 ${awaiting}`, color: 'orange' }] : []),
     ...(working ? [{ text: `工作中 ${working}`, color: 'blue' }] : []),
@@ -180,7 +225,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
       ],
     },
   })
-  let projects = projectsSection(opts.peers)
+  let projects = projectsSection(groups, agents)
   let usage = usageSection(opts.accountUsages)
   let host = consoleHostElement(opts.sysinfo)
   const full = card(projects, usage, host)
@@ -199,7 +244,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   const usageBudget = Math.max(Math.floor(free / 2), free - serializedCardBytes(projects))
   if (serializedCardBytes(usage) > usageBudget) usage = usageSection(opts.accountUsages, usageBudget)
   if (serializedCardBytes(card(projects, usage, host)) > CARD_JSON_SAFE_BYTES) {
-    projects = projectsSection(opts.peers, free - serializedCardBytes(usage))
+    projects = projectsSection(groups, agents, free - serializedCardBytes(usage))
   }
   return card(projects, usage, host)
 }

@@ -128,23 +128,30 @@ function harness(opts: {
 
 const EMPTY_PROJECTS = "<font color='grey'>暂无运行中的项目</font>"
 
-/** Project blocks as displayed: sorted by name, one fact per line, blank-line separated. */
+/** Project blocks as displayed: sorted by name, blank-line separated, a project's temp and wt sessions on rows below it. */
 function rows(card: any): string[] {
   const projects = card.body.elements.find((element: any) => element.element_id === 'console_projects')
   return projects.elements.flatMap((element: any) => element.content === EMPTY_PROJECTS ? [] : element.content.split('\n\n'))
 }
 
+/** Every listed session in display order: a project's own block, then the rows of its temp and wt sessions,
+ * whose names are the project's plus the suffix shown. A 📁 heading is no session of its own. */
 function names(card: any): string[] {
-  return rows(card).map(row => row.match(/`([^`]+)`/)![1])
+  return rows(card).flatMap(block => {
+    const [head, ...lines] = block.split('\n')
+    const project = head!.match(/`([^`]+)`/)![1]!
+    const derived = lines.filter(line => line.startsWith('　· ')).map(line => project + line.match(/`([^`]+)`/)![1]!)
+    return head!.startsWith('📁') ? derived : [project, ...derived]
+  })
 }
 
-/** The panel lists projects by their main project, then by name, so a group's temp and wt groups sit next to it. */
+/** The panel lists sessions by their main project, then by name: the project first, its temp and wt sessions below. */
 function byName(names: string[]): string[] {
   return [...names].sort((a, b) => mainSessionName(a).localeCompare(mainSessionName(b), 'zh-Hans-CN')
     || a.localeCompare(b, 'zh-Hans-CN'))
 }
 
-/** One project block: the status dot and the name first, then the running counts with the uptime, then the account. */
+/** A project's own session: the status dot and the name first, then the running counts with the uptime, then the account. */
 const row = (name: string, ...details: string[]) => [
   `🟢 **\`${name}\`**`,
   ...details.map(line => `<font color='grey'>${line}</font>`),
@@ -274,9 +281,11 @@ describe('1:1 panel builder', () => {
     const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
 
     expect(names(card)).toEqual(byName(['foo', 'foo*x', 'foo[b]', 'foo[b]*x', 'my_proj', 'member-only']))
-    // The project and its temp and wt groups stay together.
-    expect(names(card).slice(0, 4).every(name => name.startsWith('foo'))).toBe(true)
-    expect(rows(card)[0]).toBe(row('foo', '已运行 2m', 'Codex·工作订阅'))
+    // Its temp and wt sessions are rows of the project, so six sessions make three projects.
+    expect(rows(card)).toHaveLength(3)
+    expect(rows(card)[0]!.startsWith(`${row('foo', '已运行 2m', 'Codex·工作订阅')}\n　· 🟢 \``)).toBe(true)
+    expect(rows(card)[0]!.split('\n')).toHaveLength(6)
+    expect(card.header.subtitle.content).toBe('3 个项目 · 6 个 Agent 运行中')
     expect(rows(card).find(block => block.includes('member-only'))).toContain('Codex·备用')
     // Membership is only asked for the sessions ownership did not already cover.
     expect(h.memberChecks).toEqual([

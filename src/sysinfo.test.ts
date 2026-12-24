@@ -6,7 +6,7 @@ import {
   launchdLastActiveMs, parseLaunchctlList, parseLaunchdJobDetail, parseMacMemory, parseProcessElapsed, readDiskFor,
   readMacMemory, readMacServices, readWorkDirDisk, sysinfoFs,
 } from './sysinfo'
-import { consoleHostContent, consoleHostElement } from './cards/console'
+import { consoleHostContent, consoleHostElement, consoleServicesContent } from './cards/console'
 
 const vmStat = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                10000.
@@ -126,7 +126,7 @@ describe('macOS host snapshot', () => {
       expect(result.services[0]).toMatchObject({ active: 'active', stateAgoSec: null })
       expect(result.services[0]!.error).toBeTruthy()
       expect(result.services[1]!.error).toBeUndefined()
-      const content = consoleHostContent({ cpu: null, mem: null, disks: [], services: result.services, servicesError: null })
+      const content = consoleServicesContent(result.services)
       expect(content).toContain('运行时长 MISS')
       expect(content).toContain('cc-scheduled')
       expect(content).not.toContain('已运行 0')
@@ -142,25 +142,31 @@ describe('macOS host snapshot', () => {
     })
     const snapshot = { cpu: null, mem: null, disks: [], services: result.services, servicesError: null }
     const host = consoleHostElement(snapshot) as any
-    const content: string = host.elements[0].content
-    expect(content.split('\n').slice(4)).toEqual([
-      '　· 🟢 `cc-alpha-dev` · 运行时长 MISS',
-      '　· 🟢 `cc-beta-dev` · 运行时长 MISS',
-      '　· ⚪ `cc-idle` · 上次活跃 MISS · 退出码 0',
-      '　· 🟢 `codex-gamma-run` · 运行时长 MISS',
+    // Load, memory and disk stay in the body; the services fold away under their count, the reasons below them.
+    const [body, services, errors] = host.elements
+    expect(host.elements).toHaveLength(3)
+    expect(body.content).toBe('**负载**　MISS\n**内存**　MISS\n**硬盘**　MISS')
+    expect(services.expanded).toBe(false)
+    expect(services.header.title.content).toBe('服务 cc-* / codex-* (4)')
+    const content: string = services.elements[0].content
+    expect(content.split('\n')).toEqual([
+      '🟢 `cc-alpha-dev` · 运行时长 MISS',
+      '🟢 `cc-beta-dev` · 运行时长 MISS',
+      '⚪ `cc-idle` · 上次活跃 MISS · 退出码 0',
+      '🟢 `codex-gamma-run` · 运行时长 MISS',
     ])
     expect(content).not.toContain('Command failed')
     expect(content).not.toContain('<x>')
-    expect(host.elements).toHaveLength(2)
-    expect(host.elements[1].expanded).toBe(false)
-    expect(host.elements[1].header.title.content).toBe('⚠️ 主机读取失败')
+    expect(errors.expanded).toBe(false)
+    expect(errors.header.title.content).toBe('⚠️ 主机读取失败')
     // The user decided the raw reason stays visible: folded, on one line, escaped and written once.
-    expect(host.elements[1].elements[0].content).toBe('运行时长：Command failed: /bin/ps -p 101,102,103 -o pid=,etime= '
+    expect(errors.elements[0].content).toBe('运行时长：Command failed: /bin/ps -p 101,102,103 -o pid=,etime= '
       + 'ps: illegal option -- &#60;x&#62; usage: ps &#91;-AaCcEefhjlMmrSTvwXx&#93;')
-    // Together with an unreadable service list, each reason is still listed once.
+    // Together with an unreadable service list, each reason is still listed once and there is no list to fold.
     const both = consoleHostElement({ ...snapshot, servicesError: 'launchctl <denied>' }) as any
+    expect(both.elements).toHaveLength(2)
     expect(both.elements[1].elements[0].content)
-      .toBe(`服务列表：launchctl &#60;denied&#62;\n\n${host.elements[1].elements[0].content}`)
+      .toBe(`服务列表：launchctl &#60;denied&#62;\n\n${errors.elements[0].content}`)
   })
 
   test('host panel does not mistake unavailable launchd timestamps for never started', async () => {
@@ -169,17 +175,26 @@ describe('macOS host snapshot', () => {
       cpu: { cores: 8, load1: 1.5, load5: 2, load15: 2.5 },
       mem: parseMacMemory(vmStat, 16 * 1024 ** 3), disks: [], services, servicesError: error,
     }
-    const content = consoleHostContent(snapshot)
+    const body = consoleHostContent(snapshot)
     // The raw 1m/5m/15m averages stay as the system reports them, with the core count for scale.
-    expect(content).toContain('**负载**　1.50 / 2.00 / 2.50 (8核)')
-    expect(content).toContain('37%')
+    expect(body).toContain('**负载**　1.50 / 2.00 / 2.50 (8核)')
+    expect(body).toContain('37%')
+    expect(body).not.toContain('服务')
+    const content = consoleServicesContent(services)
     // The dot and 已运行 / 已停 / 已挂 already carry running, stopped and failed: no repeated English state.
     expect(content).toContain('🟢 `cc-running` · 已运行 2m')
     expect(content).toContain('⚪ `cc-scheduled` · 上次活跃 MISS · 退出码 0')
     expect(content).toContain('❌ `codex-failed` · 上次活跃 MISS · 退出码 1')
     expect(content).not.toMatch(/ · (active|inactive|failed) · /)
-    // The section title is just the section name; load, memory and services live in the body.
-    expect((consoleHostElement(snapshot) as any).header.title.content).toBe('🖥 主机')
+    // The section title is just the section name; load, memory and disk live in the body, and the folded
+    // service list carries its own count and failures.
+    const host = consoleHostElement(snapshot) as any
+    expect(host.expanded).toBe(true)
+    expect(host.header.title.content).toBe('🖥 主机')
+    expect(host.elements).toHaveLength(2)
+    expect(host.elements[1]).toMatchObject({ tag: 'collapsible_panel', expanded: false,
+      header: { title: { content: `服务 cc-* / codex-* (${services.length}) · 失败 ${services.filter(s => s.active === 'failed').length}` } },
+      elements: [{ content }] })
     expect(content).toContain('退出码 1')
     expect(content).toContain('终止信号 15')
     expect(content).not.toContain('从未启动')
@@ -192,7 +207,11 @@ describe('macOS host snapshot', () => {
     expect(unreadable.elements[1].expanded).toBe(false)
     expect(unreadable.elements[1].header.title.content).toBe('⚠️ 主机读取失败')
     expect(unreadable.elements[1].elements[0].content).toBe('服务列表：launchctl MISS')
-    expect(consoleHostContent({ ...snapshot, services: [{ ...services[1]!, hasStarted: false }] })).toContain('从未启动')
+    expect(consoleServicesContent([{ ...services[1]!, hasStarted: false }])).toContain('从未启动')
+    // No matching service: one line in the body, nothing to fold.
+    const none = consoleHostElement({ ...snapshot, services: [] }) as any
+    expect(none.elements).toHaveLength(1)
+    expect(none.elements[0].content).toContain('**服务** cc-* / codex-*　_无_')
   })
 
   test('launchd job definitions expose the log paths launchd writes, with escapes kept intact', () => {
@@ -243,7 +262,7 @@ describe('macOS host snapshot', () => {
     expect(Math.round(hourly.lastActiveAgoSec!)).toBe(120)
     // 没配日志就没有证据:保持 MISS,也不据此说从未启动。
     expect(result.services.find(s => s.name === 'cc-plain')).toMatchObject({ lastActiveAgoSec: null, hasStarted: null })
-    const content = consoleHostContent({ cpu: null, mem: null, disks: [], services: result.services, servicesError: null })
+    const content = consoleServicesContent(result.services)
     expect(content).toContain('⚪ `cc-hourly` · 上次活跃 2m前 · 退出码 0')
     expect(content).toContain('⚪ `cc-plain` · 上次活跃 MISS · 退出码 0')
     expect(content).not.toContain('从未启动')
@@ -282,16 +301,16 @@ describe('macOS host snapshot', () => {
   })
 
   test('service rows lead with the state duration and print the English state only when nothing else says it', () => {
-    const row = (service: object) => consoleHostContent({ cpu: null, mem: null, disks: [], servicesError: null,
-      services: [{ name: 'cc-x', sub: '', lastActiveAgoSec: null, stateAgoSec: null, ...service } as any] }).split('\n').at(-1)
+    const row = (service: object) => consoleServicesContent(
+      [{ name: 'cc-x', sub: '', lastActiveAgoSec: null, stateAgoSec: null, ...service } as any])
     expect(row({ active: 'inactive', stateAgoSec: 120, lastActiveAgoSec: 4000, lastExitStatus: 0 }))
-      .toBe('　· ⚪ `cc-x` · 已停 2m · 上次活跃 1.1h前 · 退出码 0')
+      .toBe('⚪ `cc-x` · 已停 2m · 上次活跃 1.1h前 · 退出码 0')
     expect(row({ active: 'failed', stateAgoSec: 40, hasStarted: false, lastExitStatus: 1 }))
-      .toBe('　· ❌ `cc-x` · 已挂 40s · 从未启动 · 退出码 1')
-    expect(row({ active: 'activating', stateAgoSec: 3 })).toBe('　· 🚀 `cc-x` · activating · 已 3s')
+      .toBe('❌ `cc-x` · 已挂 40s · 从未启动 · 退出码 1')
+    expect(row({ active: 'activating', stateAgoSec: 3 })).toBe('🚀 `cc-x` · activating · 已 3s')
     // A running job whose runtime is unreadable shows MISS, not "active"; the reason is folded below.
-    expect(row({ active: 'active', error: 'ps 未返回该进程' })).toBe('　· 🟢 `cc-x` · 运行时长 MISS')
-    expect(row({ active: 'active' })).toBe('　· 🟢 `cc-x` · active')
+    expect(row({ active: 'active', error: 'ps 未返回该进程' })).toBe('🟢 `cc-x` · 运行时长 MISS')
+    expect(row({ active: 'active' })).toBe('🟢 `cc-x` · active')
   })
 })
 
@@ -342,7 +361,7 @@ describe('paths on an unreachable network volume', () => {
     expect(Date.now() - started).toBeLessThan(2_000)
     expect(statCalls).toEqual([log])
     expect(result.services[0]).toMatchObject({ name: 'cc-hourly', lastActiveAgoSec: null, hasStarted: null })
-    expect(consoleHostContent({ cpu: null, mem: null, disks: [], services: result.services, servicesError: null }))
+    expect(consoleServicesContent(result.services))
       .toContain('⚪ `cc-hourly` · 上次活跃 MISS · 退出码 0')
   })
 

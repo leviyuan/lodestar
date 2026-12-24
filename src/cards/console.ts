@@ -259,16 +259,21 @@ function loadLine(cpu: CpuInfo): string {
   return `**负载**　${load1.toFixed(2)} / ${load5.toFixed(2)} / ${load15.toFixed(2)} (${cores}核)`
 }
 
-/** 默认折叠的错误详情：错误文本再长也不挤坏版面，需要时再展开。 */
-export function errorDetailsElement(title: string, lines: string[]): object {
+/** 默认折叠的小面板：平时只占一行标题，需要时再展开。 */
+function foldedElement(title: string, content: string): object {
   return {
     tag: 'collapsible_panel',
     expanded: false,
-    header: { title: { tag: 'plain_text', content: `⚠️ ${title}` }, background_color: 'grey-50' },
+    header: { title: { tag: 'plain_text', content: title }, background_color: 'grey-50' },
     border: { color: 'grey-100', corner_radius: '6px' },
     padding: '6px',
-    elements: [{ tag: 'markdown', text_size: 'notation', content: lines.join('\n\n') }],
+    elements: [{ tag: 'markdown', text_size: 'notation', content }],
   }
+}
+
+/** 默认折叠的错误详情：错误文本再长也不挤坏版面。 */
+export function errorDetailsElement(title: string, lines: string[]): object {
+  return foldedElement(`⚠️ ${title}`, lines.join('\n\n'))
 }
 
 /** 主机区要折叠的错误：服务列表整体读不到、服务运行时长读不到时把原因（转义后）收起来；
@@ -291,6 +296,7 @@ function diskLine(disks: SysInfo['disks']): string {
   return `**硬盘**　占用 ${Math.round(disk.percent)}% · 剩余 ${fmtBytes(disk.availBytes)}`
 }
 
+/** 主机区正文：负载、内存、硬盘各一行。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
 export function consoleHostContent(sysinfo?: SysInfo): string {
   if (!sysinfo) {
     return [
@@ -315,44 +321,55 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
     lines.push(`**服务** ${SERVICE_LABEL}　<font color='red'>MISS</font>`)
   } else if (sysinfo.services.length === 0) {
     lines.push(`**服务** ${SERVICE_LABEL}　_无_`)
-  } else {
-    lines.push(`**服务** ${SERVICE_LABEL} (${sysinfo.services.length})`)
-    for (const s of sysinfo.services) {
-      const dot = SERVICE_STATUS_EMOJI[s.active] ?? '·'
-      const lastActive = s.lastActiveAgoSec
-      const stateAge = s.stateAgoSec
-      // 运行、停止、失败已由圆点和「已运行 / 已停 / 已挂」表达，不再重复英文状态；其余状态照写。
-      const parts: string[] = []
-      if (s.active === 'active') {
-        if (stateAge != null) parts.push(`已运行 ${fmtUptime(stateAge * 1000)}`)
-      } else if (s.active === 'inactive' || s.active === 'failed') {
-        if (stateAge != null) {
-          const verb = s.active === 'failed' ? '已挂' : '已停'
-          parts.push(`${verb} ${fmtUptime(stateAge * 1000)}`)
-        }
-        if (lastActive != null) {
-          parts.push(`上次活跃 ${fmtUptime(lastActive * 1000)}前`)
-        } else if (s.hasStarted === false) {
-          parts.push('从未启动')
-        } else {
-          parts.push('上次活跃 MISS')
-        }
-      } else {
-        parts.push(s.active)
-        if (stateAge != null) parts.push(`已 ${fmtUptime(stateAge * 1000)}`)
-      }
-      // 只有什么都不写时才退回英文状态；运行时长读不到时写明 MISS。
-      if (!parts.length && !s.error) parts.push(s.active)
-      if (s.active !== 'active' && s.lastExitStatus !== undefined) {
-        parts.push(s.lastExitStatus < 0 ? `终止信号 ${-s.lastExitStatus}` : `退出码 ${s.lastExitStatus}`)
-      }
-      // 行内只留 MISS：原因可能多行、含尖括号，转义后收进默认折叠的「主机读取失败」。
-      if (s.error) parts.push('运行时长 MISS')
-      lines.push(`　· ${dot} \`${s.name}\` · ${parts.join(' · ')}`)
-    }
   }
 
   return lines.join('\n')
+}
+
+/** 服务列表，一个服务一行。 */
+export function consoleServicesContent(services: SysInfo['services']): string {
+  return services.map(s => {
+    const dot = SERVICE_STATUS_EMOJI[s.active] ?? '·'
+    const lastActive = s.lastActiveAgoSec
+    const stateAge = s.stateAgoSec
+    // 运行、停止、失败已由圆点和「已运行 / 已停 / 已挂」表达，不再重复英文状态；其余状态照写。
+    const parts: string[] = []
+    if (s.active === 'active') {
+      if (stateAge != null) parts.push(`已运行 ${fmtUptime(stateAge * 1000)}`)
+    } else if (s.active === 'inactive' || s.active === 'failed') {
+      if (stateAge != null) {
+        const verb = s.active === 'failed' ? '已挂' : '已停'
+        parts.push(`${verb} ${fmtUptime(stateAge * 1000)}`)
+      }
+      if (lastActive != null) {
+        parts.push(`上次活跃 ${fmtUptime(lastActive * 1000)}前`)
+      } else if (s.hasStarted === false) {
+        parts.push('从未启动')
+      } else {
+        parts.push('上次活跃 MISS')
+      }
+    } else {
+      parts.push(s.active)
+      if (stateAge != null) parts.push(`已 ${fmtUptime(stateAge * 1000)}`)
+    }
+    // 只有什么都不写时才退回英文状态；运行时长读不到时写明 MISS。
+    if (!parts.length && !s.error) parts.push(s.active)
+    if (s.active !== 'active' && s.lastExitStatus !== undefined) {
+      parts.push(s.lastExitStatus < 0 ? `终止信号 ${-s.lastExitStatus}` : `退出码 ${s.lastExitStatus}`)
+    }
+    // 行内只留 MISS：原因可能多行、含尖括号，转义后收进默认折叠的「主机读取失败」。
+    if (s.error) parts.push('运行时长 MISS')
+    return `${dot} \`${s.name}\` · ${parts.join(' · ')}`
+  }).join('\n')
+}
+
+/** 服务列表默认折叠，标题写总数；有挂掉的服务时标题直接写出数量，不用展开才知道。 */
+function servicesElement(sysinfo: SysInfo): object {
+  const failed = failedServiceCount(sysinfo)
+  return foldedElement(
+    `服务 ${SERVICE_LABEL} (${sysinfo.services.length})${failed ? ` · 失败 ${failed}` : ''}`,
+    consoleServicesContent(sysinfo.services),
+  )
 }
 
 /** 群里 hi 的本项目信息，一项一行：状态（紧跟子 Agent 与后台进程数、运行时长）、Agent 与模型、进程实际使用的账号。 */
@@ -388,7 +405,7 @@ export function consoleProjectElement(
   }
 }
 
-/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、硬盘和服务数都在正文里。 */
+/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、硬盘在正文里，服务列表另收进默认折叠的面板。 */
 export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.consoleHost): object {
   return {
     tag: 'collapsible_panel',
@@ -406,6 +423,7 @@ export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.conso
     expanded: true,
     elements: [
       { tag: 'markdown', text_size: 'notation', content: consoleHostContent(sysinfo) },
+      ...(sysinfo && !sysinfo.servicesError && sysinfo.services.length ? [servicesElement(sysinfo)] : []),
       ...(hostErrorDetails(sysinfo).length ? [errorDetailsElement('主机读取失败', hostErrorDetails(sysinfo))] : []),
     ],
   }

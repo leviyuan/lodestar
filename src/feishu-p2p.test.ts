@@ -182,7 +182,8 @@ test('after a rename, a same-named cached group cannot borrow the old project na
 
     assert.equal(projects(await buildP2pPanelCard(REQ, deps(feishu.boundChatIdForSession))), none)
     // With the cache guess the requester's group would anchor and expose the old project's groups.
-    assert.match(projects(await buildP2pPanelCard(REQ, deps(feishu.chatIdForSession))), /foo\\*fix/)
+    // The old project then heads its own temp group's row.
+    assert.match(projects(await buildP2pPanelCard(REQ, deps(feishu.chatIdForSession))), /\`foo\`[^]*\`\\*fix\`/)
 
     // Bound again to the real group, the requester's same-named group still does not count.
     feishu.bindSessionToChat('foo', 'oc_real_foo')
