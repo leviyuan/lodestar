@@ -99,6 +99,54 @@ describe('outbound send markers', () => {
     }
   })
 
+  test('a marker inside a fenced code block is an example, not a delivery', () => {
+    const example = '[[send: /tmp/example.png]]'
+    for (const text of [
+      `\`\`\`\n${example}\n\`\`\``,
+      `写法：\n\`\`\`text\n- 单独一行 \`${example}\`\n\`\`\`\n后文`,
+      `~~~\n\`\`\`\n${example}\n~~~`,
+      `\`\`\`\`md\n\`\`\`\n${example}\n\`\`\`\n\`\`\`\``,
+      `\`\`\`\n${example}`,
+    ]) expect(extractSendMarkerPaths(text)).toEqual([])
+    // 围栏之外照常交付：围栏前后、行内反引号（提示词就是这样写的）、一行写完的三反引号。
+    expect(extractSendMarkerPaths([
+      '[[send: /tmp/a.png]]', '```', example, '```',
+      '`[[send: /tmp/b.png]]` [[send: /tmp/c.png]]', '```[[send: /tmp/d.png]]```', '[[send: /tmp/e.png]]',
+    ].join('\n'))).toEqual(['/tmp/a.png', '/tmp/b.png', '/tmp/c.png', '/tmp/d.png', '/tmp/e.png'])
+  })
+
+  test('a streamed reply skips the same fenced markers as the whole text, wherever it is split', () => {
+    let seed = 11
+    const random = () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31
+    const lines = ['```', '```text', '````', '~~~', 'text', '', '[[send: /q]]', '`[[send: /q]]`', '```[[send: /q]]```', '```[[send: /q]]']
+    let skipped = 0
+    for (let i = 0; i < 5_000; i++) {
+      const full = Array.from({ length: 1 + Math.floor(random() * 10) }, () => lines[Math.floor(random() * lines.length)]).join('\n')
+      let acc = ''
+      let offset = 0
+      const incremental: string[] = []
+      for (let pos = 0; pos < full.length;) {
+        const step = 1 + Math.floor(random() * 9)
+        acc += full.slice(pos, pos + step)
+        pos += step
+        const res = scanSendMarkerPaths(acc, offset)
+        offset = res.nextOffset
+        incremental.push(...res.paths)
+      }
+      const whole = extractSendMarkerPaths(full)
+      expect(incremental).toEqual(whole)
+      if (whole.length < full.split('[[send:').length - 1) skipped++
+    }
+    expect(skipped).toBeGreaterThan(1_000)
+  })
+
+  test('a long reply full of fenced and delivered markers is scanned in linear time', () => {
+    const text = '```\n[[send: /tmp/example.png]]\n```\n[[send: /tmp/real.png]] [[send: /tmp/more.png]]\n'.repeat(5_000)
+    const started = performance.now()
+    expect(extractSendMarkerPaths(text)).toHaveLength(10_000)
+    expect(performance.now() - started).toBeLessThan(500)
+  })
+
   test('incrementally scans streamed deltas, firing immediately on closing ]] without re-emitting earlier markers', () => {
     const chunks = [
       'Here is your code:\n[[send: /tmp/card-share-qr',

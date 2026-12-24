@@ -19,21 +19,35 @@ export function openMarkerTail(text: string): string {
   return tail
 }
 
+/** 去掉围栏代码块里的标记：那里是在讲解或引用，不执行。`start` 是标记所在行的行首，按位置递增，与代码区各走一遍。
+ * 只看更早一行开始的围栏：行内代码不跨行，不算；这些行都已写完，所以流式扫描与全文扫描的结论一致。 */
+function outsideFences<T extends { start: number }>(text: string, markers: T[]): T[] {
+  if (!markers.length || (!text.includes('```') && !text.includes('~~~'))) return markers
+  const ranges = findMarkdownCodeRanges(text)
+  let next = 0
+  return markers.filter(({ start }) => {
+    while (next < ranges.length && ranges[next]!.end <= start) next++
+    return !(next < ranges.length && ranges[next]!.start < start)
+  })
+}
+
 export interface SendMarkerScan {
   paths: string[]
   nextOffset: number
 }
 
 /** Incrementally scans `text` from `startOffset` for complete single-line `[[send: …]]` markers,
- * matching `/\[\[send:([^\n]*?)\]\]/g` linearly. Returns newly completed marker paths and the safe
- * resume offset so streamed deltas trigger each complete marker once, immediately upon `]]`. */
+ * matching `/\[\[send:([^\n]*?)\]\]/g` linearly, except those inside a fenced code block. Returns newly
+ * completed marker paths and the safe resume offset so streamed deltas trigger each complete marker
+ * once, immediately upon `]]`. */
 export function scanSendMarkerPaths(text: string, startOffset = 0): SendMarkerScan {
   const offset = Math.max(0, Math.min(startOffset, text.length))
-  const paths: string[] = []
+  const markers: Array<{ start: number; path: string }> = []
   // Next `]]` and line break after the current marker; markers only move forward, so each of
   // these is searched past its last answer and the text is scanned once.
   let close = -2
   let lineEnd = -2
+  let lineStart = 0
   let lastEnd = offset
   for (let start = text.indexOf(SEND_MARKER, offset); start >= 0;) {
     const body = start + SEND_MARKER.length
@@ -42,22 +56,27 @@ export function scanSendMarkerPaths(text: string, startOffset = 0): SendMarkerSc
     if (lineEnd < body) {
       lineEnd = text.indexOf('\n', body)
       if (lineEnd < 0) lineEnd = text.length
+      lineStart = text.lastIndexOf('\n', start) + 1
     }
     if (close > lineEnd) {
       start = text.indexOf(SEND_MARKER, start + 1)
       continue
     }
     const path = text.slice(body, close).trim()
-    if (path) paths.push(path)
+    if (path) markers.push({ start: lineStart, path })
     lastEnd = close + 2
     start = text.indexOf(SEND_MARKER, lastEnd)
   }
   // Single-line markers never cross `\n`; any unclosed prefix before the last `\n` can never match.
   const lastLineStart = text.lastIndexOf('\n') + 1
-  return { paths, nextOffset: Math.max(lastEnd, lastLineStart) }
+  return {
+    paths: outsideFences(text, markers).map(marker => marker.path),
+    nextOffset: Math.max(lastEnd, lastLineStart),
+  }
 }
 
-/** Paths of `[[send: …]]` markers, matched exactly as `/\[\[send:([^\n]*?)\]\]/g` and trimmed. */
+/** Trimmed paths of the `[[send: …]]` markers outside fenced code blocks, otherwise matched exactly as
+ * `/\[\[send:([^\n]*?)\]\]/g`. */
 export function extractSendMarkerPaths(text: string): string[] {
   return scanSendMarkerPaths(text, 0).paths
 }
@@ -85,14 +104,7 @@ function notifyTags(text: string): Array<{ start: number; end: number; text: str
     if (body) tags.push({ start, end: start + line.length, text: body })
     start += line.length + 1
   }
-  if (!tags.length) return tags
-  // 围栏从更早的行开始；行内代码不跨行，只可能是标签自己的反引号。两边都按位置递增，各走一遍。
-  const ranges = findMarkdownCodeRanges(text)
-  let next = 0
-  return tags.filter(tag => {
-    while (next < ranges.length && ranges[next]!.end <= tag.start) next++
-    return !(next < ranges.length && ranges[next]!.start < tag.start)
-  })
+  return outsideFences(text, tags)
 }
 
 /** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 10 个字截断。没有为 undefined。 */

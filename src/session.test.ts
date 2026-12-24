@@ -1180,6 +1180,31 @@ describe('Session automatic file delivery', () => {
     }
   })
 
+  test('a marker shown in a fenced code block is not delivered, and does not hold back the real one for the same file', async () => {
+    const session = new Session('fenced-send-example', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-fenced-send') as any
+    session.selectedProvider = 'claude'
+    session.proc = proc
+    session.wireProc(proc)
+    const turn = turnState('card_fenced_send')
+    turn.provider = 'claude'
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const report = localFile('fenced-report.txt', 1024)
+    try {
+      proc.emit('assistant_text', { text: `写法如下：\n\`\`\`text\n[[send: ${report}`, parentToolUseId: null })
+      proc.emit('assistant_text', { text: ']]\n```\n', parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([])
+      proc.emit('assistant_text', { text: `文件在这里：\n[[send: ${report}]]`, parentToolUseId: null })
+      expect(sentLocalFiles).toEqual([['chat_id', report]])
+      expect(sentTexts).toEqual([])
+    } finally {
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(turn.cardId)
+      session.dispose()
+    }
+  })
+
   test('cardless background fallback turn dispatches complete [[send: ...]] immediately without waiting for turn result', async () => {
     const session = new Session('cardless-immediate-send', 'chat_id') as any
     const proc = new FakeAgentProc('agy', 'agy-cardless') as any
