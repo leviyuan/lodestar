@@ -74,7 +74,8 @@ async function npm(label: string, command: string[]): Promise<void> {
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
   put(join(root, `${label}.log`), `${stdout}\n${stderr}`)
   assert.equal(code, 0, `${label} 失败；详见 ${join(root, `${label}.log`)}`)
-  assert.ok(stdout.includes('node scripts/postinstall.cjs'), `${label} 未执行实际 postinstall`)
+  // npm 12 把执行提示改到 stderr（`npm notice run …`）；被拦截的脚本也会列出命令，不能只找命令文本。
+  assert.match(`${stdout}\n${stderr}`, /^(?:>|npm notice run) node scripts\/postinstall\.cjs/m, `${label} 未执行实际 postinstall`)
   console.log(`${label}：通过`)
 }
 
