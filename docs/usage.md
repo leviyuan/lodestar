@@ -286,7 +286,7 @@ Agent 用 `[[send: /abs/path]]` 交付本地文件。**单文件不超过 30 MB 
 
 Lodestar 自己的配置文件（`config.toml`，或 `LODESTAR_CONFIG` 指定的文件，内含飞书应用密钥与中转站 Key）不会被交付：标记指向它（包括指向它的软链接）时，群里提示 `❌ 不交付 Lodestar 配置文件（含飞书与中转站密钥）`。这只防止误发，不是安全边界：Agent 有 shell，本就能读取并打印配置。数据目录、daemon 日志等其他路径照常交付。
 
-Codex、Claude Code、DSH 和 Antigravity CLI 使用统一的飞书通道插件约定（Antigravity CLI 经 ACP 追加到系统提示，新建与续接的会话都带上）：按需读取附件、检查文件后输出交付标记，以及为 shell 命令提供中文摘要。交付方式由通道插件管理，不需要 Agent 查询配置或调用上传接口，也无需额外安装 Skill。交付标记是提交请求，实际结果以附件、交付卡及错误提示为准。
+Codex、Claude Code、DSH 和 Antigravity CLI 使用统一的飞书通道插件约定（Antigravity CLI 经 ACP 追加到系统提示，新建与续接的会话都带上）：按需读取附件、检查文件后输出交付标记、需要澄清时用各自的提问工具向用户提问，以及为 shell 命令提供中文摘要。交付方式由通道插件管理，不需要 Agent 查询配置或调用上传接口，也无需额外安装 Skill。交付标记是提交请求，实际结果以附件、交付卡及错误提示为准。
 
 安装或更新时会自动删除旧 `lodestar-files` Skill 在 Codex、Claude、Antigravity CLI（`~/.gemini/config/skills`）和共享插件目录中的受管副本；新版 daemon 启动时也会清理。清理沿用本机数据目录设置，失败会明确报错；显式设置 `LODESTAR_DISABLE_SKILL_SYNC=1` 时保留手工管理的 Skill。
 

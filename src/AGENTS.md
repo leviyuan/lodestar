@@ -121,7 +121,7 @@
 - 委派历史索引和父子关系不能按缓存数量删除；仅淘汰已完成、已落盘且进程退出的旧正文缓存。`status` 按原 artifact 读取完整正文，读取失败报错（启动加载时读不出正文的 run 照常登记、按未加载处理，不阻断构造；已登记清理或已过 30 天的正文缺失显示「已清理」）；续接以原生 session 及恢复来源关系查最新参数，任务访问和取消仍按当前归属隔离。
 - 父 run 取消、Session stop/kill/restart 和 daemon shutdown 在首次 await 前关闭新建入口、吊销 capability，并递归回收后代进程。`/agents` 请求在读请求体之前鉴权，读完请求体及中转站 test/configure 的外部探测之后（configure 在写盘前）按同一 capability 与会话取消代次重新核对，期间被吊销或会话已停止则 403 拒绝，不新建任务、不回填、不改配置。停机期间开卡失败的 run 不阻断停机，仍关闭全部对话；开卡失败即使失败通知发不出去，也保留原始错误。
 - Skill 内容由 `managed-skills.ts` 同源同步至 Codex/Claude standalone 目录、已初始化的 Antigravity CLI 目录（`~/.gemini/config/skills`）和 Claude 本地插件。排除 user settings 的主会话显式加载插件，不能为发现 Skill 混入 user env。
-- 文件交付约定仅由 `instructions.ts` 注入会话，不生成或安装独立 Skill。npm 安装/更新与 daemon 启动共用 `managed-skill-cleanup.cjs` 清理旧 `lodestar-files` 的 Codex、Claude、Antigravity CLI 和共享插件副本；`data-dir.cjs` 与 `paths.ts` 共用跨平台/自定义数据目录解析，清理失败明确报错。安装清理使用随包的 CommonJS 源文件，不依赖预先构建、配置或 Agent。`channelInstructions()` 在主 Agent 启动时提供统一的飞书通道插件约定：附件读取、文件交付标记、shell 摘要，以及无需额外处理飞书事务。Codex、Claude、DSH 与两种交付方式共用中文原文，不再注入大小限制、提问工具、生图、管理命令或交付实现说明。交付层继续执行大小限制；委派 Agent 仍只返回路径给调用方。
+- 文件交付约定仅由 `instructions.ts` 注入会话，不生成或安装独立 Skill。npm 安装/更新与 daemon 启动共用 `managed-skill-cleanup.cjs` 清理旧 `lodestar-files` 的 Codex、Claude、Antigravity CLI 和共享插件副本；`data-dir.cjs` 与 `paths.ts` 共用跨平台/自定义数据目录解析，清理失败明确报错。安装清理使用随包的 CommonJS 源文件，不依赖预先构建、配置或 Agent。`channelInstructions(provider)` 在主 Agent 启动时提供统一的飞书通道插件约定：附件读取、文件交付标记、提问、shell 摘要，以及无需额外处理飞书事务。提问约定为「当你有问题需要澄清时，使用 … 工具向用户提问」，按后端写明各自的提问工具（Claude `AskUserQuestion`、Codex `request_user_input`、DSH `ask_user_question`、Antigravity `ask_question`，后三者另写明不要把多选题写成文本），排在 shell 摘要之前；其余四项各后端与两种交付方式共用中文原文，不注入大小限制、生图、管理命令或交付实现说明。交付层继续执行大小限制；委派 Agent 不带这份约定，仍只返回路径给调用方。
 
 ## 卡片与持久化
 

@@ -24,7 +24,7 @@ export function worktreeSessionDir(s: Session): string {
 }
 
 export function spawnDeveloperInstructions(s: Session): string {
-  const base = channelInstructions()
+  const base = channelInstructions(s.currentProvider())
   const extra = worktreeExtraInstruction(s)
   return extra ? `${base}\n${extra}` : base
 }

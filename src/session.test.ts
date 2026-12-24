@@ -3266,17 +3266,19 @@ describe('Session provider switching', () => {
   })
   afterAll(() => resetTokenSourceRegistry())
 
-  test('uses the same channel instructions across backends', () => {
+  test('uses the channel instructions with each backend\'s question tool', () => {
     const session = new Session('probe', 'chat_id') as any
 
-    for (const provider of ['codex', 'claude', 'dsh']) {
+    for (const provider of ['codex', 'claude', 'dsh', 'agy'] as const) {
       session.selectedProvider = provider
-      expect(session.spawnDeveloperInstructions()).toBe(channelInstructions())
+      expect(session.spawnDeveloperInstructions()).toBe(channelInstructions(provider))
     }
+    expect(channelInstructions('codex')).not.toBe(channelInstructions('claude'))
 
     session.selectedProvider = 'claude'
     session.selectedTokenSourceId = 'claude-sub'
-    expect(session.spawnDeveloperInstructions()).toBe(channelInstructions())
+    expect(session.spawnDeveloperInstructions()).toBe(channelInstructions('claude'))
+    expect(session.spawnDeveloperInstructions()).toContain('AskUserQuestion')
     session.dispose()
   })
 
