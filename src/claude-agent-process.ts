@@ -137,6 +137,8 @@ export interface ClaudeSpawnOpts extends Omit<SpawnOpts, 'effort'> {
   validateAccount?: (account: AccountInfo) => void | Promise<void>
   /** Native account/model/usage probes cannot submit user turns or own a writer lease. */
   controlOnly?: boolean
+  /** 只问一句话（起群名备注）：不给工具、不读设置与 MCP、关掉思考、不留会话记录，`appendSystemPrompt` 就是全部系统提示。 */
+  textOnly?: boolean
   /** 该进程 spawn 时绑定的 token source id;stopIdleMismatchedProcess 据此判跨 source 重启。 */
   tokenSourceId?: string | null
   /** Start Claude Code through this wrapper (reclaude) instead of directly. */
@@ -792,7 +794,8 @@ export class ClaudeAgentProcess extends EventEmitter {
     if (!this.alive || this.abortController.signal.aborted) return
     const model = resolveClaudeSdkModel(this.opts.model)
     const profile = this.opts.profile
-    const settingSources = this.opts.settingSources ?? settingSourcesFromProfile(profile)
+    const textOnly = this.opts.textOnly === true
+    const settingSources = textOnly ? [] : this.opts.settingSources ?? settingSourcesFromProfile(profile)
     const managedSkillOptions = claudeManagedSkillOptions(
       settingSources,
       this.opts.managedSkillPluginPath,
@@ -801,11 +804,11 @@ export class ClaudeAgentProcess extends EventEmitter {
     const disallowedTools = [
       ...(this.opts.allowUserInput === false ? ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] : []),
     ]
-    const strictMcpConfig = profile?.strictMcp === true
+    const strictMcpConfig = textOnly || profile?.strictMcp === true
     // Default true (CLI parity): discover <cwd>/.mcp.json like bare `claude`.
     // readProjectMcpServers returns undefined when no .mcp.json is present, so
     // this is a no-op for projects without one. Opt out: load_project_mcp = "false".
-    const mcpServers = profile?.loadProjectMcp !== false ? readProjectMcpServers(this.opts.workDir) : undefined
+    const mcpServers = !textOnly && profile?.loadProjectMcp !== false ? readProjectMcpServers(this.opts.workDir) : undefined
     try {
       const executable = resolveClaudeExecutableConfig()
       const baseEnv: Record<string, string | undefined> = scrubAgentHostEnv({ ...(process.env as Record<string, string>), PATH: buildClaudeSpawnPath(),
@@ -815,7 +818,7 @@ export class ClaudeAgentProcess extends EventEmitter {
         configDir: env.CLAUDE_CONFIG_DIR ?? '',
         projectDirName: env.CLAUDE_CODE_PROJECT_DIR_NAME ?? '',
       }
-      if (!this.opts.controlOnly) {
+      if (!this.opts.controlOnly && !textOnly) {
         this.nativeSessionId = this.opts.resumeSessionId && !this.opts.forkSession ? this.opts.resumeSessionId : randomUUID()
         this.sessionLease = acquireClaudeSessionLease({
           historyRoot: join((env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')).normalize('NFC'), 'projects'),
@@ -844,8 +847,9 @@ export class ClaudeAgentProcess extends EventEmitter {
           // 子进程环境中的 unset 阻止发送 effort，不能只省略选项（CLI 会补 high）。
           effort: (this.opts.effort === 'default' ? 'high' : this.opts.effort) as EffortLevel,
           resume: this.opts.resumeSessionId,
-          ...(!this.opts.controlOnly && (!this.opts.resumeSessionId || this.opts.forkSession)
-            ? { sessionId: this.nativeSessionId! } : {}),
+          ...(this.nativeSessionId && (!this.opts.resumeSessionId || this.opts.forkSession)
+            ? { sessionId: this.nativeSessionId } : {}),
+          ...(textOnly ? { thinking: { type: 'disabled' as const }, persistSession: false } : {}),
           ...(this.opts.resumeSessionAt ? { resumeSessionAt: this.opts.resumeSessionAt } : {}),
           ...(this.opts.forkSession ? { forkSession: true } : {}),
           ...(executable.pathToClaudeCodeExecutable
@@ -861,7 +865,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           settingSources: [...settingSources] as SettingSource[],
           ...(this.opts.settings ? { settings: this.opts.settings } : {}),
           ...managedSkillOptions,
-          tools: toolsOption,
+          tools: textOnly ? [] : toolsOption,
           ...(disallowedTools.length ? { disallowedTools } : {}),
           ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
           ...(mcpServers ? { mcpServers } : {}),
@@ -870,7 +874,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           },
           canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
           includePartialMessages: false,
-          systemPrompt: {
+          systemPrompt: textOnly ? this.opts.appendSystemPrompt ?? '' : {
             type: 'preset',
             preset: 'claude_code',
             // Native prompt snapshots otherwise keep an earlier host's append

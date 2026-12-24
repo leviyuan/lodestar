@@ -398,7 +398,7 @@ describe('daemon wiring for same-name groups', () => {
       "if (!await chatBinding.admit(chatId, sessionName, message.message_type === 'text' ? String(contentObjForDebug.text ?? '') : '')) return",
     )
     expect(guard).toBeGreaterThan(at(/^const sessionName = feishu\.sanitizeSessionName\(groupName\)$/))
-    for (const pattern of [/sessionFor\(/, /recordUserMessage\(/, /runCommand\(/, /downloadAttachment\(/, /onUserMessage\(/]) {
+    for (const pattern of [/sessionFor\(/, /recordUserMessage\(/, /runCommand\(/, /downloadAttachment\(/, /acceptGroupMessage\(/]) {
       expect(at(pattern)).toBeGreaterThan(guard)
     }
     // Only the runtime writes the binding: no message rebinds a name directly any more.

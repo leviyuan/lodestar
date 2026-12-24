@@ -22,6 +22,8 @@ export interface DshSpawnOptions {
   launch?: ConversationLaunch
   developerInstructions?: string
   allowUserInput?: boolean
+  /** 只问一句话（起群名备注）：不给任何工具。 */
+  textOnly?: boolean
   profile?: ProjectProfile
   managedSkillPluginPath?: string
   hostEnv?: Record<string, string | undefined>
@@ -142,7 +144,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
         launch: this.opts.launch ?? { kind: 'fresh' },
         developerInstructions: this.opts.developerInstructions ?? '',
         allowUserInput: this.opts.allowUserInput !== false,
-        ...(this.opts.profile?.tools ? { allowedTools: this.opts.profile.tools.split(',').map(t => {
+        ...(this.opts.textOnly ? { allowedTools: [] } : this.opts.profile?.tools ? { allowedTools: this.opts.profile.tools.split(',').map(t => {
           const name = t.trim(); return Object.keys(toolAliases).find(key => toolAliases[key] === name) ?? name
         }) } : {}),
       })

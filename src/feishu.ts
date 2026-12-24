@@ -44,6 +44,7 @@ import {
 import { formatLogDiagnostic, log, logDiagnostic, logError, type NoticeType } from './log'
 import { attachmentDir } from './attachments'
 import { sessionActivity } from './session-activity'
+import { setAutoBtw } from './auto-btw'
 import { sync as spawnSync } from 'cross-spawn'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { scrubAgentHostEnv } from './agent-env'
@@ -1087,6 +1088,7 @@ export function clearSessionConversationState(sessionName: string, chatIdHint?: 
     // The activity store is a separate file; drop the chat timestamp before
     // the map writes so a permanently deleted conversation leaves no residue.
     if (activityChatId) sessionActivity.forget(activityChatId)
+    setAutoBtw(sessionName, false)
     saveSessionChatMapChecked()
     saveSessionResumeMapChecked()
     saveSessionModelMapChecked()
@@ -2073,6 +2075,50 @@ export async function sendTextRaw(chatId: string, text: string): Promise<string 
       }, { recovery })
     } catch { return null } // withFeishuRetry logs the final error.
   })
+}
+
+/** 把一条消息原样转发到另一个群（机器人须在两边）。飞书明确拒绝（类型不能转发、已撤回、防泄密群）时立即返回 null。 */
+async function forwardMessage(messageId: string, chatId: string, onFailure: (error: unknown) => void): Promise<string | null> {
+  return withChatMessageOrder(chatId, async () => {
+    const recovery = new FeishuRecoveryWindow(20_000, 2)
+    // 重试沿用同一个 uuid，由飞书去重，不会转发两次。
+    const query = `receive_id_type=chat_id&uuid=${randomUUID()}`
+    try {
+      return await withFeishuRetry('forwardMessage', async () => {
+        const token = await getTenantToken(recovery)
+        await waitForMessageSlot(chatId, recovery)
+        const json = await fetchFeishuJson(`${OPEN_API_BASE}/im/v1/messages/${encodeURIComponent(messageId)}/forward?${query}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ receive_id: chatId }),
+          signal: AbortSignal.timeout(recovery.timeoutMs(RAW_FETCH_TIMEOUT_MS)),
+        }, 'forwardMessage')
+        const id = json.data?.message_id
+        if (!isFeishuPathId(id)) throw new Error('forwardMessage message_id MISS')
+        return id as string
+      }, { recovery })
+    } catch (error) {
+      onFailure(error)
+      return null
+    } // withFeishuRetry logs the final error.
+  })
+}
+
+/** 自动 BTW：新群的第一条消息是需求原文。逐条原样转发，图片和文件也在；有一条转发不了就改发原文文字和附件名。 */
+export async function postRequirement(
+  chatId: string, { text, files, messageIds }: { text: string; files: readonly string[]; messageIds: readonly string[] },
+): Promise<void> {
+  let failure: unknown
+  let forwarded = messageIds.length > 0
+  for (const id of messageIds) {
+    if (await forwardMessage(id, chatId, error => { failure = error })) continue
+    forwarded = false
+    break
+  }
+  // 附件存盘时在原文件名前加了「时间戳-UUID-」（`downloadAttachment`）。
+  const original = [...files.map(file => `[附件] ${basename(file).replace(/^\d+-[0-9a-f-]{36}-/, '')}`), text].filter(Boolean).join('\n')
+  if (forwarded || await sendText(chatId, original, error => { failure = error })) return
+  throw new Error(`需求原文没有发到新群：${failure instanceof Error ? failure.message : String(failure)}`)
 }
 
 // ── Reactions ──────────────────────────────────────────────────────────

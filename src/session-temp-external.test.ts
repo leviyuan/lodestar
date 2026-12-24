@@ -505,6 +505,7 @@ describe('bye in an external temp group through the real runtime transaction', (
       isRunning: () => false,
       applyConversationRouting: () => {},
       start: async () => true,
+      onUserMessage: async () => {},
       startForked: async () => true,
       backendLabel: () => 'Codex',
       stop: async () => { events.push('stop') },
@@ -527,6 +528,7 @@ describe('bye in an external temp group through the real runtime transaction', (
       registerTempSessionLease: () => {},
       hasTempSessionLease: () => true,
       replaceTurnAnchors: () => {},
+      postRequirement: async () => {},
       log: () => {},
     })
     h.session.opts.onDisbandTempSession = runtime.disbandTempSession

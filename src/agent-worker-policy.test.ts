@@ -36,6 +36,29 @@ test('the Claude SDK retains native delegation while enforcing the invocation in
   ])
 })
 
+test('a text-only Claude question carries no tools, settings, thinking or session record', () => {
+  const captured = runIsolated(`
+    import { mock } from 'bun:test'
+    const captured = []
+    mock.module('@anthropic-ai/claude-agent-sdk', () => ({
+      query: ({ options }) => {
+        captured.push({ tools: options.tools, settingSources: options.settingSources, strictMcpConfig: options.strictMcpConfig,
+          mcpServers: options.mcpServers ?? null, thinking: options.thinking, persistSession: options.persistSession,
+          sessionId: options.sessionId ?? null, systemPrompt: options.systemPrompt })
+        return { async *[Symbol.asyncIterator]() {}, close() {} }
+      },
+    }))
+    const { ClaudeAgentProcess } = await import('./src/claude-agent-process')
+    const proc = new ClaudeAgentProcess({ workDir: process.cwd(), effort: 'low', appendSystemPrompt: 'name it', textOnly: true })
+    const closed = new Promise(resolve => proc.once('exit', resolve))
+    proc.sendInitialize()
+    await closed
+    console.log(JSON.stringify(captured))
+  `)
+  expect(captured).toEqual([{ tools: [], settingSources: [], strictMcpConfig: true, mcpServers: null,
+    thinking: { type: 'disabled' }, persistSession: false, sessionId: null, systemPrompt: 'name it' }])
+})
+
 test('new and resumed workers use caller-owned delivery and binding-specific input policy across all backends', () => {
   const captured = runIsolated(`
     import { mock } from 'bun:test'

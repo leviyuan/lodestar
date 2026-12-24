@@ -1375,3 +1375,34 @@ test('real SDK token lookup preserves HTTP 200 diagnostics and retries only the 
     assert.equal(creates, 1)
   `)
 })
+
+test('an auto BTW requirement is forwarded message by message, and falls back to its text at once when refused', async () => {
+  await runIsolated(`
+    const requests = [], texts = []
+    let refuse = () => false
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) return Response.json({ code: 0, tenant_access_token: 't' })
+      requests.push([String(url).replace(/uuid=[0-9a-f-]{36}$/, 'uuid=U'), init.method, init.body])
+      return refuse(String(url)) ? Response.json({ code: 230027, msg: 'forward refused' }) : Response.json({ code: 0, data: { message_id: 'om_new' } })
+    }
+    feishu.client.im.message.create = async ({ params, data }) => {
+      texts.push([data.receive_id, data.msg_type, JSON.parse(data.content).text])
+      return { code: 0, data: { message_id: 'om_text' } }
+    }
+    const first = { text: '登录页要点两次', files: ['/tmp/private/1766590000000-3f2504e0-4f89-41d3-9a0c-0305e82c3301-截图.png'], messageIds: ['om_a', 'om_b'] }
+    await feishu.postRequirement('oc_new', first)
+    assert.deepEqual(requests, ['om_a', 'om_b'].map(id => [
+      feishu.OPEN_API_BASE + '/im/v1/messages/' + id + '/forward?receive_id_type=chat_id&uuid=U', 'POST', '{"receive_id":"oc_new"}']))
+    assert.deepEqual(texts, [])
+
+    requests.length = delays.length = 0
+    refuse = url => url.includes('/om_a/')
+    await feishu.postRequirement('oc_new', first)
+    assert.equal(requests.length, 1)
+    assert.deepEqual(delays, [])
+    assert.deepEqual(texts, [['oc_new', 'text', '[附件] 截图.png\\n登录页要点两次']])
+
+    feishu.client.im.message.create = async () => ({ code: 230002, msg: 'bot not in chat' })
+    await assert.rejects(feishu.postRequirement('oc_new', first), /需求原文没有发到新群：.*bot not in chat/)
+  `)
+})

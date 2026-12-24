@@ -28,6 +28,10 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { diagnosticIdLabel, messageOf } from './session-util'
 import { newGroupFields, type NewGroupFields } from './session-group-owner'
+import type { TempFirstMessage } from './temp-session-runtime'
+import { setAutoBtw } from './auto-btw'
+import { suggestBtwNote } from './btw-note'
+import { inlineCodeSpan } from './markdown-code'
 import { claudeSessionAccount } from './claude-session-accounts'
 import { AGY_FORK_UNSUPPORTED } from './agy-process'
 
@@ -579,6 +583,13 @@ async function reportToParentGroup(s: Session, message: string): Promise<void> {
   if (!sentId) await feishu.sendTextRaw(parentChatId, `❌ ${s.sessionName}: ${body}\n${formatChatFeishuError(failure)}`)
 }
 
+/** 开 BTW 群的前提；不满足时在本群说明并返回 false。 */
+async function btwAvailable(s: Session, userOpenId: string): Promise<boolean> {
+  if (!userOpenId) { await tempNoticeFailure(s, baseSessionName(s), '找不到发起人，无法建临时群。'); return false }
+  if (!s.opts.onCreateTempSession) { await tempNoticeFailure(s, baseSessionName(s), '临时群能力未就绪（daemon 未注入回调）。'); return false }
+  return true
+}
+
 export async function runBtwCommand(
   s: Session,
   userOpenId: string,
@@ -587,8 +598,7 @@ export async function runBtwCommand(
 ): Promise<void> {
   const baseName = baseSessionName(s)
   const normalizedRole = feishu.normalizeTempRole(role)
-  if (!userOpenId) { await tempNoticeFailure(s, baseName, '找不到发起人，无法建临时群。'); return }
-  if (!s.opts.onCreateTempSession) { await tempNoticeFailure(s, baseName, '临时群能力未就绪（daemon 未注入回调）。'); return }
+  if (!await btwAvailable(s, userOpenId)) return
   if (role.trim() && !normalizedRole) {
     await tempNoticeFailure(s, baseName, 'btw 备注至少需要一个中文、字母或数字字符；空格等会写成 _。不带备注时使用时间后缀。')
     return
@@ -602,13 +612,75 @@ export async function runBtwCommand(
     await tempNoticeFailure(s, baseName, messageOf(error))
     return
   }
+  try { await openBtwGroup(s, { chatName, reuse, userOpenId, requester }) }
+  finally { if (!reuse) releaseTempChatName(chatName) }
+}
+
+const autoBtwShutdown = new AbortController()
+/** 停机：还在起名的不再开群，在卡片上说明消息没有处理；已经在建群的照常走完。 */
+export function stopAutoBtw(): void { autoBtwShutdown.abort(new Error('Lodestar 正在重启')) }
+
+/** 自动 BTW：把 `btw 备注` 和「到新群里提需求」并成一步。备注由来源里最便宜的模型起，起不出来改用时间后缀；
+ * 总是开新群，同名加 -2，不并进已有的群。 */
+export async function runAutoBtw(
+  s: Session, firstMessage: TempFirstMessage, userOpenId: string, requester: RequesterTenant = INTERNAL_REQUESTER,
+): Promise<void> {
+  if (!await btwAvailable(s, userOpenId)) return
+  const baseName = baseSessionName(s)
+  // 起名只看文字，不含合并消息里的附件标记；只有图片或文件时没有可看的，直接用时间后缀。
+  const words = firstMessage.text.replace(/\[file: [^\]\n]*\]/g, ' ').replace(/\s+/g, ' ').trim()
+  // 连发几条时，靠这一行看出哪张卡对应哪条消息。
+  const excerpt = [...words].slice(0, 40).join('')
+  let body = `🚩 ${inlineCodeSpan(words ? excerpt === words ? words : `${excerpt}…` : '图片或文件')}`
+  const noticeId = await sendTempNotice(s, { chatName: `${baseName}*…`, state: 'creating', backendLabel: s.backendLabel(), body },
+    `🚀 正在为这条消息开群 · ${s.backendLabel()}`)
+  let note = ''
+  if (words) {
+    try { note = await suggestBtwNote(s.conversationRouting(), words, autoBtwShutdown.signal) }
+    catch (error) {
+      if (autoBtwShutdown.signal.aborted) {
+        await tempNoticeFailure(s, baseName, `${body}\nLodestar 正在重启，这条消息还没有处理，请稍后重发。`, noticeId)
+        return
+      }
+      logError('session-temp: btw note failed', error)
+      body += `\n⚠️ 备注没起出来，用时间代替：${redactMemberIds(messageOf(error))}`
+    }
+  }
+  const chatName = reserveTempChatName(baseName, note)
+  try { await openBtwGroup(s, { chatName, reuse: false, userOpenId, requester, auto: { noticeId, firstMessage, body } }) }
+  finally { releaseTempChatName(chatName) }
+}
+
+/** `btw on` / `btw off`：只影响本群，立即生效。 */
+export async function runAutoBtwSwitch(s: Session, on: boolean): Promise<void> {
+  if (on && feishu.tempProjectName(s.sessionName)) {
+    await feishu.sendText(s.chatId, '⚪ 临时群里不能打开自动 BTW，请到项目群里发 btw on。')
+    return
+  }
+  setAutoBtw(s.sessionName, on)
+  await feishu.sendText(s.chatId, on
+    ? '✅ 自动 BTW 已打开：本群之后的每条消息都会单独开一个 BTW 群处理。命令仍在本群执行；要在本群直接对话，先发 btw off。'
+    : '✅ 自动 BTW 已关闭：本群的消息由本群的 Agent 处理。')
+}
+
+interface OpenBtwGroupOptions {
+  chatName: string
+  /** 同名群已存在时加入它，而不是报错。 */
+  reuse: boolean
+  userOpenId: string
+  requester: RequesterTenant
+  auto?: { noticeId: string | null; firstMessage: TempFirstMessage; body: string }
+}
+
+async function openBtwGroup(s: Session, { chatName, reuse, userOpenId, requester, auto }: OpenBtwGroupOptions): Promise<void> {
+  const fail = (message: string, noticeId?: string | null) =>
+    tempNoticeFailure(s, chatName, auto ? `${auto.body}\n${message}\n这条消息还没有处理。` : message, noticeId)
   if (chatName.length > feishu.SESSION_NAME_MAX) {
-    if (!reuse) releaseTempChatName(chatName)
-    await tempNoticeFailure(s, chatName, `群名太长（${chatName.length} > ${feishu.SESSION_NAME_MAX}），请换一个更短的备注。`)
+    await fail(`群名太长（${chatName.length} > ${feishu.SESSION_NAME_MAX}），请换一个更短的备注。`, auto?.noticeId)
     return
   }
   // 「创建中」和后续结果共用同一张卡：拿到 message id 后原地更新，不追加第二张。
-  const noticeId = await sendTempNotice(
+  const noticeId = auto ? auto.noticeId : await sendTempNotice(
     s,
     { chatName, state: 'creating', backendLabel: s.backendLabel() },
     reuse ? `🚀 正在创建或加入 ${chatName} · ${s.backendLabel()}` : `🚀 正在创建 ${chatName} · ${s.backendLabel()}`,
@@ -618,28 +690,23 @@ export async function runBtwCommand(
   try {
     external = await externalTempGroupFields(s, userOpenId, requester, reuse ? chatName : null)
   } catch (error) {
-    if (!reuse) releaseTempChatName(chatName)
-    await tempNoticeFailure(s, chatName, `建临时会话失败: ${messageOf(error)}`, noticeId)
+    await fail(`建临时会话失败: ${messageOf(error)}`, noticeId)
     return
   }
-  let result
-  try {
-    result = await s.opts.onCreateTempSession({
-      chatName,
-      userOpenId,
-      workDir: s.workDir,
-      routing: s.conversationRouting(),
-      launch: { kind: 'fresh' },
-      branchBase: { kind: 'fresh' },
-      seedAnchors: [],
-      ...(reuse ? { groupMode: 'reuse' as const } : {}),
-      ...external,
-    })
-  } finally {
-    if (!reuse) releaseTempChatName(chatName)
-  }
+  const result = await s.opts.onCreateTempSession!({
+    chatName,
+    userOpenId,
+    workDir: s.workDir,
+    routing: s.conversationRouting(),
+    launch: { kind: 'fresh' },
+    branchBase: { kind: 'fresh' },
+    seedAnchors: [],
+    ...(reuse ? { groupMode: 'reuse' as const } : {}),
+    ...(auto ? { firstMessage: auto.firstMessage } : {}),
+    ...external,
+  })
   if (!result.ok) {
-    await tempNoticeFailure(s, chatName, `建临时会话失败: ${result.error ?? '未知'}`, noticeId)
+    await fail(`建临时会话失败: ${result.error ?? '未知'}`, noticeId)
     return
   }
   await sendTempNotice(
@@ -648,6 +715,7 @@ export async function runBtwCommand(
       chatName,
       state: result.join ? (result.join === 'added' ? 'joined' : 'present') : 'created',
       backendLabel: s.backendLabel(),
+      ...(auto ? { body: auto.body } : {}),
     },
     result.join ? `✅ 已加入 ${chatName}` : `✅ 已创建 ${chatName}`,
     noticeId,

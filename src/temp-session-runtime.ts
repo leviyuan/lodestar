@@ -10,6 +10,14 @@ import type { TurnAnchor } from './feishu'
 /** `create` 必须新建临时群;`reuse` 允许复用同名群(带备注的 btw)。*/
 export type TempSessionGroupMode = 'create' | 'reuse'
 
+/** 自动 BTW：群里的一条普通消息，在新群里作为第一条输入。 */
+export interface TempFirstMessage {
+  text: string
+  files: string[]
+  /** 原群里的消息，逐条转发到新群。 */
+  messageIds: string[]
+}
+
 export interface CreateTempSessionOptions {
   chatName: string
   userOpenId: string
@@ -18,6 +26,8 @@ export interface CreateTempSessionOptions {
   launch: ConversationLaunch
   branchBase: ConversationBranchBase
   seedAnchors?: TurnAnchor[]
+  /** 建群后先贴出原文，再由它冷启动会话；启动失败显示在新群里，群保留供重发。 */
+  firstMessage?: TempFirstMessage
   /** 缺省 `create`:只有新建的群才启动会话,既有群一律拒绝。 */
   groupMode?: TempSessionGroupMode
   /** 只在新群必须是外部群时给出(外部联系人发起,或本企业成员在外部群里发起):新建的外部群由这位
@@ -57,6 +67,7 @@ export interface TempSessionHandle {
   isRunning(): boolean
   applyConversationRouting(routing: ConversationRouting): void
   start(opts: { announce: boolean }): Promise<boolean>
+  onUserMessage(text: string, files: string[], userOpenId: string): Promise<void>
   startForked(
     launch: Extract<ConversationLaunch, { kind: 'fork' }>,
     opts: { announce: boolean },
@@ -94,6 +105,8 @@ export interface TempSessionRuntimeDeps<TSession extends TempSessionHandle> {
   registerTempSessionLease(sessionName: string, chatId: string): void
   hasTempSessionLease(sessionName: string, chatId: string): boolean
   replaceTurnAnchors(sessionName: string, anchors: TurnAnchor[], base: ConversationBranchBase): void
+  /** 把需求原文放进新群；放不进去时抛错。 */
+  postRequirement(chatId: string, first: TempFirstMessage): Promise<void>
   runExclusive?<T>(chatId: string, task: () => Promise<T>): Promise<T>
   /** 从别的群进入目标群的 actor（等待有上限，超时不执行并报错），`lockTarget` 解散用。 */
   runInChat?<T>(chatId: string, task: () => Promise<T>): Promise<T>
@@ -195,6 +208,13 @@ export function createTempSessionRuntime<TSession extends TempSessionHandle>(
           throw new Error(`临时群 cwd 不匹配: source=${opts.workDir} target=${tempSession.workDir}`)
         }
         tempSession.applyConversationRouting(opts.routing)
+        if (opts.firstMessage) {
+          const { text, files } = opts.firstMessage
+          await deps.postRequirement(ensured.chatId, opts.firstMessage)
+          deps.replaceTurnAnchors(opts.chatName, [], opts.branchBase)
+          await tempSession.onUserMessage(text || '(empty)', files, opts.userOpenId)
+          return { ok: true, chatId: ensured.chatId }
+        }
         const started = opts.launch.kind === 'fork'
           ? await tempSession.startForked(opts.launch, { announce: false })
           : await tempSession.start({ announce: false })

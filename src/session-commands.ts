@@ -43,15 +43,16 @@ export function cancelCompactionOnArrival(
 
 const sourceCommandWork = new Set<Promise<void>>()
 
-function backgroundSourceCommand(s: Session, work: Promise<void>): void {
+/** 放到本群队列之外执行：不挡后面的消息，停机时会等它结束。 */
+export function backgroundSourceCommand(s: Session, work: Promise<void>, failure = '账号操作或结果呈现失败'): void {
   const tracked = work.catch(async error => {
-    const message = `账号操作或结果呈现失败：${messageOf(error)}`
-    logError('session-commands: account operation failed', error)
+    const message = `${failure}：${messageOf(error)}`
+    logError('session-commands: background operation failed', error)
     await feishu.sendTextRaw(s.chatId, `❌ ${message}`)
     throw error
   })
   sourceCommandWork.add(tracked)
-  void tracked.finally(() => sourceCommandWork.delete(tracked)).catch(error => logError('session-commands: account operation result delivery failed', error))
+  void tracked.finally(() => sourceCommandWork.delete(tracked)).catch(error => logError('session-commands: background operation result delivery failed', error))
 }
 
 export function pendingSourceCommands(): Promise<void>[] { return [...sourceCommandWork] }
@@ -149,6 +150,12 @@ export async function runCommand(
   const wt = raw.trim().match(/^(?:wt|worktree)(?:\s+(.+))?$/i)
   if (wt) {
     await s.runWorktreeCommand((wt[1] ?? '').trim(), userOpenId, requester)
+    return true
+  }
+  // btw on/off = 自动 BTW 开关（on、off 因此不能当备注）。
+  const autoBtw = raw.trim().match(/^btw[ \t]+(on|off)$/i)
+  if (autoBtw) {
+    await s.runAutoBtwSwitch(autoBtw[1].toLowerCase() === 'on')
     return true
   }
   // bl/btwlist = 列出当前项目的临时会话（基名相同，不列别的项目）；btw = 开临时会话(同目录,自动启动)，

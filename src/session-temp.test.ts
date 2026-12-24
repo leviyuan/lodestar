@@ -24,12 +24,16 @@ import {
   updatedCards,
 } from './feishu-test-mock'
 import * as feishu from './feishu'
+import * as btwNote from './btw-note'
+import { autoBtwEnabled, setAutoBtw } from './auto-btw'
 
 // feishu-test-mock 必须先注册，session-temp 才会拿到共享的 Feishu 替身。
 const {
   onBackSelect,
   onForkSelect,
   onResumeSelect,
+  runAutoBtw,
+  runAutoBtwSwitch,
   runBtwCommand,
   runBtwListCommand,
   runByeCommand,
@@ -620,6 +624,106 @@ describe('session-temp Codex btw/fork', () => {
 
     expect(first.createCalls[0].chatName).toBe('project*0000-0000')
     expect(second.createCalls[0].chatName).toBe('project*0000-0000-2')
+  })
+
+  describe('自动 BTW', () => {
+    const cardText = (card: any) => card.body.elements[0].content as string
+    const request = (text: string, files: string[] = []) => ({ text, files, messageIds: ['om_source'] })
+
+    test('一步开群：模型起备注，需求作为新群第一条输入，原群只有一张原地更新的卡', async () => {
+      const h = makeHarness()
+      const asked: string[] = []
+      const suggest = spyOn(btwNote, 'suggestBtwNote').mockImplementation(async (_routing, text) => { asked.push(text); return '验证码失灵' })
+      try {
+        const text = '登录页要点两次才发验证码，\n先查原因再改，顺便看看注册页和找回密码页是不是同样的问题，都要一起改掉'
+        await runAutoBtw(h.session, request(text, ['/tmp/a.png']), 'ou_sender')
+
+        expect(asked).toEqual([text.replace('\n', ' ')])
+        expect(h.createCalls).toEqual([{
+          chatName: 'project*验证码失灵',
+          userOpenId: 'ou_sender',
+          workDir: '/workspace/project',
+          routing: h.state.routing,
+          launch: { kind: 'fresh' },
+          branchBase: { kind: 'fresh' },
+          seedAnchors: [],
+          firstMessage: { text, files: ['/tmp/a.png'], messageIds: ['om_source'] },
+        }])
+        expect(sentCards).toHaveLength(1)
+        expect((sentCards[0] as any).header.title.content).toBe('🚀 project*…')
+        expect(updatedCards.map(([id, card]: any) => [id, card.header.title.content])).toEqual([['om_status_1', '✅ project*验证码失灵']])
+        const excerpt = '🚩 `登录页要点两次才发验证码， 先查原因再改，顺便看看注册页和找回密码页是不是同样的…`'
+        for (const card of [sentCards[0], updatedCards[0]![1]]) expect(cardText(card).split('\n')).toContain(excerpt)
+      } finally { suggest.mockRestore() }
+    })
+
+    test('同名不并进已有的群：同时发的两条各开一个，后一个加 -2', async () => {
+      const h = makeHarness()
+      const suggest = spyOn(btwNote, 'suggestBtwNote').mockResolvedValue('清理日志')
+      try {
+        await Promise.all([runAutoBtw(h.session, request('删旧日志'), 'ou_a'), runAutoBtw(h.session, request('再删一次'), 'ou_b')])
+        expect(h.createCalls.map(call => call.chatName)).toEqual(['project*清理日志', 'project*清理日志-2'])
+        expect(h.createCalls.some(call => 'groupMode' in call)).toBe(false)
+      } finally { suggest.mockRestore() }
+    })
+
+    test('备注起不出来照样开群，卡片写明原因', async () => {
+      const h = makeHarness()
+      const suggest = spyOn(btwNote, 'suggestBtwNote').mockRejectedValue(new Error('超过 30 秒没有结果'))
+      try {
+        await runAutoBtw(h.session, request('查一下额度'), 'ou_sender')
+        expect(h.createCalls[0].chatName).toBe('project*0000-0000')
+        expect(cardText(updatedCards[0]![1])).toContain('⚠️ 备注没起出来，用时间代替：超过 30 秒没有结果')
+      } finally { suggest.mockRestore() }
+    })
+
+    test('只有图片或文件时不问模型，直接用时间后缀', async () => {
+      const h = makeHarness()
+      const suggest = spyOn(btwNote, 'suggestBtwNote').mockResolvedValue('不该用到')
+      try {
+        await runAutoBtw(h.session, request('', ['/tmp/a.png']), 'ou_sender')
+        await runAutoBtw(h.session, request('[file: /tmp/a.png]\n\n\n[file: /tmp/b.png]\n'), 'ou_sender')
+        expect(suggest).not.toHaveBeenCalled()
+        expect(h.createCalls.map(call => call.chatName)).toEqual(['project*0000-0000', 'project*0000-0000'])
+        expect(cardText(updatedCards[0]![1])).toContain('🚩 `图片或文件`')
+      } finally { suggest.mockRestore() }
+    })
+
+    test('建群失败写在同一张卡上', async () => {
+      const h = makeHarness()
+      h.session.opts.onCreateTempSession = async () => ({ ok: false, error: '需求原文没有发到新群' })
+      const suggest = spyOn(btwNote, 'suggestBtwNote').mockResolvedValue('清理日志')
+      try {
+        await runAutoBtw(h.session, request('删旧日志'), 'ou_sender')
+        expect(sentCards).toHaveLength(1)
+        expect(updatedCards.map(([id]) => id)).toEqual(['om_status_1'])
+        expect(cardText(updatedCards[0]![1]).split('\n').slice(1)).toEqual([
+          '🚩 `删旧日志`', '建临时会话失败: 需求原文没有发到新群', '这条消息还没有处理。'])
+      } finally { suggest.mockRestore() }
+    })
+
+    test('btw on / btw off 是开关，其余写法仍是备注', async () => {
+      const calls: unknown[] = []
+      const fakeSession: any = {
+        runAutoBtwSwitch: async (on: boolean) => { calls.push(on) },
+        runBtwCommand: async (_userOpenId: string, role: string) => { calls.push(role) },
+      }
+      for (const text of ['btw on', ' BTW  Off ', 'btw online', 'btw on call']) {
+        expect(await runCommand(fakeSession, text, 'ou_owner')).toBe(true)
+      }
+      expect(calls).toEqual([true, false, 'online', 'on call'])
+    })
+
+    test('开关只能在项目群或 WT 群打开，临时群里说明去哪里开', async () => {
+      const names = ['project', 'project[feature]', 'project*修复登录']
+      try {
+        for (const name of names) await runAutoBtwSwitch(makeHarness(name).session, true)
+        expect(names.map(autoBtwEnabled)).toEqual([true, true, false])
+        expect(sentTexts[2]).toContain('请到项目群里发 btw on')
+        await runAutoBtwSwitch(makeHarness('project').session, false)
+        expect(names.map(autoBtwEnabled)).toEqual([false, true, false])
+      } finally { for (const name of names) setAutoBtw(name, false) }
+    })
   })
 
   test('fork 第 0 条输入从 fresh 启动且不 seed 历史', async () => {

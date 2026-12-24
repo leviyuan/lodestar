@@ -42,6 +42,8 @@ export interface AgentLaunchOptions {
   developerInstructions?: string
   /** Service/application calls cannot wait for a human or another Agent to answer. */
   allowUserInput?: boolean
+  /** 只问一句话、不给工具；目前只有 Claude Code 与 DSH 支持（起群名备注，`btw-note.ts`）。 */
+  textOnly?: boolean
   profile?: ProjectProfile
   managedSkillPluginPath?: string
   hostEnv?: Record<string, string | undefined>
@@ -209,6 +211,7 @@ export function createAgentProcess(opts: AgentLaunchOptions): CreatedAgentProces
             }),
         ...(opts.developerInstructions ? { appendSystemPrompt: opts.developerInstructions } : {}),
         ...(opts.allowUserInput === false ? { allowUserInput: false } : {}),
+        ...(opts.textOnly ? { textOnly: true } : {}),
         ...(opts.profile ? { profile: opts.profile } : {}),
         ...(source ? { settingSources: source.settingSources ?? ['project', 'local'] } : {}),
         ...(source?.claudeSettings ? { settings: source.claudeSettings } : {}),

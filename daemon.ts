@@ -24,6 +24,7 @@ import { startCodexLiveUsageRefresh, stopCodexLiveUsageRefresh } from './src/cod
 import { codexActivation } from './src/codex-activation'
 import { refreshTokenSourceUsage } from './src/token-source-cache'
 import { cancelCompactionOnArrival, pendingSourceCommands } from './src/session-commands'
+import { stopAutoBtw } from './src/session-temp'
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { Session } from './src/session'
@@ -176,6 +177,7 @@ function requestShutdown(reason: string, exitCode: number): Promise<void> {
   // Seal both message and action admission synchronously before taking the
   // dynamic work snapshot. Already-admitted tails remain drainable.
   step(() => chatActor.close())
+  step(stopAutoBtw)
   step(() => { for (const session of sessions.values()) session.closeModelSettingsChanges() })
   try { stopFeishuWs?.() }
   catch (error) {
@@ -368,6 +370,11 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   registerTempSessionLease: feishu.registerTempSessionLease,
   hasTempSessionLease: feishu.hasTempSessionLease,
   replaceTurnAnchors: feishu.replaceTurnAnchors,
+  async postRequirement(chatId, first) {
+    await feishu.postRequirement(chatId, first)
+    // 需求是用户刚发的：新群从这时起算活跃，参与 Claude 账号分配。
+    sessionActivity.recordUserMessage(chatId, Date.now(), Date.now())
+  },
   runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
   runInChat,
   log,
@@ -695,8 +702,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
   }
   // 多条消息缓冲:>>> 开始收集 / <<< 收尾合并。返回 true = 已缓冲或已合并,
   // 不再往下走 onUserMessage。裸词控制命令已在上面 runCommand 先于本拦截。
-  if (await session.onMultiMessageInbound(text, filePaths, userOpenId, msgId ?? '')) return
-  await session.onUserMessage(text || '(empty)', filePaths, userOpenId, msgId ?? '')
+  if (await session.onMultiMessageInbound(text, filePaths, userOpenId, msgId ?? '', requester)) return
+  await session.acceptGroupMessage(text, filePaths, userOpenId, msgId ? [msgId] : [], requester)
 }
 
 // ── Card action handler ────────────────────────────────────────────────

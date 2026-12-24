@@ -684,6 +684,16 @@ describe('DSH native runtime through Lodestar bridge', () => {
     }
   }, 60_000)
 
+  test('a text-only question offers the model no tools', async () => {
+    const f = await fixture(() => completion({ content: '清理日志' }))
+    const proc = f.processFor(undefined, { textOnly: true, allowUserInput: false, developerInstructions: 'name it' })
+    await proc.initializationPromise()
+    const result = nextResult(proc)
+    proc.sendUserText('delete the old logs')
+    expect(await result).toMatchObject({ is_error: false })
+    expect(f.requests.at(-1).tools ?? []).toEqual([])
+  }, 30_000)
+
   test('cancels a live model request without losing the process or conversation', async () => {
     let seen!: () => void
     const received = new Promise<void>(resolve => { seen = resolve })

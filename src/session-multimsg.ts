@@ -1,6 +1,7 @@
 import type { Session } from './session'
 import * as feishu from './feishu'
 import { parseInboundMarker } from './inbound-markers'
+import type { RequesterTenant } from './requester-tenant'
 
 export interface MultiMsgSegment {
   text: string
@@ -32,6 +33,7 @@ export async function onMultiMessageInbound(
   files: string[],
   userOpenId: string,
   msgId: string,
+  requester?: RequesterTenant,
 ): Promise<boolean> {
   const { marker, body } = parseInboundMarker(text)
 
@@ -58,7 +60,7 @@ export async function onMultiMessageInbound(
     const reactions = s.multiMsgReactions
     s.multiMsgBuffer = null
     s.multiMsgReactions = new Map()
-    await flushMultiMessage(s, batch, reactions)
+    await flushMultiMessage(s, batch, reactions, requester)
     return true
   }
 
@@ -104,6 +106,7 @@ async function flushMultiMessage(
   s: Session,
   batch: MultiMsgSegment[],
   reactions: Map<string, string>,
+  requester?: RequesterTenant,
 ): Promise<void> {
   // 释放缓冲期间的 📌;rid 还没回填的(空串)留给 trackMultiMsgReaction 的 orphan 路径删
   for (const [msgId, rid] of reactions) {
@@ -122,7 +125,7 @@ async function flushMultiMessage(
     return prefix + m.text
   }).join('\n\n')
   const last = segments[segments.length - 1]
-  await s.onUserMessage(merged, [], last.userOpenId, last.msgId)
+  await s.acceptGroupMessage(merged, [], last.userOpenId, segments.map(m => m.msgId).filter(Boolean), requester)
 }
 
 /**

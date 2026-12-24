@@ -319,6 +319,12 @@ describe('main conversation card rendering', () => {
     expect(new Set(elements.map(element => element.element_id)).size).toBe(elements.length)
   })
 
+  test('group hi says when auto BTW is on, and nothing when it is off', () => {
+    const lines = (autoBtw?: boolean) => consoleProjectContent({ sessionName: 'probe', status: 'idle', autoBtw }).split('\n')
+    expect(lines(true).slice(3)).toEqual(['**自动 BTW**　已打开 · 每条消息单独开群'])
+    expect(lines()).toHaveLength(3)
+  })
+
   test('group hi shows only this project and can replace a status card footer in place', () => {
     const usage = { state: 'ok' as const, windows: [{ kind: 'weekly', label: '周配额', percent: 24, resetsAt: null }] }
     const elements = consoleBodyElements({

@@ -49,6 +49,8 @@ export interface ConsoleOpts {
   model?: string
   effort?: string
   worktreeInstructionNotice?: string | null
+  /** 本群打开了自动 BTW（`btw on`）。 */
+  autoBtw?: boolean
   /** 本进程已运行的时长；未运行时缺省。 */
   uptimeMs?: number
   /** 主线程之外仍在运行的子 Agent 与后台进程。 */
@@ -390,6 +392,7 @@ export function consoleProjectContent(opts: ConsoleOpts): string {
     `**状态**　${sessionStatusText(opts.status)}${workload ? ` · ${workload}` : ''}${uptime}`,
     `**模型**　${agent}${inlineCode(model)}`,
     `**账号**　${account}`,
+    ...(opts.autoBtw ? ['**自动 BTW**　已打开 · 每条消息单独开群'] : []),
     ...(opts.worktreeInstructionNotice ? [opts.worktreeInstructionNotice] : []),
   ].join('\n')
 }

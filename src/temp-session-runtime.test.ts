@@ -58,6 +58,10 @@ class FakeSession implements TempSessionHandle {
     return this.startResult
   }
 
+  async onUserMessage(text: string, files: string[], userOpenId: string): Promise<void> {
+    this.events.push(`message:${text}:${files.join(',')}:${userOpenId}`)
+  }
+
   async startForked(
     launch: Extract<ConversationLaunch, { kind: 'fork' }>,
   ): Promise<boolean> {
@@ -83,6 +87,7 @@ interface HarnessOverrides {
   leased?: boolean
   clearState?: (sessionName: string) => void
   runInChat?: (chatId: string, task: () => Promise<any>, events: string[]) => Promise<any>
+  postError?: Error
 }
 
 function harness(overrides: HarnessOverrides = {}) {
@@ -135,6 +140,10 @@ function harness(overrides: HarnessOverrides = {}) {
     },
     hasTempSessionLease: () => overrides.leased ?? true,
     replaceTurnAnchors: (_sessionName, _anchors, base) => { events.push(`anchors:${base?.kind ?? 'unknown'}`) },
+    postRequirement: async (chatId, first) => {
+      events.push(`post:${chatId}:${first.messageIds.join(',')}:${first.text}`)
+      if (overrides.postError) throw overrides.postError
+    },
     runExclusive: async (_chatId, task) => await task(),
     ...(overrides.runInChat ? { runInChat: (chatId: string, task: () => Promise<any>) => overrides.runInChat!(chatId, task, events) } : {}),
     log: message => logs.push(message),
@@ -160,6 +169,38 @@ describe('temporary session creation transaction', () => {
       'start:fresh',
       'anchors:fresh',
     ])
+  })
+
+  test('a first message is shown in the new group before it starts the conversation', async () => {
+    const h = harness()
+    const firstMessage = { text: '登录验证码要点两次', files: ['/tmp/a.png'], messageIds: ['om_1', 'om_2'] }
+
+    expect(await h.runtime.createTempSession({ ...createOptions(), firstMessage })).toEqual({ ok: true, chatId: 'chat-1' })
+    expect(h.events).toEqual([
+      'ensure',
+      'factory:chat-1',
+      'registry:set:chat-1',
+      'routing:codex',
+      'post:chat-1:om_1,om_2:登录验证码要点两次',
+      'anchors:fresh',
+      'message:登录验证码要点两次:/tmp/a.png:user-1',
+    ])
+
+    const attachmentOnly = harness()
+    await attachmentOnly.runtime.createTempSession({ ...createOptions(),
+      firstMessage: { text: '', files: ['/tmp/a.png'], messageIds: ['om_1'] } })
+    expect(attachmentOnly.events.at(-1)).toBe('message:(empty):/tmp/a.png:user-1')
+  })
+
+  test('a first message that cannot be shown removes the new group instead of working out of sight', async () => {
+    const h = harness({ postError: new Error('需求原文没有发到新群：no permission') })
+
+    const result = await h.runtime.createTempSession({ ...createOptions(),
+      firstMessage: { text: '需求', files: [], messageIds: ['om_1'] } })
+
+    expect(result).toEqual({ ok: false, error: '需求原文没有发到新群：no permission；本次新建的临时群已确认解散' })
+    expect(h.events.filter(event => event.startsWith('message:') || event.startsWith('start:'))).toEqual([])
+    expect(h.sessions.size).toBe(0)
   })
 
   test('starts a backend-native fork instead of a fresh conversation', async () => {
@@ -586,6 +627,7 @@ describe('sessionFor after a group rename', () => {
       isRunning(): boolean { return this.running }
       applyConversationRouting(): void {}
       async start(): Promise<boolean> { return true }
+      async onUserMessage(): Promise<void> {}
       async startForked(): Promise<boolean> { return true }
       backendLabel(): string { return 'Codex' }
       async stop(): Promise<void> {}
@@ -607,6 +649,7 @@ describe('sessionFor after a group rename', () => {
       registerTempSessionLease: () => {},
       hasTempSessionLease: () => true,
       replaceTurnAnchors: () => {},
+      postRequirement: async () => {},
       log: () => {},
     })
     return { runtime, sessions, bindings, events }

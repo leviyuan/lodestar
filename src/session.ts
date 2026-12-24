@@ -124,6 +124,7 @@ import {
   type WorktreeActionResult,
 } from './session-util'
 import * as sessionCommands from './session-commands'
+import { autoBtwEnabled } from './auto-btw'
 import * as sessionCompact from './session-compact'
 import * as sessionModel from './session-model'
 import * as sessionAgentIdentities from './session-agent-identities'
@@ -3456,6 +3457,7 @@ export class Session {
   runBtwCommand(userOpenId: string, role = '', requester?: RequesterTenant): Promise<void> {
     return sessionTemp.runBtwCommand(this, userOpenId, role, requester)
   }
+  runAutoBtwSwitch(on: boolean): Promise<void> { return sessionTemp.runAutoBtwSwitch(this, on) }
   runBtwListCommand(): Promise<void> { return sessionTemp.runBtwListCommand(this) }
   runByeCommand(userOpenId = ''): Promise<void> { return sessionTemp.runByeCommand(this, userOpenId) }
   onForkSelect(panelId: string, choiceId: string, userOpenId = '', requester?: RequesterTenant): Promise<sessionTemp.TempSelectionResult> {
@@ -3488,6 +3490,7 @@ export class Session {
       model: runtime.model ?? undefined,
       effort: runtime.effort ?? 'MISS',
       worktreeInstructionNotice: this.worktreeInstructionLoadedNotice(),
+      ...(autoBtwEnabled(this.sessionName) ? { autoBtw: true } : {}),
       ...(this.isRunning() && this.startedAt ? { uptimeMs: Date.now() - this.startedAt } : {}),
       workload,
       account,
@@ -3792,6 +3795,19 @@ export class Session {
   }
 
   // ── Inbound from Feishu ────────────────────────────────────────────
+  /** 群里的一条普通消息（`>>>` … `<<<` 合并的算一条，`messageIds` 列出各段）：开着自动 BTW 时转到新开的
+   * BTW 群处理，在本群队列之外进行；否则交给本群的 Agent。 */
+  async acceptGroupMessage(
+    text: string, files: string[], userOpenId: string, messageIds: string[], requester?: RequesterTenant,
+  ): Promise<void> {
+    if (!autoBtwEnabled(this.sessionName)) {
+      await this.onUserMessage(text || '(empty)', files, userOpenId, messageIds.at(-1) ?? '')
+      return
+    }
+    sessionCommands.backgroundSourceCommand(this,
+      sessionTemp.runAutoBtw(this, { text, files, messageIds }, userOpenId, requester), '自动 BTW 失败')
+  }
+
   /** Idle input starts a turn. Running Codex/Claude tasks receive native
    * steering input without interruption; opening/recovering processes and
    * backends without steering retain the explicit pending batch. */
@@ -4035,8 +4051,8 @@ export class Session {
 
   /** 多条消息缓冲入口(`>>>` 开始 / `<<<` 收尾 / 中段普通消息)。返回 true
    *  表示这条已被缓冲或已合并 flush,daemon 不应再调 onUserMessage。*/
-  onMultiMessageInbound(text: string, files: string[], userOpenId: string, msgId: string): Promise<boolean> {
-    return sessionMultimsg.onMultiMessageInbound(this, text, files, userOpenId, msgId)
+  onMultiMessageInbound(text: string, files: string[], userOpenId: string, msgId: string, requester?: RequesterTenant): Promise<boolean> {
+    return sessionMultimsg.onMultiMessageInbound(this, text, files, userOpenId, msgId, requester)
   }
 
   /** 丢弃多条消息缓冲并给每条打 ❌。stop/kill/restart/clear/exit 调用。*/
