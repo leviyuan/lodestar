@@ -50,6 +50,9 @@ export interface BgTaskEntry {
   explicitForeground?: boolean
   /** 常驻后台进程或监控器（不预期随当前任务结束自行退出，不阻塞完成加急通知）。 */
   daemon?: boolean
+  /** 子 Agent 结束了一轮、在等它自己启动的后台工作（Claude：原生之后会唤醒它，同一任务再次汇报）：
+   *  任务没有结束，行保持运行中；它剩下的工作是一条可能不会结束的后台命令。 */
+  waiting?: boolean
   /** 启动/激活该任务时的会话 turnNo，用于区分本轮新发起的子任务与跨轮遗留的旧后台进程。 */
   originTurnNo?: number
   /** 终态时刻(ms);终态时长 = endTime - startedAt。 */
@@ -144,14 +147,33 @@ export function hasActiveBgTask(tasks: BgTaskEntry[]): boolean {
   return tasks.some(t => !isBgTerminal(t))
 }
 
+/** 子 Agent 与工作流会结束并回来汇报（主 Agent 随后续跑）；后台命令结束与否没有保证。 */
+function reportsBackWhenDone(t: BgTaskEntry): boolean {
+  return t.type === 'subagent' || t.type === 'workflow'
+}
+
+/** 可能不会自行结束的后台工作：后台命令（开发服务器、卡死的脚本），以及停下来等自己后台工作的子 Agent。
+ *  正在执行的子 Agent 与工作流不在此列：它们有动静就说明任务没完，结束后会回来汇报。 */
+export function isOpenEndedBgTask(t: BgTaskEntry): boolean {
+  return t.waiting === true || !reportsBackWhenDone(t)
+}
+
 /** 该后台任务是否仍应阻塞完成加急通知：
  *  - 已终态、Codex 停泊待续输入（paused）不阻塞；
  *  - 常驻任务（daemon=true 或 monitor）按设计持续运行、不预期退出，不阻塞；
- *  - 给出当前收尾 turnNo 时，更早轮次遗留的跨轮后台进程不阻塞当前轮次的完成通知。 */
-export function isNoticeBlockingBgTask(t: BgTaskEntry, turnNo?: number): boolean {
+ *  - 给出当前收尾 turnNo 时，更早请求遗留的后台命令不阻塞当前请求（可能是开发服务器这类不会结束的进程）；
+ *    子 Agent 与工作流不论哪一轮启动都阻塞到结束（含停下来等自己后台工作的）：它们没结束，任务就没有完工。
+ *    调用方拿不准子 Agent 还会不会结束时（`subagentEndUncertain`：后端报不出结束、靠推断结算，或后台
+ *    长时间没有任何动静）沿用跨轮不阻塞，免得一条等不到结束的行一直拦着之后的通知。 */
+export function isNoticeBlockingBgTask(
+  t: BgTaskEntry,
+  turnNo?: number,
+  opts: { subagentEndUncertain?: boolean } = {},
+): boolean {
   if (isBgTerminal(t) || t.status === 'paused') return false
   if (t.daemon === true || t.type === 'monitor') return false
-  if (turnNo !== undefined && t.originTurnNo !== undefined && t.originTurnNo < turnNo) return false
+  if (turnNo !== undefined && t.originTurnNo !== undefined && t.originTurnNo < turnNo
+    && (opts.subagentEndUncertain === true || !reportsBackWhenDone(t))) return false
   return true
 }
 
@@ -190,6 +212,8 @@ export function applyBgTaskStarted(
             : {}),
         ...(e.daemon !== undefined ? { daemon: e.daemon } : daemon ? { daemon: true } : {}),
       }),
+      // 新的一次运行开始：等待结束，行回到正在执行。
+      waiting: undefined,
       id: e.task_id,
       type: type === 'unknown' ? t.type : type,
       toolUseId: e.tool_use_id ?? t.toolUseId,
@@ -266,6 +290,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
       isBackgrounded: true,
       explicitForeground: undefined,
       ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
+      ...(p.waiting !== undefined ? { waiting: p.waiting || undefined } : {}),
       status: p.status ?? entry.status,
       description: p.description ?? entry.description,
       title: p.title ?? entry.title,
@@ -281,6 +306,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
   const inPending = idxPending >= 0
   // 已在 active 的非提升 patch(status/error 等),或已在 pending 的 patch(不提升)。
   if (inActive || inPending) {
+    const terminalPatch = p.status === 'completed' || p.status === 'failed' || p.status === 'killed'
     const patchField = (t: BgTaskEntry): BgTaskEntry => ({
       ...t,
       status: p.status ?? t.status,
@@ -290,7 +316,9 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
       isBackgrounded: p.is_backgrounded ?? t.isBackgrounded,
       ...(p.is_backgrounded === true ? { explicitForeground: undefined } : {}),
       ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
-      endTime: p.end_time ?? t.endTime,
+      // 终态不再是等待；等待中的行还没结束，之前随“本轮结束”记下的结束时刻作废。
+      ...(terminalPatch ? { waiting: undefined } : p.waiting !== undefined ? { waiting: p.waiting || undefined } : {}),
+      endTime: p.waiting === true && !terminalPatch ? undefined : p.end_time ?? t.endTime,
     })
     return {
       active: inActive ? store.active.map(t => t.id === e.task_id ? patchField(t) : t) : store.active,
@@ -333,7 +361,7 @@ export function applyBgTaskSettled(
   if (store.active.some(t => t.id === e.task_id)) {
     return {
       active: store.active.map(t => t.id === e.task_id
-        ? { ...t, status: mapped, usage: e.usage ?? t.usage, summary: e.summary ?? t.summary, endTime: t.endTime ?? now }
+        ? { ...t, status: mapped, waiting: undefined, usage: e.usage ?? t.usage, summary: e.summary ?? t.summary, endTime: t.endTime ?? now }
         : t),
       pending: store.pending,
     }
@@ -492,6 +520,9 @@ const TASK_STATE_LABEL: Readonly<Record<string, readonly [string, string]>> = {
   killed: ['🛑', '已终止'],
 }
 
+/** 子 Agent 停下来等它自己启动的后台工作：没有结束，也没有在执行。 */
+const WAITING_STATE_LABEL: readonly [string, string] = ['⏳', '等待自己的后台任务']
+
 /** Native children and background processes share a card, but keep distinct
  * user-facing categories so a child Agent is never presented as a process. */
 export function backgroundTaskKind(t: BgTaskEntry): AgentCardTaskKind {
@@ -609,7 +640,9 @@ function renderDetailBody(t: BgTaskEntry): string {
 
 export function backgroundTaskSummary(t: BgTaskEntry): string {
   const kindLabel = agentCardTaskKindLabel(backgroundTaskKind(t))
-  const [stateEmoji, stateText] = TASK_STATE_LABEL[t.status] ?? ['⏳', '运行中']
+  const [stateEmoji, stateText] = t.waiting === true && !isBgTerminal(t)
+    ? WAITING_STATE_LABEL
+    : TASK_STATE_LABEL[t.status] ?? ['⏳', '运行中']
   // 后台进程的图标就是「进行中」的 ⏳：同一个图标只写一次，避免 `⏳ ⏳正在执行`。
   const status = stateEmoji === kindLabel ? `${kindLabel}${stateText}` : `${stateEmoji} ${kindLabel}${stateText}`
   const description = (t.title || t.description).replace(/\s+/g, ' ').trim() || '说明 MISS'

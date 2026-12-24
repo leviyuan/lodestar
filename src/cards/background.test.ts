@@ -10,6 +10,8 @@ import {
   applyBgToolResult,
   isBgTerminal,
   hasActiveBgTask,
+  isNoticeBlockingBgTask,
+  isOpenEndedBgTask,
   backgroundTaskPanel,
   backgroundTaskSummary,
   emptyBgStore,
@@ -401,6 +403,105 @@ describe('isBgTerminal / hasActiveBgTask', () => {
     expect(hasActiveBgTask([mk({ id: 'a', status: 'completed' }), mk({ id: 'b', status: 'failed' })])).toBe(false)
     expect(hasActiveBgTask([mk({ id: 'a', status: 'completed' }), mk({ id: 'b', status: 'running' })])).toBe(true)
     expect(hasActiveBgTask([])).toBe(false)
+  })
+})
+
+describe('isNoticeBlockingBgTask / isOpenEndedBgTask — 完成加急被哪些后台任务拦着', () => {
+  const running = (over: Partial<BgTaskEntry> = {}) => mk({ id: 'x', status: 'running', ...over })
+
+  test('已结束、已暂停、常驻任务与监控不拦', () => {
+    for (const status of ['completed', 'failed', 'killed', 'paused'] as const) {
+      expect(isNoticeBlockingBgTask(mk({ id: 'x', status }))).toBe(false)
+    }
+    expect(isNoticeBlockingBgTask(running({ type: 'shell', daemon: true }))).toBe(false)
+    expect(isNoticeBlockingBgTask(running({ type: 'monitor' }))).toBe(false)
+    expect(isNoticeBlockingBgTask(running({ type: 'shell' }))).toBe(true)
+    expect(isNoticeBlockingBgTask(running())).toBe(true)
+  })
+
+  test('更早请求遗留的后台命令不拦之后的请求，本请求启动的照拦', () => {
+    const shell = running({ type: 'shell', originTurnNo: 3 })
+    expect(isNoticeBlockingBgTask(shell, 3)).toBe(true)
+    expect(isNoticeBlockingBgTask(shell, 4)).toBe(false)
+    expect(isNoticeBlockingBgTask(running({ type: 'unknown', originTurnNo: 3 }), 4)).toBe(false)
+    // 不知道哪一轮启动的，按本请求的算。
+    expect(isNoticeBlockingBgTask(running({ type: 'shell' }), 4)).toBe(true)
+  })
+
+  test('子 Agent 与工作流不论哪一轮启动，都拦到结束', () => {
+    for (const type of ['subagent', 'workflow'] as const) {
+      const task = running({ type, originTurnNo: 3 })
+      expect(isNoticeBlockingBgTask(task, 3)).toBe(true)
+      expect(isNoticeBlockingBgTask(task, 9)).toBe(true)
+      expect(isNoticeBlockingBgTask({ ...task, status: 'completed' }, 9)).toBe(false)
+    }
+    // 停下来等自己后台工作的子 Agent 同样没有结束。
+    expect(isNoticeBlockingBgTask(running({ waiting: true, originTurnNo: 3 }), 9)).toBe(true)
+  })
+
+  test('子 Agent 的结束靠推断的后端，更早请求遗留的子 Agent 不拦之后的请求', () => {
+    const task = running({ originTurnNo: 3 })
+    expect(isNoticeBlockingBgTask(task, 9, { subagentEndUncertain: true })).toBe(false)
+    expect(isNoticeBlockingBgTask(task, 3, { subagentEndUncertain: true })).toBe(true)
+    expect(isNoticeBlockingBgTask(task, undefined, { subagentEndUncertain: true })).toBe(true)
+  })
+
+  test('可能不会自行结束的只有后台命令和转入等待的子 Agent', () => {
+    expect(isOpenEndedBgTask(running({ type: 'shell' }))).toBe(true)
+    expect(isOpenEndedBgTask(running({ type: 'unknown' }))).toBe(true)
+    expect(isOpenEndedBgTask(running({ waiting: true }))).toBe(true)
+    expect(isOpenEndedBgTask(running())).toBe(false)
+    expect(isOpenEndedBgTask(running({ type: 'workflow' }))).toBe(false)
+  })
+})
+
+describe('子 Agent 等待自己的后台工作 — 行保持运行中', () => {
+  const store = (over: Partial<BgTaskEntry> = {}): BgStore => ({
+    active: [mk({ id: 't1', status: 'running', startedAt: 1000, isBackgrounded: true, ...over })],
+    pending: [],
+  })
+
+  test('转入等待：不是终态，之前记下的结束时刻作废，标题写明在等', () => {
+    const s = applyBgTaskUpdated(store({ status: 'completed', endTime: 5000 }), {
+      task_id: 't1', patch: { status: 'running', waiting: true, is_backgrounded: true },
+    })
+    expect(s.active[0]).toMatchObject({ status: 'running', waiting: true, isBackgrounded: true })
+    expect(s.active[0].endTime).toBeUndefined()
+    expect(isBgTerminal(s.active[0])).toBe(false)
+    expect(backgroundTaskSummary(s.active[0])).toBe('⏳ 🤖等待自己的后台任务 · d')
+  })
+
+  test('前台子 Agent 转入等待时提升进任务卡', () => {
+    const s = applyBgTaskUpdated(
+      { active: [], pending: [mk({ id: 't1', status: 'running', startedAt: 1000 })] },
+      { task_id: 't1', patch: { waiting: true, is_backgrounded: true } },
+    )
+    expect(s.pending).toHaveLength(0)
+    expect(s.active[0]).toMatchObject({ status: 'running', waiting: true, isBackgrounded: true })
+  })
+
+  test('同一任务再次开始运行：等待结束，回到正在执行', () => {
+    const s = applyBgTaskStarted(store({ waiting: true }), { task_id: 't1', task_type: 'local_agent', description: 'd', is_backgrounded: true }, 9000)
+    expect(s.active).toHaveLength(1)
+    expect(s.active[0].status).toBe('running')
+    expect(s.active[0].waiting).toBeUndefined()
+    expect(backgroundTaskSummary(s.active[0])).toBe('⏳ 🤖正在执行 · d')
+  })
+
+  test('结算或只收到终态 patch：等待结束', () => {
+    const settled = applyBgTaskSettled(store({ waiting: true }), { task_id: 't1', status: 'completed', summary: '报告' }, 9000)
+    expect(settled.active[0]).toMatchObject({ status: 'completed', endTime: 9000, summary: '报告' })
+    expect(settled.active[0].waiting).toBeUndefined()
+    const killed = applyBgTaskUpdated(store({ waiting: true }), { task_id: 't1', patch: { status: 'killed', end_time: 9000 } })
+    expect(killed.active[0]).toMatchObject({ status: 'killed', endTime: 9000 })
+    expect(killed.active[0].waiting).toBeUndefined()
+    expect(backgroundTaskSummary(killed.active[0])).toBe('🛑 🤖已终止 · d')
+  })
+
+  test('与等待无关的 patch 不改等待状态', () => {
+    const s = applyBgTaskUpdated(store({ waiting: true }), { task_id: 't1', patch: { description: '新说明' } })
+    expect(s.active[0].waiting).toBe(true)
+    expect(s.active[0].status).toBe('running')
   })
 })
 

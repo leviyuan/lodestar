@@ -624,6 +624,8 @@ export interface BgTaskUpdatedEvent {
     error?: string
     is_backgrounded?: boolean
     daemon?: boolean
+    /** 子 Agent 结束了一轮、在等它自己启动的后台工作或它启动的 Agent：任务没有结束。 */
+    waiting?: boolean
   }
 }
 
@@ -637,11 +639,17 @@ export interface BgTaskSettledEvent {
   no_resume_turn?: boolean
 }
 
+/** Claude Code 自己的内务任务（记忆整理、自动模式扫描等）：不是谁派出的工作。 */
+function isHousekeepingSdkTask(raw: any): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  if (raw.ambient === true || raw.skip_transcript === true) return true
+  return raw.task_type === 'post_turn_memory' || raw.task_type === 'dream' || raw.task_type === 'auto_mode_scan'
+}
+
 function isIgnoredSdkTask(raw: any): boolean {
   if (!raw || typeof raw !== 'object') return false
-  if (raw.ambient === true || raw.skip_transcript === true || raw.owned_by_subagent === true) return true
+  if (isHousekeepingSdkTask(raw) || raw.owned_by_subagent === true) return true
   const taskType = typeof raw.task_type === 'string' ? raw.task_type : ''
-  if (taskType === 'post_turn_memory' || taskType === 'dream' || taskType === 'auto_mode_scan') return true
   if (
     typeof raw.parent_task_id === 'string'
     && raw.parent_task_id.length > 0
@@ -719,6 +727,10 @@ export class ClaudeAgentProcess extends EventEmitter {
    * replaced as a whole on each change. The level is per process and nothing is
    * sent at startup, so null means no level yet; `invalid` is an unreadable payload. */
   private backgroundTaskLevel: Array<{ subagent: boolean; ambient: boolean }> | 'invalid' | null = null
+  /** Background work that subagents started themselves, from the latest level: child task id →
+   * the subagent's task id. A subagent that ends a turn while such work still runs has not ended:
+   * Claude Code wakes it when the work finishes and the same task id reports again. */
+  private ownedBackgroundWork = new Map<string, string>()
 
   sessionId: string | null = null
   lastAssistantUuid: string | null = null
@@ -1115,22 +1127,41 @@ export class ClaudeAgentProcess extends EventEmitter {
     return level?.filter(task => !task.subagent && !task.ambient).length
   }
 
-  private recordBackgroundTaskLevel(tasks: unknown): void {
-    const entries = Array.isArray(tasks) ? tasks : null
-    if (!entries?.every(task => typeof task?.task_id === 'string' && typeof task.task_type === 'string')) {
+  private recordBackgroundTaskLevel(raw: any): void {
+    const entries = Array.isArray(raw.tasks) ? raw.tasks : null
+    if (!entries?.every((task: any) => typeof task?.task_id === 'string' && typeof task.task_type === 'string')) {
       this.backgroundTaskLevel = 'invalid'
       logDiagnostic('claude-agent-process: malformed background task level')
       return
     }
-    this.backgroundTaskLevel = entries.map(task => ({
-      subagent: bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined) === 'subagent',
+    const typeOf = (task: any) => bgTaskTypeOf(task.task_type, typeof task.subagent_type === 'string' ? task.subagent_type : undefined)
+    this.backgroundTaskLevel = entries.map((task: any) => ({
+      subagent: typeOf(task) === 'subagent',
       ambient: task.ambient === true || isIgnoredSdkTask(task) || this.ignoredTaskIds.has(task.task_id),
     }))
-    this.safeEmit('bg_tasks_level', {
-      activeTaskIds: entries
-        .filter(task => task.ambient !== true && !isIgnoredSdkTask(task) && !this.ignoredTaskIds.has(task.task_id))
-        .map(task => task.task_id),
-    })
+    // 子 Agent 自己启动、仍在跑的后台工作。它启动的子 Agent 另有自己的任务行；监控是不预期结束的常驻任务。
+    const owned = new Map<string, string>()
+    for (const task of entries) {
+      if (isHousekeepingSdkTask(task) || typeof task.parent_task_id !== 'string' || !task.parent_task_id) continue
+      const type = typeOf(task)
+      if (type !== 'subagent' && type !== 'monitor') owned.set(task.task_id, task.parent_task_id)
+    }
+    this.ownedBackgroundWork = owned
+    const active = new Set<string>(entries
+      .filter((task: any) => task.ambient !== true && !isIgnoredSdkTask(task) && !this.ignoredTaskIds.has(task.task_id))
+      .map((task: any) => task.task_id))
+    // 停下一轮、还在等的子 Agent 不在 tasks 里：原生另用 waiting_task_ids 列出，它名下仍在跑的后台工作也说明它没结束。
+    for (const owner of owned.values()) active.add(owner)
+    if (Array.isArray(raw.waiting_task_ids)) {
+      for (const id of raw.waiting_task_ids) if (typeof id === 'string' && id) active.add(id)
+    }
+    this.safeEmit('bg_tasks_level', { activeTaskIds: [...active] })
+  }
+
+  /** 该子 Agent 名下是否还有它自己启动、仍在跑的后台工作（以最近一次电平为准）。 */
+  private hasOwnedBackgroundWork(taskId: string): boolean {
+    for (const owner of this.ownedBackgroundWork.values()) if (owner === taskId) return true
+    return false
   }
 
   async compactThread(): Promise<void> {
@@ -1362,6 +1393,13 @@ export class ClaudeAgentProcess extends EventEmitter {
           logDiagnostic('claude-agent-process: malformed command lifecycle')
           return
         }
+        // 定时任务触发（CronCreate、动态 /loop 的 ScheduleWakeup、错过任务的提示）：原生开始处理这条命令时
+        // 用 wakeup_source 标出，随后是一轮没有宿主输入的 init，提示词本身不出现在流里（init 的
+        // `lifecycle_wakeup_source_v1` 能力）。旧版 CLI 用 user 行表示，见 handleUserMessage。
+        if (raw.state === 'started' && typeof raw.wakeup_source === 'string' && raw.wakeup_source) {
+          this.sdkTurnOpen = !this.compactionPending
+          this.safeEmit('scheduled_turn_input', { text: '', promptId: raw.command_uuid })
+        }
         if (raw.state === 'started' || raw.state === 'completed') {
           if (this.steeringInputs.delete(raw.command_uuid)) {
             this.inputTurnPending = true
@@ -1419,7 +1457,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     switch (raw.subtype) {
       case 'background_tasks_changed':
-        this.recordBackgroundTaskLevel(raw.tasks)
+        this.recordBackgroundTaskLevel(raw)
         return
       case 'vcs_state_changed':
       case 'hook_started':
@@ -1521,10 +1559,15 @@ export class ClaudeAgentProcess extends EventEmitter {
       case 'task_updated': {
         const taskId = String(raw.task_id ?? '')
         if (this.ignoredTaskIds.has(taskId)) return
-        this.safeEmit('bg_task_updated', {
-          task_id: taskId,
-          patch: raw.patch && typeof raw.patch === 'object' ? raw.patch : {},
-        })
+        const patch = raw.patch && typeof raw.patch === 'object' ? raw.patch : {}
+        // 子 Agent 结束了一轮，但它自己启动的后台工作还在跑：原生之后会唤醒它、同一任务再次汇报，
+        // 这里的 completed 只是这一轮的结束，不是任务结束。
+        if (patch.status === 'completed' && this.hasOwnedBackgroundWork(taskId)) {
+          const { status: _status, end_time: _endTime, ...rest } = patch
+          this.safeEmit('bg_task_updated', { task_id: taskId, patch: { ...rest, waiting: true, is_backgrounded: true } })
+          return
+        }
+        this.safeEmit('bg_task_updated', { task_id: taskId, patch })
         return
       }
       case 'task_notification':
@@ -1539,6 +1582,21 @@ export class ClaudeAgentProcess extends EventEmitter {
         }
         if (raw.status !== 'completed' && raw.status !== 'failed' && raw.status !== 'stopped') {
           logDiagnostic('claude-agent-process: unknown task status')
+          return
+        }
+        // 这条通知不是任务的结束：子 Agent 在等它自己的后台工作，或在等它启动/唤醒的 Agent
+        // （原生标记 waiting_on_agents / summary_ends_in_waiting_note）。等待以该任务的下一次
+        // task_started、下一条通知或 task_updated(killed) 结束；摘要只是中途的话，按进度显示。
+        if (raw.status === 'completed' && (raw.waiting_on_agents === true || raw.summary_ends_in_waiting_note === true
+          || this.hasOwnedBackgroundWork(raw.task_id))) {
+          logDiagnostic('claude-agent-process: subagent turn ended with work still pending')
+          this.safeEmit('bg_task_updated', {
+            task_id: raw.task_id,
+            patch: { status: 'running', waiting: true, is_backgrounded: true },
+          })
+          if (typeof raw.summary === 'string' && raw.summary.trim()) {
+            this.safeEmit('bg_task_progress', { task_id: raw.task_id, summary: raw.summary })
+          }
           return
         }
         this.safeEmit('bg_task_settled', {

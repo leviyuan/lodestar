@@ -144,6 +144,7 @@ export {
   isBgTerminal,
   hasActiveBgTask,
   isNoticeBlockingBgTask,
+  isOpenEndedBgTask,
   backgroundTaskPanel,
   backgroundTaskSummary,
   backgroundTaskKind,

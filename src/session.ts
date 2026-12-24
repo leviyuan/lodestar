@@ -207,6 +207,10 @@ const CLAUDE_BG_RESUME_NOTICE_GRACE_MS = 45_000
 /** Agent 停下后只剩后台工作在跑、会话一直空闲到这么久：先推一次提醒，免得不会自行结束的后台
  * （开发服务器、卡死、漏收结束事件）让停下的会话永远没有通知。 */
 const BACKGROUND_WAIT_REMINDER_MS = 10 * 60_000
+/** 后台连续这么久没有任何动静（进度、工具调用、状态变化）即视为子 Agent、工作流的结束拿不准：正在执行的可能
+ * 卡住或漏收了结束事件，停下来等自己后台命令的，那条命令可能不会结束。正常执行时两次动静之间很少超过几分钟
+ * （实测等工具结果最长约 5 分钟，等模型输出偶有十几分钟）。 */
+const SUBAGENT_STALL_MS = 30 * 60_000
 const MONITOR_TOOL_ID_LIMIT = 256
 /** A turn closed with messages queued behind it: the batch continues on a new
  * card, which owns the normal completion states, not an interruption. */
@@ -524,6 +528,12 @@ export class Session {
   private completionNoticeTimer: ReturnType<typeof setTimeout> | null = null
   private completionNoticeGraceMs = 0
   private backgroundWaitReminderTimer: ReturnType<typeof setTimeout> | null = null
+  /** 提醒计时器预定的到点时刻，以及这段空闲等待从何时算起（计时器清掉即重置）。 */
+  private backgroundWaitReminderDueAt = 0
+  private backgroundWaitSince: number | null = null
+  /** 后台最近一次有动静的时刻：非常驻任务有新事件（开始、进度、状态变化、结束），或子 Agent 内部有输出、工具调用。
+   * 长时间没有任何动静时，据此判断子 Agent 的结束拿不准（见 `subagentEndUncertain`）。 */
+  private backgroundActivityAt = 0
   private backgroundWaitRemindedFor: number | string | null = null
   /** Feishu message_ids of user messages that arrived while the daemon
    * was busy (turn in flight or mid-open), mapped to the `reaction_id`
@@ -4255,10 +4265,18 @@ export class Session {
   private applyBgStore(next: cards.BgStore): void {
     const running = new Set(this.backgroundTasks.filter(task => !cards.isBgTerminal(task)).map(task => task.id))
     const wasTerminal = new Set(this.backgroundTasks.filter(task => cards.isBgTerminal(task)).map(task => task.id))
+    // 累积器只替换有新事件的那一行的对象：非常驻任务的行换了，就是后台有动静。
+    const previous = new Set(this.backgroundTasks)
+    if (next.active.some(task => !previous.has(task) && task.daemon !== true && task.type !== 'monitor')) {
+      this.backgroundActivityAt = Date.now()
+    }
+    // Claude 先发子 Agent 这一轮的 completed，随后的通知才说明它其实在等（等它派出的 Agent 时原生不另开汇报轮）。
+    // 这样回到运行中的行不是谁新启动的工作：起始轮次不变，欠下的完成通知也不作废。
+    const backToWaiting = (task: cards.BgTaskEntry) => task.waiting === true && wasTerminal.has(task.id)
     const currentTurnNo = this.currentTurn?.turnNo ?? (this.turnCounter > 0 ? this.turnCounter : undefined)
     if (currentTurnNo !== undefined) {
       for (const task of next.active) {
-        if (!cards.isBgTerminal(task) && (wasTerminal.has(task.id) || task.originTurnNo === undefined)) {
+        if (!cards.isBgTerminal(task) && ((wasTerminal.has(task.id) && !backToWaiting(task)) || task.originTurnNo === undefined)) {
           task.originTurnNo = currentTurnNo
         }
       }
@@ -4273,7 +4291,7 @@ export class Session {
     // A restarted task (same id, terminal -> running) is new work again. New
     // work supersedes any owed completion push: a turn is launching it, so its
     // own close (or the new work's settle) owns the notification.
-    if (next.active.some(task => cards.isNoticeBlockingBgTask(task) && !running.has(task.id))) {
+    if (next.active.some(task => this.blocksNotice(task) && !running.has(task.id) && !backToWaiting(task))) {
       this.backgroundWorkGeneration++
       if (this.completionPushPending) logDiagnostic('session: completion push superseded by new work', { provider: this.proc?.provider })
       this.clearCompletionNotice()
@@ -4329,8 +4347,23 @@ export class Session {
     return this.backgroundTasks.some(task => !cards.isBgTerminal(task))
   }
 
+  /** 拿不准子 Agent、工作流还会不会结束：Antigravity 没有原生结束信号、靠推断结算；其他后端则是后台已连续
+   * `SUBAGENT_STALL_MS` 没有任何动静——正在执行的可能卡住或漏收了结束事件，停下来等自己后台命令的，那条命令
+   * 可能是不会结束的服务。动静按整个后台算，不按单个任务：子 Agent 等它自己派出的前台子 Agent 时，自己那一行
+   * 没有事件。 */
+  private subagentEndUncertain(now = Date.now()): boolean {
+    if (this.proc?.provider === 'agy') return true
+    return now - this.backgroundActivityAt >= SUBAGENT_STALL_MS
+  }
+
+  /** 这条后台任务是否拦着完成加急（规则见 `cards.isNoticeBlockingBgTask`）：子 Agent 一直拦到结束，
+   * 结束拿不准时（见 `subagentEndUncertain`）与后台命令一样，不拦更晚请求的通知。 */
+  private blocksNotice(task: cards.BgTaskEntry, turnNo?: number): boolean {
+    return cards.isNoticeBlockingBgTask(task, turnNo, { subagentEndUncertain: this.subagentEndUncertain() })
+  }
+
   private hasNoticeBlockingBackgroundWork(turnNo?: number): boolean {
-    return this.backgroundTasks.some(task => cards.isNoticeBlockingBgTask(task, turnNo))
+    return this.backgroundTasks.some(task => this.blocksNotice(task, turnNo))
   }
 
   async resolveNotificationRecipient(userOpenId = '', fallbackOpenId = this.lastUserOpenId): Promise<string> {
@@ -4354,7 +4387,11 @@ export class Session {
   /** Last subagent/background shell ended after its turn closed: this
    * generation still owes the user a “task really finished” push. */
   private noteBackgroundWorkSettled(): void {
-    if (this.hasNoticeBlockingBackgroundWork(this.completionPushPending?.turnNo)) return
+    if (this.hasNoticeBlockingBackgroundWork(this.completionPushPending?.turnNo)) {
+      // 子 Agent 都结束了、只剩可能不会结束的后台（或子 Agent 转入等待）时没有续跑轮来重新计时：从这时起计提醒。
+      if (this.completionPushPending) this.armBackgroundWaitReminder()
+      return
+    }
     if (this.notifiedBackgroundWorkGeneration === this.backgroundWorkGeneration) return
     // Work that ends inside an open turn is that turn's to announce when it closes; aiming a new
     // push at the previous turn's card would resurface it after a close that pushes nothing.
@@ -4476,8 +4513,9 @@ export class Session {
     this.completionNoticeTimer = null
   }
 
-  /** agy 的普通 prompt 会一直等非常驻后台命令。此时卡还开着，提醒针对这张卡，不制造完成通知。 */
-  private backgroundReminderTarget() {
+  /** 会话停着、有后台拦着完成通知、这条任务链还没提醒过：提醒针对的卡与拦着它的后台。
+   * agy 的普通 prompt 会一直等非常驻后台命令。此时卡还开着，提醒针对这张卡，不制造完成通知。 */
+  private backgroundReminderCandidate() {
     if (this.stoppingProc || this.blockedProc || this.bgResumeCardless || this.unclaimedClaudeInit) return null
     const turn = this.currentTurn
     if (turn && (turn.provider !== 'agy' || this.pendingAsks.size || this.pendingPermissions.size)) return null
@@ -4486,24 +4524,66 @@ export class Session {
     if (!target?.messageId) return null
     const turnNo = turn?.noticeTurnNo ?? target.turnNo
     const key = turnNo ?? target.messageId
-    if (key === this.backgroundWaitRemindedFor || !this.hasNoticeBlockingBackgroundWork(turnNo)) return null
-    return { target, key }
+    if (key === this.backgroundWaitRemindedFor) return null
+    const blockers = this.backgroundTasks.filter(task => this.blocksNotice(task, turnNo))
+    return blockers.length ? { target, key, blockers } : null
+  }
+
+  /** 现在可以提醒的对象。空闲提醒只为可能永远不结束、或结束拿不准的后台而设：后台命令（开发服务器、卡死的
+   * 脚本）、停下来等自己后台工作的子 Agent，以及长时间没有任何动静的子 Agent。还有子 Agent 或工作流在正常
+   * 执行时任务明确没完、它们结束后会回来汇报并照常推送，提醒只会把人叫来看一张没完工的卡。 */
+  private backgroundReminderTarget() {
+    const candidate = this.backgroundReminderCandidate()
+    if (!candidate) return null
+    return (this.subagentEndUncertain() || candidate.blockers.every(cards.isOpenEndedBgTask)) ? candidate : null
+  }
+
+  /** 提醒最早在什么时刻发：会话停着、后台没有任何动静（含刚结束的任务）满 `BACKGROUND_WAIT_REMINDER_MS`；
+   * 还有子 Agent、工作流在执行时，后台要静默满 `SUBAGENT_STALL_MS`。Antigravity 沿用从开始等待起算的固定时长。 */
+  private backgroundReminderDue(blockers: cards.BgTaskEntry[]): number {
+    const since = this.backgroundWaitSince ?? Date.now()
+    if (this.proc?.provider === 'agy') return since + BACKGROUND_WAIT_REMINDER_MS
+    const due = Math.max(since, this.backgroundActivityAt) + BACKGROUND_WAIT_REMINDER_MS
+    return blockers.every(cards.isOpenEndedBgTask) ? due : Math.max(due, this.backgroundActivityAt + SUBAGENT_STALL_MS)
   }
 
   private armBackgroundWaitReminder(): void {
-    if (!this.backgroundReminderTarget()) {
+    const candidate = this.backgroundReminderCandidate()
+    if (!candidate) {
       this.clearBackgroundWaitReminder()
       return
     }
-    if (this.backgroundWaitReminderTimer) return
+    const now = Date.now()
+    this.backgroundWaitSince ??= now
+    const due = this.backgroundReminderDue(candidate.blockers)
+    // 已在计时、到点不晚于新的时刻：到点时再按当时的状态核对，不必每个后台事件都重排定时器。
+    if (this.backgroundWaitReminderTimer && this.backgroundWaitReminderDueAt <= due) return
+    if (this.backgroundWaitReminderTimer) clearTimeout(this.backgroundWaitReminderTimer)
+    this.backgroundWaitReminderDueAt = due
     this.backgroundWaitReminderTimer = setTimeout(() => {
       this.backgroundWaitReminderTimer = null
-      void this.deliverBackgroundWaitReminder().catch(error => logError('session: background wait reminder failed', error))
-    }, BACKGROUND_WAIT_REMINDER_MS)
+      this.onBackgroundWaitReminderDue()
+    }, Math.max(0, due - now))
     this.backgroundWaitReminderTimer.unref?.()
   }
 
+  private onBackgroundWaitReminderDue(): void {
+    const candidate = this.backgroundReminderCandidate()
+    if (candidate && this.backgroundReminderDue(candidate.blockers) > Date.now()) {
+      // 计时期间后台又有动静：顺延到新的时刻。
+      this.armBackgroundWaitReminder()
+      return
+    }
+    // 拦着欠账的只剩更早请求的子 Agent、它又已长时间没有动静时，它不再拦着：欠下的完成通知照常补发。
+    if (!candidate && this.completionPushPending) {
+      this.armCompletionNotice()
+      return
+    }
+    void this.deliverBackgroundWaitReminder().catch(error => logError('session: background wait reminder failed', error))
+  }
+
   private clearBackgroundWaitReminder(): void {
+    this.backgroundWaitSince = null
     if (!this.backgroundWaitReminderTimer) return
     clearTimeout(this.backgroundWaitReminderTimer)
     this.backgroundWaitReminderTimer = null
@@ -4543,7 +4623,7 @@ export class Session {
   dropCompletionNoticeForStop(): boolean {
     if (this.currentTurn) this.clearBackgroundWaitReminder()
     this.taskEndNotice = null
-    const running = this.backgroundTasks.filter(task => cards.isNoticeBlockingBgTask(task))
+    const running = this.backgroundTasks.filter(task => this.blocksNotice(task))
     if (running.some(task => task.isBackgrounded === true)) {
       this.tasksRunningAtStop = { generation: this.backgroundWorkGeneration, ids: new Set(running.map(task => task.id)) }
       return true
@@ -4802,6 +4882,10 @@ export class Session {
             this.backgroundWaitReminderTimer?.refresh()
           }
           handler(payload, snapshot)
+        }
+        // 子 Agent 内部的输出与工具调用（带归属的事件）：后台还在动，按到达时刻记，不等写卡的缓冲。
+        if ((payload as { parentToolUseId?: string | null } | undefined)?.parentToolUseId && isCurrent()) {
+          this.backgroundActivityAt = Date.now()
         }
         dispatch()
       })
@@ -6149,8 +6233,11 @@ export class Session {
       userOpenId,
       trigger,
       turnNo: turn,
+      // 只有用户消息开启新的任务链。Claude 的定时唤醒（CronCreate、/loop）与后台汇报一样是后端自己续上的
+      // 轮次，接着做最近那次请求的事：那次请求启动的后台命令还在跑时，它收尾同样不推“完成”。
       noticeTurnNo: trigger === 'user_message' ? (this.noticeChainTurnNo = turn)
-        : trigger === 'bg_task_resume' ? (this.noticeChainTurnNo ??= turn)
+        : trigger === 'bg_task_resume' || (trigger === 'scheduled_wakeup' && turnSelection.provider === 'claude')
+          ? (this.noticeChainTurnNo ??= turn)
         : turn,
       ...(opts.startupAccount ? { userInputs, userInputAccountLabel: startupAccountLabel } : {}),
       toolCount: 0,
@@ -7884,7 +7971,7 @@ export class Session {
     const recipient = turn.userOpenId || snapshot.lastUserOpenId || this.lastUserOpenId
       || (mayPush || mayOwe ? await this.lastMessageSender() : '')
     const noticeTurnNo = turn.noticeTurnNo ?? turn.turnNo
-    const blockingBg = this.backgroundTasks.find(task => cards.isNoticeBlockingBgTask(task, noticeTurnNo))
+    const blockingBg = this.backgroundTasks.find(task => this.blocksNotice(task, noticeTurnNo))
     const noticeFields = { provider: turn.provider, trigger: turn.trigger }
     // 这一轮收尾的异步过程里（写卡、读额度可能耗时数秒）后端可能已经开了下一轮：那一轮接手通知，
     // 旧卡不推送，否则会先把人叫到一张过时的卡上。

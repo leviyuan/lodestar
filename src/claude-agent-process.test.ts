@@ -1043,6 +1043,37 @@ describe('Claude user dialog bridge', () => {
     }])
   })
 
+  // 真机探测（Claude Code 2.1.357）：CronCreate 任务触发时只有命令生命周期帧标出来源，随后是没有宿主输入的
+  // init，流里不再有 user 行，提示词也不出现。
+  test('a scheduler fire marked on the command lifecycle is scheduled turn input', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    const scheduled: any[] = []
+    const consumed: any[] = []
+    proc.on('scheduled_turn_input', (event: any) => scheduled.push(event))
+    proc.on('user_input_consumed', (event: any) => consumed.push(event))
+    const lifecycle = (command_uuid: string, state: string, extra: any = {}) =>
+      proc.handleMessage({ type: 'command_lifecycle', command_uuid, state, ...extra })
+
+    // 还在排队的触发、普通命令、没开始就被移出队列的触发（只有终态、不带来源）都不是定时轮的开始。
+    lifecycle('queued-fire', 'queued', { wakeup_source: 'schedule_wakeup' })
+    lifecycle('plain', 'started')
+    lifecycle('dropped-fire', 'cancelled')
+    expect(scheduled).toEqual([])
+    expect(await proc.steerUserText('too early', [], 'extra-0', 'scheduled_wakeup')).toBe(false)
+
+    lifecycle('fire-1', 'started', { wakeup_source: 'schedule_wakeup' })
+    expect(scheduled).toEqual([{ text: '', promptId: 'fire-1' }])
+    // 定时轮已经开始：这时来的追加消息可以直接送进这一轮。
+    expect(await proc.steerUserText('late guidance', [], 'extra-1', 'scheduled_wakeup')).toBe(true)
+    lifecycle('fire-1', 'completed')
+    // 动态 /loop 的 ScheduleWakeup 用另一个来源值。
+    lifecycle('fire-2', 'started', { wakeup_source: 'loop_wakeup', scheduled_for: '2026-01-01T00:00:00Z' })
+    expect(scheduled).toEqual([{ text: '', promptId: 'fire-1' }, { text: '', promptId: 'fire-2' }])
+    // 定时触发不是宿主提交的追加消息，不产生“已消费”回执。
+    expect(consumed).toEqual([])
+    await proc.kill()
+  })
+
   test('marks subagent assistant text with its parent and never promotes its UUID to the main checkpoint', () => {
     const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
     const texts: any[] = []
@@ -2476,6 +2507,105 @@ describe('Claude SDK background task filtering and metadata forwarding', () => {
       { task_id: 'orphan-1', tool_use_id: undefined, status: 'stopped', summary: 'orphaned', usage: undefined, no_resume_turn: true },
       { task_id: 'agent-bg', tool_use_id: undefined, status: 'completed', summary: '完成', usage: undefined },
     ])
+    await proc.kill()
+  })
+
+  // 真机探测（Claude Code 2.1.357）记录的顺序：子 Agent 自己启动的后台命令还在跑时它结束一轮，
+  // 原生发它的 task_updated(completed) 与 task_notification，电平里只剩那条命令并用 waiting_task_ids
+  // 列出子 Agent；命令结束后原生唤醒它（同一 task_id、新的 run_id），再汇报一次才是真正结束。
+  test('a subagent ending a turn while its own background command runs is reported as waiting, not settled', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+    const events: Array<[string, any]> = []
+    for (const name of ['bg_task_started', 'bg_task_progress', 'bg_task_updated', 'bg_task_settled']) {
+      proc.on(name, (e: any) => events.push([name, e]))
+    }
+    const levels: string[][] = []
+    proc.on('bg_tasks_level', (e: any) => levels.push(e.activeTaskIds))
+    const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+    const agent = { task_id: 'agent', task_type: 'local_agent', subagent_type: 'general-purpose' }
+    const child = { task_id: 'build', task_type: 'local_bash', parent_task_id: 'agent' }
+
+    sys('background_tasks_changed', { tasks: [agent] })
+    sys('task_started', { ...agent, run_id: 'run-1', tool_use_id: 'spawn', description: '构建', is_backgrounded: true })
+    sys('background_tasks_changed', { tasks: [agent, child] })
+    sys('task_started', { ...child, run_id: 'run-c', tool_use_id: 'sh', owned_by_subagent: true, is_backgrounded: true, description: 'make' })
+    sys('task_updated', { task_id: 'agent', run_id: 'run-1', patch: { status: 'completed', end_time: 5 } })
+    sys('task_notification', { task_id: 'agent', run_id: 'run-1', tool_use_id: 'spawn', status: 'completed', summary: '已开始构建，等它结束' })
+    sys('background_tasks_changed', { tasks: [child], waiting_task_ids: ['agent'] })
+    expect(events.slice(1)).toEqual([
+      ['bg_task_updated', { task_id: 'agent', patch: { waiting: true, is_backgrounded: true } }],
+      ['bg_task_updated', { task_id: 'agent', patch: { status: 'running', waiting: true, is_backgrounded: true } }],
+      ['bg_task_progress', { task_id: 'agent', summary: '已开始构建，等它结束' }],
+    ])
+    // 子 Agent 结束一轮后电平里只剩它的命令：它名下还有工作、原生也说它在等，仍算在运行。
+    expect(levels).toEqual([['agent'], ['agent', 'build'], ['agent']])
+    // 那条命令不计入主会话的后台进程数。
+    expect(await proc.backgroundProcessCount()).toBe(0)
+
+    events.length = 0
+    levels.length = 0
+    sys('task_updated', { task_id: 'build', run_id: 'run-c', patch: { status: 'completed', end_time: 40 } })
+    sys('task_notification', { task_id: 'build', run_id: 'run-c', tool_use_id: 'sh', owned_by_subagent: true, status: 'completed' })
+    sys('background_tasks_changed', { tasks: [], waiting_task_ids: ['agent'] })
+    sys('background_tasks_changed', { tasks: [agent] })
+    sys('task_started', { ...agent, run_id: 'run-2', tool_use_id: 'spawn', description: '构建', is_backgrounded: true })
+    sys('task_updated', { task_id: 'agent', run_id: 'run-2', patch: { status: 'completed', end_time: 45 } })
+    sys('task_notification', {
+      task_id: 'agent', run_id: 'run-2', tool_use_id: 'spawn', status: 'completed', summary: '构建通过', summary_is_report: true,
+    })
+    sys('background_tasks_changed', { tasks: [] })
+    expect(events.map(([name]) => name)).toEqual(['bg_task_started', 'bg_task_updated', 'bg_task_settled'])
+    expect(events[1][1]).toEqual({ task_id: 'agent', patch: { status: 'completed', end_time: 45 } })
+    expect(events[2][1]).toEqual({ task_id: 'agent', tool_use_id: 'spawn', status: 'completed', summary: '构建通过', usage: undefined })
+    expect(levels).toEqual([['agent'], ['agent'], []])
+    await proc.kill()
+  })
+
+  test('a notification the SDK marks as waiting keeps the subagent running; its real end still settles', async () => {
+    for (const flag of ['waiting_on_agents', 'summary_ends_in_waiting_note']) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+      const updated: any[] = []
+      const settled: any[] = []
+      proc.on('bg_task_updated', (e: any) => updated.push(e))
+      proc.on('bg_task_settled', (e: any) => settled.push(e))
+      const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+      sys('task_started', { task_id: 'lead', task_type: 'local_agent', tool_use_id: 'spawn', description: '带队', is_backgrounded: true })
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '等下属', [flag]: true })
+      expect(updated).toEqual([{ task_id: 'lead', patch: { status: 'running', waiting: true, is_backgrounded: true } }])
+      expect(settled).toEqual([])
+      // 失败、被停止的通知不是等待；之后不带标记的 completed 才是结束。
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '全部完成' })
+      expect(settled).toEqual([{ task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '全部完成', usage: undefined }])
+      sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'stopped', summary: '已停止', [flag]: true })
+      expect(settled).toHaveLength(2)
+      expect(settled[1]).toMatchObject({ task_id: 'lead', status: 'stopped' })
+      await proc.kill()
+    }
+  })
+
+  test('a subagent child of a subagent keeps its own row and does not make its parent wait', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'max', controlOnly: true }) as any
+    const updated: any[] = []
+    const settled: any[] = []
+    const levels: string[][] = []
+    proc.on('bg_task_updated', (e: any) => updated.push(e))
+    proc.on('bg_task_settled', (e: any) => settled.push(e))
+    proc.on('bg_tasks_level', (e: any) => levels.push(e.activeTaskIds))
+    const sys = (subtype: string, extra: any) => proc.handleMessage({ type: 'system', subtype, ...extra })
+    const lead = { task_id: 'lead', task_type: 'local_agent', subagent_type: 'general-purpose' }
+    const sub = { task_id: 'sub', task_type: 'local_agent', subagent_type: 'general-purpose', parent_task_id: 'lead' }
+    const watch = { task_id: 'watch', task_type: 'monitor_mcp', parent_task_id: 'lead' }
+    // 记在它名下的内务任务（记忆整理）不是它派出的工作。
+    const memory = { task_id: 'mem', task_type: 'dream', parent_task_id: 'lead' }
+    sys('task_started', { ...lead, tool_use_id: 'spawn', description: '带队', is_backgrounded: true })
+    sys('background_tasks_changed', { tasks: [lead, sub, watch, memory] })
+    // lead 派出的子 Agent 和它挂的监控都还在，但 lead 自己结束了：原生不会再唤醒它。
+    sys('task_updated', { task_id: 'lead', patch: { status: 'completed', end_time: 5 } })
+    sys('task_notification', { task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '已派出', summary_is_report: true })
+    sys('background_tasks_changed', { tasks: [sub, watch, memory] })
+    expect(updated).toEqual([{ task_id: 'lead', patch: { status: 'completed', end_time: 5 } }])
+    expect(settled).toEqual([{ task_id: 'lead', tool_use_id: 'spawn', status: 'completed', summary: '已派出', usage: undefined }])
+    expect(levels).toEqual([['lead', 'sub', 'watch'], ['sub', 'watch']])
     await proc.kill()
   })
 })
