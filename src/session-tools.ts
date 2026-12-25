@@ -436,7 +436,8 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       }
     }
     signal.throwIfAborted()
-    if (imageKey) {
+    // 进程退出的那一轮卡片已经收尾，图片单独发。
+    if (imageKey && !turn.filesInBackground) {
       let landed = false
       try {
         landed = await cardkit.replaceElementChecked(cardId, elementId,
@@ -470,9 +471,9 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       : (sent ? '图片已单独发送。' : '图片发送失败。')
     meta.resolvedNote = [statusHeadline, ...failures].join('\n')
     let noteFailure: unknown
-    let noteLanded = false
+    let noteLanded = turn.filesInBackground === true
     try {
-      noteLanded = await cardkit.replaceElementChecked(cardId, elementId,
+      noteLanded ||= await cardkit.replaceElementChecked(cardId, elementId,
         cards.toolCallElement(meta.i, meta.name, meta.input, meta.output ?? null, sent ? '✅' : '❌', meta.resolvedNote),
         { notifyCardFailure: false, onFailure: failure => { noteFailure = failure } })
     } catch (error) {

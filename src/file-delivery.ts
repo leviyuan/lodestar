@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
-import type { DeliveredFile, DeliveredFileOutcome, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
+import type { ChatAttachmentHandle, DeliveredFile, DeliveredFileOutcome, DeliveryFolder, FileDeliveryContext, FileDeliveryEntry, FileDeliveryHandle, FileDeliveryRequest, FileDeliverySnapshot } from './file-delivery-types'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
 export interface FileDeliveryDeps {
@@ -162,7 +162,7 @@ export interface ChatAttachmentDeps {
  * 只返回实际发到群里的路径（footer 的 📎 只计这些）；停止、重启和群解散经会话交付集合 `cancel`，取消信号一路传进上传、
  * 重试等待与发送环节，已发出的不撤回。上传自身的超时与重试窗口照旧，收尾不另设上限。
  */
-export class ChatAttachmentBatch implements FileDeliveryHandle {
+export class ChatAttachmentBatch implements ChatAttachmentHandle {
   private readonly abort = new AbortController()
   private readonly uploads: Promise<void>[] = []
   private readonly delivered: string[] = []
@@ -171,6 +171,8 @@ export class ChatAttachmentBatch implements FileDeliveryHandle {
   private finishPromise?: Promise<string[]>
 
   constructor(private readonly deps: ChatAttachmentDeps) {}
+
+  get sent(): readonly string[] { return this.delivered }
 
   add(path: string): void {
     if (this.finishPromise) throw new Error('本轮的聊天附件已收尾')

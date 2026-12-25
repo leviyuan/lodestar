@@ -7,7 +7,7 @@ import { fileDeliveryCard } from './cards/files'
 import { FILE_DELIVERIES_DIR, FILE_DELIVERY_GROUPS_FILE } from './paths'
 import { writeJsonStateAtomic } from './state-store'
 import { logError } from './log'
-import type { DeliveredFile, DeliveryFolder, FileDeliveryContext, FileDeliveryHandle, FileDeliveryRequest } from './file-delivery-types'
+import type { ChatAttachmentHandle, DeliveredFile, DeliveryFolder, FileDeliveryContext, FileDeliveryHandle, FileDeliveryRequest } from './file-delivery-types'
 import { GroupFileDelivery } from './group-file-delivery'
 import { findVolumeSource, withMergedVolumes } from './volume-merge'
 
@@ -67,7 +67,7 @@ export async function mergeDeliveryVolumes(
 }
 
 /** 一轮的聊天附件（不超过 30 MB）；`reportCancelled` 收到被取消、没有发出的文件名。 */
-export function createChatAttachmentDelivery(chatId: string, reportCancelled: (names: string[]) => void): FileDeliveryHandle {
+export function createChatAttachmentDelivery(chatId: string, reportCancelled: (names: string[]) => void): ChatAttachmentHandle {
   return new ChatAttachmentBatch({
     send: (path, signal) => feishu.uploadAndSend(chatId, path, signal),
     reportCancelled,

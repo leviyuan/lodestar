@@ -71,3 +71,8 @@ export interface FileDeliveryHandle {
   /** Drain uploads and publish exactly one independent card. Returns delivered local paths. */
   finish(): Promise<string[]>
 }
+
+export interface ChatAttachmentHandle extends FileDeliveryHandle {
+  /** 目前已经发到群里的路径：进程退出的那一轮不等其余文件，先按这些计数。 */
+  readonly sent: readonly string[]
+}

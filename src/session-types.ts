@@ -3,7 +3,7 @@
 import type { AgentProvider, AgentReasoningEffort, AgentTurnTrigger } from './agent-process'
 import type { ConversationBranchBase, ConversationLaunch, ConversationRouting } from './conversation'
 import type { TurnAnchor, TurnWrite } from './feishu'
-import type { FileDeliveryHandle } from './file-delivery-types'
+import type { ChatAttachmentHandle, FileDeliveryHandle } from './file-delivery-types'
 
 export interface TurnState {
   cardId: string
@@ -70,6 +70,10 @@ export interface TurnState {
   imageDeliveryInflight?: Map<string, Set<Promise<void>>>
   /** 等待原轮次收尾时和其他取消提示一起处理，群解散时不再发消息。 */
   cancelledImages?: string[]
+  /** 后端进程已退出：卡片马上收尾，没传完的文件在后台传完；图片赶不上嵌进卡片，改为单独发。 */
+  filesInBackground?: boolean
+  /** 换卡收旧卡时正在等上面的图片；进程退出时调用它，不再等。 */
+  releaseImageWait?: () => void
   /** Current turn plan as reported by Codex app-server
    * turn/plan/updated. Deltas are only for the pre-authoritative
    * planning draft shown before this structure lands. */
@@ -205,7 +209,7 @@ export interface TurnState {
   /** 聊天附件发到群里后计入；云空间文件在独立卡成功发送后计入。 */
   outboundSentPaths: Set<string>
   /** Chat attachments (≤ 30 MB), like cloud uploads: settle before the turn closes, cancelled by stop/kill/restart. */
-  chatAttachments?: FileDeliveryHandle
+  chatAttachments?: ChatAttachmentHandle
   /** Cloud uploads survive conversation-card rotations and settle before the turn closes. */
   fileDelivery?: FileDeliveryHandle
 }
