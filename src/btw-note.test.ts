@@ -103,11 +103,15 @@ describe.skipIf(process.platform === 'win32')('向来源问一句', () => {
   })
 
   test('取消后立即返回，不等后端自己结束', async () => {
-    useAgy('sleep 2')
+    // 这个进程比用例活得久，后面的用例又改写同一个脚本文件：等它读完脚本再取消，否则它会去执行别人的脚本。
+    const started = join(root, 'started')
+    useAgy(`: > '${started}'; exec sleep 2`)
     const cancel = new AbortController()
-    const startedAt = Date.now()
-    setTimeout(() => cancel.abort(new Error('正在重启')), 50)
-    expect(await suggestBtwNote(routing, '需求', cancel.signal).then(() => 'resolved', error => error.message)).toBe('正在重启')
-    expect(Date.now() - startedAt).toBeLessThan(1_500)
+    const outcome = suggestBtwNote(routing, '需求', cancel.signal).then(() => 'resolved', error => error.message)
+    while (!existsSync(started)) await Bun.sleep(5)
+    const cancelledAt = Date.now()
+    cancel.abort(new Error('正在重启'))
+    expect(await outcome).toBe('正在重启')
+    expect(Date.now() - cancelledAt).toBeLessThan(1_500)
   })
 })
