@@ -7254,6 +7254,54 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     } finally { open.restore() }
   })
 
+  /** 续接后的进程：上个进程留下没跑完的后台命令，原生先用一个空轮（不调模型）报告它，再处理已经送入的消息。 */
+  function resumedClaude() {
+    const session = new Session('resumed', 'chat_id') as any
+    const proc = new ClaudeAgentProcess({ workDir: session.workDir, effort: 'high' }) as any
+    proc.started = true
+    session.selectedProvider = 'claude'
+    session.selectedTokenSourceId = null
+    session.wireProc(proc)
+    const native = (message: object) => proc.handleMessage({ session_id: 'claude-resumed', ...message })
+    const finish = async (reply: string) => {
+      native({ type: 'system', subtype: 'task_notification', task_id: 'lost', status: 'stopped', reason: 'unfinished_at_resume' })
+      native({ type: 'system', subtype: 'init' })
+      native({ type: 'result', subtype: 'success', is_error: false, num_turns: 0, origin: WAKE })
+      native({ type: 'system', subtype: 'init' })
+      native({ type: 'assistant', uuid: 'reply', message: { content: [{ type: 'text', text: reply }] } })
+      native({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 } })
+      await waitFor(() => sentCards.length > 0 && !session.currentTurn && !session.openingTurn && !session.turnCloseInflight.size)
+    }
+    return { session, proc, finish }
+  }
+
+  test('the first message after a resume keeps its card when Claude reports tasks lost with the old process', async () => {
+    const { session, proc, finish } = resumedClaude()
+    await session.onUserMessage('继续', [], 'ou_user', 'om_continue')
+    expect(proc.input.size).toBe(1)
+    await finish('接着做完了。')
+    expect(sentCards).toHaveLength(1)
+    expect(JSON.stringify(sentCards[0])).toContain('📥 收到 (1) #1')
+    expect(JSON.stringify(calls)).toContain('接着做完了。')
+  })
+
+  test('a message sent right after stopping the first one of a resume still ends its card', async () => {
+    const { session, proc, finish } = resumedClaude()
+    proc.requestNativeInterrupt = () => {}
+    // 冷启动的第一条消息先开卡再送入；停止时它还在原生的队列里，取消后没有自己的 result。
+    await session.openTurnCard(session.beginTurnOpen(), 'ou_user')
+    await session.sendClaimedUserText(proc, '继续')
+    session.releaseTurnOpen(session.openingTurnOwner)
+    session.status = 'working'
+    expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+    expect(session.userInterrupted).toBe(true)
+    await session.onUserMessage('换个做法', [], 'ou_user', 'om_other')
+    await finish('换好了。')
+    expect(sentCards).toHaveLength(2)
+    expect(JSON.stringify(calls)).toContain('换好了。')
+    expect(session.userInterrupted).toBe(false)
+  })
+
   test('a self-started turn that really fails still pushes on the message card', async () => {
     const { session, native, settled } = idleNativeClaude()
     native.init()

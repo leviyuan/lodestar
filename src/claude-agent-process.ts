@@ -712,6 +712,8 @@ export class ClaudeAgentProcess extends EventEmitter {
   private sdkTurnOpen = false
   /** Native turn submitted or running; shared session leases observe this. */
   private nativeTurnPending = false
+  /** An interrupt was sent and no native result has arrived since. */
+  private interruptUnanswered = false
   private compactionPending = false
   private steeringInputs = new Set<string>()
   /** A native result can beat a streaming-input write. Keep that native
@@ -970,6 +972,7 @@ export class ClaudeAgentProcess extends EventEmitter {
   }
 
   sendInterrupt(): void {
+    this.interruptUnanswered = true
     const dropped = this.input.size
     this.input.clear()
     // Inputs that never left the local queue started no native turn, so no
@@ -1837,6 +1840,13 @@ export class ClaudeAgentProcess extends EventEmitter {
 
   private handleResultMessage(raw: any): void {
     if (typeof raw.session_id === 'string' && raw.session_id) this.sessionId = raw.session_id
+    const interrupted = this.interruptUnanswered
+    this.interruptUnanswered = false
+    // 续接后原生先用一个不调模型的空轮报告上个进程没跑完的后台任务。已送入的消息还排在它后面：这条 result 不是
+    // 那条消息的，放过去会让用户的卡空着收尾、回答另落一张。刚打断过则照常转发：排队时被取消的消息没有自己的
+    // result，Session 要靠这一条结清打断，否则会吞掉下一条消息的 result。
+    if (!interrupted && !raw.is_error && raw.num_turns === 0 && raw.origin?.kind === 'task-notification'
+      && (this.inputTurnPending || this.steeringInputs.size)) return
     this.turnActive = false
     this.nativeTurnPending = false
     this.nativeInputTaken = false

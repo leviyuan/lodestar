@@ -386,6 +386,57 @@ describe('Claude native steering', () => {
     expect(proc.hasAutonomousTurn()).toBe(false)
   })
 
+  test('the empty turn reporting tasks lost with the previous process does not end an input queued behind it', async () => {
+    const orphanNotice = { num_turns: 0, origin: { kind: 'task-notification' }, usage: undefined }
+    for (const submit of ['sendUserText', 'steerUserText'] as const) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+      proc.started = true
+      const events: any[] = []
+      proc.on('result', (event: any) => events.push(event))
+      const init = { type: 'system', subtype: 'init' }
+      // Nothing waits behind the notice: it ends its own turn as usual.
+      proc.handleMessage(init)
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(1)
+      proc.handleMessage(init)
+      await proc[submit]('go on', [], ...(submit === 'steerUserText' ? ['input-1', 'bg_task_resume'] : []))
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(1)
+      proc.handleMessage({ type: 'command_lifecycle', command_uuid: 'input-1', state: 'started' })
+      proc.handleMessage(init)
+      result(proc, ['input-1'])
+      expect(events).toHaveLength(2)
+      expect(proc.lastUsage.input_tokens).toBe(10)
+      expect(proc.lastResult.num_turns).toBe(1)
+    }
+  })
+
+  test('the empty turn still ends an interrupt, and a failed one is still reported, with an input queued behind it', async () => {
+    const orphanNotice = { num_turns: 0, origin: { kind: 'task-notification' }, usage: undefined }
+    for (const [interrupted, extra] of [[true, {}], [false, { is_error: true, subtype: 'error_during_execution' }]] as const) {
+      const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+      proc.started = true
+      const events: any[] = []
+      proc.on('result', (event: any) => events.push(event))
+      proc.sendUserText('first')
+      // The stopped input was cancelled in the native queue: no result of its own will follow.
+      if (interrupted) { proc.sendInterrupt(); proc.sendUserText('second') }
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [], { ...orphanNotice, ...extra })
+      expect(events.map(event => event.is_error)).toEqual([!interrupted])
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [])
+      expect(events).toHaveLength(2)
+      proc.sendUserText('/cost')
+      proc.handleMessage({ type: 'system', subtype: 'init' })
+      result(proc, [], orphanNotice)
+      expect(events).toHaveLength(2)
+      // A local slash command calls no model either, but its result is its own.
+      result(proc, [], { ...orphanNotice, origin: undefined })
+      expect(events).toHaveLength(3)
+    }
+  })
+
   test('a result preceding consumption keeps one logical task and aggregates native turns', async () => {
     const { proc, events } = running()
     const starts: any[] = []
