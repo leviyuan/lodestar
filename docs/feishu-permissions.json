@@ -1,8 +1,6 @@
 {
   "scopes": {
     "tenant": [
-      "verification:verification_information:readonly",
-      "tenant:tenant:readonly",
       "im:message:send_as_bot",
       "im:message",
       "im:chat",
@@ -18,7 +16,8 @@
       "cardkit:card:read",
       "cardkit:card:write",
       "drive:drive",
-      "drive:file:upload"
+      "drive:file:upload",
+      "application:application:self_manage"
     ],
     "user": []
   }

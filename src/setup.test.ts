@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { sync } from 'cross-spawn'
 import ts from 'typescript'
+import { FEISHU_APP_NEEDS } from './feishu-app-setup'
 import { isCodexChatGPTLoggedIn } from './setup'
 
 const temporary: string[] = []
@@ -65,6 +66,8 @@ test('the setup guide tells a new app to subscribe every event the daemon regist
   expect(registered.sort()).toEqual([
     'card.action.trigger', 'im.chat.disbanded_v1', 'im.chat.member.user.deleted_v1', 'im.message.receive_v1',
   ])
+  // 扫码配置的应用也要订阅同样的事件和回调。
+  expect([...FEISHU_APP_NEEDS.events, ...FEISHU_APP_NEEDS.callbacks].sort()).toEqual(registered)
   const guide = readFileSync(join(root, 'src/setup.ts'), 'utf8')
   for (const event of registered) expect(guide).toContain('${C.bold}' + event + '${C.reset}')
 })

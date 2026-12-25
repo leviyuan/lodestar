@@ -17,7 +17,7 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
 ## 开发规则
 
 - 源码运行使用 `bun daemon.ts` 或 `bun run start`；`bun run build` 生成 Node.js 22.19+（22.x）或 24+ 的发布入口，最后由 `scripts/obfuscate-dist.mjs` 对这些打包产物做轻度混淆（同版本结果可复现）；发布包由 Node 运行，Bun 自动加载的 `.env` 行为不适用于 npm 入口。
-- `config.ts` 在 import 时同步读取配置，缺失时报错。首次安装的延迟导入只放在 `src/daemon-entry.ts`（先判断配置再导入 daemon）与 `src/cli-main.ts`（各子命令按需导入），`cli.ts` 只调用分发器；`--help`/`--version` 不读写配置与数据目录（`src/log.ts` 首次真正写日志时才建数据目录、迁移旧日志）。配置项校验失败抛 `ConfigError`（`src/config-error.ts`），其消息只含配置键和非敏感取值，不含路径与凭据；启动入口把该消息原样写到 stderr，其余启动失败仍只输出安全摘要。`[notify].bind` 只能是回环地址（`127.0.0.1`、`::1`、`localhost`），不支持远程访问。`[notify]` 端口（/notify 与 Agent API）在启动预热之前绑定：监听失败（端口被别的进程占用等）同样以 `ConfigError` 报出（只含绑定地址、端口与系统错误码），daemon 非零退出、由服务管理器重试；监听成功之前不恢复会话、不启动 Agent、不开放 WS 与调试入口，已连上的请求等路由接好再处理。
+- `config.ts` 在 import 时同步读取配置，缺失时报错。首次安装的延迟导入只放在 `src/daemon-entry.ts`（先判断配置再导入 daemon）与 `src/cli-main.ts`（各子命令按需导入），`cli.ts` 只调用分发器；安装向导在配置出现之前运行，它和它静态导入的模块都不得导入 `config.ts`，只有核对已有应用时在确认配置存在后动态导入；`--help`/`--version` 不读写配置与数据目录（`src/log.ts` 首次真正写日志时才建数据目录、迁移旧日志）。配置项校验失败抛 `ConfigError`（`src/config-error.ts`），其消息只含配置键和非敏感取值，不含路径与凭据；启动入口把该消息原样写到 stderr，其余启动失败仍只输出安全摘要。`[notify].bind` 只能是回环地址（`127.0.0.1`、`::1`、`localhost`），不支持远程访问。`[notify]` 端口（/notify 与 Agent API）在启动预热之前绑定：监听失败（端口被别的进程占用等）同样以 `ConfigError` 报出（只含绑定地址、端口与系统错误码），daemon 非零退出、由服务管理器重试；监听成功之前不恢复会话、不启动 Agent、不开放 WS 与调试入口，已连上的请求等路由接好再处理。
 - 配置默认位于 `~/.config/lodestar/config.toml`，状态位于 `~/.local/share/lodestar/`。新增持久状态通过 `src/paths.ts` 定义，遵循 XDG 和 Windows 路径约定。数据目录与 PID 目录创建时使用 0700（只作用于新建目录，不改已有目录权限）；状态文件经 `state-store.ts` 原子写入（0600），`debug-context.json` 同样如此。
 - 凭据、本机配置、聊天成员、debug context 和 `~/.codex`、`~/.claude` 内容不得写入跟踪文件。
 - 运行日志只保留关键状态和故障摘要，禁止正常协议 payload、命令输出、代码 diff、请求/响应正文及逐步调试流水。日志不能包含用户、群、项目名称、账号备注、路径、可关联的聊天/消息/会话/任务 ID、人数或群数；不使用哈希或匿名编号替代身份。事件说明使用固定字面量，错误通过 `logError` 提取安全类别、错误码及 HTTP 状态，重复诊断通过 `logDiagnostic` 合并且不输出次数；不得直接记录上游 message/stack/stderr。用户侧错误反馈和恢复所需持久状态保留原始信息，不属于普通日志。
@@ -46,7 +46,8 @@ Lodestar 是 Bun/TypeScript daemon：从飞书 WebSocket 接收消息，每个�
   - Windows 不覆盖或删除使用中的 EXE/DLL；安装取消按精确 PID 终止安装器进程树，未确认退出不得清理其临时目录。文件占用有限重试，最终错误必须显示。
   - 安装或查询失败只记录更新日志并向手动更新调用方返回失败，不修改当前安装记录，不影响已有安装的启动和 `lodestar version`；已开启自动更新的 Agent 在下一个 6 小时周期再试。旧状态中的更新错误不参与启动判断或版本展示。首次未安装、安装损坏或旧版已清掉选择记录时按实际安装状态报错，不扫描目录猜测版本。
   - 自动更新 Agent 不重启 daemon；daemon 停机在 15 秒期限内等待进行中的更新结算。
-- 飞书与 Lark 是两套独立的开放平台云。`[feishu].domain` 缺省为飞书（`open.feishu.cn`，与历史行为逐字节一致），`lark` 切换 `open.larksuite.com`，也可填 https 源站；REST 基址、Card Kit、云空间、SDK `Client` 和 `WSClient` 全部经 `feishu-endpoint.ts` 与 `feishu.sdkDomain()` 解析，不得再硬编码 `open.feishu.cn`。安装向导先探测所选区域，失败后才尝试另一侧，保证可用的飞书应用不会被切走。
+- 飞书与 Lark 是两套独立的开放平台云。`[feishu].domain` 缺省为飞书（`open.feishu.cn`，与历史行为逐字节一致），`lark` 切换 `open.larksuite.com`，也可填 https 源站；REST 基址、Card Kit、云空间、SDK `Client` 和 `WSClient` 全部经 `feishu-endpoint.ts` 与 `feishu.sdkDomain()` 解析，不得再硬编码 `open.feishu.cn`。安装向导扫码时由确认人的账号决定区域；手动填写时先探测所选区域，失败后才尝试另一侧，保证可用的飞书应用不会被切走。
+- 飞书应用由安装向导扫码建好或补齐（`feishu-app-setup.ts`）。需要的权限、事件和回调以 `FEISHU_APP_NEEDS` 为唯一清单，新增时同步手动步骤，并在用户文档说明已有应用运行 `lodestar setup` 补齐。拿到凭据不等于配置已经生效：扫码后必须查询已上线的权限、事件和回调，没生效的如实列出。实现约束见 `src/AGENTS.md`。
 - Token Source 统一管理账号、凭据、模型目录、启动环境和额度。内置来源通过 factory 注册（`token-source-builtins.ts`）；模型与 Agent 身份动态读取来源目录，沿用目录声明的 effort；来源禁用或刷新失败显示 `MISS`。
   - Claude Code 订阅（`claude-sub`）独立复用本机原生登录态，可与第三方来源共存。
   - reclaude（来源 id 与类型均为 `reclaude`，Agent 为 Claude Code）是第三方 Claude Code 启动器：登录态、组织绑定和网络路由归 reclaude 管理，Lodestar 只经它启动 Claude Code，不读取、不保存其凭据。PATH 或 `~/.local/bin` 中找到 `reclaude` 命令（或 `[token_source.reclaude].bin` 指定）即自动启用，`enabled = false` 关闭；`org` 固定组织，省略时跟随 `reclaude org use` 的当前组织。进程以 `reclaude --org <组织 ID> cli <Claude Code 参数>` 启动。reclaude 的会话记录保存在各组织自己的绑定目录，与其他 Claude 来源共用的原生目录相互独立：`rs` 只列当前来源的目录，跨目录续接明确报错，不交给原生报找不到会话。细节见 `src/AGENTS.md`。

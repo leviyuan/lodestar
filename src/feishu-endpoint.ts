@@ -47,6 +47,14 @@ export function openApiBaseFor(domain: string | undefined): string {
   return `${apiBaseFor(domain)}/open-apis`
 }
 
+/** The two public clouds; a private deployment has neither one-scan setup nor this account host. */
+export type FeishuRegion = 'feishu' | 'lark'
+
+/** Account host that serves the device-authorization flow behind one-scan app setup. */
+export function accountsBaseFor(region: FeishuRegion): string {
+  return region === 'lark' ? 'https://accounts.larksuite.com' : 'https://accounts.feishu.cn'
+}
+
 /** Developer console for the install guide. Custom origins fall back to 飞书. */
 export function consoleBaseFor(domain: string | undefined): string {
   return apiBaseFor(domain)

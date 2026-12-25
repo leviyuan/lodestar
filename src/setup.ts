@@ -1,11 +1,13 @@
-import { networkFetch } from './network'
 import { formatFeishuError } from './feishu-errors'
-import { readFeishuResponse } from './feishu-retry'
-import { apiBaseFor } from './feishu-endpoint'
+import { apiBaseFor, consoleBaseFor, type FeishuRegion } from './feishu-endpoint'
+import {
+  checkFeishuApp, isAppReady, settledFeishuAppCheck, startAppRegistration, tenantAccessToken, waitForRegisteredApp,
+  type AppRegistrationOptions, type FeishuAppCheck, type FeishuAppCredentials, type FeishuAppNeeds, type RegisteredApp,
+} from './feishu-app-setup'
 import { fetchGlmAnthropicModelIds, GLM_ANTHROPIC_BASE_URL } from './glm-models'
 /**
  * lodestar setup 交互向导；`lodestar` 首次启动且配置缺失时也可调用。
- * 配置 Claude Code、可选 GLM API key 和 Codex、飞书应用及项目目录。
+ * 配置 Claude Code、可选 GLM API key 和 Codex、项目目录及飞书应用（扫码自动创建，也可手动填写）。
  * GLM key 写入本机 Claude settings，由 daemon 的 Token Source 检测并加载。
  */
 
@@ -19,6 +21,7 @@ import { fileURLToPath } from 'node:url'
 import { CONFIG_DIR, CONFIG_FILE } from './paths'
 import { writeStateFileAtomic } from './state-store'
 import { agentBin, updateAgentRuntime } from './agent-updates'
+import { qrFits, terminalDrawsQr, terminalQr } from './terminal-qr'
 import feishuPermissions from '../docs/feishu-permissions.json'
 
 import { C } from './cli-output'
@@ -156,9 +159,8 @@ function openBrowser(url: string): void {
   try {
     let child
     if (process.platform === 'win32') {
-      child = spawn(process.env.ComSpec ?? 'cmd.exe', ['/c', 'start', '""', url], {
-        detached: true, stdio: 'ignore', windowsHide: true,
-      })
+      // Not `cmd /c start`: cmd cuts the URL at its first `&`, which would drop the requested permissions.
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' })
     } else if (process.platform === 'darwin') {
       child = spawn('open', [url], { detached: true, stdio: 'ignore' })
     } else {
@@ -172,21 +174,12 @@ function openBrowser(url: string): void {
 }
 
 // ── Feishu / Lark credential check ─────────────────────────────────
-export type FeishuSetupRegion = 'feishu' | 'lark'
-
 async function requestTenantToken(
-  appId: string, appSecret: string, region: FeishuSetupRegion,
+  appId: string, appSecret: string, region: FeishuRegion,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   try {
-    const res = await networkFetch(`${apiBaseFor(region)}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      signal: AbortSignal.timeout(15_000),
-    })
-    const data = await readFeishuResponse(res, '飞书凭据校验')
-    if (data.tenant_access_token) return { ok: true }
-    return { ok: false, error: `飞书凭据校验缺少 tenant_access_token：${formatFeishuError(data)}` }
+    await tenantAccessToken({ appId, appSecret, domain: region })
+    return { ok: true }
   } catch (e: any) {
     return { ok: false, error: `飞书凭据校验失败：${formatFeishuError(e)}` }
   }
@@ -196,14 +189,214 @@ async function requestTenantToken(
  * never be switched away: the fallback only runs after the preferred host
  * rejected the credentials. */
 export async function testFeishuCreds(
-  appId: string, appSecret: string, preferred: FeishuSetupRegion = 'feishu',
-): Promise<{ ok: true; domain: FeishuSetupRegion } | { ok: false; error: string }> {
+  appId: string, appSecret: string, preferred: FeishuRegion = 'feishu',
+): Promise<{ ok: true; domain: FeishuRegion } | { ok: false; error: string }> {
   const first = await requestTenantToken(appId, appSecret, preferred)
   if (first.ok) return { ok: true, domain: preferred }
-  const other: FeishuSetupRegion = preferred === 'feishu' ? 'lark' : 'feishu'
+  const other: FeishuRegion = preferred === 'feishu' ? 'lark' : 'feishu'
   const second = await requestTenantToken(appId, appSecret, other)
   if (second.ok) return { ok: true, domain: other }
   return first
+}
+
+// ── one-scan Feishu / Lark app ─────────────────────────────────────
+/** 显示链接和二维码，等用户在飞书里确认。输入的 n 或 r 作为 `choice` 的中止原因，Ctrl+C 退出向导。 */
+async function scanOnce(options: AppRegistrationOptions, declined: string, choice: AbortController): Promise<RegisteredApp> {
+  const registration = await startAppRegistration(options)
+  console.log(`按 Enter 用浏览器打开下面的链接；页面提示已失效时输入 r 换一个；输入 n ${declined}。`)
+  console.log(`  ${C.cyan}${registration.url}${C.reset}`)
+  const qr = terminalQr(registration.url)
+  const out = process.stdout
+  let drawn = false
+  const draw = (): void => {
+    if (drawn || !qrFits(qr, out)) return
+    drawn = true
+    console.log(`\n${qr.text}`)
+  }
+  if (terminalDrawsQr(out)) {
+    draw()
+    if (!drawn) console.log(`${C.yellow}窗口放不下二维码，放大窗口或缩小字号后会自动显示${C.reset} ${C.dim}(要 ${qr.columns}×${qr.rows + 3}，现在 ${out.columns}×${out.rows})${C.reset}`)
+    out.on('resize', draw)
+  }
+  const onLine = (line: string): void => {
+    const input = line.trim().toLowerCase()
+    if (input === 'n' || input === 'r') choice.abort(input)
+    else openBrowser(registration.url)
+  }
+  const onInterrupt = (): void => {
+    console.log('\n已取消')
+    process.exit(130)
+  }
+  rl.on('line', onLine)
+  rl.on('SIGINT', onInterrupt)
+  try {
+    return await waitForRegisteredApp(registration, {
+      signal: choice.signal,
+      onTrouble: reason => console.log(`${C.yellow}网络不通，仍在重试: ${reason}${C.reset}`),
+    })
+  } finally {
+    rl.off('line', onLine)
+    rl.off('SIGINT', onInterrupt)
+    out.off('resize', draw)
+  }
+}
+
+/** 扫码直到成功；返回 null 表示用户选择不扫。 */
+async function scanFeishuApp(options: AppRegistrationOptions, declined: string): Promise<RegisteredApp | null> {
+  while (true) {
+    const choice = new AbortController()
+    try {
+      return await scanOnce(options, declined, choice)
+    } catch (error) {
+      if (choice.signal.reason === 'r') continue
+      if (choice.signal.reason === 'n') return null
+      console.log(`${C.red}✗ 扫码没有完成:${C.reset} ${error instanceof Error ? error.message : String(error)}`)
+      const answer = await ask(`按 Enter 重新扫码，输入 n ${declined}`)
+      if (answer.toLowerCase() === 'n') return null
+    }
+  }
+}
+
+function describeNeeds({ scopes, events, callbacks }: FeishuAppNeeds): string {
+  return Object.entries({ 权限: scopes, 事件: events, 回调: callbacks })
+    .filter(([, items]) => items.length > 0)
+    .map(([kind, items]) => `  ${kind}: ${items.join('、')}`)
+    .join('\n')
+}
+
+/** 核对应用的权限、事件和回调，缺的扫码补上。凭据这时已经存好，核对或扫码没成都不挡后面的步骤。 */
+async function completeFeishuApp(app: FeishuAppCredentials, scanned: boolean): Promise<void> {
+  console.log(`${C.dim}核对权限、事件和回调...${C.reset}`)
+  let check: FeishuAppCheck
+  try {
+    check = await (scanned ? settledFeishuAppCheck(app) : checkFeishuApp(app))
+  } catch (error) {
+    console.log(`${C.yellow}没能核对: ${formatFeishuError(error)}${C.reset}`)
+    console.log('之后运行 lodestar setup 可以再核对。')
+    return
+  }
+  if (isAppReady(check)) {
+    console.log(`${C.green}✓ 权限、事件和回调都已生效${C.reset}`)
+    return
+  }
+  if (scanned && check.awaitingApproval) {
+    console.log(`${C.yellow}已经提交，在等企业管理员审核，通过后自动生效，不用重新配置。${C.reset}`)
+    return
+  }
+  console.log(`${C.yellow}还没生效:${C.reset}`)
+  console.log(describeNeeds(check.missing))
+  const region = app.domain ?? 'feishu'
+  if (!scanned && (region === 'feishu' || region === 'lark')) {
+    console.log()
+    console.log(`${C.bold}用${region === 'lark' ? ' Lark ' : '飞书'}扫码（也可以用浏览器打开链接），在页面里确认，就会补上并发布。${C.reset}`)
+    if (check.awaitingApproval) console.log('如果已经提交过发布、在等企业管理员审核，不用扫码，通过后自动生效。')
+    const confirmed = await scanFeishuApp({ region, appId: app.appId, needs: check.missing }, '跳过')
+    if (confirmed?.appId === app.appId) return completeFeishuApp(app, true)
+    if (confirmed) console.log(`${C.yellow}刚才确认的是另一个应用 ${confirmed.appId}，当前配置用的是 ${app.appId}。${C.reset}`)
+  }
+  console.log(`可以在开放平台查看和补上: ${C.cyan}${consoleBaseFor(app.domain)}/app/${app.appId}${C.reset}`)
+  console.log('之后运行 lodestar setup 可以再核对。')
+}
+
+/** 手动建应用或沿用已有应用：打印操作步骤，读入并校验凭据。 */
+async function enterFeishuApp(): Promise<RegisteredApp> {
+  console.log(`${C.dim}飞书（中国版）用 open.feishu.cn；Lark（国际版）用 open.larksuite.com，是两套独立的云。${C.reset}`)
+  console.log(`${C.dim}两个版本的应用不通用；选错时下面的凭据校验会自动识别并纠正。${C.reset}`)
+  let region: FeishuRegion =
+    (await ask('这个应用创建在 Lark 国际版 (open.larksuite.com)? (y/N)', { default: 'n' })).toLowerCase() === 'y'
+      ? 'lark' : 'feishu'
+  const feishuUrl = `${apiBaseFor(region)}/app`
+  console.log(`打开${region === 'lark' ? ' Lark 开放平台' : '飞书开放平台'} (浏览器):`)
+  console.log(`  ${C.cyan}${feishuUrl}${C.reset}`)
+  openBrowser(feishuUrl)
+  console.log(`${C.dim}(如果浏览器没自动开, 复制上面 URL 粘到浏览器)${C.reset}`)
+  console.log()
+  console.log(`${C.bold}详细操作步骤:${C.reset}`)
+  console.log(`${C.dim}已有应用的可以只看 ⑥：填好凭据后会核对一遍，缺的权限和事件还能扫码补上。${C.reset}`)
+  console.log()
+  console.log(`  ${C.bold}① 创建应用${C.reset}`)
+  console.log(`     点 "创建企业自建应用", 填名字 (如 ${C.dim}Lodestar${C.reset}), logo 随意。`)
+  console.log()
+  console.log(`  ${C.bold}② 添加机器人能力${C.reset}`)
+  console.log(`     左侧菜单 "${C.cyan}添加应用能力${C.reset}" → 找到 "机器人" → 点 "${C.bold}添加${C.reset}" 按钮。`)
+  console.log()
+  console.log(`  ${C.bold}③ 申请权限 (左侧 "${C.cyan}权限管理${C.reset}" → "${C.bold}批量导入/导出权限${C.reset}")${C.reset}`)
+  console.log(`     ${C.yellow}选择应用身份权限，复制下方完整 JSON 批量导入，一次开齐消息、卡片和云空间能力。${C.reset}`)
+  console.log(JSON.stringify(feishuPermissions, null, 2))
+  console.log(`     ${C.dim}无需用户身份权限或飞书 CLI 登录。权限申请后须完成审批，并在步骤 ⑤ 发布飞书应用版本。${C.reset}`)
+  console.log(`     ${C.dim}清单包含以下用途；也可按名称逐项开通:${C.reset}`)
+  console.log(`     ${C.dim}消息类:${C.reset}`)
+  console.log(`       • ${C.bold}im:message:send_as_bot${C.reset}            ${C.dim}# 以机器人身份发消息${C.reset}`)
+  console.log(`       • ${C.bold}im:message${C.reset}                        ${C.dim}# 接收/操作消息 (核心)${C.reset}`)
+  console.log(`       • ${C.bold}im:chat${C.reset}                           ${C.dim}# 读/写群信息 (匹配群名 ↔ 项目目录)${C.reset}`)
+  console.log(`       • ${C.bold}im:chat:create${C.reset}                    ${C.dim}# wt: 自动创建 worktree 群${C.reset}`)
+  console.log(`       • ${C.bold}im:chat:delete${C.reset}                    ${C.dim}# wt: 解散 worktree 群${C.reset}`)
+  console.log(`       • ${C.bold}im:chat.members:read${C.reset}              ${C.dim}# wt: 判断发起人是否已在群内${C.reset}`)
+  console.log(`       • ${C.bold}im:chat.members:write_only${C.reset}        ${C.dim}# wt: 把发起人拉进已有 worktree 群${C.reset}`)
+  console.log(`       • ${C.bold}im:resource${C.reset}                       ${C.dim}# 上传/下载附件 (图文双向)${C.reset}`)
+  console.log(`       • ${C.bold}im:message.urgent${C.reset}                 ${C.dim}# 加急推送 (锁屏通知 / Ask)${C.reset}`)
+  console.log(`       • ${C.bold}im:message.group_msg${C.reset}              ${C.dim}# 敏感: 接收群里所有消息${C.reset}`)
+  console.log(`         ${C.dim}└ 关键: 没它机器人只收 @ 自己的消息, 拿不到群里其他对话, 一定要开${C.reset}`)
+  console.log(`         ${C.dim}└ 敏感权限要走审批: 申请时填用途, 个人开发者通常秒过${C.reset}`)
+  console.log(`       • ${C.bold}im:message.group_at_msg:readonly${C.reset}  ${C.dim}# 读 @ 机器人消息 (兜底)${C.reset}`)
+  console.log(`       • ${C.bold}im:message.p2p_msg:readonly${C.reset}       ${C.dim}# 读用户发给机器人的单聊消息 (单聊只读面板)${C.reset}`)
+  console.log(`     ${C.dim}卡片类 (Card Kit):${C.reset}`)
+  console.log(`       • ${C.bold}cardkit:card:read${C.reset}                 ${C.dim}# 读卡片状态${C.reset}`)
+  console.log(`       • ${C.bold}cardkit:card:write${C.reset}                ${C.dim}# 创建/更新卡片 (流式渲染核心)${C.reset}`)
+  console.log(`     ${C.dim}云空间交付 (超过 30 MB 自动使用):${C.reset}`)
+  console.log(`       • ${C.bold}drive:drive${C.reset}                       ${C.dim}# 上传、创建目录、协作者授权、关闭并核对文件链接分享${C.reset}`)
+  console.log(`       • ${C.bold}drive:file:upload${C.reset}                 ${C.dim}# 文件夹改名接口单独要求此权限${C.reset}`)
+  console.log(`     ${C.dim}不超过 30 MB 自动发聊天附件，超过 30 MB 自动传云空间，无需切换命令。${C.reset}`)
+  console.log(`     ${C.dim}应用信息:${C.reset}`)
+  console.log(`       • ${C.bold}application:application:self_manage${C.reset} ${C.dim}# 核对事件和回调是否已经生效${C.reset}`)
+  console.log(`     ${C.yellow}只取得 tenant_access_token 不代表以上权限已生效；缺少权限时对应操作会明确报错。${C.reset}`)
+  console.log()
+  console.log(`  ${C.bold}④ 订阅事件 (左侧 "${C.cyan}事件与回调${C.reset}", 拆两个子页:)${C.reset}`)
+  console.log(`     ${C.dim}a)${C.reset} ${C.bold}事件配置${C.reset} 页:`)
+  console.log(`        ${C.yellow}• "订阅方式" → 选 "长连接" → 点保存${C.reset}`)
+  console.log(`        • 添加事件: ${C.bold}im.message.receive_v1${C.reset}   ${C.dim}# 收群消息${C.reset}`)
+  console.log(`        • 添加事件: ${C.bold}im.chat.disbanded_v1${C.reset}    ${C.dim}# 群解散: 停止该群的会话并清理绑定 (项目目录与云空间文件保留)${C.reset}`)
+  console.log(`        • 添加事件: ${C.bold}im.chat.member.user.deleted_v1${C.reset}    ${C.dim}# 用户出群后复查临时群，确认无人时停止会话并保留历史${C.reset}`)
+  console.log(`          ${C.dim}└ 未收到事件时，服务每 5 分钟核对活跃临时群，启动时核对所有已绑定群的解散状态${C.reset}`)
+  console.log(`     ${C.dim}b)${C.reset} ${C.bold}回调配置${C.reset} 页:`)
+  console.log(`        ${C.yellow}• "订阅方式" → 选 "长连接" → 点保存${C.reset}`)
+  console.log(`        • 添加事件: ${C.bold}card.action.trigger${C.reset}     ${C.dim}# 卡片按钮点击回调${C.reset}`)
+  console.log()
+  console.log(`  ${C.bold}⑤ 发布版本${C.reset}`)
+  console.log(`     页面顶部 "${C.bold}创建版本${C.reset}" → 滚到底点 "${C.bold}保存${C.reset}" → 弹框点 "${C.bold}发布${C.reset}"。`)
+  console.log(`     ${C.yellow}没发版的应用收不到任何事件 — 这步九成新手会忘!${C.reset}`)
+  console.log()
+  console.log(`  ${C.bold}⑥ 拿凭据${C.reset}`)
+  console.log(`     左侧 "凭证与基础信息" → 顶部 ${C.bold}App ID${C.reset} (${C.dim}cli_...${C.reset}) 和 ${C.bold}App Secret${C.reset}, 待会粘到下面。`)
+  console.log()
+  console.log(`  ${C.bold}⑦ 把机器人拉进群${C.reset}`)
+  console.log(`     想用的飞书群 → 群设置 → 群机器人 → 添加机器人 → 选你的应用。`)
+  console.log(`     ${C.yellow}群名要等于 projects_root 下的项目目录名${C.reset}。`)
+  console.log()
+
+  while (true) {
+    const appId = await ask('App ID (以 cli_ 开头)', { required: true })
+    const appSecret = await ask('App Secret', { required: true })
+    console.log(`${C.dim}测试中... (调 tenant_access_token endpoint)${C.reset}`)
+    const test = await testFeishuCreds(appId, appSecret, region)
+    if (test.ok) {
+      if (test.domain !== region) {
+        region = test.domain
+        console.log(`${C.yellow}该应用属于${region === 'lark' ? ' Lark 国际版' : '飞书'}，已按 ${region} 写入配置。${C.reset}`)
+      }
+      console.log(`${C.green}✓ ${region === 'lark' ? 'Lark' : 'Feishu'} 凭据测试通过${C.reset}`)
+      return { appId, appSecret, region }
+    }
+    console.log(`${C.red}✗ 测试失败:${C.reset} ${(test as { ok: false; error: string }).error}`)
+    console.log(`${C.dim}最常见原因: app_id / app_secret 抄错, 或应用还没 "发布上线" (步骤 ⑤)。${C.reset}`)
+    console.log()
+    const retry = await ask('重新填? (Y/n)', { default: 'y' })
+    if (retry.toLowerCase() === 'n') {
+      console.log(`${C.yellow}已取消, 配置未写盘。${C.reset}`)
+      rl.close()
+      process.exit(1)
+    }
+  }
 }
 
 // ── daemon auto-start ──────────────────────────────────────────────
@@ -245,9 +438,14 @@ export async function runSetup(): Promise<void> {
 
   if (existsSync(CONFIG_FILE)) {
     console.log(`${C.yellow}发现已有配置: ${CONFIG_FILE}${C.reset}`)
-    const overwrite = await ask('覆盖? (y/N)', { default: 'n' })
-    if (overwrite.toLowerCase() !== 'y') {
-      console.log('已取消')
+    console.log('  1  核对飞书应用，缺的权限和事件扫码补上（不改这份配置）')
+    console.log('  2  重新配置，覆盖这份配置')
+    const choice = await ask('输入 1 或 2，直接回车退出')
+    if (choice === '1') {
+      const { feishu } = (await import('./config')).config
+      await completeFeishuApp({ appId: feishu.app_id, appSecret: feishu.app_secret, domain: feishu.domain }, false)
+    }
+    if (choice !== '2') {
       rl.close()
       return
     }
@@ -264,8 +462,8 @@ export async function runSetup(): Promise<void> {
   console.log('本向导依次做 4 件事:')
   console.log(`  ${C.dim}1) 确保 Claude Code CLI 已装好${C.reset}`)
   console.log(`  ${C.dim}2) GLM Coding Plan API key (推荐, 可选) + Codex (可选)${C.reset}`)
-  console.log(`  ${C.dim}3) Feishu 自建应用 (含权限 / 事件 / 发版 + 凭据测试)${C.reset}`)
-  console.log(`  ${C.dim}4) 工作目录, 自动启动 daemon${C.reset}`)
+  console.log(`  ${C.dim}3) 工作目录${C.reset}`)
+  console.log(`  ${C.dim}4) 扫码建好飞书机器人, 自动启动 daemon${C.reset}`)
   console.log()
   await rl.question(`${C.dim}按 Enter 开始 (Ctrl+C 退出)...${C.reset}`)
 
@@ -327,114 +525,21 @@ export async function runSetup(): Promise<void> {
   }
 
   // ── Step 3/4 ──────────────────────────────────────────────────
-  step(3, 4, '飞书 / Lark 自建应用')
-  console.log(`${C.dim}飞书（中国版）用 open.feishu.cn；Lark（国际版）用 open.larksuite.com，是两套独立的云。${C.reset}`)
-  console.log(`${C.dim}两个版本的应用不通用；选错时下面的凭据校验会自动识别并纠正。${C.reset}`)
-  let region: FeishuSetupRegion =
-    (await ask('这个应用创建在 Lark 国际版 (open.larksuite.com)? (y/N)', { default: 'n' })).toLowerCase() === 'y'
-      ? 'lark' : 'feishu'
-  const feishuUrl = `${apiBaseFor(region)}/app`
-  console.log(`打开${region === 'lark' ? ' Lark 开放平台' : '飞书开放平台'} (浏览器):`)
-  console.log(`  ${C.cyan}${feishuUrl}${C.reset}`)
-  openBrowser(feishuUrl)
-  console.log(`${C.dim}(如果浏览器没自动开, 复制上面 URL 粘到浏览器)${C.reset}`)
-  console.log()
-  console.log(`${C.bold}详细操作步骤:${C.reset}`)
-  console.log()
-  console.log(`  ${C.bold}① 创建应用${C.reset}`)
-  console.log(`     点 "创建企业自建应用", 填名字 (如 ${C.dim}Lodestar${C.reset}), logo 随意。`)
-  console.log()
-  console.log(`  ${C.bold}② 添加机器人能力${C.reset}`)
-  console.log(`     左侧菜单 "${C.cyan}添加应用能力${C.reset}" → 找到 "机器人" → 点 "${C.bold}添加${C.reset}" 按钮。`)
-  console.log()
-  console.log(`  ${C.bold}③ 申请权限 (左侧 "${C.cyan}权限管理${C.reset}" → "${C.bold}批量导入/导出权限${C.reset}")${C.reset}`)
-  console.log(`     ${C.yellow}选择应用身份权限，复制下方完整 JSON 批量导入，一次开齐账号信息、消息、卡片和云空间能力。${C.reset}`)
-  console.log(JSON.stringify(feishuPermissions, null, 2))
-  console.log(`     ${C.dim}无需用户身份权限或飞书 CLI 登录。权限申请后须完成审批，并在步骤 ⑤ 发布飞书应用版本。${C.reset}`)
-  console.log(`     ${C.dim}清单包含以下用途；也可按名称逐项开通:${C.reset}`)
-  console.log(`     ${C.dim}账号与认证信息 (排障):${C.reset}`)
-  console.log(`       • ${C.bold}verification:verification_information:readonly${C.reset} ${C.dim}# 查看账号主体认证状态${C.reset}`)
-  console.log(`       • ${C.bold}tenant:tenant:readonly${C.reset}             ${C.dim}# 查看租户基本信息${C.reset}`)
-  console.log(`     ${C.dim}消息类:${C.reset}`)
-  console.log(`       • ${C.bold}im:message:send_as_bot${C.reset}            ${C.dim}# 以机器人身份发消息${C.reset}`)
-  console.log(`       • ${C.bold}im:message${C.reset}                        ${C.dim}# 接收/操作消息 (核心)${C.reset}`)
-  console.log(`       • ${C.bold}im:chat${C.reset}                           ${C.dim}# 读/写群信息 (匹配群名 ↔ 项目目录)${C.reset}`)
-  console.log(`       • ${C.bold}im:chat:create${C.reset}                    ${C.dim}# wt: 自动创建 worktree 群${C.reset}`)
-  console.log(`       • ${C.bold}im:chat:delete${C.reset}                    ${C.dim}# wt: 解散 worktree 群${C.reset}`)
-  console.log(`       • ${C.bold}im:chat.members:read${C.reset}              ${C.dim}# wt: 判断发起人是否已在群内${C.reset}`)
-  console.log(`       • ${C.bold}im:chat.members:write_only${C.reset}        ${C.dim}# wt: 把发起人拉进已有 worktree 群${C.reset}`)
-  console.log(`       • ${C.bold}im:resource${C.reset}                       ${C.dim}# 上传/下载附件 (图文双向)${C.reset}`)
-  console.log(`       • ${C.bold}im:message.urgent${C.reset}                 ${C.dim}# 加急推送 (锁屏通知 / Ask)${C.reset}`)
-  console.log(`       • ${C.bold}im:message.group_msg${C.reset}              ${C.dim}# 敏感: 接收群里所有消息${C.reset}`)
-  console.log(`         ${C.dim}└ 关键: 没它机器人只收 @ 自己的消息, 拿不到群里其他对话, 一定要开${C.reset}`)
-  console.log(`         ${C.dim}└ 敏感权限要走审批: 申请时填用途, 个人开发者通常秒过${C.reset}`)
-  console.log(`       • ${C.bold}im:message.group_at_msg:readonly${C.reset}  ${C.dim}# 读 @ 机器人消息 (兜底)${C.reset}`)
-  console.log(`       • ${C.bold}im:message.p2p_msg:readonly${C.reset}       ${C.dim}# 读用户发给机器人的单聊消息 (单聊只读面板)${C.reset}`)
-  console.log(`     ${C.dim}卡片类 (Card Kit):${C.reset}`)
-  console.log(`       • ${C.bold}cardkit:card:read${C.reset}                 ${C.dim}# 读卡片状态${C.reset}`)
-  console.log(`       • ${C.bold}cardkit:card:write${C.reset}                ${C.dim}# 创建/更新卡片 (流式渲染核心)${C.reset}`)
-  console.log(`     ${C.dim}云空间交付 (超过 30 MB 自动使用):${C.reset}`)
-  console.log(`       • ${C.bold}drive:drive${C.reset}                       ${C.dim}# 上传、创建目录、协作者授权、关闭并核对文件链接分享${C.reset}`)
-  console.log(`       • ${C.bold}drive:file:upload${C.reset}                 ${C.dim}# 文件夹改名接口单独要求此权限${C.reset}`)
-  console.log(`     ${C.dim}不超过 30 MB 自动发聊天附件，超过 30 MB 自动传云空间，无需切换命令。${C.reset}`)
-  console.log(`     ${C.yellow}只取得 tenant_access_token 不代表以上权限已生效；缺少权限时对应操作会明确报错。${C.reset}`)
-  console.log()
-  console.log(`  ${C.bold}④ 订阅事件 (左侧 "${C.cyan}事件与回调${C.reset}", 拆两个子页:)${C.reset}`)
-  console.log(`     ${C.dim}a)${C.reset} ${C.bold}事件配置${C.reset} 页:`)
-  console.log(`        ${C.yellow}• "订阅方式" → 选 "长连接" → 点保存${C.reset}`)
-  console.log(`        • 添加事件: ${C.bold}im.message.receive_v1${C.reset}   ${C.dim}# 收群消息${C.reset}`)
-  console.log(`        • 添加事件: ${C.bold}im.chat.disbanded_v1${C.reset}    ${C.dim}# 群解散: 停止该群的会话并清理绑定 (项目目录与云空间文件保留)${C.reset}`)
-  console.log(`        • 添加事件: ${C.bold}im.chat.member.user.deleted_v1${C.reset}    ${C.dim}# 用户出群后复查临时群，确认无人时停止会话并保留历史${C.reset}`)
-  console.log(`          ${C.dim}└ 未收到事件时，服务每 5 分钟核对活跃临时群，启动时核对所有已绑定群的解散状态${C.reset}`)
-  console.log(`     ${C.dim}b)${C.reset} ${C.bold}回调配置${C.reset} 页:`)
-  console.log(`        ${C.yellow}• "订阅方式" → 选 "长连接" → 点保存${C.reset}`)
-  console.log(`        • 添加事件: ${C.bold}card.action.trigger${C.reset}     ${C.dim}# 卡片按钮点击回调${C.reset}`)
-  console.log()
-  console.log(`  ${C.bold}⑤ 发布版本${C.reset}`)
-  console.log(`     页面顶部 "${C.bold}创建版本${C.reset}" → 滚到底点 "${C.bold}保存${C.reset}" → 弹框点 "${C.bold}发布${C.reset}"。`)
-  console.log(`     ${C.yellow}没发版的应用收不到任何事件 — 这步九成新手会忘!${C.reset}`)
-  console.log()
-  console.log(`  ${C.bold}⑥ 拿凭据${C.reset}`)
-  console.log(`     左侧 "凭证与基础信息" → 顶部 ${C.bold}App ID${C.reset} (${C.dim}cli_...${C.reset}) 和 ${C.bold}App Secret${C.reset}, 待会粘到下面。`)
-  console.log()
-  console.log(`  ${C.bold}⑦ 把机器人拉进群${C.reset}`)
-  console.log(`     想用的飞书群 → 群设置 → 群机器人 → 添加机器人 → 选你的应用。`)
-  console.log(`     ${C.yellow}群名要等于 projects_root 下的项目目录名${C.reset} (下一步设, 默认是用户主目录)。`)
-  console.log()
-
-  let appId = '', appSecret = ''
-  while (true) {
-    appId = await ask('App ID (以 cli_ 开头)', { required: true })
-    appSecret = await ask('App Secret', { required: true })
-    console.log(`${C.dim}测试中... (调 tenant_access_token endpoint)${C.reset}`)
-    const test = await testFeishuCreds(appId, appSecret, region)
-    if (test.ok) {
-      if (test.domain !== region) {
-        region = test.domain
-        console.log(`${C.yellow}该应用属于${region === 'lark' ? ' Lark 国际版' : '飞书'}，已按 ${region} 写入配置。${C.reset}`)
-      }
-      console.log(`${C.green}✓ ${region === 'lark' ? 'Lark' : 'Feishu'} 凭据测试通过${C.reset}`)
-      break
-    }
-    console.log(`${C.red}✗ 测试失败:${C.reset} ${(test as { ok: false; error: string }).error}`)
-    console.log(`${C.dim}最常见原因: app_id / app_secret 抄错, 或应用还没 "发布上线" (步骤 ⑤)。${C.reset}`)
-    console.log()
-    const retry = await ask('重新填? (Y/n)', { default: 'y' })
-    if (retry.toLowerCase() === 'n') {
-      console.log(`${C.yellow}已取消, 配置未写盘。${C.reset}`)
-      rl.close()
-      process.exit(1)
-    }
-  }
-
-  // ── Step 4/4 ──────────────────────────────────────────────────
-  step(4, 4, '工作目录 + 启动')
+  step(3, 4, '工作目录')
   console.log('每个 Feishu 群对应 projects_root 下同名的目录。')
   console.log()
   const defaultRoot = process.platform === 'win32'
     ? (process.env.USERPROFILE ?? 'C:\\Users\\Default')
     : (process.env.HOME ?? '/root')
   const projectsRoot = await ask('projects_root', { default: defaultRoot })
+
+  // ── Step 4/4 ──────────────────────────────────────────────────
+  step(4, 4, '飞书 / Lark 机器人')
+  console.log(`${C.bold}用飞书或 Lark 扫码（也可以用浏览器打开链接），在页面里点「立即创建」，权限、事件和发布会一次配好。${C.reset}`)
+  console.log(`${C.dim}每台设备用一个单独的机器人：两台设备共用一个时，每条消息只会到其中一台。${C.reset}`)
+  const scannedApp = await scanFeishuApp({ region: 'feishu' }, '改为手动填写 App ID 和 App Secret')
+  if (scannedApp) console.log(`${C.green}✓ 机器人已建好${C.reset}: ${C.dim}${scannedApp.appId}${C.reset}`)
+  const { appId, appSecret, region } = scannedApp ?? await enterFeishuApp()
 
   // ── Write config.toml ─────────────────────────────────────────
   mkdirSync(CONFIG_DIR, { recursive: true })
@@ -464,6 +569,7 @@ export async function runSetup(): Promise<void> {
 
   console.log(`\n${C.green}${C.bold}✓ 配置已写入${C.reset}`)
   console.log(`  ${C.cyan}${CONFIG_FILE}${C.reset}`)
+  await completeFeishuApp({ appId, appSecret, domain: region }, scannedApp !== null)
 
   // ── Auto-start daemon ─────────────────────────────────────────
   console.log(`\n${C.bold}启动 daemon...${C.reset}`)
@@ -477,7 +583,8 @@ export async function runSetup(): Promise<void> {
     console.log(`${C.green}✓ daemon 已在后台启动${C.reset} (pid ${r.pid})`)
     console.log()
     console.log(`${C.bold}最后一步: 在 Feishu 验证${C.reset}`)
-    console.log(`  ① 把机器人拉进任意飞书群`)
+    console.log(`  ① 把机器人拉进飞书群: 群设置 → 群机器人 → 添加机器人`)
+    if (scannedApp) console.log(`     ${C.dim}新建的机器人默认只对扫码的人可见；要给同事用，在开放平台「版本管理与发布」里改可用范围再发布${C.reset}`)
     console.log(`  ② 群名 = ${C.cyan}${projectsRoot}${sep}<群名>${C.reset} 下的目录名 (新群第一条消息会自动建)`)
     console.log(`  ③ 在群里发任意一条消息, 默认由 Claude 接管`)
     console.log(`     ${C.dim}(群里发 model 可选择已配置账号、动态模型和 effort)${C.reset}`)
