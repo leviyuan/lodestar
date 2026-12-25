@@ -649,6 +649,30 @@ describe('Feishu Drive delivery transport', () => {
     expect(requests).toBe(1)
   })
 
+  test('cancelling a queued request takes effect at once while another chat is still uploading', async () => {
+    const chats: string[] = []
+    let entered!: () => void
+    let finish!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const client = new FeishuDriveClient(deps(async url => {
+      chats.push(new URL(url).pathname.split('/').at(-1)!)
+      if (chats.length === 1) await new Promise<void>(resolve => { finish = resolve; entered() })
+      return Response.json({ code: 0, data: { name: 'group' } })
+    }))
+    const controller = new AbortController()
+    const uploading = client.getChatName('uploading')
+    const queued = client.getChatName('queued', controller.signal).then(() => 'sent', error => error.message)
+    const next = client.getChatName('next')
+    await started
+    controller.abort(new DOMException('cancel delivery', 'AbortError'))
+    const outcome = await Promise.race([queued, new Promise(resolve => setTimeout(() => resolve('still waiting'), 500))])
+    expect(chats).toEqual(['uploading'])
+    finish()
+    await Promise.all([uploading, queued, next])
+    expect(outcome).toBe('cancel delivery')
+    expect(chats).toEqual(['uploading', 'next'])
+  })
+
   test('only a size rejection splits the original and adds an independently secured mobile preview', async () => {
     const source = Buffer.alloc(45 * 1024 * 1024 + 777)
     for (let i = 0; i < source.length; i += 4096) source[i] = (i / 4096) & 0xff

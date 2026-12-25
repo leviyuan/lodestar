@@ -1203,6 +1203,143 @@ test('a cancelled attachment stops its upload, retry wait and send without posti
   `)
 })
 
+// Uploading several large files at once over a slow uplink let every one of them time out, again and again.
+async function runUploadQueue(script: string): Promise<void> {
+  await runIsolated(`
+    const { mkdtempSync, writeFileSync, truncateSync, rmSync } = await import('node:fs')
+    const { join } = await import('node:path')
+    const { tmpdir } = await import('node:os')
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-upload-queue-'))
+    const file = (name, bytes = feishu.QUEUED_UPLOAD_BYTES + 1) => {
+      const path = join(root, name)
+      writeFileSync(path, '')
+      truncateSync(path, bytes)
+      return path
+    }
+    const realWait = ms => new Promise(resolve => originalSetTimeout(resolve, ms))
+    const until = async (condition, what) => {
+      for (let i = 0; !condition(); i++) {
+        assert.ok(i < 1000, 'timed out waiting for ' + what)
+        await realWait(5)
+      }
+    }
+    // An upload waiting in the queue listens for its caller's cancellation meanwhile.
+    const send = (chat, path) => {
+      const controller = new AbortController()
+      const { signal } = controller
+      const listen = signal.addEventListener.bind(signal)
+      let waiting = false
+      signal.addEventListener = (...args) => { waiting = true; listen(...args) }
+      return {
+        controller,
+        entered: () => waiting || requests.some(item => path.endsWith(item.name)),
+        result: feishu.uploadAndSend(chat, path, signal).catch(error => error.message),
+      }
+    }
+    const originalTimeout = AbortSignal.timeout
+    let limit = 0
+    // Every request stays open until the test answers it.
+    const requests = [], notices = [], delivered = []
+    const inFlight = prefix => requests.filter(item => !item.answered && item.name.startsWith(prefix))
+    feishu.client.im.message.create = async args => {
+      const content = JSON.parse(args.data.content)
+      if (args.data.msg_type === 'text') notices.push(content.text)
+      else delivered.push(content.file_key ?? content.image_key)
+      return { code: 0, data: { message_id: 'message' } }
+    }
+    try {
+      globalThis.fetch = async () => Response.json({ code: 0, tenant_access_token: 'test-token', expire: 7200000 })
+      await feishu.getTenantToken()
+      AbortSignal.timeout = ms => { limit = ms; return new AbortController().signal }
+      globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
+        const field = String(url).endsWith('/images') ? 'image' : 'file'
+        const item = { name: init.body.get(field).name, limit, answered: false }
+        const answer = response => { item.answered = true; resolve(response) }
+        item.succeed = () => answer(Response.json({ code: 0, data: { [field + '_key']: item.name } }))
+        item.fail = () => answer(new Response('busy', { status: 503 }))
+        init.signal.addEventListener('abort', () => { item.answered = true; reject(init.signal.reason) }, { once: true })
+        requests.push(item)
+      })
+      ${script}
+    } finally {
+      AbortSignal.timeout = originalTimeout
+      rmSync(root, { recursive: true, force: true })
+    }
+  `)
+}
+
+test('large attachments of all chats upload one at a time without queue time counting; small files and images do not wait', async () => {
+  await runUploadQueue(`
+    const large = [send('chat-0', file('large-0.zip'))]
+    await until(() => requests.length === 1, 'the first upload')
+    for (let i = 1; i < 10; i++) large.push(send('chat-' + i % 2, file('large-' + i + '.zip')))
+    const direct = [send('chat-1', file('small.pdf', feishu.QUEUED_UPLOAD_BYTES)), send('chat-1', file('photo.png', feishu.MAX_IMAGE_UPLOAD_BYTES))]
+    await until(() => inFlight('small').length && inFlight('photo').length, 'the small file and the image')
+    await until(() => large.every(item => item.entered()), 'the large files to queue')
+    assert.deepEqual(inFlight('large').map(item => item.name), ['large-0.zip'])
+    inFlight('small')[0].succeed()
+    inFlight('photo')[0].succeed()
+    await until(() => delivered.length === 2, 'the small file and the image in the chat')
+
+    // The first one fails once and goes back to the end; the others then take four minutes each.
+    const started = now
+    inFlight('large')[0].fail()
+    for (let done = 0; done < 10; done++) {
+      await until(() => inFlight('large').length, 'the next upload')
+      const [current, ...others] = inFlight('large')
+      assert.deepEqual(others, [])
+      assert.equal(current.limit, 300000)
+      now += 4 * 60000
+      current.succeed()
+    }
+    assert.ok(now - started > 32 * 60000)
+    assert.deepEqual(await Promise.all([...large, ...direct].map(item => item.result)), Array(12).fill(true))
+    assert.equal(requests.at(-1).name, 'large-0.zip')
+    assert.equal(requests.length, 13)
+    assert.equal(new Set(delivered).size, 12)
+    assert.deepEqual(notices, [])
+  `)
+}, 20_000)
+
+test('a queued large attachment is cancelled at once and nothing overtakes the upload in progress', async () => {
+  await runUploadQueue(`
+    const uploads = []
+    for (const name of ['running', 'queued', 'next']) {
+      uploads.push(send('chat-' + name, file(name + '.zip')))
+      await until(uploads.at(-1).entered, name + ' to queue')
+    }
+    const [running, queued, next] = uploads
+    await until(() => requests.length, 'the first upload')
+    queued.controller.abort(new DOMException('用户停止了任务', 'AbortError'))
+    assert.equal(await Promise.race([queued.result, realWait(500).then(() => 'still waiting')]), '用户停止了任务')
+    await realWait(20)
+    assert.deepEqual(requests.map(item => item.name), ['running.zip'])
+    requests[0].succeed()
+    await until(() => requests.length === 2, 'the next upload')
+    requests[1].succeed()
+    assert.deepEqual(await Promise.all([running.result, next.result]), [true, true])
+    assert.deepEqual(delivered, ['running.zip', 'next.zip'])
+    assert.deepEqual(notices, [])
+  `)
+}, 20_000)
+
+test('large attachments that cannot get through take turns and all report within about one recovery window', async () => {
+  await runUploadQueue(`
+    const started = now
+    const uploads = ['a', 'b', 'c'].map(name => send('chat-' + name, file(name + '.zip')))
+    await until(() => requests.length && uploads.every(item => item.entered()), 'all of them to queue')
+    while (notices.length < uploads.length) {
+      const open = inFlight('')
+      assert.ok(open.length <= 1, 'large uploads overlap')
+      if (open.length) { now += 60000; open[0].fail() }
+      await realWait(1)
+    }
+    assert.deepEqual(await Promise.all(uploads.map(item => item.result)), [false, false, false])
+    assert.equal(new Set(requests.slice(0, 3).map(item => item.name)).size, 3)
+    assert.ok(now - started < 40 * 60000, 'failures are reported one window after another')
+  `)
+}, 20_000)
+
 // The file is checked and read through one descriptor, so a path that turns into a FIFO
 // cannot block the open or the read; uploads read no more than the checked size.
 test.skipIf(process.platform === 'win32')('outbound uploads refuse a FIFO at once instead of blocking on it', async () => {

@@ -7,6 +7,7 @@ import {
 import { feishuErrorDetails, formatFeishuError, redactMemberIds, redactPersonIdentifiers } from './feishu-errors'
 import { PerKeyActor } from './card-action-runtime'
 import { withChatMessageOrder } from './chat-message-order'
+import { SerialQueue } from './serial-queue'
 import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningEffort } from './agent-process'
 /**
  * Feishu (Lark) primitives: Lark client, tenant token cache, chat
@@ -2479,6 +2480,8 @@ export async function downloadAttachment(
 // 飞书图片接口（/im/v1/images）单图上限 10 MB；超过 10 MB、不超过 30 MB 的图片改走文件接口（/im/v1/files）；超过 30 MB 由 Session 路由到云空间。
 export const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
 export const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+/** 超过这个大小的附件排队传；走图片接口的图片不排队。 */
+export const QUEUED_UPLOAD_BYTES = 5 * 1024 * 1024
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.ico'])
 
 function looksLikeImage(filePath: string): boolean {
@@ -2519,6 +2522,28 @@ async function readUploadFile(filePath: string, maxBytes = MAX_UPLOAD_BYTES): Pr
   } finally { await handle.close() }
 }
 
+const largeUploads = new SerialQueue()
+/** 队里最近一次传成功的时间。 */
+let largeUploadedAt = 0
+
+/**
+ * 大附件在整个 daemon 里排一条队，一次传一个：上行慢时一起传会平分带宽，个个传到单次超时又从头再来，最后一个都发不出。
+ * 每次请求占一个位置，失败后重新排到队尾，传不动的文件不会一直挡住后面的。轮到了才计单次超时；恢复窗口从第一次
+ * 轮到、或队里最近一次有文件传成功算起，所以排队再久也不会超时，网络真不通时各文件仍各自按窗口报失败，不会逐个拖下去。
+ */
+function queuedUpload(
+  upload: (recovery: FeishuRecoveryWindow) => Promise<string>, signal?: AbortSignal,
+): (recovery: FeishuRecoveryWindow) => Promise<string> {
+  let startedAt = 0
+  return recovery => largeUploads.run(async () => {
+    startedAt ||= Date.now()
+    recovery.restart(Math.max(startedAt, largeUploadedAt))
+    const key = await upload(recovery)
+    largeUploadedAt = Date.now()
+    return key
+  }, signal)
+}
+
 async function uploadMultipart(
   filePath: string, type: 'image' | 'file', file: Blob, signal?: AbortSignal, inline = false,
 ): Promise<string> {
@@ -2554,7 +2579,8 @@ async function uploadMultipart(
   if (inline) return withOutputRecovery(`${label} ${filePath}`, upload, signal)
   // Unlike message/card recovery, rejected uploads must report immediately
   // instead of waiting out the entire long upload window.
-  return withAttachmentRecovery(`${label} ${filePath}`, upload, signal)
+  const queued = type === 'file' && file.size > QUEUED_UPLOAD_BYTES
+  return withAttachmentRecovery(`${label} ${filePath}`, queued ? queuedUpload(upload, signal) : upload, signal)
 }
 
 /** Upload a local image for embedding inside a Card Kit card. Returns the

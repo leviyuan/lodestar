@@ -13,6 +13,7 @@ import {
   isTransientFeishuError, readFeishuResponse, withFeishuRetry, type FeishuRetryOptions,
 } from './feishu-retry'
 import type { DeliveredFile, DeliveredFileOutcome, DeliveryFolder, GroupDeliveryFolder } from './file-delivery-types'
+import { SerialQueue } from './serial-queue'
 import { planDeliverySplitParts, readVirtualPartRange, type VirtualSplitPart } from './zip-split'
 
 const DRIVE_SINGLE_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -142,7 +143,7 @@ function assertUnchanged(current: Stats, initial: Stats): void {
 
 /** Requests are serialized because Drive upload/folder APIs disallow concurrent calls. */
 export class FeishuDriveClient {
-  private queue: Promise<void> = Promise.resolve()
+  private readonly queue = new SerialQueue()
   private lastStartedAt = 0
 
   constructor(private readonly deps: FeishuDriveDeps = {
@@ -155,7 +156,8 @@ export class FeishuDriveClient {
 
   private request(label: string, path: string, options: RequestOptions = {}): Promise<any> {
     const { method = 'GET', body, signal, policy = DRIVE_RECOVERY, create } = options
-    const run = this.queue.then(() => {
+    // Cancelling a request that is still queued must not wait for another chat's transfer ahead of it.
+    return this.queue.run(() => {
       // The window starts when this request reaches the head of the serialized queue.
       const recovery = new FeishuRecoveryWindow(policy.windowMs)
       const send = () => this.attempt(label, path, method, body, signal, recovery.timeoutMs(policy.requestTimeoutMs), options.download)
@@ -196,10 +198,7 @@ export class FeishuDriveClient {
           throw error
         }
       }, { recovery, signal })
-    })
-    // Release the queue on failure without changing the result seen by this caller.
-    this.queue = run.then(() => {}, () => {})
-    return run
+    }, signal)
   }
 
   /** Newest entries of `parent`; runs inside the caller's queue slot. */

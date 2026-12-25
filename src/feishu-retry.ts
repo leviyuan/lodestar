@@ -84,12 +84,17 @@ export function feishuRetryAfterMs(error: unknown): number {
 /** One output operation, including transport retries and explicit reconciliation,
  * shares this deadline. Callers must also cap each request with timeoutMs(). */
 export class FeishuRecoveryWindow {
-  private readonly deadline: number
+  private deadline: number
   private retries = 0
   private lastFailure: unknown
 
-  constructor(durationMs = 60_000, private readonly maxRetries = Infinity) {
+  constructor(private readonly durationMs = 60_000, private readonly maxRetries = Infinity) {
     this.deadline = Date.now() + durationMs
+  }
+
+  /** Measure the same duration from `startedAt` instead: time spent queued is not part of the window. */
+  restart(startedAt: number): void {
+    this.deadline = startedAt + this.durationMs
   }
 
   remainingMs(): number {
