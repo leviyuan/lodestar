@@ -291,7 +291,7 @@ export class AgentService {
     else delete worker.pendingInput
     delete worker.queuedReason
     this.refreshNonterminalStatus(run)
-    this.persist(run)
+    this.persistOrLog(run)
     await this.updateWorkerCard(run, worker)
     return this.readSnapshot(run)
   }
@@ -498,23 +498,26 @@ export class AgentService {
       persistedArtifacts: new Set(),
       artifactsUnloaded: false,
     }
+    // Agent 没有启动，不存在重复执行：这条失败记录不占 request_id，调用方用同一编号重试会重新执行。
+    const failBeforeStart = async (reason: string): Promise<void> => {
+      delete snapshot.requestId
+      delete snapshot.requestHash
+      for (const worker of workers) {
+        worker.status = 'failed'
+        worker.error = reason
+      }
+      // The caller must receive the original error, not a secondary bookkeeping or notice failure.
+      await this.finalizeRun(run, 'failed', reason)
+        .catch(finalizeError => logError('agent-service: start failure finalization failed', finalizeError))
+    }
     if (!silent) {
       try {
         await this.presentation.add(snapshot)
       } catch (error) {
         this.runs.set(runId, run)
         if (options.parentRunId) parent?.children.add(runId)
-        // Agent 没有启动，不存在重复执行：这条失败记录不占 request_id，调用方用同一编号重试会重新执行。
-        delete snapshot.requestId
-        delete snapshot.requestHash
         const reason = `Agent 卡片初始化失败，Agent 未启动: ${messageOf(error)}`
-        for (const worker of workers) {
-          worker.status = 'failed'
-          worker.error = reason
-        }
-        // The caller must receive the card error, not a secondary bookkeeping or notice failure.
-        await this.finalizeRun(run, 'failed', reason)
-          .catch(finalizeError => logError('agent-service: card init failure finalization failed', finalizeError))
+        await failBeforeStart(reason)
         await this.deps.sendTextRaw(owner.chatId, `❌ ${reason}`)
           .catch(noticeError => logError('agent-service: card init failure notice failed', noticeError))
         throw error
@@ -532,12 +535,16 @@ export class AgentService {
         worker.error = reason
         worker.finishedAt = new Date().toISOString()
       }
-      this.persist(run)
+      this.persistOrLog(run)
       await Promise.all(run.snapshot.workers.map(worker => this.updateWorkerCard(run, worker)))
       await this.finalizeRun(run, 'cancelled', reason)
       return this.readSnapshot(run)
     }
-    this.persist(run)
+    try { this.persist(run) }
+    catch (error) {
+      await failBeforeStart(`任务记录保存失败，Agent 未启动: ${messageOf(error)}`)
+      throw error
+    }
     for (const identity of identities) {
       const resumeSessionId = options.resumeSessionId
       void this.executeWorker(run, identity, request.prompt, admittedWorkDir, resumeSessionId).catch(error => {
@@ -606,7 +613,7 @@ export class AgentService {
             worker.status = 'needs_input'
             worker.pendingInput = request
             this.refreshNonterminalStatus(run)
-            this.persist(run)
+            this.persistOrLog(run)
             void this.updateWorkerCard(run, worker)
               .catch(error => logError('agent-service: input request card update failed', error))
           },
@@ -614,12 +621,12 @@ export class AgentService {
           onCodexAccount: accountId => {
             if (run.cancelled) return
             worker.codexAccountId = accountId
-            this.persist(run)
+            this.persistOrLog(run)
           },
           onSession: sessionId => {
             if (worker.sessionId === sessionId) return
             worker.sessionId = sessionId
-            this.persist(run)
+            this.persistOrLog(run)
           },
         },
       })
@@ -637,14 +644,14 @@ export class AgentService {
       delete worker.pendingInput
       if (run.cancelled) return
       worker.status = 'completed'
-      this.persist(run)
+      this.persistOrLog(run)
       await this.updateWorkerCard(run, worker)
     } catch (error) {
       if (error instanceof AgentWorkerFailure) {
         worker.output = error.output
         worker.outputTruncated = false
         if (error.sessionId) worker.sessionId = error.sessionId
-        this.persist(run)
+        this.persistOrLog(run)
       }
       if (!run.cancelled) {
         this.dropPendingProgress(run, worker)
@@ -653,7 +660,7 @@ export class AgentService {
         worker.finishedAt = new Date().toISOString()
         if (worker.startedAt) worker.durationMs = Date.now() - Date.parse(worker.startedAt)
         delete worker.pendingInput
-        this.persist(run)
+        this.persistOrLog(run)
         await this.updateWorkerCard(run, worker)
       }
     } finally {
@@ -722,7 +729,7 @@ export class AgentService {
     const workers = run.snapshot.workers
     if (workers.some(worker => worker.status === 'needs_input' || worker.status === 'running' || worker.status === 'queued')) {
       this.refreshNonterminalStatus(run)
-      this.persist(run)
+      this.persistOrLog(run)
       return
     }
     const status: AgentRunStatus = workers.some(worker => worker.status === 'failed') ? 'failed' : 'completed'
@@ -766,28 +773,30 @@ export class AgentService {
       if (handle.isAlive?.()) throw new Error(`${identityId}: Agent process is still alive after cancellation`)
       run.handles.delete(identityId)
     })))
-    if (failures.some(result => result.status === 'rejected')) {
-      const error = cancellationError(failures)
-      run.snapshot.status = 'failed'
-      run.snapshot.error = error.message
-      this.persist(run)
-      if (!isSilentAgentRun(run.snapshot)) {
-        await this.deps.sendTextRaw(run.snapshot.chatId, `❌ Agent 取消未完成: ${error.message}`)
-          .catch(deliveryError => logError('agent-service: cancellation failure notice failed', deliveryError))
-      }
-      throw error
-    }
-    const cancelledWorkers: AgentWorkerResult[] = []
+    const failure = failures.some(result => result.status === 'rejected') ? cancellationError(failures) : null
+    const settledWorkers: AgentWorkerResult[] = []
     for (const worker of run.snapshot.workers) {
       if (!isWorkerTerminal(worker.status)) {
-        worker.status = 'cancelled'
-        worker.error = reason
+        // 没确认退出的进程留着句柄：再次取消会接着停它，退出之前它的原生会话也不能续接。
+        const unstopped = failure !== null && this.mayStillRun(run, worker)
+        worker.status = unstopped ? 'failed' : 'cancelled'
+        worker.error = unstopped ? failure.message : reason
         worker.finishedAt = new Date().toISOString()
         delete worker.pendingInput
-        cancelledWorkers.push(worker)
+        settledWorkers.push(worker)
       }
     }
-    await Promise.all(cancelledWorkers.map(worker => this.updateWorkerCard(run, worker)))
+    if (failure) {
+      // 调用方要收到的是取消失败，不是随后记账的失败。
+      await this.finalizeRun(run, 'failed', failure.message)
+        .catch(error => logError('agent-service: failed cancellation finalization failed', error))
+      if (!isSilentAgentRun(run.snapshot)) {
+        await this.deps.sendTextRaw(run.snapshot.chatId, `❌ Agent 取消未完成: ${failure.message}`)
+          .catch(deliveryError => logError('agent-service: cancellation failure notice failed', deliveryError))
+      }
+      throw failure
+    }
+    await Promise.all(settledWorkers.map(worker => this.updateWorkerCard(run, worker)))
     await this.finalizeRun(run, 'cancelled', reason)
   }
 
@@ -831,7 +840,7 @@ export class AgentService {
     } catch (error) {
       this.recordPresentationError(run, `agent worker card update failed (${worker.identityName}): ${messageOf(error)}`)
     } finally {
-      if (run.snapshot.cardMessageId !== previousMessageId) this.persist(run)
+      if (run.snapshot.cardMessageId !== previousMessageId) this.persistOrLog(run)
     }
   }
 
@@ -857,6 +866,13 @@ export class AgentService {
     durable.prompt = ''
     for (const worker of durable.workers) worker.output = ''
     this.deps.writeArtifact(join(AGENT_RUNS_DIR, `${run.snapshot.runId}.json`), durable)
+  }
+
+  /** 启动之后的状态没写进磁盘时只记日志：任务和进程的真实状态在内存里，不能因此停在旧状态、变成失败或被中断。
+   * 下次状态变化会再写，收尾时仍写不进才由 finalizeRun 的调用方报告。 */
+  private persistOrLog(run: AgentRunRecord): void {
+    try { this.persist(run) }
+    catch (error) { logError('agent-service: run state write failed', error) }
   }
 
   private persistTextArtifact(run: AgentRunRecord, name: string, value: string): void {
@@ -911,13 +927,17 @@ export class AgentService {
     return latest
   }
 
+  /** 终态不等于进程已退出：句柄还在、又没有确认退出的，可能仍在写它的原生会话。 */
+  private mayStillRun(run: AgentRunRecord, worker: AgentWorkerResult): boolean {
+    const handle = run.handles.get(worker.identityId)
+    return !!handle && handle.isAlive?.() !== false
+  }
+
   private reserveNativeSession(worker: Pick<AgentWorkerResult, 'provider' | 'sessionId'>): () => void {
     const key = JSON.stringify([worker.provider, worker.sessionId])
-    const occupied = [...this.runs.values()].some(run => run.snapshot.workers.some(other => {
-      if (other.provider !== worker.provider || other.sessionId !== worker.sessionId) return false
-      const handle = run.handles.get(other.identityId)
-      return !isWorkerTerminal(other.status) || !!handle && handle.isAlive?.() !== false
-    }))
+    const occupied = [...this.runs.values()].some(run => run.snapshot.workers.some(other =>
+      other.provider === worker.provider && other.sessionId === worker.sessionId
+      && (!isWorkerTerminal(other.status) || this.mayStillRun(run, other))))
     if (this.startingNativeSessions.has(key) || occupied) {
       throw new Error('agent session is already running or starting; wait for the current turn to finish')
     }
@@ -1000,20 +1020,22 @@ export class AgentService {
       // Only a run this restart changes needs a new durable record: one that was still
       // active, or one stored before prompts and outputs moved to separate artifacts.
       // Rewriting every finished run is an fsynced write per run of the whole history.
-      const changed = !isTerminal(snapshot.status)
+      // A failed cancellation used to leave workers `running` inside a failed run. Their
+      // processes are gone with the old daemon, and `running` would hold the session forever.
+      const unfinished = snapshot.workers.filter(worker => !isWorkerTerminal(worker.status))
+      const changed = !isTerminal(snapshot.status) || unfinished.length > 0
         || !snapshot.promptArtifact || snapshot.workers.some(worker => !!worker.output && !worker.outputArtifact)
+      const restarted = 'daemon restarted before this Agent run reached a terminal state'
       if (!isTerminal(snapshot.status)) {
         snapshot.status = 'failed'
-        snapshot.error = 'daemon restarted before this Agent run reached a terminal state'
+        snapshot.error = restarted
         snapshot.finishedAt = new Date().toISOString()
-        for (const worker of snapshot.workers) {
-          if (!isWorkerTerminal(worker.status)) {
-            worker.status = 'failed'
-            worker.error = snapshot.error
-            worker.finishedAt = snapshot.finishedAt
-            delete worker.pendingInput
-          }
-        }
+      }
+      for (const worker of unfinished) {
+        worker.status = 'failed'
+        worker.error = restarted
+        worker.finishedAt = new Date().toISOString()
+        delete worker.pendingInput
       }
       const record: AgentRunRecord = {
         snapshot,
@@ -1037,7 +1059,7 @@ export class AgentService {
         ]),
       }
       this.runs.set(snapshot.runId, record)
-      if (changed) this.persist(record)
+      if (changed) this.persistOrLog(record)
     }
     for (const run of this.runs.values()) {
       if (run.snapshot.parentRunId) this.runs.get(run.snapshot.parentRunId)?.children.add(run.snapshot.runId)

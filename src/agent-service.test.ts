@@ -91,6 +91,8 @@ function harness(opts: {
   replaceElementChecked?: (cardId: string, elementId: string, element: object) => Promise<boolean>
   getChatTailMessageId?: AgentServiceDeps['getChatTailMessageId']
   sendTextRaw?: AgentServiceDeps['sendTextRaw']
+  /** Throws to simulate a failed write of the run record. */
+  beforeWrite?: () => void
 } = {}) {
   const identities = opts.identities ?? [identity('a', 'Agent A')]
   const catalog: AgentIdentityCatalog = { catalogGeneration: 'g1', identities, sourceFailures: [] }
@@ -112,7 +114,10 @@ function harness(opts: {
     cancelSummary: () => {},
     patchSettingsChecked: opts.patchSettingsChecked ?? (async () => true),
     dispose: async () => {},
-    writeArtifact: (_path, value) => { artifacts.push(JSON.parse(JSON.stringify(value))) },
+    writeArtifact: (_path, value) => {
+      opts.beforeWrite?.()
+      artifacts.push(JSON.parse(JSON.stringify(value)))
+    },
     writeTextArtifact: (path, value) => { textArtifacts.set(path, value) },
     readTextArtifact: (name, label) => {
       artifactReads.push(name)
@@ -1519,6 +1524,262 @@ describe('AgentService', () => {
       expect(JSON.stringify(panel)).not.toContain('等待执行名额')
     }
     expect(starts).toBe(identities.length)
+  })
+})
+
+describe('a run without a process always reaches a terminal state', () => {
+  const diskFull = () => Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+  const project = () => ({ owner: { kind: 'project' as const, name: session.sessionName, chatId: session.chatId, workDir: session.workDir } })
+  const lastRecord = (artifacts: unknown[], runId: string) =>
+    (artifacts as AgentRunSnapshot[]).filter(run => run.runId === runId).at(-1)!
+
+  test('one failed write of a failed result still settles the run with its output and reason', async () => {
+    let failNext = false
+    const control = controlledHandle()
+    const { service, root, artifacts } = harness({
+      startWorker: () => control.handle,
+      beforeWrite: () => { if (failNext) { failNext = false; throw diskFull() } },
+    })
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'work' })
+    await waitFor(service, root, started.runId, 'running')
+    await new Promise(resolve => setTimeout(resolve, 1))
+    failNext = true
+    control.reject(new AgentWorkerFailure(new Error('upstream 500'), 'partial output', 'sid-partial'))
+    const failed = await waitFor(service, root, started.runId, 'failed')
+    expect(failNext).toBe(false)
+    expect(failed.workers[0]).toMatchObject({ status: 'failed', error: 'upstream 500', output: 'partial output', sessionId: 'sid-partial' })
+    expect(failed.workers[0]!.finishedAt).toBeString()
+    await waitForCondition(() => lastRecord(artifacts, started.runId).status === 'failed')
+    expect(lastRecord(artifacts, started.runId).workers[0]).toMatchObject({ status: 'failed', error: 'upstream 500', sessionId: 'sid-partial' })
+  })
+
+  test('one failed write of a finished result does not turn it into a failure', async () => {
+    let failNext = false
+    const control = controlledHandle()
+    const { service, root, artifacts } = harness({
+      startWorker: () => control.handle,
+      beforeWrite: () => { if (failNext) { failNext = false; throw diskFull() } },
+    })
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'work' })
+    await waitFor(service, root, started.runId, 'running')
+    await new Promise(resolve => setTimeout(resolve, 1))
+    failNext = true
+    control.resolve(result('sid-done', 'finished output'))
+    const completed = await waitFor(service, root, started.runId, 'completed')
+    expect(failNext).toBe(false)
+    expect(completed.workers[0]).toMatchObject({ status: 'completed', output: 'finished output' })
+    expect(completed.workers[0]!.error).toBeUndefined()
+    await waitForCondition(() => lastRecord(artifacts, started.runId).status === 'completed')
+  })
+
+  test('failed writes while a worker runs neither stop it nor hide a delivered answer', async () => {
+    let full = false
+    const question: AgentInputRequest = { requestId: 'question-1', questions: [{ id: 'q', question: 'Proceed?', options: [] }] }
+    const control = controlledHandle()
+    let waiting: AgentInputRequest | null = null
+    const { service, root } = harness({
+      startWorker: opts => {
+        // Same contract as the real runner: a throwing callback ends the worker.
+        setTimeout(() => {
+          full = true
+          try {
+            opts.callbacks!.onSession!('sid-disk')
+            waiting = question
+            opts.callbacks!.onNeedsInput!(question)
+          } catch (error) { control.reject(error as Error) }
+        }, 1)
+        return { ...control.handle, pendingInput: () => waiting, answer: () => { waiting = null } }
+      },
+      beforeWrite: () => { if (full) throw diskFull() },
+    })
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'work' })
+    await waitForCondition(() => ['needs_input', 'failed'].includes(service.getRun(root, started.runId).status))
+    expect(service.getRun(root, started.runId).status).toBe('needs_input')
+    expect((await service.answer(root, started.runId, { requestId: 'question-1', answers: { q: 'yes' } })).status).toBe('running')
+    full = false
+    control.resolve(result('sid-disk', 'finished output'))
+    expect((await waitFor(service, root, started.runId, 'completed')).workers[0]!.output).toBe('finished output')
+  })
+
+  test.each(['completed', 'failed'] as const)('a disk that stays full still ends the run and keeps the %s worker', async outcome => {
+    let full = false
+    const notices: string[] = []
+    const control = controlledHandle()
+    const { service, root } = harness({
+      startWorker: () => control.handle,
+      sendTextRaw: async (_chatId, text) => { notices.push(text); return true },
+      beforeWrite: () => { if (full) throw diskFull() },
+    })
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'work' })
+    await waitFor(service, root, started.runId, 'running')
+    await new Promise(resolve => setTimeout(resolve, 1))
+    full = true
+    if (outcome === 'completed') control.resolve(result('sid-full', 'the output'))
+    else control.reject(new AgentWorkerFailure(new Error('upstream 500'), 'the output', 'sid-full'))
+    await waitForCondition(() => notices.length > 0)
+    const settled = service.getRun(root, started.runId)
+    expect(settled.status).toBe('failed')
+    expect(settled.error).toContain('ENOSPC')
+    expect(settled.workers[0]).toMatchObject({ status: outcome, output: 'the output' })
+    expect(notices).toEqual([expect.stringContaining('收尾失败')])
+  })
+
+  test.each(['silent', 'card'] as const)('a %s run whose first record could not be written fails and does not hold its request id', async display => {
+    let failFirst = true
+    let starts = 0
+    const panels: string[] = []
+    const settings: any[] = []
+    const { service, artifacts } = harness({
+      startWorker: () => { starts++; return resolvedHandle(result('sid-retry', 'retried output')) },
+      replaceElementChecked: async (_cardId, _id, element) => { panels.push(JSON.stringify(element)); return true },
+      patchSettingsChecked: async (_cardId, value) => { settings.push(value); return true },
+      beforeWrite: () => { if (failFirst) { failFirst = false; throw diskFull() } },
+    })
+    const principal = service.projectPrincipal(project())
+    const input = { description: '任务说明', identityIds: ['agent:a'], prompt: 'work', display, requestId: 'job-disk' }
+    expect(String(await service.startRun(principal, input).then(() => null, error => error))).toContain('ENOSPC')
+    expect(starts).toBe(0)
+    const refused = (artifacts as AgentRunSnapshot[]).at(-1)!
+    expect(refused).toMatchObject({ status: 'failed', error: expect.stringContaining('ENOSPC') })
+    expect(refused.requestId).toBeUndefined()
+    expect(refused.workers[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('ENOSPC') })
+    if (display === 'card') {
+      expect(panels.at(-1)).toContain('ENOSPC')
+      expect(settings.at(-1).config.streaming_mode).toBe(false)
+    }
+    const retried = await service.startRun(principal, input)
+    expect(retried.runId).not.toBe(refused.runId)
+    expect((await waitFor(service, principal, retried.runId, 'completed')).workers[0]!.output).toBe('retried output')
+    expect(starts).toBe(1)
+  })
+
+  test('a run cancelled while its card was opening is cancelled even when that write fails', async () => {
+    let entered!: () => void
+    let release!: () => void
+    const opening = new Promise<void>(resolve => { entered = resolve })
+    const released = new Promise<void>(resolve => { release = resolve })
+    let failNext = true
+    const { service, root } = harness({
+      sendCard: async () => { entered(); await released; return 'message-cancelled' },
+      startWorker: () => { throw new Error('must not start') },
+      beforeWrite: () => { if (failNext) { failNext = false; throw diskFull() } },
+    })
+    const creating = service.startRun(root, { description: '任务说明', identityIds: ['agent:a'], prompt: 'work' })
+    const settled = creating.then(run => run.status, error => String(error))
+    await opening
+    await service.cancelSessionRuns(session.sessionName, session.chatId, 'stop')
+    release()
+    expect(await settled).toBe('cancelled')
+  })
+
+  /** Two workers; `b` is still alive after the first cancellation. */
+  function halfStopped() {
+    const calls: Parameters<AgentServiceDeps['startWorker']>[0][] = []
+    const panels: any[] = []
+    const settings: any[] = []
+    const state = { alive: true, killFails: true }
+    const h = harness({
+      identities: [identity('a'), identity('b')],
+      replaceElementChecked: async (_cardId, _id, element) => { panels.push(element); return true },
+      patchSettingsChecked: async (_cardId, value) => { settings.push(value); return true },
+      startWorker: opts => {
+        calls.push(opts)
+        if (opts.resumeSessionId) return resolvedHandle(result(opts.resumeSessionId, 'continued'))
+        const control = controlledHandle()
+        queueMicrotask(() => opts.callbacks?.onSession?.(`sid-${opts.identity.id}`))
+        if (opts.identity.id === 'agent:a') return control.handle
+        return {
+          ...control.handle,
+          isAlive: () => state.alive,
+          cancel: async reason => {
+            control.reject(new AgentWorkerFailure(new Error(reason), 'partial b', `sid-${opts.identity.id}`))
+            await control.handle.done.catch(() => {})
+            if (state.killFails) throw new Error('process exit not confirmed')
+            state.alive = false
+          },
+        }
+      },
+    })
+    return { ...h, calls, panels, settings, state }
+  }
+
+  test('a cancellation that cannot confirm one process settles every worker and releases only the exited ones', async () => {
+    const { service, root, calls, panels, settings, state } = halfStopped()
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a', 'agent:b'], prompt: 'work' })
+    await waitForCondition(() => service.getRun(root, started.runId).workers.every(worker => !!worker.sessionId))
+    expect(String(await service.cancelRun(root, started.runId, '用户停止').then(() => null, error => error))).toContain('process exit not confirmed')
+
+    const failed = service.getRun(root, started.runId)
+    expect(failed).toMatchObject({ status: 'failed', error: expect.stringContaining('process exit not confirmed') })
+    expect(failed.finishedAt).toBeString()
+    expect(failed.workers.map(worker => [worker.status, worker.error])).toEqual([
+      ['cancelled', '用户停止'],
+      ['failed', expect.stringContaining('process exit not confirmed')],
+    ])
+    expect(failed.workers.every(worker => !!worker.finishedAt)).toBe(true)
+    expect(failed.workers[1]!.output).toBe('partial b')
+    expect(JSON.stringify(panels.at(-1))).toContain('process exit not confirmed')
+    expect(settings.at(-1).config.streaming_mode).toBe(false)
+
+    // `a` has exited; `b` may still write its native session until it exits.
+    const resume = (id: string) => service.startRun(root, { description: '续接', identityIds: [`agent:${id}`], sessionId: `sid-agent:${id}`, prompt: 'next' })
+    await waitFor(service, root, (await resume('a')).runId, 'completed')
+    expect(String(await resume('b').then(() => null, error => error))).toContain('already running')
+    state.alive = false
+    await waitFor(service, root, (await resume('b')).runId, 'completed')
+    expect(calls.filter(call => call.resumeSessionId).map(call => call.resumeSessionId)).toEqual(['sid-agent:a', 'sid-agent:b'])
+  })
+
+  test('a repeated cancellation stops the remaining process and leaves the settled record alone', async () => {
+    const { service, root, state } = halfStopped()
+    const started = await service.startRun(root, { description: '任务说明', identityIds: ['agent:a', 'agent:b'], prompt: 'work' })
+    await waitForCondition(() => service.getRun(root, started.runId).workers.every(worker => !!worker.sessionId))
+    await service.cancelRun(root, started.runId, '用户停止').catch(() => {})
+    const settled = service.getRun(root, started.runId)
+    state.killFails = false
+    expect(await service.cancelRun(root, started.runId, '再停一次')).toBe(true)
+    expect(state.alive).toBe(false)
+    expect(service.getRun(root, started.runId)).toEqual(settled)
+    expect(await service.cancelRun(root, started.runId, '已经停了')).toBe(false)
+  })
+
+  test('after a daemon restart the sessions of a half-stopped run can be continued', async () => {
+    const before = halfStopped()
+    const started = await before.service.startRun(before.root, { description: '任务说明', identityIds: ['agent:a', 'agent:b'], prompt: 'work' })
+    await waitForCondition(() => before.service.getRun(before.root, started.runId).workers.every(worker => !!worker.sessionId))
+    await before.service.cancelRun(before.root, started.runId, '用户停止').catch(() => {})
+    const { service, root } = harness({
+      identities: [identity('a'), identity('b')],
+      loadArtifacts: () => [structuredClone(lastRecord(before.artifacts, started.runId))],
+      startWorker: opts => resolvedHandle(result(opts.resumeSessionId!, 'continued')),
+    })
+    expect(service.getRun(root, started.runId).workers.map(worker => worker.status)).toEqual(['cancelled', 'failed'])
+    for (const id of ['a', 'b']) {
+      const next = await service.startRun(root, { description: '续接', identityIds: [`agent:${id}`], sessionId: `sid-agent:${id}`, prompt: 'next' })
+      await waitFor(service, root, next.runId, 'completed')
+    }
+  })
+
+  test('records an older version left with running workers are settled at startup, even when they cannot be rewritten', async () => {
+    const old: AgentRunSnapshot = {
+      ...completedHistory(1)[0]!, status: 'failed', error: 'Agent cancellation failed: process exit not confirmed',
+    }
+    old.workers = [{ ...old.workers[0]!, status: 'running', output: '', sessionId: 'sid-old' }]
+    for (const full of [false, true]) {
+      let writable = !full
+      const { service, root, artifacts } = harness({
+        loadArtifacts: () => [structuredClone(old)],
+        startWorker: opts => resolvedHandle(result(opts.resumeSessionId!, 'continued')),
+        beforeWrite: () => { if (!writable) throw diskFull() },
+      })
+      const loaded = service.getRun(root, old.runId)
+      expect(loaded).toMatchObject({ status: 'failed', error: old.error })
+      expect(loaded.workers[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('daemon restarted') })
+      if (!full) expect(lastRecord(artifacts, old.runId).workers[0]!.status).toBe('failed')
+      writable = true
+      const next = await service.followUp(root, old.runId, { description: '续接', prompt: 'next' })
+      await waitFor(service, root, next.runId, 'completed')
+    }
   })
 })
 
