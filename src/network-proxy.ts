@@ -94,9 +94,8 @@ function endpoint(host: unknown, port: unknown, protocol = 'http'): string {
 
 export function parseWindowsProxy(settings: Record<string, unknown>): ProxySettings {
   if (settings.AutoConfigURL) return { unsupported: 'Windows PAC proxy is not supported; configure a manual HTTP(S) proxy or proxy environment variables' }
-  if (!settings.ProxyEnable) {
-    return settings.AutoDetect ? { unsupported: 'Windows automatic proxy discovery is not supported; configure a manual HTTP(S) proxy or proxy environment variables' } : {}
-  }
+  // `AutoDetect` is on by default in Windows and says nothing about a proxy being there; without one Windows connects directly too.
+  if (!settings.ProxyEnable) return {}
   if (typeof settings.ProxyServer !== 'string' || !settings.ProxyServer.trim()) throw new Error('network proxy: Windows proxy is enabled without a server')
   const result: ProxySettings = { bypass: String(settings.ProxyOverride ?? '') }
   for (const entry of settings.ProxyServer.split(';').map(value => value.trim()).filter(Boolean)) {

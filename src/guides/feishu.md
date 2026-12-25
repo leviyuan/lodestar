@@ -22,7 +22,7 @@
 
 ## 网络
 
-- Lodestar 自有出站 HTTP 统一使用 `network.ts` 的 `networkFetch`；本机 capability 和通知回调用 `localFetch`。`network-proxy.ts` 按协议环境变量、`ALL_PROXY`、当前用户的手动系统代理解析，统一大小写和绕过规则；系统查询失败、非法代理、未支持的 SOCKS/PAC 不得转为直连。Node 链路对已知长度的正文使用精确 `content-length`，只有流式 multipart 用 chunked 分帧——被压平或清零的 chunked 正文会让网关把请求当成缺参数。每次重定向重新判断路由，跨 origin 清除认证，本机请求不得跳出 loopback（`isLoopbackHost`：回环地址与 `localhost` 本身；`*.localhost` 只有实现 RFC 6761 的解析器才解析到本机，别处会交给 DNS，不算本机；代理绕过的 `isLoopback` 仍含它）。Agent 与飞书 SDK 自身网络由各自应用/SDK 配置，不改其全局环境。网络改动需运行真实本地代理测试，不能仅依赖 mock fetch。
+- Lodestar 自有出站 HTTP 统一使用 `network.ts` 的 `networkFetch`；本机 capability 和通知回调用 `localFetch`。`network-proxy.ts` 按协议环境变量、`ALL_PROXY`、当前用户的手动系统代理解析，统一大小写和绕过规则；系统查询失败、非法代理、未支持的 SOCKS/PAC 不得转为直连。Windows 的「自动检测设置」默认就开着，不代表有代理：只开了它时直连，否则没设代理的 Windows 连安装向导第一步都过不去。Node 链路对已知长度的正文使用精确 `content-length`，只有流式 multipart 用 chunked 分帧——被压平或清零的 chunked 正文会让网关把请求当成缺参数。每次重定向重新判断路由，跨 origin 清除认证，本机请求不得跳出 loopback（`isLoopbackHost`：回环地址与 `localhost` 本身；`*.localhost` 只有实现 RFC 6761 的解析器才解析到本机，别处会交给 DNS，不算本机；代理绕过的 `isLoopback` 仍含它）。Agent 与飞书 SDK 自身网络由各自应用/SDK 配置，不改其全局环境。网络改动需运行真实本地代理测试，不能仅依赖 mock fetch。
 
 ## 本机通知与 HTTP 入口
 

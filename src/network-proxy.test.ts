@@ -138,6 +138,9 @@ describe('desktop system proxy settings', () => {
     expect(parseWindowsProxy({ ProxyEnable: 1, ProxyServer: 'host:8080' }).all).toBe('http://host:8080')
     expect(parseWindowsProxy({ ProxyEnable: 0, ProxyServer: 'stale:8080' })).toEqual({})
     expect(parseWindowsProxy({ AutoConfigURL: 'http://settings.example/proxy.pac' }).unsupported).toContain('PAC')
+    // The setting a new Windows account starts with: automatic detection on, nothing else configured.
+    expect(parseWindowsProxy({ ProxyEnable: false, ProxyServer: null, ProxyOverride: null, AutoConfigURL: null, AutoDetect: true })).toEqual({})
+    expect(parseWindowsProxy({ ProxyEnable: true, ProxyServer: 'host:8080', AutoDetect: true }).all).toBe('http://host:8080')
     expect(() => parseWindowsProxy({ ProxyEnable: 1 })).toThrow('without a server')
   })
 
