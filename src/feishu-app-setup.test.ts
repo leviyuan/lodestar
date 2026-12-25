@@ -130,7 +130,7 @@ test('a refused or expired scan ends the wait with the reason', async () => {
   expect((await outcome(startAppRegistration({ region: 'feishu' })) as Error).message).toBe('server_busy：try later')
 
   const calls = serve(PENDING)
-  expect((await outcome(waitForRegisteredApp(registration({ expiresAt: Date.now() }))) as Error).message).toBe('二维码已过期')
+  expect((await outcome(waitForRegisteredApp(registration({ expiresAt: Date.now() }))) as Error).message).toBe('确认页已过期')
   expect(calls).toHaveLength(0)
 })
 

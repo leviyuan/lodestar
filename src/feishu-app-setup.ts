@@ -46,7 +46,7 @@ export interface AppRegistrationOptions {
 }
 
 export interface AppRegistration {
-  /** 在飞书里扫码或用浏览器打开的确认页。 */
+  /** 用浏览器打开或在飞书里扫码的确认页。 */
   url: string
   region: FeishuRegion
   deviceCode: string
@@ -62,11 +62,11 @@ export interface RegisteredApp {
 
 const ENDED: Record<string, string> = {
   access_denied: '确认页里取消了',
-  expired_token: '二维码已过期',
-  invalid_grant: '二维码已失效',
+  expired_token: '确认页已过期',
+  invalid_grant: '确认页已失效',
 }
 
-/** 平台明确给出的结束原因（用户取消、二维码过期等），再等也不会有结果。 */
+/** 平台明确给出的结束原因（用户取消、确认页过期等），再等也不会有结果。 */
 export class AppRegistrationError extends Error {
   constructor(readonly code: string, description?: unknown) {
     super(ENDED[code] ?? (typeof description === 'string' && description ? `${code}：${description}` : code))
@@ -89,7 +89,7 @@ async function registrationRequest(
   try { data = JSON.parse(raw) } catch { /* 网关错误页等，按下面的 HTTP 状态报告。 */ }
   // 协议规定「等待确认」等状态也用 HTTP 400 返回，带 error 字段的都是正常应答。
   if (typeof data?.error === 'string' || (response.ok && data && typeof data === 'object')) return data
-  throw new Error(`飞书扫码接口返回 HTTP ${response.status}`)
+  throw new Error(`飞书建应用接口返回 HTTP ${response.status}`)
 }
 
 /** 确认页的 `addons` 参数：JSON → gzip → base64url。`preset: false` 表示只要机器人能力和这里列出的项，
@@ -110,7 +110,7 @@ export async function startAppRegistration(options: AppRegistrationOptions): Pro
   })
   if (begin.error) throw new AppRegistrationError(begin.error, begin.error_description)
   if (typeof begin.device_code !== 'string' || typeof begin.verification_uri_complete !== 'string') {
-    throw new Error('飞书没有返回扫码链接')
+    throw new Error('飞书没有返回确认页链接')
   }
   const url = new URL(begin.verification_uri_complete)
   url.searchParams.set('from', 'sdk')
@@ -127,7 +127,7 @@ export async function startAppRegistration(options: AppRegistrationOptions): Pro
   }
 }
 
-/** 等用户在确认页里点完，返回应用凭据。网络断开时继续等到二维码过期，连续失败 3 次用 `onTrouble` 说一声。 */
+/** 等用户在确认页里点完，返回应用凭据。网络断开时继续等到确认页过期，连续失败 3 次用 `onTrouble` 说一声。 */
 export async function waitForRegisteredApp(
   registration: AppRegistration, options: { signal?: AbortSignal; onTrouble?: (reason: string) => void } = {},
 ): Promise<RegisteredApp> {

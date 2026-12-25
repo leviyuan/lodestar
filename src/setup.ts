@@ -7,14 +7,16 @@ import {
 import { fetchGlmAnthropicModelIds, GLM_ANTHROPIC_BASE_URL } from './glm-models'
 /**
  * lodestar setup 交互向导；`lodestar` 首次启动且配置缺失时也可调用。
- * 配置 Claude Code、可选 GLM API key 和 Codex、项目目录及飞书应用（扫码自动创建，也可手动填写）。
+ * 配置 Claude Code、可选 GLM API key 和 Codex、项目目录及飞书应用（在浏览器里确认后自动创建，也可手动填写）。
  * GLM key 写入本机 Claude settings，由 daemon 的 Token Source 检测并加载。
  */
 
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { spawn as spawnCommand, sync as spawnCommandSync } from 'cross-spawn'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -154,23 +156,39 @@ export async function writeClaudeGlmEnv(glmKey: string): Promise<{ path: string 
 }
 
 // ── browser launcher ──────────────────────────────────────────────
-function openBrowser(url: string): void {
-  const report = (error: unknown) => console.error(`无法打开浏览器，请手动打开 ${url}: ${error instanceof Error ? error.message : String(error)}`)
-  try {
-    let child
-    if (process.platform === 'win32') {
-      // Not `cmd /c start`: cmd cuts the URL at its first `&`, which would drop the requested permissions.
-      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' })
-    } else if (process.platform === 'darwin') {
-      child = spawn('open', [url], { detached: true, stdio: 'ignore' })
-    } else {
-      child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' })
-    }
-    child.once('error', report)
-    child.unref()
-  } catch (error) {
-    report(error)
+/** 用默认浏览器打开链接，返回打不开的原因。打开用的命令退出后才有结果：有的浏览器关掉以后 xdg-open 才退出。 */
+async function openBrowser(url: string): Promise<string | null> {
+  const { DISPLAY, WAYLAND_DISPLAY, BROWSER, SSH_CONNECTION } = process.env
+  if (!DISPLAY && !WAYLAND_DISPLAY && !BROWSER) {
+    // 窗口会弹在远端那台机器的屏幕上。
+    if (SSH_CONNECTION) return '当前是 SSH 登录'
+    // xdg-open 会改用文字浏览器，在后台运行看不见，退出码还是 0。
+    if (process.platform === 'linux') return '没有图形界面'
   }
+  // Not `cmd /c start`: cmd cuts the URL at its first `&`, which would drop the requested permissions.
+  const [command, ...args] = process.platform === 'win32' ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url]
+    : [process.platform === 'darwin' ? 'open' : 'xdg-open', url]
+  try {
+    const child = spawn(command!, args, { detached: true, stdio: 'ignore' })
+    child.unref()
+    const [code] = await once(child, 'exit')
+    // 没有桌面的服务器上 xdg-open 能启动，但以非零退出。rundll32 出错时自己弹窗，不看它的退出码。
+    return code && process.platform !== 'win32' ? `${command} 退出码 ${code}` : null
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+/** 链接只在打不开浏览器时才显示。 */
+function printLink(url: string, reason: string): void {
+  console.log(`${C.yellow}打不开浏览器 (${reason})，请手动打开:${C.reset}`)
+  console.log(`  ${C.cyan}${url}${C.reset}`)
+}
+
+/** 打开开放平台的页面，最多等 3 秒看有没有打开。 */
+async function openPage(url: string): Promise<void> {
+  const reason = await Promise.race([openBrowser(url), sleep(3000, null, { ref: false })])
+  if (reason) printLink(url, reason)
 }
 
 // ── Feishu / Lark credential check ─────────────────────────────────
@@ -199,61 +217,79 @@ export async function testFeishuCreds(
   return first
 }
 
-// ── one-scan Feishu / Lark app ─────────────────────────────────────
-/** 显示链接和二维码，等用户在飞书里确认。输入的 n 或 r 作为 `choice` 的中止原因，Ctrl+C 退出向导。 */
-async function scanOnce(options: AppRegistrationOptions, declined: string, choice: AbortController): Promise<RegisteredApp> {
-  const registration = await startAppRegistration(options)
-  console.log(`按 Enter 用浏览器打开下面的链接；页面提示已失效时输入 r 换一个；输入 n ${declined}。`)
-  console.log(`  ${C.cyan}${registration.url}${C.reset}`)
-  const qr = terminalQr(registration.url)
+// ── Feishu / Lark app confirmed in the browser ─────────────────────
+/** 画二维码；窗口放不下时先提示，变大后自动画出来。`signal` 中止后不再画。 */
+function drawQr(url: string, signal: AbortSignal): void {
+  const qr = terminalQr(url)
   const out = process.stdout
-  let drawn = false
-  const draw = (): void => {
-    if (drawn || !qrFits(qr, out)) return
-    drawn = true
+  const draw = (): boolean => {
+    if (!qrFits(qr, out)) return false
+    out.off('resize', draw)
     console.log(`\n${qr.text}`)
+    return true
   }
-  if (terminalDrawsQr(out)) {
-    draw()
-    if (!drawn) console.log(`${C.yellow}窗口放不下二维码，放大窗口或缩小字号后会自动显示${C.reset} ${C.dim}(要 ${qr.columns}×${qr.rows + 3}，现在 ${out.columns}×${out.rows})${C.reset}`)
-    out.on('resize', draw)
-  }
-  const onLine = (line: string): void => {
-    const input = line.trim().toLowerCase()
-    if (input === 'n' || input === 'r') choice.abort(input)
-    else openBrowser(registration.url)
-  }
+  if (draw()) return
+  console.log(`${C.yellow}窗口放不下二维码，放大窗口或缩小字号后会自动显示${C.reset} ${C.dim}(要 ${qr.columns}×${qr.rows + 3}，现在 ${out.columns}×${out.rows})${C.reset}`)
+  out.on('resize', draw)
+  signal.addEventListener('abort', () => out.off('resize', draw), { once: true })
+}
+
+/** 弹出浏览器打开确认页，等用户在飞书里确认；返回 null 表示用户选择不用。
+ * 确认页一打开就向平台登记，同一个链接再开一次可能提示已失效，所以重新打开、改用手机扫码都换新链接；
+ * 换掉的继续等，用户可能正在原来的页面里确认。 */
+async function confirmFeishuApp(options: AppRegistrationOptions, declined: string): Promise<RegisteredApp | null> {
+  const canScan = terminalDrawsQr(process.stdout)
+  const finished = new AbortController()
+  const replaced: Promise<RegisteredApp>[] = []
+  let onPhone = false
   const onInterrupt = (): void => {
     console.log('\n已取消')
     process.exit(130)
   }
-  rl.on('line', onLine)
   rl.on('SIGINT', onInterrupt)
   try {
-    return await waitForRegisteredApp(registration, {
-      signal: choice.signal,
-      onTrouble: reason => console.log(`${C.yellow}网络不通，仍在重试: ${reason}${C.reset}`),
-    })
-  } finally {
-    rl.off('line', onLine)
-    rl.off('SIGINT', onInterrupt)
-    out.off('resize', draw)
-  }
-}
-
-/** 扫码直到成功；返回 null 表示用户选择不扫。 */
-async function scanFeishuApp(options: AppRegistrationOptions, declined: string): Promise<RegisteredApp | null> {
-  while (true) {
-    const choice = new AbortController()
-    try {
-      return await scanOnce(options, declined, choice)
-    } catch (error) {
-      if (choice.signal.reason === 'r') continue
-      if (choice.signal.reason === 'n') return null
-      console.log(`${C.red}✗ 扫码没有完成:${C.reset} ${error instanceof Error ? error.message : String(error)}`)
-      const answer = await ask(`按 Enter 重新扫码，输入 n ${declined}`)
-      if (answer.toLowerCase() === 'n') return null
+    while (true) {
+      const step = new AbortController()
+      try {
+        const registration = await startAppRegistration(options)
+        if (onPhone) {
+          console.log('用飞书或 Lark 扫二维码，在手机上确认后这里会自动继续。')
+          console.log(`改回浏览器按 Enter；输入 n ${declined}。`)
+          drawQr(registration.url, step.signal)
+        } else {
+          console.log('正在打开浏览器，在页面里确认后这里会自动继续。')
+          console.log(`没弹出来按 Enter 再打开一次；${canScan ? '想用手机扫码输入 s；' : ''}输入 n ${declined}。`)
+          void openBrowser(registration.url).then(reason => {
+            if (!reason || step.signal.aborted) return
+            printLink(registration.url, reason)
+            if (!canScan) return
+            console.log('也可以用飞书或 Lark 扫二维码:')
+            drawQr(registration.url, step.signal)
+          })
+        }
+        const confirmed = waitForRegisteredApp(registration, {
+          signal: finished.signal,
+          onTrouble: reason => {
+            if (!step.signal.aborted) console.log(`${C.yellow}网络不通，仍在重试: ${reason}${C.reset}`)
+          },
+        })
+        const result = await Promise.race([confirmed, ...replaced, once(rl, 'line', { signal: step.signal })])
+        if (!Array.isArray(result)) return result
+        const input = String(result[0]).trim().toLowerCase()
+        if (input === 'n') return null
+        onPhone = canScan && input === 's'
+        replaced.push(confirmed.catch(() => new Promise<never>(() => {})))
+      } catch (error) {
+        console.log(`${C.red}✗ 没有完成:${C.reset} ${error instanceof Error ? error.message : String(error)}`)
+        const answer = await ask(`按 Enter 重试，输入 n ${declined}`)
+        if (answer.toLowerCase() === 'n') return null
+      } finally {
+        step.abort()
+      }
     }
+  } finally {
+    finished.abort()
+    rl.off('SIGINT', onInterrupt)
   }
 }
 
@@ -264,12 +300,12 @@ function describeNeeds({ scopes, events, callbacks }: FeishuAppNeeds): string {
     .join('\n')
 }
 
-/** 核对应用的权限、事件和回调，缺的扫码补上。凭据这时已经存好，核对或扫码没成都不挡后面的步骤。 */
-async function completeFeishuApp(app: FeishuAppCredentials, scanned: boolean): Promise<void> {
+/** 核对应用的权限、事件和回调，缺的在浏览器里补上。凭据这时已经存好，核对或补配置没成都不挡后面的步骤。 */
+async function completeFeishuApp(app: FeishuAppCredentials, confirmed: boolean): Promise<void> {
   console.log(`${C.dim}核对权限、事件和回调...${C.reset}`)
   let check: FeishuAppCheck
   try {
-    check = await (scanned ? settledFeishuAppCheck(app) : checkFeishuApp(app))
+    check = await (confirmed ? settledFeishuAppCheck(app) : checkFeishuApp(app))
   } catch (error) {
     console.log(`${C.yellow}没能核对: ${formatFeishuError(error)}${C.reset}`)
     console.log('之后运行 lodestar setup 可以再核对。')
@@ -279,22 +315,27 @@ async function completeFeishuApp(app: FeishuAppCredentials, scanned: boolean): P
     console.log(`${C.green}✓ 权限、事件和回调都已生效${C.reset}`)
     return
   }
-  if (scanned && check.awaitingApproval) {
+  if (confirmed && check.awaitingApproval) {
     console.log(`${C.yellow}已经提交，在等企业管理员审核，通过后自动生效，不用重新配置。${C.reset}`)
     return
   }
   console.log(`${C.yellow}还没生效:${C.reset}`)
   console.log(describeNeeds(check.missing))
   const region = app.domain ?? 'feishu'
-  if (!scanned && (region === 'feishu' || region === 'lark')) {
+  if (!confirmed && (region === 'feishu' || region === 'lark')) {
     console.log()
-    console.log(`${C.bold}用${region === 'lark' ? ' Lark ' : '飞书'}扫码（也可以用浏览器打开链接），在页面里确认，就会补上并发布。${C.reset}`)
-    if (check.awaitingApproval) console.log('如果已经提交过发布、在等企业管理员审核，不用扫码，通过后自动生效。')
-    const confirmed = await scanFeishuApp({ region, appId: app.appId, needs: check.missing }, '跳过')
-    if (confirmed?.appId === app.appId) return completeFeishuApp(app, true)
-    if (confirmed) console.log(`${C.yellow}刚才确认的是另一个应用 ${confirmed.appId}，当前配置用的是 ${app.appId}。${C.reset}`)
+    console.log(`${C.bold}在${region === 'lark' ? ' Lark ' : '飞书'}的确认页里确认，就会补上并发布。${C.reset}`)
+    if (check.awaitingApproval) console.log('如果已经提交过发布、在等企业管理员审核，不用再确认，通过后自动生效。')
+    const updated = await confirmFeishuApp({ region, appId: app.appId, needs: check.missing }, '跳过')
+    if (updated?.appId === app.appId) return completeFeishuApp(app, true)
+    if (!updated) {
+      console.log('之后运行 lodestar setup 可以再补。')
+      return
+    }
+    console.log(`${C.yellow}刚才确认的是另一个应用 ${updated.appId}，当前配置用的是 ${app.appId}。${C.reset}`)
   }
-  console.log(`可以在开放平台查看和补上: ${C.cyan}${consoleBaseFor(app.domain)}/app/${app.appId}${C.reset}`)
+  console.log('正在用浏览器打开这个应用的开放平台页面，可以在那里查看和补上。')
+  await openPage(`${consoleBaseFor(app.domain)}/app/${app.appId}`)
   console.log('之后运行 lodestar setup 可以再核对。')
 }
 
@@ -305,14 +346,11 @@ async function enterFeishuApp(): Promise<RegisteredApp> {
   let region: FeishuRegion =
     (await ask('这个应用创建在 Lark 国际版 (open.larksuite.com)? (y/N)', { default: 'n' })).toLowerCase() === 'y'
       ? 'lark' : 'feishu'
-  const feishuUrl = `${apiBaseFor(region)}/app`
-  console.log(`打开${region === 'lark' ? ' Lark 开放平台' : '飞书开放平台'} (浏览器):`)
-  console.log(`  ${C.cyan}${feishuUrl}${C.reset}`)
-  openBrowser(feishuUrl)
-  console.log(`${C.dim}(如果浏览器没自动开, 复制上面 URL 粘到浏览器)${C.reset}`)
+  console.log(`正在用浏览器打开${region === 'lark' ? ' Lark ' : '飞书'}开放平台。`)
+  await openPage(`${apiBaseFor(region)}/app`)
   console.log()
   console.log(`${C.bold}详细操作步骤:${C.reset}`)
-  console.log(`${C.dim}已有应用的可以只看 ⑥：填好凭据后会核对一遍，缺的权限和事件还能扫码补上。${C.reset}`)
+  console.log(`${C.dim}已有应用的可以只看 ⑥：填好凭据后会核对一遍，缺的权限和事件还能在浏览器里补上。${C.reset}`)
   console.log()
   console.log(`  ${C.bold}① 创建应用${C.reset}`)
   console.log(`     点 "创建企业自建应用", 填名字 (如 ${C.dim}Lodestar${C.reset}), logo 随意。`)
@@ -438,7 +476,7 @@ export async function runSetup(): Promise<void> {
 
   if (existsSync(CONFIG_FILE)) {
     console.log(`${C.yellow}发现已有配置: ${CONFIG_FILE}${C.reset}`)
-    console.log('  1  核对飞书应用，缺的权限和事件扫码补上（不改这份配置）')
+    console.log('  1  核对飞书应用，缺的权限和事件在浏览器里补上（不改这份配置）')
     console.log('  2  重新配置，覆盖这份配置')
     const choice = await ask('输入 1 或 2，直接回车退出')
     if (choice === '1') {
@@ -463,7 +501,7 @@ export async function runSetup(): Promise<void> {
   console.log(`  ${C.dim}1) 确保 Claude Code CLI 已装好${C.reset}`)
   console.log(`  ${C.dim}2) GLM Coding Plan API key (推荐, 可选) + Codex (可选)${C.reset}`)
   console.log(`  ${C.dim}3) 工作目录${C.reset}`)
-  console.log(`  ${C.dim}4) 扫码建好飞书机器人, 自动启动 daemon${C.reset}`)
+  console.log(`  ${C.dim}4) 在浏览器里建好飞书机器人, 自动启动 daemon${C.reset}`)
   console.log()
   await rl.question(`${C.dim}按 Enter 开始 (Ctrl+C 退出)...${C.reset}`)
 
@@ -535,11 +573,11 @@ export async function runSetup(): Promise<void> {
 
   // ── Step 4/4 ──────────────────────────────────────────────────
   step(4, 4, '飞书 / Lark 机器人')
-  console.log(`${C.bold}用飞书或 Lark 扫码（也可以用浏览器打开链接），在页面里点「立即创建」，权限、事件和发布会一次配好。${C.reset}`)
+  console.log(`${C.bold}在飞书或 Lark 的确认页里点「立即创建」，机器人的权限、事件和发布会一次配好。${C.reset}`)
   console.log(`${C.dim}每台设备用一个单独的机器人：两台设备共用一个时，每条消息只会到其中一台。${C.reset}`)
-  const scannedApp = await scanFeishuApp({ region: 'feishu' }, '改为手动填写 App ID 和 App Secret')
-  if (scannedApp) console.log(`${C.green}✓ 机器人已建好${C.reset}: ${C.dim}${scannedApp.appId}${C.reset}`)
-  const { appId, appSecret, region } = scannedApp ?? await enterFeishuApp()
+  const confirmedApp = await confirmFeishuApp({ region: 'feishu' }, '改为手动填写 App ID 和 App Secret')
+  if (confirmedApp) console.log(`${C.green}✓ 机器人已建好${C.reset}: ${C.dim}${confirmedApp.appId}${C.reset}`)
+  const { appId, appSecret, region } = confirmedApp ?? await enterFeishuApp()
 
   // ── Write config.toml ─────────────────────────────────────────
   mkdirSync(CONFIG_DIR, { recursive: true })
@@ -569,7 +607,7 @@ export async function runSetup(): Promise<void> {
 
   console.log(`\n${C.green}${C.bold}✓ 配置已写入${C.reset}`)
   console.log(`  ${C.cyan}${CONFIG_FILE}${C.reset}`)
-  await completeFeishuApp({ appId, appSecret, domain: region }, scannedApp !== null)
+  await completeFeishuApp({ appId, appSecret, domain: region }, confirmedApp !== null)
 
   // ── Auto-start daemon ─────────────────────────────────────────
   console.log(`\n${C.bold}启动 daemon...${C.reset}`)
@@ -584,7 +622,7 @@ export async function runSetup(): Promise<void> {
     console.log()
     console.log(`${C.bold}最后一步: 在 Feishu 验证${C.reset}`)
     console.log(`  ① 把机器人拉进飞书群: 群设置 → 群机器人 → 添加机器人`)
-    if (scannedApp) console.log(`     ${C.dim}新建的机器人默认只对扫码的人可见；要给同事用，在开放平台「版本管理与发布」里改可用范围再发布${C.reset}`)
+    if (confirmedApp) console.log(`     ${C.dim}新建的机器人默认只有你自己能看到；要给同事用，在开放平台「版本管理与发布」里改可用范围再发布${C.reset}`)
     console.log(`  ② 群名 = ${C.cyan}${projectsRoot}${sep}<群名>${C.reset} 下的目录名 (新群第一条消息会自动建)`)
     console.log(`  ③ 在群里发任意一条消息, 默认由 Claude 接管`)
     console.log(`     ${C.dim}(群里发 model 可选择已配置账号、动态模型和 effort)${C.reset}`)

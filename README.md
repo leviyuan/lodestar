@@ -24,7 +24,7 @@ npm i -g @leviyuan/lodestar
 lodestar
 ```
 
-首次运行会自动进入配置向导（也可显式执行 `lodestar setup`），用飞书扫一次码就能建好机器人；完成后，把机器人拉进以项目目录命名的群，发消息即可开始工作。[安装要求与详细配置](https://github.com/leviyuan/lodestar/blob/main/docs/configuration.md)
+首次运行会自动进入配置向导（也可显式执行 `lodestar setup`），最后弹出浏览器，在飞书页面里确认一次就能建好机器人；完成后，把机器人拉进以项目目录命名的群，发消息即可开始工作。[安装要求与详细配置](https://github.com/leviyuan/lodestar/blob/main/docs/configuration.md)
 
 ## 常用指令
 
