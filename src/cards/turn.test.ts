@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { consoleBodyElements, consoleCard, consoleProjectContent, consoleUsageContent, modelChangeStatusCard, modelCustomPromptCard, modelCustomResultPanelElement, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings } from './console'
+import { consoleBodyElements, consoleCard, consoleProjectContent, consoleUsageContent, modelChangeStatusCard, modelCustomPromptCard, modelCustomResultPanelElement, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings, urgentPreview } from './console'
 import {
   askUserQuestionElement,
   contextCompactionElement,
@@ -579,6 +579,11 @@ describe('main conversation card rendering', () => {
     }) as any
 
     expect(settings.config.summary.content).toBe(`✅ · ⏱ ${label} · 📶 420`)
+  })
+
+  test('an urgent preview says its words first and names the whole group at the end of the first line', () => {
+    expect(urgentPreview('feishu[fix-bell]*修铃铛', '测试全部通过')).toBe('测试全部通过（feishu[fix-bell]*修铃铛）')
+    expect(urgentPreview('feishu', '⚠️ 异常退出：第一行\n第二行')).toBe('⚠️ 异常退出：第一行（feishu）\n第二行')
   })
 
   test('usage panel shows MISS for missing percentages and no stale badge', () => {

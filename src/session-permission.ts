@@ -176,8 +176,8 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
   s.pendingPermissions.set(req.request_id, { toolUseId, permissionSuggestions: req.permission_suggestions })
   paintPermission(s, req.request_id)
   // Phone push — Codex is blocked until the user approves/denies.
-  // Set summary to "<session> · 🔐 等审批: <tool> · <input summary>" so the
-  // lock-screen notification shows which session and tool need approval.
+  // Set summary to "🔐 等审批: <tool> · <input summary>（<group>）" so the
+  // lock-screen notification shows which tool needs approval, and where.
   if (turn.messageId) {
     const inputSummary = cards.summarizeToolInput(meta.name, meta.input)
     const toolName = cards.displayToolName(meta.name)

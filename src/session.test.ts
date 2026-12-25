@@ -11144,7 +11144,7 @@ describe('Session phone notifications', () => {
   })
 
   test('a tagged reply is pushed once the turn has closed, with the text as the card summary', async () => {
-    const { session, proc, say, settled, ask } = wiredClaude('probe-tagged')
+    const { session, proc, say, settled, ask } = wiredClaude('probe[fix-bell]*修铃铛')
     const summaryAtPush: string[] = []
     const push = spyOn(feishu, 'urgentApp').mockImplementation(async (messageId: string, openIds: string[]) => {
       urgentPushes.push([messageId, openIds])
@@ -11165,7 +11165,7 @@ describe('Session phone notifications', () => {
       await settled()
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
       // 一轮写了几个标签以最后一个为准。
-      expect(summaryAtPush).toEqual(['probe-tagged · 测试全部通过'])
+      expect(summaryAtPush).toEqual(['测试全部通过（probe[fix-bell]*修铃铛）'])
       // 卡片上只在页脚最末尾（第二行额度之后）留一个铃铛，标签那一行不显示。
       const written = (id: string) => JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${id}/elements`)).map(call => call.body))
       expect(written(cardId)).toContain('全部通过。')
@@ -11193,7 +11193,7 @@ describe('Session phone notifications', () => {
       proc.emit('result', {})
       await settled()
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
-      expect(summaries(turn.cardId).at(-1)).toBe('probe-unfinished-block · 可以验收了')
+      expect(summaries(turn.cardId).at(-1)).toBe('可以验收了（probe-unfinished-block）')
     } finally {
       session.dispose()
     }
@@ -11268,7 +11268,7 @@ describe('Session phone notifications', () => {
       await waitUntil(() => urgentPushes.length === 1)
       expect(session.currentTurn).toBe(turn)
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
-      expect(summaries(turn.cardId).at(-1)).toBe('probe-mid-turn · 请确认窗口')
+      expect(summaries(turn.cardId).at(-1)).toBe('请确认窗口（probe-mid-turn）')
       // 之后正常收尾：已经推过，不重复，摘要恢复成普通终态。
       proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
       say('继续完成了')
@@ -11305,7 +11305,7 @@ describe('Session phone notifications', () => {
         expect(turn.agentNotice).toBeUndefined()
         expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
         expect(summaries(turn.cardId).at(-1)).toBe(kind === 'question'
-          ? 'probe-tag-question · ❓ 发到哪个环境？' : 'probe-tag-approval · 🔐 等审批: Bash · rm -rf dist')
+          ? '❓ 发到哪个环境？（probe-tag-question）' : '🔐 等审批: Bash · rm -rf dist（probe-tag-approval）')
         expect(summaries(turn.cardId).join('\n')).not.toContain('请选环境')
         await session.closeTurnCard('🛑 打断')
         await settled()
@@ -11330,15 +11330,20 @@ describe('Session phone notifications', () => {
       expect(lastUserMessageSenderCalls).toEqual([])
       await closeWith(session, tagged('failed'), '⚠️ Claude Code 撞限额', { hasFreshResult: true, forcePush: true })
       expect(urgentPushes).toEqual([['om_failed', ['ou_user']]])
-      expect(summaries('failed').at(-1)).toStartWith('probe-abnormal · ⚠️ Claude Code 撞限额 · ⏱')
-      // 排队消息没接上时会补推「用户已介入」那张卡，所以也写会话名；打断不推，不写。
-      expect(summaries('intervened').at(-1)).toStartWith('probe-abnormal · ⚠️ Claude Code 出错,用户已介入 · ⏱')
+      expect(summaries('failed').at(-1)).toBe('⚠️ Claude Code 撞限额（probe-abnormal）')
+      // 排队消息没接上时会补推「用户已介入」那张卡，所以也写群名；打断不推，不写。
+      expect(summaries('intervened').at(-1)).toBe('⚠️ Claude Code 出错,用户已介入（probe-abnormal）')
       expect(summaries('stopped').at(-1)).toStartWith('🛑 打断 · ⏱')
       // 作废的标签不留铃铛；出错推送由错误状态说明。
       for (const cardId of ['stopped', 'exited', 'intervened', 'failed']) expect(footerOf(cardId)).not.toContain('🔔')
       // 打断前已经推送过的仍留铃铛；页脚只有一行时跟在模型后面。
       await closeWith(session, { ...turnState('pushed_then_stopped'), agentNoticeSent: true }, '🛑 打断', {})
       expect(footerOf('pushed_then_stopped')).toMatch(/^🛑 打断 ⏱ [^\n🔔]+ ｜ codex · [^\n🔔]+ ｜ 🔔$/u)
+      // 报错又长又有多行：摘要截短，末尾的群名不会被挤掉，全文留在页脚。
+      const detail = '错误详情'.repeat(30)
+      await closeWith(session, tagged('long_error'), `⚠️ Claude Code API Error: 400\n${detail}`, { hasFreshResult: true, forcePush: true })
+      expect(summaries('long_error').at(-1)).toBe(`⚠️ Claude Code API Error: 400 ${'错误详情'.repeat(6)}…（probe-abnormal）`)
+      expect(footerOf('long_error')).toContain(detail)
     } finally {
       session.dispose()
     }
@@ -11349,7 +11354,7 @@ describe('Session phone notifications', () => {
     try {
       await closeWith(session, { ...turnState('card_handoff'), agentNotice: '请看结论' }, '📨 转交新卡')
       expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
-      expect(summaries('card_handoff').at(-1)).toBe('probe-handoff · 请看结论')
+      expect(summaries('card_handoff').at(-1)).toBe('请看结论（probe-handoff）')
       expect(footerOf('card_handoff')).toEndWith(' ｜ 🔔')
     } finally {
       session.dispose()
@@ -11380,9 +11385,9 @@ describe('Session phone notifications', () => {
   test('a resume turn that continues without a card pushes its text report only when tagged', async () => {
     const plain = '📄 后台轮输出(未能建卡,纯文本兜底):\n\n编译完成'
     for (const [report, sent, tagged] of [
-      ['编译完成\n[[notify: 可以看了]]', `probe-cardless · 可以看了\n${plain}`, true],
+      ['编译完成\n[[notify: 可以看了]]', `可以看了（probe-cardless）\n${plain}`, true],
       ['编译完成', plain, false],
-      ['[[notify: 可以看了]]', 'probe-cardless · 可以看了', true],
+      ['[[notify: 可以看了]]', '可以看了（probe-cardless）', true],
     ] as const) {
       urgentPushes.length = 0
       sentTexts.length = 0
@@ -11558,7 +11563,7 @@ describe('Session phone notifications', () => {
       proc.emit('turn_retry', waitingRetry)
       await waitUntil(() => urgentPushes.length === 1)
       expect(urgentPushes).toEqual([[turnMsgId, ['ou_user']]])
-      expect(summaries(session.currentTurn.cardId).at(-1)).toBe('probe · ⏳ Codex 暂无可用账号 · 自动等待恢复')
+      expect(summaries(session.currentTurn.cardId).at(-1)).toBe('⏳ Codex 暂无可用账号 · 自动等待恢复（probe）')
 
       // 同一等待周期每分钟轮询再次发 turn_retry，不重复轰炸。
       proc.emit('turn_retry', { ...waitingRetry, attempt: 2 })
@@ -11599,7 +11604,7 @@ describe('Session phone notifications', () => {
         proc.emit('exit', { code: 1, signal: null, expected: false, reason: 'OOM' })
         await waitUntil(() => urgentPushes.length === 1)
         expect(urgentPushes).toEqual([['om_crash_card', ['ou_user']]])
-        expect(summaries('card_crash').at(-1)).toStartWith('probe-exit · ⚠️ Claude 异常退出 (code=1, signal=null)：OOM · ⏱')
+        expect(summaries('card_crash').at(-1)).toBe('⚠️ Claude 异常退出 (code=1, signal=null)：OOM（probe-exit）')
       } finally {
         await cardkit.dispose(turn.cardId)
         session.dispose()
@@ -11620,7 +11625,7 @@ describe('Session phone notifications', () => {
         proc.lastResult = { is_error: true, subtype: 'error_during_execution' }
         proc.emit('result', { is_error: true, error: 'Rate limit exceeded' })
         await waitUntil(() => urgentPushes.length === 1)
-        expect(sentRawTexts).toEqual(['probe-cardless-err · ⚠️ Claude Rate limit exceeded'])
+        expect(sentRawTexts).toEqual(['⚠️ Claude Rate limit exceeded（probe-cardless-err）'])
         expect(urgentPushes).toEqual([['om_raw', ['ou_user']]])
       } finally {
         session.dispose()
@@ -11637,7 +11642,7 @@ describe('Session phone notifications', () => {
       try {
         await closeWith(session, turn)
         expect(urgentPushes).toEqual([['om_rot_failed', ['ou_user']]])
-        expect(summaries('card_rot_failed').at(-1)).toBe('probe-rot-failed · 已完成')
+        expect(summaries('card_rot_failed').at(-1)).toBe('已完成（probe-rot-failed）')
       } finally {
         sendSpy.mockRestore()
         session.dispose()
@@ -11664,7 +11669,7 @@ describe('Session phone notifications', () => {
           proc.emit('result', { is_error: true, error: 'Quota exceeded' })
           await waitUntil(() => urgentPushes.length === 1)
           expect(urgentPushes).toEqual([[errCardMsgId, ['ou_user']]])
-          expect(summaries(errCardId).at(-1)).toStartWith('probe-midturn-err · ⚠️ Claude Quota exceeded,用户已介入 · ⏱')
+          expect(summaries(errCardId).at(-1)).toBe('⚠️ Claude Quota exceeded,用户已介入（probe-midturn-err）')
 
           // 这一轮本来就没有卡：错误以文字发出，同样补推。
           urgentPushes.length = 0
@@ -11673,7 +11678,7 @@ describe('Session phone notifications', () => {
           session.pendingMidTurnMsgs.push({ text: '第三条', wireText: '第三条', userOpenId: 'ou_user', msgId: 'om_3' })
           proc.emit('result', { is_error: true, error: 'Quota exceeded' })
           await waitUntil(() => urgentPushes.length === 1)
-          expect(sentRawTexts[0]).toBe('probe-midturn-err · ⚠️ Claude Quota exceeded,用户已介入')
+          expect(sentRawTexts[0]).toBe('⚠️ Claude Quota exceeded,用户已介入（probe-midturn-err）')
           expect(urgentPushes).toEqual([['om_raw', ['ou_user']]])
         } finally {
           sendSpy.mockRestore()
@@ -11704,13 +11709,13 @@ describe('Session phone notifications', () => {
         })
         await waitUntil(() => urgentPushes.length === 1)
         expect(urgentPushes[0]).toEqual(['om_wakeup_perm', ['ou_tail_user']])
-        expect(summaries('card_wakeup_perm').at(-1)).toBe('probe-wakeup-ask-perm · ❓ 是否继续部署？')
+        expect(summaries('card_wakeup_perm').at(-1)).toBe('❓ 是否继续部署？（probe-wakeup-ask-perm）')
 
         proc.emit('tool_use', { id: 'bash_perm_1', name: 'Bash', input: { command: 'rm -rf dist' }, parentToolUseId: null })
         proc.emit('can_use_tool', { request_id: 'req_perm_1', tool_name: 'Bash', input: { command: 'rm -rf dist' }, tool_use_id: 'bash_perm_1' })
         await waitUntil(() => urgentPushes.length === 2)
         expect(urgentPushes[1]).toEqual(['om_wakeup_perm', ['ou_tail_user']])
-        expect(summaries('card_wakeup_perm').at(-1)).toBe('probe-wakeup-ask-perm · 🔐 等审批: Bash · rm -rf dist')
+        expect(summaries('card_wakeup_perm').at(-1)).toBe('🔐 等审批: Bash · rm -rf dist（probe-wakeup-ask-perm）')
       } finally {
         session.stopFooterStatus(turn)
         await cardkit.dispose(turn.cardId)
@@ -11718,7 +11723,7 @@ describe('Session phone notifications', () => {
       }
     }
 
-    // 6. 空闲时异常退出：还有等着结果的后台工作才推，推的那条文字写会话名；没有就只在群里说明
+    // 6. 空闲时异常退出：还有等着结果的后台工作才推，推的那条文字写群名；没有就只在群里说明
     for (const waiting of [true, false]) {
       urgentPushes.length = 0
       sentTexts.length = 0
@@ -11737,7 +11742,7 @@ describe('Session phone notifications', () => {
         proc.emit('exit', { code: 1, signal: null, expected: false })
         await waitUntil(() => sentTexts.length === 1 && urgentPushes.length === Number(waiting))
         expect(sentTexts).toEqual([
-          `${waiting ? 'probe-idle-crash · ' : ''}⚠️ Claude 异常退出 (code=1, signal=null)。回复任意消息将重新启动。`,
+          `⚠️ Claude 异常退出 (code=1, signal=null)。回复任意消息将重新启动。${waiting ? '（probe-idle-crash）' : ''}`,
         ])
         expect(urgentPushes).toEqual(waiting ? [['om_text', ['ou_user']]] : [])
       } finally {

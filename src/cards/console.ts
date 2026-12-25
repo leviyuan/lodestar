@@ -1024,9 +1024,10 @@ function inlineCode(s: string): string {
   return inlineCodeSpan(s)
 }
 
-/** 手机加急只显示那条消息的预览（卡片摘要或文字开头），不带群名；并行多个任务时靠开头的会话名分辨。 */
+/** 手机加急和群列表共用的那段预览（卡片摘要，或文字消息的开头）：要说的话在前，群全名（含分支、备注）放在首行末尾的括号里，
+ * 并行多个任务时靠它分辨。 */
 export function urgentPreview(sessionName: string, text: string): string {
-  return `${sessionName} · ${text}`
+  return text.replace(/\n|$/, end => `（${sessionName}）${end}`)
 }
 
 /** Settings patch applied when a turn finishes — flips streaming off

@@ -84,6 +84,18 @@ export function extractSendMarkerPaths(text: string): string[] {
 /** 通知文字上限 10 个字：半角字符（英文、数字、空格）两个算一个字。 */
 const NOTIFY_MAX_COLUMNS = 20
 
+/** 按显示宽度截断（全角算两列），超出的截掉并加 `…`。 */
+export function clipColumns(text: string, maxColumns: number): string {
+  let columns = 0
+  let clipped = ''
+  for (const char of text) {
+    columns += char.codePointAt(0)! < 0x100 ? 1 : 2
+    if (columns > maxColumns) return `${clipped.trimEnd()}…`
+    clipped += char
+  }
+  return clipped
+}
+
 /** 整行就是一个 `[[notify: 文字]]` 时返回其中的文字；提示词把标签写在反引号里，照抄反引号的也算。 */
 function notifyLineText(line: string): string {
   let tag = line.trim()
@@ -110,15 +122,7 @@ function notifyTags(text: string): Array<{ start: number; end: number; text: str
 /** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 10 个字截断。没有为 undefined。 */
 export function agentNoticeText(text: string): string | undefined {
   const notice = notifyTags(text).at(-1)?.text
-  if (!notice) return undefined
-  let columns = 0
-  let clipped = ''
-  for (const char of notice) {
-    columns += char.codePointAt(0)! < 0x100 ? 1 : 2
-    if (columns > NOTIFY_MAX_COLUMNS) return `${clipped.trimEnd()}…`
-    clipped += char
-  }
-  return clipped
+  return notice ? clipColumns(notice, NOTIFY_MAX_COLUMNS) : undefined
 }
 
 /** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */

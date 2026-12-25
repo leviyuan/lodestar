@@ -100,6 +100,7 @@ import {
 } from './context-window'
 import {
   agentNoticeText,
+  clipColumns,
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
@@ -286,9 +287,10 @@ function endsNormally(suffix: string | undefined): boolean {
   return !suffix || suffix === MID_TURN_HANDOFF_SUFFIX
 }
 
-/** 出错收尾：立即加急；有排队消息时先不推，它们没能接上才补推这张卡。 */
-function endsInError(suffix: string | undefined): boolean {
-  return !!suffix && /^[⚠❌]/u.test(suffix)
+/** 出错收尾写进摘要的文字：立即加急；有排队消息时先不推，它们没能接上才补推这张卡。
+ * 太长的先截到 40 个字，免得把末尾的群名挤掉，全文在页脚。 */
+function errorNotice(suffix: string | undefined): string | undefined {
+  return suffix && /^[⚠❌]/u.test(suffix) ? clipColumns(suffix.replace(/\s+/g, ' '), 80) : undefined
 }
 
 /** 读取 `[runtime].live_elapsed`;缺 runtime 时回退 bucket(测试 mock 常只 stub claude)。 */
@@ -7569,17 +7571,23 @@ export class Session {
             turn.model,
           ))
       : ''
-    // 加急接口不带文字，手机显示的是卡片摘要：模型要求通知时摘要只写它给的那几个字，🔔 只留在卡片页脚的最末尾；
-    // 会加急的收尾都在摘要开头写会话名。
+    // 加急接口带不了别的内容，手机显示的就是卡片摘要，群列表也是同一段：会加急的收尾只写要说的话和群全名。
+    // 🔔 只留在卡片页脚的最末尾。
     const notice = endsNormally(suffix) ? turn.agentNotice : undefined
-    const preview = (text: string) => notice || endsInError(suffix) ? cards.urgentPreview(this.sessionName, text) : text
+    const urgent = notice ?? errorNotice(suffix)
     const footer = (footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1)
       + (notice || turn.agentNoticeSent ? ' ｜ 🔔' : '')
-    const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(notice ? { suffix: preview(notice) } : {
+    const shortSummary = notice ?? (suffix ? '已结束' : '✅')
+    const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(urgent ? {
+      suffix: cards.urgentPreview(this.sessionName, urgent),
+    } : {
       durationSec: elapsed,
       outputTokens: opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined,
-      suffix: suffix && preview(suffix),
-    }), { footer: suffix ? '结果见消息' : '✅', summary: preview(notice ?? (suffix ? '已结束' : '✅')) })
+      suffix,
+    }), {
+      footer: suffix ? '结果见消息' : '✅',
+      summary: urgent ? cards.urgentPreview(this.sessionName, shortSummary) : shortSummary,
+    })
     if (!result.ok) {
       logError('session: terminal card transaction incomplete', result.detail)
       await feishu.sendTextRaw(
