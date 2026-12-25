@@ -349,6 +349,43 @@ describe('Claude native steering', () => {
     expect(proc.input.size).toBe(0)
   })
 
+  test('only a running turn that no host input started counts as autonomous', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    proc.started = true
+    const init = { type: 'system', subtype: 'init' }
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.handleMessage(init)
+    expect(proc.hasAutonomousTurn()).toBe(true)
+    proc.compactionPending = true
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.compactionPending = false
+    result(proc, [])
+    expect(proc.hasAutonomousTurn()).toBe(false)
+    proc.sendUserText('ordinary input')
+    proc.handleMessage(init)
+    expect(proc.hasAutonomousTurn()).toBe(false)
+  })
+
+  test('an input waiting behind an autonomous turn lets the next one join, and both end in one result', async () => {
+    const proc = new ClaudeAgentProcess({ workDir: tmpdir(), effort: 'high' }) as any
+    proc.started = true
+    const events: any[] = []
+    proc.on('result', (event: any) => events.push(event))
+    const init = { type: 'system', subtype: 'init' }
+    proc.handleMessage(init)
+    expect(await proc.steerUserText('first', [], 'input-1', 'bg_task_resume')).toBe(true)
+    // The visible card now belongs to the user's message, so the next one arrives as an ordinary addition.
+    expect(await proc.steerUserText('second', [], 'input-2')).toBe(true)
+    result(proc, [])
+    expect(events).toEqual([])
+    for (const id of ['input-1', 'input-2']) proc.handleMessage({ type: 'command_lifecycle', command_uuid: id, state: 'started' })
+    proc.handleMessage(init)
+    result(proc, ['input-1', 'input-2'])
+    expect(events).toHaveLength(1)
+    expect(proc.lastResult.num_turns).toBe(2)
+    expect(proc.hasAutonomousTurn()).toBe(false)
+  })
+
   test('a result preceding consumption keeps one logical task and aggregates native turns', async () => {
     const { proc, events } = running()
     const starts: any[] = []

@@ -944,8 +944,10 @@ export class ClaudeAgentProcess extends EventEmitter {
     if (this.opts.controlOnly) return false
     // Session has to recognize the autonomous turn too. Its card can still
     // be visible after a native result, e.g. while a card switch is pending.
-    const autonomous = trigger !== 'user_message' && this.sdkTurnOpen && !this.compactionPending
-    if (!this.turnActive && !this.inputTurnPending && !autonomous && this.steeringResults.length === 0) return false
+    const autonomous = trigger !== 'user_message' && this.hasAutonomousTurn()
+    // An input still waiting for its turn keeps the task open: a second one joins it.
+    if (!this.turnActive && !this.inputTurnPending && !autonomous && !this.steeringInputs.size
+      && this.steeringResults.length === 0) return false
     const uuid = inputId
     const fileHints = files.length ? files.map(f => `[file: ${f}]`).join(' ') + '\n\n' : ''
     this.steeringInputs.add(uuid)
@@ -961,6 +963,10 @@ export class ClaudeAgentProcess extends EventEmitter {
       throw error
     }
     return true
+  }
+
+  hasAutonomousTurn(): boolean {
+    return this.sdkTurnOpen && !this.inputTurnPending && !this.compactionPending
   }
 
   sendInterrupt(): void {

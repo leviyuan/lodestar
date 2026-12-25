@@ -177,6 +177,9 @@ export interface AgentProcess extends EventEmitter {
    * The visible turn's trigger lets a backend distinguish an autonomous
    * turn claimed by Session from an otherwise idle initialization. */
   steerUserText?(text: string, files?: string[], inputId?: string, trigger?: AgentTurnTrigger): Promise<boolean>
+  /** Claude only: a native turn is running that no input of ours started (cross-session message, task
+   * notification, timer). `sendUserText` would abort it; `steerUserText` lets it take the input. */
+  hasAutonomousTurn?(): boolean
   sendInterrupt(): void
   /** Distinguish local preprocessing from a submitted native turn on stop. */
   hasPendingNativeTurn?(): boolean

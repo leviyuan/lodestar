@@ -11,6 +11,11 @@ const QUESTION_INSTRUCTIONS: Record<AgentProvider, string> = {
 /** 附在任务进行中追加的消息后面。只写在系统提示词里时，模型多半把插进来的提问留到最后总结里答，通知也就迟了。 */
 export const STEERING_NOTE = '（用户在任务进行中发来了这条消息：如果是提问，就先回答，并在这条回答末尾输出通知标签，不要留到最后总结）'
 
+export function withSteeringNote(text: string): string {
+  // 斜杠命令后面的文字会被当成参数，不附提示。
+  return text.startsWith('/') ? text : `${text}\n\n${STEERING_NOTE}`
+}
+
 /** 续接列表显示用户输入时去掉附加的提示。原生记录会把换行并成空格，也可能截掉后半句，所以只认开头。 */
 export function withoutSteeringNote(text: string): string {
   const start = text.indexOf(STEERING_NOTE.slice(0, STEERING_NOTE.indexOf('：')))

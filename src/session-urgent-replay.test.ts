@@ -40,7 +40,8 @@ function setup(bootInit = true) {
   session.selectedProvider = 'claude'
   session.selectedTokenSourceId = proc.tokenSourceId
   session.wireProc(proc)
-  if (bootInit) proc.handleMessage(init)
+  // 已经跑完过一轮。只有 init 没有 result 等于 Claude 自己的一轮还在跑，之后的用户消息会并入那一轮。
+  if (bootInit) for (const message of [init, result()]) proc.handleMessage(message)
   const feed = async (msgs: any[], gap = 5) => { for (const m of msgs) { proc.handleMessage(m); await tick(gap) } }
   // Synchronous SDK bursts are faster than a Feishu card open.
   const burst = (...msgs: any[]) => { for (const m of msgs) proc.handleMessage(m) }

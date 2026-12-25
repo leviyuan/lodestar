@@ -108,7 +108,7 @@ import {
   scanSendMarkerPaths,
   stripAgentNotices,
 } from './outbound-markers'
-import { STEERING_NOTE } from './instructions'
+import { withSteeringNote } from './instructions'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
 import type { TurnState, Status, SessionOpts, LastTurnDelta, CumStats } from './session-types'
@@ -254,8 +254,9 @@ interface TurnOpenOwner {
   userStopped: boolean
   /** Antigravity 开卡期间缓冲正文、工具、提问与计划事件。 */
   bufferedEvents?: Array<() => void>
-  /** Claude 后端已开始的回合先只缓存写卡动作，任务状态同步更新。若开卡期间这轮已经结束，
-   * 从 result 起的所有后续事件都等开卡释放后按序处理，下一轮 init 才能开自己的卡。 */
+  /** 开卡期间 Claude 的写卡动作先缓存，任务状态同步更新。后端已开始的回合若在开卡期间结束，
+   * 从 result 起的所有后续事件都等开卡释放后按序处理，下一轮 init 才能开自己的卡。用户的卡此时还没送入消息，
+   * 遇到的 result 属于 Claude 自己开始的一轮：立即处理，不能留到落地后收掉这张卡。 */
   claudeOpen?: { events: Array<() => void>; resultReceived: boolean; bufferWrites: boolean }
   /** Resolves exactly once when this owner is released or invalidated. Same-
    * process follow-up opens await it instead of replacing openingTurnOwner. */
@@ -412,7 +413,8 @@ export class Session {
    *  并入那一轮),避免陈旧标记把无关的空 init 误判成恢复轮。 */
   private bgResumePending = false
   /** Claude 无用户批次也无 bgResumePending 的 init（如 <agent-message>、<cross-session-message>、Monitor 事件或前轮进行中结算的连续通知轮）：
-   * 裸 init 本身不开卡，收到主线程首条真实活动（思考、正文、工具或提问）时立即开恢复卡并回放该活动。 */
+   * 裸 init 本身不开卡，收到主线程首条真实活动（思考、正文、工具或提问）时立即开恢复卡并回放该活动；
+   * 用户消息先到时这一轮并入用户的卡（见 sendClaimedUserText）。 */
   private unclaimedClaudeInit = false
   private readonly monitorToolUseIds = new Set<string>()
   /** 无 currentTurn 时到达的 assistant 正文(恢复轮开卡前的窗口期 / 开卡
@@ -1850,7 +1852,7 @@ export class Session {
     this.unclaimedClaudeInit = false
     if (owner.userStopped) return true
     owner.userStopped = true
-    if (owner.backendTurnStarted) {
+    if (owner.backendTurnStarted || owner.proc?.hasAutonomousTurn?.()) {
       this.userInterrupted = true
       this.interrupt()
     }
@@ -1878,6 +1880,8 @@ export class Session {
     if (this.openingTurnOwner !== owner) return
     this.openingTurnOwner = null
     this.openingTurn = false
+    // 用户的卡没开成或消息没送出，而 Claude 自己开始的那一轮还在跑：交还认领，它接下来的输出另开一张卡。
+    if (!this.currentTurn && !owner.backendTurnStarted && owner.proc?.hasAutonomousTurn?.()) this.unclaimedClaudeInit = true
     this.replayOpenWindowEvents(owner)
     owner.resolveDone()
     // 此时 Claude 缓冲的 result 可以收掉这张卡，紧随其后的 init 可以立即认领下一张。
@@ -3757,6 +3761,11 @@ export class Session {
       return false
     }
     this.unclaimedClaudeInit = false
+    // Claude 正在跑自己开始的一轮：普通发送会中断它，它出错的 result 还会收掉这张卡，回答另落一张。按追加送入，原生在
+    // 下一个空隙接上，合起来只来一次 result。消息已在卡首，不登记换卡；并入时没有新的 init，不占计数。刚被 stop 的那一轮
+    // 除外：它的 result 要单独到达并丢弃。
+    if (!this.userInterrupted && proc.hasAutonomousTurn?.()
+      && await proc.steerUserText?.(withSteeringNote(text), [], undefined, 'bg_task_resume')) return true
     this.pendingUserMessageCount++
     try {
       proc.sendUserText(text, [])
@@ -4646,7 +4655,7 @@ export class Session {
               opening.bufferedEvents.push(dispatch)
               return
             }
-            const pending = opening.claudeOpen
+            const pending = opening.backendTurnStarted ? opening.claudeOpen : undefined
             if (pending && !opening.userStopped && !unbuffered && event !== 'exit'
               && (pending.resultReceived || event === 'result')) {
               if (!pending.resultReceived) logDiagnostic('session: Claude result waiting for card open')
@@ -5569,8 +5578,7 @@ export class Session {
       const blocked = this.disabledClaudeSourceMessage(proc.tokenSourceId)
       if (blocked) throw new Error(blocked)
       const text = batch.map(msg => msg.wireText).join('\n\n')
-      // 斜杠命令后面的文字会被当成参数，不附提示。
-      accepted = await proc.steerUserText!(text.startsWith('/') ? text : `${text}\n\n${STEERING_NOTE}`, [], inputId, turn.trigger)
+      accepted = await proc.steerUserText!(withSteeringNote(text), [], inputId, turn.trigger)
       if (!ownsInput()) return
       if (!accepted) {
         // No request was sent (startup, quota recovery, or native turn ended
@@ -5881,7 +5889,7 @@ export class Session {
     opts: { initialFooter?: string; startThinking?: boolean; directStart?: boolean; startupAccount?: boolean } = {},
   ): Promise<TurnState | null> {
     if (!this.ownsTurnOpen(owner)) return null
-    if (owner.proc?.provider === 'claude' && owner.backendTurnStarted) {
+    if (owner.proc?.provider === 'claude') {
       owner.claudeOpen = { events: [], resultReceived: false, bufferWrites: trigger !== 'scheduled_wakeup' }
     }
     // 任何 turn 开卡都消费掉 pending 的恢复轮标记 —— 若用户消息抢在恢复轮

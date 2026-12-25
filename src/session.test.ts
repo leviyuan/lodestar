@@ -7036,6 +7036,240 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       session.dispose()
     }
   })
+
+  /** 真的 ClaudeAgentProcess，已跑完过一轮、处于空闲；之后的原生消息由用例按真实 Claude Code 的顺序喂入。 */
+  function idleNativeClaude() {
+    const session = new Session('self-started', 'chat_id') as any
+    const proc = new ClaudeAgentProcess({ workDir: session.workDir, effort: 'high' }) as any
+    proc.started = true
+    proc.requestNativeInterrupt = () => { native.interrupts++ }
+    session.selectedProvider = 'claude'
+    session.selectedTokenSourceId = null
+    session.lastUserOpenId = 'ou_user'
+    session.wireProc(proc)
+    const feed = (message: object): void => proc.handleMessage({ session_id: 'claude-self-started', ...message })
+    const native = {
+      interrupts: 0,
+      init: () => feed({ type: 'system', subtype: 'init' }),
+      say: (text: string) => feed({ type: 'assistant', uuid: text, message: { content: [{ type: 'text', text }] } }),
+      tool: (id: string) => {
+        feed({ type: 'assistant', uuid: id, message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: `# desc: 核对结果 ${id}\nls` } }] } })
+        feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
+      },
+      lifecycle: (state: string, uuid: string, extra: object = {}) => feed({ type: 'command_lifecycle', state, command_uuid: uuid, ...extra }),
+      result: (extra: object = {}) => feed({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 }, ...extra }),
+      /** 原生读到这条输入。`now` 当场中断正在跑的一轮，那一轮以出错的 result 结束；`next` 等它让出空隙。 */
+      take: async () => {
+        const { value } = await proc.input.next()
+        if (value.priority === 'now' && proc.sdkTurnOpen) {
+          native.result({ subtype: 'error_during_execution', is_error: true, origin: WAKE, errors: ['[ede_diagnostic] aborted'] })
+        }
+        return value
+      },
+    }
+    native.init()
+    native.result()
+    return { session, proc, native, settled: () => waitFor(() => !session.currentTurn && !session.openingTurn && !session.turnCloseInflight.size) }
+  }
+  const WAKE = { kind: 'task-notification' }
+
+  test('a user message in a turn Claude started by itself waits for it and both replies stay on the message card', async () => {
+    const { session, native, settled } = idleNativeClaude()
+    native.init() // 另一个会话的消息、后台通知等让 Claude 自己开始一轮，还没有输出
+    expect(sentCards).toEqual([])
+    await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+    const input = await native.take()
+    native.say('另一个会话的消息已处理。') // 这一轮没有工具空隙，结束后原生为用户的消息另起一轮
+    native.result({ origin: WAKE })
+    native.lifecycle('started', input.uuid)
+    native.init()
+    native.say('已经发完了。')
+    native.result({ user_message_uuids: [input.uuid] })
+    native.lifecycle('completed', input.uuid)
+    await settled()
+    expect(urgentPushes).toEqual([])
+    expect(sentCards).toHaveLength(1)
+    expect(JSON.stringify(sentCards[0])).toContain('📥 收到 (1) #1')
+    const written = JSON.stringify(calls)
+    expect(written).toContain('另一个会话的消息已处理。')
+    expect(written).toContain('已经发完了。')
+    expect(written).not.toContain('⚠️')
+    expect(input.message.content).toEqual([{ type: 'text', text: noted('还没发完吗？') }])
+  })
+
+  test('a user message folded into a self-started turn leaves no claim for the next one', async () => {
+    const { session, native, settled } = idleNativeClaude()
+    native.init()
+    await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+    const input = await native.take()
+    native.tool('toolu_check') // 工具空隙：原生把消息并入这一轮，不再有新的 init
+    native.lifecycle('started', input.uuid)
+    native.say('已经发完了。')
+    native.lifecycle('completed', input.uuid)
+    native.result({ origin: WAKE, user_message_uuids: [input.uuid] })
+    await settled()
+    expect(sentCards).toHaveLength(1)
+    expect(JSON.stringify(calls)).toContain('核对结果 toolu_check')
+    expect(urgentPushes).toEqual([])
+    native.init()
+    native.say('又一条通知')
+    await waitFor(() => !!session.currentTurn)
+    expect(session.currentTurn.trigger).toBe('bg_task_resume')
+    native.result({ origin: WAKE })
+    await settled()
+  })
+
+  for (const wakeup of [false, true]) {
+    test(`a ${wakeup ? 'scheduled' : 'background'} turn that starts while the message card is opening keeps its tools and question`, async () => {
+      const { session, proc, native, settled } = idleNativeClaude()
+      const open = gateCardOpen()
+      try {
+        const sending = session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+        await waitFor(() => open.converting())
+        if (wakeup) native.lifecycle('started', 'wakeup-1', { wakeup_source: 'schedule_wakeup' })
+        native.init()
+        native.tool('toolu_check')
+        const decision = proc.canUseTool('AskUserQuestion', { questions: [
+          { question: '要发布吗？', header: '发布', multiSelect: false, options: [{ label: '发', description: '' }, { label: '不发', description: '' }] },
+        ] }, { signal: new AbortController().signal, toolUseID: 'toolu_ask' })
+        open.release()
+        await sending
+        const input = await native.take()
+        await waitFor(() => session.pendingAsks.size === 1) // 没有卡片时提问会被直接拒绝
+        expect(await session.onAskAnswer('toolu_ask', 0, 0, 'ou_user')).toBe(true)
+        expect((await decision).behavior).toBe('allow')
+        native.lifecycle('started', input.uuid)
+        native.say('已经发完了。')
+        native.result({ origin: WAKE, user_message_uuids: [input.uuid] })
+        await settled()
+        expect(sentCards).toHaveLength(1)
+        expect(JSON.stringify(sentCards[0])).toContain('📥 收到 (1) #1')
+        expect(JSON.stringify(calls)).toContain('核对结果 toolu_check')
+      } finally { open.restore() }
+    })
+  }
+
+  test('a self-started turn that ends before the message card lands does not close it', async () => {
+    const { session, native, settled } = idleNativeClaude()
+    const open = gateCardOpen()
+    try {
+      native.init()
+      const sending = session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+      await waitFor(() => open.converting())
+      native.tool('toolu_check')
+      native.say('另一个会话的消息已处理。')
+      native.result({ origin: WAKE })
+      open.release()
+      await sending
+      expect((await native.take()).priority).toBe('now') // 原生已空闲，照常发送
+      expect(session.currentTurn?.trigger).toBe('user_message')
+      native.init()
+      native.say('已经发完了。')
+      native.result()
+      await settled()
+      expect(sentCards).toHaveLength(1)
+      const written = JSON.stringify(calls)
+      for (const text of ['核对结果 toolu_check', '另一个会话的消息已处理。', '已经发完了。']) expect(written).toContain(text)
+      expect(urgentPushes).toEqual([])
+    } finally { open.restore() }
+  })
+
+  test('a second message right behind the first one also reaches the self-started turn', async () => {
+    const { session, proc, native, settled } = idleNativeClaude()
+    native.init()
+    await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+    await session.onUserMessage('日志也发我。', [], 'ou_user', 'om_log')
+    await session.steeringSend
+    expect(proc.input.size).toBe(2)
+    const inputs = [await native.take(), await native.take()]
+    native.tool('toolu_check')
+    for (const input of inputs) native.lifecycle('started', input.uuid)
+    native.say('已经发完了，日志在这里。')
+    await waitFor(() => !session.steeringBoundary)
+    native.result({ origin: WAKE, user_message_uuids: inputs.map(input => input.uuid) })
+    await settled()
+    expect(sentCards).toHaveLength(2)
+    expect(JSON.stringify(sentCards[1])).toContain('📥 追加 (1) #1')
+    expect(deletedReactions).toEqual([['om_log', 'reaction_1']])
+    expect(sentRawTexts).toEqual([])
+    expect(urgentPushes).toEqual([])
+  })
+
+  test('a self-started turn keeps its own card when the message card cannot be created', async () => {
+    const { session, proc, native, settled } = idleNativeClaude()
+    const convert = spyOn(cardkit, 'convertMessageToCard').mockRejectedValueOnce(new Error('id_convert failed'))
+    try {
+      native.init()
+      await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+      expect(sentRawTexts.join()).toContain('你这条消息尚未送给 Claude，请稍后重发')
+      expect(proc.input.size).toBe(0)
+      native.say('另一个会话的消息已处理。')
+      await waitFor(() => !!session.currentTurn)
+      expect(session.currentTurn.trigger).toBe('bg_task_resume')
+      native.result({ origin: WAKE })
+      await settled()
+      expect(JSON.stringify(calls)).toContain('另一个会话的消息已处理。')
+    } finally { convert.mockRestore() }
+  })
+
+  test('stop after joining a self-started turn interrupts it, and the next message is not held back by its result', async () => {
+    const { session, native, settled } = idleNativeClaude()
+    native.init()
+    await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+    await native.take()
+    expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+    expect(native.interrupts).toBe(1)
+    await settled()
+    native.init() // 打断前已经发出的 init 晚到；被打断那一轮的 result 还没来
+    await session.onUserMessage('换个问题', [], 'ou_user', 'om_next')
+    expect((await native.take()).priority).toBe('now')
+    expect(session.currentTurn?.trigger).toBe('user_message')
+    native.init()
+    native.say('新的回答')
+    native.result()
+    await settled()
+    expect(sentCards).toHaveLength(2)
+    expect(JSON.stringify(calls)).toContain('🛑 打断')
+    expect(urgentPushes).toEqual([])
+  })
+
+  test('stop while a queued message card is opening also stops the turn Claude started meanwhile', async () => {
+    const { session, proc, native, settled } = idleNativeClaude()
+    session.pendingMidTurnMsgs = [{ text: '排队的消息', wireText: '排队的消息', userOpenId: 'ou_user', msgId: 'om_queued' }]
+    const open = gateCardOpen()
+    try {
+      const drain = session.drainMidTurnAndOpen()
+      await waitFor(() => open.converting())
+      native.init()
+      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      expect(native.interrupts).toBe(1)
+      native.result({ subtype: 'error_during_execution', is_error: true, origin: WAKE })
+      open.release()
+      await drain
+      await settled()
+      expect(proc.input.size).toBe(0)
+      expect(JSON.stringify(calls)).toContain('🛑 打断')
+      expect(session.userInterrupted).toBe(false)
+      expect(urgentPushes).toEqual([])
+    } finally { open.restore() }
+  })
+
+  test('a self-started turn that really fails still pushes on the message card', async () => {
+    const { session, native, settled } = idleNativeClaude()
+    native.init()
+    await session.onUserMessage('还没发完吗？', [], 'ou_user', 'om_ask')
+    const input = await native.take()
+    const messageId = session.currentTurn.messageId
+    native.result({ is_error: true, result: 'API Error: 500', origin: WAKE })
+    native.lifecycle('started', input.uuid)
+    native.init()
+    native.say('已经发完了。')
+    native.result({ user_message_uuids: [input.uuid] })
+    await settled()
+    expect(sentCards).toHaveLength(1)
+    expect(JSON.stringify(calls)).toContain('⚠️ Claude API Error: 500')
+    expect(urgentPushes).toEqual([[messageId, ['ou_user']]])
+  })
 })
 
 describe('Session claude subagent tool calls stay off the main card', () => {
