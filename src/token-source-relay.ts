@@ -2,7 +2,7 @@ import type { RelayConfig } from './config'
 import { CLAUDE_REASONING_EFFORTS, type AgentReasoningEffort } from './agent-process'
 import { CODEX_REASONING_EFFORTS } from './codex-process'
 import { isDshReasoningEffort } from './agent-process'
-import { fetchRelayModels, relayApiRoot, type RelayProtocol } from './relay-api'
+import { fetchRelayModels, relayApiRoot, type RelayModelRecord, type RelayProtocol } from './relay-api'
 import { readRelayUsage } from './relay-usage-script'
 import { declaredDshCatalog, queryDshRuntime } from './dsh-runtime'
 import { scrubAnthropicEnv, scrubDshEnv, type TokenSource, type TokenSourceModel } from './token-source'
@@ -79,6 +79,27 @@ function dshModels(models: readonly TokenSourceModel[], native: readonly DshMode
   })
 }
 
+/** 各站点上次返回模型的次序（按地址）。 */
+const siteOrders = new Map<string, { ids: string[]; shuffled: boolean }>()
+
+/** 两次都列出的模型换了先后；只增减模型不算。 */
+function reordered(before: readonly string[], after: readonly string[]): boolean {
+  const kept = after.filter(id => before.includes(id))
+  return before.filter(id => after.includes(id)).some((id, index) => id !== kept[index])
+}
+
+/** 有的站点每次返回的模型次序都不同，列表和默认模型（第一个）会跟着变。次序变过的站点改按名称排，次序固定的站点照旧。
+ * 只读一次看不出来，所以每个站点启动后第一次多读一遍。 */
+async function fetchRelayCatalog(base: string, key: string, protocol: RelayProtocol): Promise<RelayModelRecord[]> {
+  const models = await fetchRelayModels(base, key, protocol)
+  const ids = models.map(model => model.id)
+  const previous = siteOrders.get(base)
+    ?? { ids: await fetchRelayModels(base, key, protocol).then(again => again.map(model => model.id), () => ids), shuffled: false }
+  const shuffled = previous.shuffled || reordered(previous.ids, ids)
+  siteOrders.set(base, { ids, shuffled })
+  return shuffled ? models.sort((a, b) => a.id < b.id ? -1 : 1) : models
+}
+
 type RelayDshCatalogQuery = typeof queryDshRuntime
 
 /** `codexProviderConflicts`: other sites whose Codex views share this site's provider id
@@ -121,7 +142,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       if (!source.enabled) { source.modelCatalogState = { status: 'disabled', updatedAt: Date.now() }; return }
       source.modelCatalogState = { status: 'loading', updatedAt: null }
       try {
-        const upstream = await fetchRelayModels(base, key, protocol!)
+        const upstream = await fetchRelayCatalog(base, key, protocol!)
         const configured = list(cfg.models)
         const custom = list(cfg.custom_models)
         const ids = [...new Set([...upstream.map(entry => entry.id), ...configured, ...custom])]

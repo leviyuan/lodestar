@@ -127,12 +127,24 @@ describe('operational log privacy', () => {
     ], 'private-owner'))).toBe('request failed code=300308 status=500 reason=server_error')
   })
 
+  test('a failure that names no category is filed under its HTTP status', () => {
+    const line = (message: string) => formatLogError('request failed', new Error(message))
+    expect(line('中转站 openai 模型目录 HTTP 401: private-owner')).toBe('request failed status=401 reason=authentication')
+    expect(line('HTTP 403')).toBe('request failed status=403 reason=permission')
+    expect(line('HTTP 429: slow down')).toBe('request failed status=429 reason=rate_limit')
+    expect(line('HTTP 502: 响应不是有效 JSON')).toBe('request failed status=502 reason=server_error')
+    expect(line('HTTP 503: service unavailable')).toBe('request failed status=503 reason=unavailable')
+    expect(line('HTTP 400: invalid parameter')).toBe('request failed status=400 reason=invalid_data')
+    expect(line('private-owner 的模型目录为空')).toBe('request failed reason=no_data')
+    expect(line('HTTP 9999 private-owner')).toBe('request failed reason=unknown')
+  })
+
   test('does not accept identity fields or arbitrary strings disguised as enums', () => {
     expect(formatLogDiagnostic('request failed', {
       chatId: 'oc_private-chat', sessionId: 'private-session', user: 'private-person',
       count: 17, groups: 3, path: '/private/customer', payload: '{"owner":"private-person"}',
       reason: 'private-person', method: 'GET/oc_private-chat', provider: 'private-provider',
-      notice: 'private-notice', trigger: 'private-trigger',
+      notice: 'private-notice', trigger: 'private-trigger', source: 'relay:private-site:codex',
       status: 503, attempt: 2,
     })).toBe('request failed status=503 attempt=2')
   })

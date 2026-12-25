@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { cachedTokenSource, disposeCachedTokenSource } from './token-source-cache'
 import { buildRelayTokenSource, relayCodexProviderConflicts, relayCodexProviderId, relaySourceId } from './token-source-relay'
 
 const originalFetch = globalThis.fetch
@@ -64,6 +65,75 @@ describe('generic relay token sources', () => {
     globalThis.fetch = (async () => Response.json({ data: [{ id: 'model-c' }] })) as unknown as typeof fetch
     expect(await refreshed()).toEqual([['model-c', '原生 model-c', ['high', 'max'], 'high']])
     expect(starts).toEqual(['["model-a","model-b"]', '["model-c"]'])
+  })
+
+  describe('model order', () => {
+    /** Refreshes the way the registry does: a new source every time, the same site. */
+    const site = (list: () => string[]) => {
+      let requests = 0
+      globalThis.fetch = (async () => { requests++; return Response.json({ data: list().map(id => ({ id })) }) }) as unknown as typeof fetch
+      const base_url = `https://${crypto.randomUUID()}.test`
+      return {
+        requests: () => requests,
+        async refresh() {
+          const source = buildRelayTokenSource('site', { api_key: 'relay-key', base_url, protocol: 'anthropic', custom_models: 'a-custom' }, 'claude')
+          await source.refreshModels()
+          return { models: source.models.map(model => model.model), default: source.defaultModel }
+        },
+      }
+    }
+
+    test('a site that lists its models in another order every time is sorted by name from the first load on', async () => {
+      let listed = ['m-2', 'm-3', 'm-1']
+      const h = site(() => listed = [...listed.slice(1), listed[0]!])
+      const first = await h.refresh()
+      expect(first).toEqual({ models: ['m-1', 'm-2', 'm-3', 'a-custom'], default: 'm-1' })
+      expect(h.requests()).toBe(2)
+      for (let round = 0; round < 3; round++) expect(await h.refresh()).toEqual(first)
+      expect(h.requests()).toBe(5)
+      listed = ['m-4', 'm-3', 'm-0', 'm-1']
+      expect((await h.refresh()).models).toEqual(['m-0', 'm-1', 'm-3', 'm-4', 'a-custom'])
+    })
+
+    test('a site with an order of its own keeps it, also when models come and go', async () => {
+      let listed = ['opus', 'sonnet', 'haiku']
+      const h = site(() => listed)
+      expect(await h.refresh()).toEqual({ models: ['opus', 'sonnet', 'haiku', 'a-custom'], default: 'opus' })
+      listed = ['opus-new', 'opus', 'haiku', 'flash']
+      expect(await h.refresh()).toEqual({ models: ['opus-new', 'opus', 'haiku', 'flash', 'a-custom'], default: 'opus-new' })
+      listed = ['opus', 'haiku']
+      expect(await h.refresh()).toEqual({ models: ['opus', 'haiku', 'a-custom'], default: 'opus' })
+    })
+
+    test('the extra first read may fail without failing the catalog', async () => {
+      let requests = 0
+      globalThis.fetch = (async () => ++requests === 1 ? Response.json({ data: [{ id: 'b' }, { id: 'a' }] })
+        : new Response('busy', { status: 503 })) as unknown as typeof fetch
+      const source = buildRelayTokenSource('site', { api_key: 'relay-key', base_url: `https://${crypto.randomUUID()}.test`, protocol: 'anthropic' }, 'claude')
+      await source.refreshModels()
+      expect(source.modelCatalogState?.status).toBe('ready')
+      expect(source.models.map(model => model.model)).toEqual(['b', 'a'])
+      expect(requests).toBe(2)
+    })
+  })
+
+  test.each([
+    ['a top-level message', 401, { message: '无效的令牌' }],
+    ['error.message', 401, { error: { message: '无效的令牌', type: 'new_api_error' } }],
+    ['HTTP 200 with an error code', 200, { success: false, code: 401, message: '无效的令牌', data: null }],
+  ])('a revoked key shows the site as failed when it reports %s', async (_shape, status, body) => {
+    const cfg = { protocol: 'anthropic', base_url: `https://${crypto.randomUUID()}.test`, api_key: 'relay-key' }
+    const source = cachedTokenSource(() => buildRelayTokenSource('revoked', cfg, 'claude'), {}, cfg.base_url, 'same')
+    try {
+      await source.refreshModels()
+      expect(source.modelCatalogState?.status).toBe('ready')
+      globalThis.fetch = (async () => Response.json(body, { status })) as unknown as typeof fetch
+      await expect(source.refreshModels()).rejects.toThrow('无效的令牌')
+      expect(source.modelCatalogState?.status).toBe('failed')
+      expect(source.modelCatalogState?.error).toStartWith('认证失败')
+      expect(source.models).toEqual([])
+      expect((await source.readUsage()).state).toBe('no_credentials')
+    } finally { disposeCachedTokenSource(source) }
   })
 
   test('invalid relay addresses stay disabled and expose a diagnostic', () => {
@@ -166,7 +236,7 @@ test('scheduled refreshes and config changes do not start DSH again while a site
     }
     buildTokenSourcesFromConfig()
     for (let round = 0; round < 3; round++) await refresh()
-    assert.deepEqual(starts, ['zai-coding-cn glm-5.3', 'openai-relay model-b model-c model-a'])
+    assert.deepEqual(starts, ['zai-coding-cn glm-5.3', 'openai-relay model-a model-b model-c'])
     config.relays = { site: { ...config.relays.site, display: '新名字' } }
     buildTokenSourcesFromConfig()
     await refresh()

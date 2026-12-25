@@ -183,7 +183,7 @@ protocol = "anthropic"        # Claude Code；OpenAI 类型同时提供 Codex �
 
 Codex 视图把站点作为 Codex 的 model provider 随启动参数传入，provider id 由站点标识生成（如 `relay-my-relay`）。Codex 会把这份定义与本机的 Codex 配置合并：如果本机 `~/.codex/config.toml`（或系统、托管配置）里也有同名的 `[model_providers.relay-<站点标识>]`，其中的请求头、查询参数、认证方式等会混进中转站的请求，而且合并后无法删除。因此这时 Lodestar 不启动该站点的 Codex 会话，错误里会写明冲突所在的配置文件；删除或改名本机的那个 provider 后重新发送消息即可。provider id 记录在 Codex 的会话里，Lodestar 不会自行改名，以免已有会话无法续接。同一站点的 DSH 视图和其他来源不受影响。Codex 只接受小写的 provider id，所以站点标识只能用小写字母、数字、`_`、`-` 和 `.`：`relay-setup` 和 Agent 接口遇到大写标识直接报错，不自动改成小写；手写在配置里的大写标识仍可用于 Claude Code 与 DSH，其 Codex 会话启动时报 provider id 无效。不同的站点标识可能生成同一个 provider id（`.` 和 `-` 都会变成 `-`，如 `foo.bar` 与 `foo-bar`；超长标识只保留前一部分），两个站点会续接彼此的 Codex 会话：`relay-setup` 和 Agent 接口遇到与已有站点撞名的标识直接拒绝，并写明撞名的站点；手写在配置里的撞名站点，其 Codex 视图在模型面板显示“模型目录 MISS”及撞名原因，不能启动，DSH 视图不受影响。删除其中一个站点或改用不撞名的标识即可恢复。
 
-发送 `relay-setup <site_id> <anthropic|openai> <base_url> <api_key>` 可校验模型目录并保存站点。模型面板路径为“中转站 → 站点 → 模型 → effort”。模型目录读取站点的 `/v1/models`，模型 ID 和显示名称按上游返回保留；未声明 effort 时按当前 Agent 提供可用档位。目录外的模型写进站点节的 `models` 或 `custom_models`（逗号分隔）；站点模型面板不提供显隐与补录。
+发送 `relay-setup <site_id> <anthropic|openai> <base_url> <api_key>` 可校验模型目录并保存站点。模型面板路径为“中转站 → 站点 → 模型 → effort”。模型目录读取站点的 `/v1/models`，模型 ID 和显示名称按上游返回保留；未声明 effort 时按当前 Agent 提供可用档位。列表按站点返回的次序显示，没有选过模型时用第一个；站点每次返回的次序都不同时，改按名称排序。目录外的模型写进站点节的 `models` 或 `custom_models`（逗号分隔）；站点模型面板不提供显隐与补录。
 
 余额查询是可选的。发送 `relay-balance-setup <site_id> <script_path>` 绑定脚本。脚本通过 stdin 接收 JSON：
 

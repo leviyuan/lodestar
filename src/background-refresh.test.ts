@@ -55,3 +55,36 @@ test('background refresh owns cadence, coalescing, retry backoff and shutdown', 
   })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })
+
+test('failures and recoveries say which kind of source they belong to, never which account or site', () => {
+  const script = `
+    import assert from 'node:assert/strict'
+    import { config } from './src/config'
+    import { formatLogDiagnostic } from './src/log'
+    import { listTokenSources, tokenSourceFactories } from './src/token-source'
+    import { buildTokenSourcesFromConfig } from './src/token-source-builtins'
+    // Every kind the registry can build is in the log's allowlist; one that is not would vanish from the line.
+    config.relays = { 'private-site': { api_key: 'k', base_url: 'https://gateway.test', protocol: 'openai' },
+      'private-other': { api_key: 'k', base_url: 'https://gateway.test', protocol: 'anthropic' } }
+    buildTokenSourcesFromConfig()
+    const kinds = new Set([...tokenSourceFactories().map(factory => factory.kind), ...listTokenSources().map(source => source.kind)])
+    assert.ok(kinds.has('relay-openai-dsh') && kinds.has('relay-anthropic-claude') && kinds.size >= 12)
+    for (const kind of kinds) assert.equal(formatLogDiagnostic('x', { source: kind }), 'x source=' + kind)
+    let status = 502
+    globalThis.fetch = async () => status === 200 ? Response.json({ data: [{ id: 'm' }] }) : new Response('<html>', { status })
+    const relay = listTokenSources().find(source => source.id === 'relay:private-other:claude')
+    await assert.rejects(relay.refreshModels())
+    status = 200
+    await relay.refreshModels()
+    process.exit(0)
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  const stderr = result.stderr.toString()
+  expect(result.exitCode, result.stdout.toString() + stderr).toBe(0)
+  expect(stderr.trim().split('\n').map(line => line.replace(/^\[[^\]]*\] /, ''))).toEqual([
+    'model catalog refresh failed source=relay-anthropic-claude status=502 reason=server_error',
+    'model catalog refresh recovered source=relay-anthropic-claude',
+  ])
+})

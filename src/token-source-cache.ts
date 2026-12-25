@@ -262,7 +262,7 @@ export function cachedTokenSource(
         .then(() => !lastUsageReadEnabled && active && currentIdentity() && committed.enabled ? usage.refresh() : undefined)
         .catch(() => {})
     }
-  }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0)
+  }, old?.identity === identity ? old.model?.nextRefreshAt : 0, codexSubscription ? modelRefreshMs : 0, committed.kind)
   const usage = new BackgroundRefresh('usage', usageRefreshMs, async () => {
     usageStartedAt = Date.now()
     lastUsageReadEnabled = committed.enabled
@@ -281,7 +281,7 @@ export function cachedTokenSource(
     if (snapshot.state !== 'ok' && snapshot.state !== 'not_applicable' && snapshot.state !== 'no_credentials') {
       throw Object.assign(new Error(snapshot.reason ?? snapshot.state), { retryAfterMs: snapshot.retryAfterMs })
     }
-  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription || agy ? usageRefreshMs : 0)
+  }, old?.identity === identity ? old.usage?.nextRefreshAt : 0, codexSubscription || agy ? usageRefreshMs : 0, committed.kind)
   source.refreshModels = () => model.refresh()
   const snapshot = (): UsageSnapshotUnified | undefined => !currentIdentity()
     ? { state: 'no_credentials', windows: [], reason: '账号认证身份已变化，后台刷新中' }

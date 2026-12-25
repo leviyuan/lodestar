@@ -1,4 +1,4 @@
-import { log, logError } from './log'
+import { formatLogDiagnostic, log, logError } from './log'
 import { boundedRetryAfterMs } from './usage-cache'
 
 const resources = new Set<BackgroundRefresh>()
@@ -14,9 +14,10 @@ export class BackgroundRefresh {
   private failures = 0
   private retired = false
 
+  /** `source` 是来源类型（`log.ts` 的固定枚举），只用于日志。 */
   constructor(readonly label: string, private readonly interval: number,
     private readonly load: () => Promise<void>, dueAt = 0,
-    private readonly minimumRetryMs = 0) {
+    private readonly minimumRetryMs = 0, private readonly source?: string) {
     this.dueAt = dueAt
     resources.add(this)
     this.schedule()
@@ -29,7 +30,7 @@ export class BackgroundRefresh {
     if (this.pending) return this.pending
     clearTimeout(this.timer)
     const pending = Promise.resolve().then(() => this.retired ? undefined : this.load()).then(() => {
-      if (this.failures) log(this.label === 'usage' ? 'usage refresh recovered' : 'model catalog refresh recovered')
+      if (this.failures) log(formatLogDiagnostic(this.label === 'usage' ? 'usage refresh recovered' : 'model catalog refresh recovered', { source: this.source }))
       this.failures = 0
       this.dueAt = Date.now() + this.interval
     }, error => {
@@ -39,7 +40,7 @@ export class BackgroundRefresh {
         Math.min(300_000, 60_000 * 2 ** Math.min(this.failures - 1, 3)),
         boundedRetryAfterMs((error as { retryAfterMs?: unknown })?.retryAfterMs) ?? 0,
       )
-      if (this.failures === 1) logError(this.label === 'usage' ? 'usage refresh failed' : 'model catalog refresh failed', error)
+      if (this.failures === 1) logError(this.label === 'usage' ? 'usage refresh failed' : 'model catalog refresh failed', error, { source: this.source })
       throw error
     }).finally(() => {
       if (this.pending === pending) this.pending = undefined

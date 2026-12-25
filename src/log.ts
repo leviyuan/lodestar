@@ -115,6 +115,16 @@ const ENUM_VALUES: Record<string, ReadonlySet<string>> = {
     // Shutdowns the daemon starts itself: without these the log shows no cause at all.
     'unhandledRejection', 'uncaughtException', 'boot_fatal']),
   phase: new Set(['start', 'end', 'retry', 'recovered', 'failed']),
+  // Token source kinds: which integration failed, never which account or relay site.
+  source: new Set(['claude-subscription', 'codex-subscription', 'reclaude', 'agy', 'glm-coding-plan', 'dsh-glm',
+    'deepseek', 'deepseek-harness', 'openrouter', 'relay-anthropic-claude', 'relay-openai-codex', 'relay-openai-dsh']),
+}
+/** Many upstream failures say nothing useful but their HTTP status. */
+function statusReason(status: unknown): string | undefined {
+  if (typeof status !== 'number') return undefined
+  return status === 401 ? 'authentication' : status === 403 ? 'permission' : status === 404 ? 'not_found'
+    : status === 408 ? 'timeout' : status === 409 ? 'conflict' : status === 429 ? 'rate_limit'
+    : status >= 500 ? 'server_error' : undefined
 }
 const recentDiagnostics = new Map<string, number>()
 const DIAGNOSTIC_INTERVAL_MS = 10 * 60_000
@@ -150,6 +160,8 @@ export function errorLogFields(error: unknown): DiagnosticFields {
   }
   visit(error, 0)
   const text = messages.join(' ').toLowerCase()
+  const textStatus = Number(/\bhttp ([1-5]\d\d)\b/.exec(text)?.[1])
+  if (textStatus) fields.status ??= textStatus
   if (!fields.reason) {
     fields.reason = /abort|cancel|取消/.test(text) ? 'cancelled'
       : /timeout|timed out|超时/.test(text) ? 'timeout'
@@ -160,10 +172,13 @@ export function errorLogFields(error: unknown): DiagnosticFields {
       : /network|fetch failed|connect|socket|网络/.test(text) ? 'network'
       : /not found|enoent|不存在/.test(text) ? 'not_found'
       : /duplicate|conflict|重复|冲突/.test(text) ? 'conflict'
-      : /invalid|malformed|parse|json|无效|格式/.test(text) ? 'invalid_data'
       : /unavailable|overloaded|不可用/.test(text) ? 'unavailable'
-      : /internal.*error|服务.*错误/.test(text) ? 'server_error'
-      : 'unknown'
+      // A proxy's HTML page for a 502 is no JSON either: the status says more than that.
+      : statusReason(fields.status)
+      ?? (/invalid|malformed|parse|json|无效|格式/.test(text) ? 'invalid_data'
+        : /internal.*error|服务.*错误/.test(text) ? 'server_error'
+        : /为空|缺少|缺失|未返回|\bempty\b|\bmissing\b/.test(text) ? 'no_data'
+        : 'unknown')
   }
   return fields
 }
