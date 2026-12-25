@@ -285,13 +285,15 @@ describe('agent notify tags', () => {
     expect(agentNoticeText('```\n[[notify: 示例]]\n```\n[[notify: 真的完成]]')).toBe('真的完成')
   })
 
-  test('the text is limited to 10 characters, two half-width ones count as one', () => {
-    expect(agentNoticeText('[[notify: 一二三四五六七八九十]]')).toBe('一二三四五六七八九十')
-    expect(agentNoticeText('[[notify: 一二三四五六七八九十多]]')).toBe('一二三四五六七八九十…')
-    expect(agentNoticeText('[[notify: v0.26.0 已发布上线]]')).toBe('v0.26.0 已发布上线')
-    expect(agentNoticeText('[[notify: all 1234 tests passed]]')).toBe('all 1234 tests passe…')
+  test('the text is limited to 15 characters, two half-width ones count as one', () => {
+    const fourteen = '一二三四五六七八九十甲乙丙丁'
+    expect(agentNoticeText(`[[notify: ${fourteen}戊]]`)).toBe(`${fourteen}戊`)
+    expect(agentNoticeText(`[[notify: ${fourteen}戊己]]`)).toBe(`${fourteen}戊…`)
+    expect(agentNoticeText('[[notify: v0.26.0 已发布，请重启生效]]')).toBe('v0.26.0 已发布，请重启生效')
+    expect(agentNoticeText('[[notify: all 1234 tests passed on macOS]]')).toBe('all 1234 tests passed on macOS')
+    expect(agentNoticeText('[[notify: all 1234 tests passed on macOS!]]')).toBe('all 1234 tests passed on macOS…')
     // 按字符截断，不拆开表情。
-    expect(agentNoticeText('[[notify: 一二三四五六七八九🎉🎉]]')).toBe('一二三四五六七八九🎉…')
+    expect(agentNoticeText(`[[notify: ${fourteen}🎉🎉]]`)).toBe(`${fourteen}🎉…`)
   })
 
   test('the tag line is left out of the shown text, without a doubled blank line, and everything else stays', () => {

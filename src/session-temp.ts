@@ -34,6 +34,7 @@ import { suggestBtwNote } from './btw-note'
 import { inlineCodeSpan } from './markdown-code'
 import { claudeSessionAccount } from './claude-session-accounts'
 import { AGY_FORK_UNSUPPORTED } from './agy-process'
+import { withoutSteeringNote } from './instructions'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const PANEL_TTL_MS = 30 * 60 * 1000
@@ -472,11 +473,12 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
     const choiceId = randomUUID()
     const sourceAccountId = summary.provider === 'claude' ? claudeSessionAccount(summary.sessionId) : null
     const source = { provider: summary.provider, sessionId: summary.sessionId, cwd: summary.cwd }
+    const lastPreview = summary.lastPreview && withoutSteeringNote(summary.lastPreview)
     choices.set(choiceId, {
       kind: 'resume',
       launch: inPlace ? { kind: 'resume', source } : { kind: 'fork', source },
       sourcePreview: summary.preview,
-      ...(summary.lastPreview ? { sourceLastPreview: summary.lastPreview } : {}),
+      ...(lastPreview ? { sourceLastPreview: lastPreview } : {}),
       sourceTs: summary.ts,
       sourceStatus: summary.status,
       sourceAccountId,
@@ -484,7 +486,7 @@ export async function showResumeList(s: Session, userOpenId: string): Promise<vo
     return {
       choiceId,
       preview: summary.preview,
-      ...(summary.lastPreview ? { lastPreview: summary.lastPreview } : {}),
+      ...(lastPreview ? { lastPreview } : {}),
       ts: summary.ts,
       label: diagnosticIdLabel(summary.sessionId),
     }

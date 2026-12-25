@@ -107,6 +107,7 @@ import {
   scanSendMarkerPaths,
   stripAgentNotices,
 } from './outbound-markers'
+import { STEERING_NOTE } from './instructions'
 import * as sessionMultimsg from './session-multimsg'
 import * as mathRender from './math-render'
 import type { TurnState, Status, SessionOpts, LastTurnDelta, CumStats } from './session-types'
@@ -207,9 +208,9 @@ const CARD_ELEMENT_SOFT_LIMIT = 50
 
 const MAX_CONTEXT_COMPACTION_RECEIPTS = 256
 const ANONYMOUS_COMPACTION_DEDUPE_MS = 10_000
-/** 模型写完通知标签后，等这一轮收尾的时间：正常情况下收尾紧随其后，文件送达、卡片定稿后再推送；
- * 到时还没收尾（接着干活，或 Antigravity 的后台命令占着这一轮）就先推送，不让用户干等。 */
-const AGENT_NOTICE_CLOSE_GRACE_MS = 5_000
+/** 模型写完通知标签后，等这一轮收尾的时间：写在最后的，收尾紧随其后，文件送达、卡片定稿后再推送；
+ * 到时还没收尾，就是中途的消息（答完用户插进来的提问接着干活，或 Antigravity 的后台命令占着这一轮），立即推送。 */
+const AGENT_NOTICE_CLOSE_GRACE_MS = 2_000
 const MONITOR_TOOL_ID_LIMIT = 256
 /** A turn closed with messages queued behind it: the batch continues on a new
  * card, which owns the normal completion states, not an interruption. */
@@ -4327,36 +4328,40 @@ export class Session {
     }
   }
 
-  /** 模型在正文里写了 `[[notify: 文字]]`：由这一轮收尾时推送，迟迟不收尾就先推（见 `AGENT_NOTICE_CLOSE_GRACE_MS`）。
-   * 何时通知完全由模型判断，常规结束不自动推送。 */
+  /** 模型在一条消息里写了 `[[notify: 文字]]`：写在最后的由这一轮收尾时推送，中途的过 `AGENT_NOTICE_CLOSE_GRACE_MS`
+   * 就推，每条消息各推一次。何时通知完全由模型判断，常规结束不自动推送。 */
   private queueAgentNotice(turn: TurnState, text: string): void {
+    this.pushAgentNotice(turn) // 上一条还没推，后面又写了新的：上一条是中途的消息。
     turn.agentNotice = text
-    if (turn.agentNoticeTimer) clearTimeout(turn.agentNoticeTimer)
-    turn.agentNoticeTimer = setTimeout(() => {
-      void this.pushAgentNotice(turn).catch(error => logError('session: agent notice failed', error))
-    }, AGENT_NOTICE_CLOSE_GRACE_MS)
+    if (this.currentTurn !== turn) return // 已经在收尾，由它推送。
+    turn.agentNoticeTimer = setTimeout(() => this.pushAgentNotice(turn), AGENT_NOTICE_CLOSE_GRACE_MS)
     turn.agentNoticeTimer.unref?.()
   }
 
-  /** 这一轮还没收尾时的推送。加急接口不带文字，手机显示的是卡片摘要，所以先写摘要再加急。 */
-  private async pushAgentNotice(turn: TurnState): Promise<void> {
-    if (turn.rotating) await turn.rotating
+  /** 收尾之前的推送，一条发完再发下一条。加急接口不带文字，手机显示的是卡片摘要，所以先写摘要再加急。 */
+  private pushAgentNotice(turn: TurnState): void {
     const text = turn.agentNotice
-    if (!text || this.currentTurn !== turn) return
-    // 提问、审批自己会推送，也占着卡片摘要。
-    if (this.pendingAsks.size || this.pendingPermissions.size) {
-      turn.agentNotice = undefined
-      return
-    }
-    cardkit.cancelSummary(turn.cardId)
-    await cardkit.patchSettings(turn.cardId, { config: { summary: { content: cards.urgentPreview(this.sessionName, text) } } })
-    const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
-    // 期间已收尾则由收尾推送，又写了新标签则由新的计时推送。
-    if (this.currentTurn !== turn || turn.agentNotice !== text) return
+    if (turn.agentNoticeTimer) clearTimeout(turn.agentNoticeTimer)
     turn.agentNotice = undefined
-    turn.agentNoticeSent = true
-    if (recipient) await feishu.urgentApp(turn.messageId, [recipient], () => !this.stoppingProc && !this.blockedProc,
-      { notice: 'agent', provider: turn.provider, trigger: turn.trigger })
+    // 提问、审批自己会推送，也占着卡片摘要。
+    const waitingForUser = (): boolean => this.pendingAsks.size > 0 || this.pendingPermissions.size > 0
+    if (!text || waitingForUser()) return
+    const previous = turn.agentNoticePush
+    const push = (async () => {
+      await previous
+      while (turn.rotating && turn.assistantHold) await turn.rotating // 等新卡接手
+      const { cardId, messageId } = turn
+      cardkit.cancelSummary(cardId)
+      await cardkit.patchSettings(cardId, { config: { summary: { content: cards.urgentPreview(this.sessionName, text) } } })
+      const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
+      if (waitingForUser()) return
+      turn.agentNoticeSent = true
+      if (recipient) await feishu.urgentApp(messageId, [...new Set([recipient, ...turn.steeredBy ?? []])],
+        () => !this.stoppingProc && !this.blockedProc, { notice: 'agent', provider: turn.provider, trigger: turn.trigger })
+    })().catch(error => logError('session: agent notice failed', error)).finally(() => {
+      if (turn.agentNoticePush === push) turn.agentNoticePush = undefined
+    })
+    turn.agentNoticePush = push
   }
 
   private refreshBackgroundCardFull(): Promise<void> {
@@ -5476,7 +5481,9 @@ export class Session {
       if (!ownsInput()) return
       const blocked = this.disabledClaudeSourceMessage(proc.tokenSourceId)
       if (blocked) throw new Error(blocked)
-      accepted = await proc.steerUserText!(batch.map(msg => msg.wireText).join('\n\n'), [], inputId, turn.trigger)
+      const text = batch.map(msg => msg.wireText).join('\n\n')
+      // 斜杠命令后面的文字会被当成参数，不附提示。
+      accepted = await proc.steerUserText!(text.startsWith('/') ? text : `${text}\n\n${STEERING_NOTE}`, [], inputId, turn.trigger)
       if (!ownsInput()) return
       if (!accepted) {
         // No request was sent (startup, quota recovery, or native turn ended
@@ -5558,6 +5565,7 @@ export class Session {
       this.releaseSteeringReactions(input)
       return
     }
+    for (const { userOpenId } of input.batch) if (userOpenId) (turn.steeredBy ??= new Set()).add(userOpenId)
     const pending = this.steeringBoundary
     if (pending?.collecting && pending.turn === turn && pending.proc === proc && pending.epoch === epoch) {
       pending.inputs.push(...input.batch.map(msg => msg.text))
@@ -6077,6 +6085,7 @@ export class Session {
    * the old card. */
   private startMidTurnRotate(turn: TurnState, opts: { userInputs?: string[]; onCardSent?: () => void } = {}): void {
     if (turn.rotating) return
+    turn.assistantHold ??= 'open'
     const forSteering = opts.userInputs !== undefined
     if (forSteering) turn.outboundSeenPaths.clear()
     turn.rotateCount++
@@ -6265,6 +6274,8 @@ export class Session {
           // 和其他双后端轮转状态，不在这里复制一套公式事务。
           await this.addCompletedAssistantSegment(turn, reSegId, fullText)
         }
+        // 新卡接手:切卡期间已经写完的那一段先入卡,工具面板排在它后面;之后的段照常定稿。
+        this.releaseAssistantHold(turn)
         // 把"还在跑 / 建失败"的 tool 搬到新卡(已完成的留旧卡),Read/Edit 批次切开重建。
         sessionTools.rebuildToolsOnRotate(this, oldCardId, newCardId, oldToolByUseId, oldBatches, turn)
         // A completed tool's old-card add may still be queued at swap time.
@@ -6340,6 +6351,8 @@ export class Session {
         }
       } finally {
         turn.rotating = null
+        // 没换成时旧卡接着用;续卡失败的继续攒着,等下一次换卡或收尾。
+        if (!turn.cardRotationFailed) this.releaseAssistantHold(turn)
         // 新卡在 swap/rebuild 窗口里的写失败不能递归换卡；释放本轮锁后
         // 合并触发一次。若 close 已捕获 turn，则由 close 的正文保全处理。
         const deferred = deferredWriteFailure.value
@@ -6877,6 +6890,12 @@ export class Session {
       turn.currentAssistantText = ''
       turn.currentAssistantOutboundOffset = 0
     }
+    if (turn.assistantHold === 'ended') {
+      // 换卡期间上一段已写完、又来了新的一段:空一行接着攒。上一段里的文件标记都已发出。
+      turn.assistantHold = 'open'
+      turn.currentAssistantText = `${turn.currentAssistantText.trimEnd()}\n\n`
+      turn.currentAssistantOutboundOffset = turn.currentAssistantText.length
+    }
     turn.currentAssistantText += delta
     const segId = turn.currentAssistantSegmentId
     if (!segId) return
@@ -6888,7 +6907,7 @@ export class Session {
     // Only the head is shown, so only a bounded head is sanitized: cleaning the whole
     // segment for every delta is quadratic and blocks the loop on long replies.
     const head = this.cleanAssistantTextForDisplay(turn.currentAssistantText.slice(0, SUMMARY_SOURCE_CHARS)).slice(0, 40)
-    cardkit.patchSummaryThrottled(turn.cardId, head)
+    if (!turn.agentNoticePush) cardkit.patchSummaryThrottled(turn.cardId, head)
   }
 
   /** 取走并清空孤儿 assistant 缓冲(定稿段 + 未定稿尾段,空行分隔)。 */
@@ -7067,26 +7086,47 @@ export class Session {
     // 本段已由增量游标扫完：即便下方因 rotating 暂缓落卡，也要在段边界清掉同段去重集，
     // 让后续段落（如后台任务继续占着回合、工具重生成或追加问答后再次输出同一路径）的新标记立即发送。
     turn.outboundSeenPaths.clear()
-    // 正在切卡:别动当前段 —— rotate 会在 swap 时读 currentAssistantText carry
-    // 到新卡续写。这里若定稿/reset,过渡窗口里的当前段文字会被清空、carry 落空
-    // (跟 appendAssistant onFailure 在 rotating 期间不 reset 同一个道理)。代价是
-    // 切卡窗口恰好跨 block 边界时两段可能并作一段 —— 不丢内容,可接受。
     if (turn.cardRotationFailed) this.maybeMidTurnRotate()
-    if (turn.rotating) return
+    if (turn.assistantHold) {
+      // 正在切卡、新卡还没接手:正文留在缓冲里,swap 时带到新卡;这里只记下这一段已经写完。
+      // 通知不等新卡:标签现在就取走,免得和后面的段混在一起。
+      if (!turn.currentAssistantSegmentId) return
+      turn.assistantHold = 'ended'
+      this.takeAgentNotice(turn)
+      return
+    }
+    this.completeAssistantSegment(turn)
+  }
+
+  /** 当前段已写完:去掉通知标签后入卡,清空段游标。只有标签的段与空白段一样不建元素，收尾重绘也跳过。 */
+  private completeAssistantSegment(turn: TurnState): void {
     const segId = turn.currentAssistantSegmentId
-    const text = turn.currentAssistantText ?? ''
-    if (segId && text.trim()) {
-      // 通知标签不进正文；只有标签的段与空白段一样不建元素，收尾重绘也跳过。
-      const shown = stripAgentNotices(text)
-      turn.segmentTexts.set(segId, shown)
+    if (segId && turn.currentAssistantText?.trim()) {
+      const shown = this.takeAgentNotice(turn)
       if (shown.trim()) void this.addCompletedAssistantSegment(turn, segId, shown)
       this.startWorkingFooter(turn)
-      const notice = agentNoticeText(text)
-      if (notice) this.queueAgentNotice(turn, notice)
     }
     turn.currentAssistantSegmentId = null
     turn.currentAssistantText = ''
     turn.currentAssistantOutboundOffset = 0
+  }
+
+  /** 换卡结束后恢复正常入卡;期间已经写完的那一段现在补上。 */
+  private releaseAssistantHold(turn: TurnState): void {
+    const ended = turn.assistantHold === 'ended'
+    turn.assistantHold = undefined
+    if (ended) this.completeAssistantSegment(turn)
+  }
+
+  /** 当前段写完时取走其中的通知标签去推送，返回不含标签的正文。 */
+  private takeAgentNotice(turn: TurnState): string {
+    const text = turn.currentAssistantText
+    const notice = agentNoticeText(text)
+    if (notice) this.queueAgentNotice(turn, notice)
+    const shown = stripAgentNotices(text)
+    turn.currentAssistantText = shown
+    if (turn.currentAssistantSegmentId) turn.segmentTexts.set(turn.currentAssistantSegmentId, shown)
+    return shown
   }
 
   /** 按段内增量游标扫描新闭合的 [[send: /abs/path]] 标记，一旦输出完整的闭合标记即刻触发发送，
@@ -7386,8 +7426,9 @@ export class Session {
     if (!opts.unsubmitted) sessionTools.finishTurnTaskList(this, turn.provider)
     else this.taskTouchedBeforeCard = false
     this.stopFooterStatus(turn)
-    // 还没推送的通知标签由收尾推送。
+    // 还没推送的通知标签由收尾推送，打断、出错、退出的作废。
     if (turn.agentNoticeTimer) clearTimeout(turn.agentNoticeTimer)
+    if (!endsNormally(suffix)) turn.agentNotice = undefined
     const proc = this.proc
     const snapshot: TurnCloseSnapshot = {
       turn,
@@ -7489,10 +7530,7 @@ export class Session {
     const fallbackSegments = new Map<string, string>()
     if (turn.currentAssistantSegmentId && turn.currentAssistantText.trim()) {
       const segId = turn.currentAssistantSegmentId
-      const text = turn.currentAssistantText
-      turn.agentNotice = agentNoticeText(text) ?? turn.agentNotice
-      const shown = stripAgentNotices(text)
-      segmentTexts.set(segId, shown)
+      const shown = this.takeAgentNotice(turn)
       if (shown.trim() && !await this.addCompletedAssistantSegment(turn, segId, shown)) fallbackSegments.set(segId, shown)
       turn.currentAssistantSegmentId = null
       turn.currentAssistantText = ''
@@ -7571,6 +7609,8 @@ export class Session {
             turn.model,
           ))
       : ''
+    // 中途的通知还在发：等它加急完再写终态摘要，否则手机显示的是终态。
+    await turn.agentNoticePush
     // 加急接口带不了别的内容，手机显示的就是卡片摘要，群列表也是同一段：会加急的收尾只写要说的话和群全名。
     // 🔔 只留在卡片页脚的最末尾。
     const notice = endsNormally(suffix) ? turn.agentNotice : undefined
@@ -7613,7 +7653,7 @@ export class Session {
         || (turn.messageId ? await this.lastMessageSender() : '')
       const noticeFields = { provider: turn.provider, trigger: turn.trigger }
       if (turn.messageId && recipient) {
-        void feishu.urgentApp(turn.messageId, [recipient],
+        void feishu.urgentApp(turn.messageId, [...new Set([recipient, ...turn.steeredBy ?? []])],
           opts.forcePush ? undefined : () => !this.stoppingProc && !this.blockedProc,
           { notice: opts.forcePush ? 'error' : 'agent', ...noticeFields })
       } else if (opts.forcePush) {

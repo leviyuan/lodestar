@@ -8,6 +8,15 @@ const QUESTION_INSTRUCTIONS: Record<AgentProvider, string> = {
   agy: '- 当你有问题需要澄清时，使用 ask_question 工具向用户提问；不要把多选题写成文本',
 }
 
+/** 附在任务进行中追加的消息后面。只写在系统提示词里时，模型多半把插进来的提问留到最后总结里答，通知也就迟了。 */
+export const STEERING_NOTE = '（任务进行中收到的消息：是提问就先回答，并在这条回答末尾输出通知标签，不要留到最后总结）'
+
+/** 续接列表显示用户输入时去掉附加的提示。原生记录会把换行并成空格，也可能截掉后半句，所以只认开头。 */
+export function withoutSteeringNote(text: string): string {
+  const start = text.indexOf(STEERING_NOTE.slice(0, STEERING_NOTE.indexOf('：')))
+  return start < 0 ? text : text.slice(0, start).trimEnd()
+}
+
 /** The same channel contract applies to every backend and delivery mode; only the question tool is named per backend. */
 export function channelInstructions(provider: AgentProvider): string {
   return [
@@ -15,7 +24,7 @@ export function channelInstructions(provider: AgentProvider): string {
     '- 收到的消息中，`[file: /abs/path]` 表示附件，有需要可以直接读取',
     '- 需要交付文件时，检查文件后独占一行输出 `[[send: /实际绝对路径]]`',
     QUESTION_INSTRUCTIONS[provider],
-    '- 不再继续推进（做完、答完都算）或需要用户定事情时，在回复末尾独占一行输出 `[[notify: <10 字以内说明>]]`，手机会收到加急通知；只是在等后台任务、稍后会自己接着推进时不要输出',
+    '- 以下消息要在末尾独占一行输出 `[[notify: <15 字以内说明>]]`，用户会立刻收到额外的通知：每次回答用户的提问，包括任务进行中插进来的提问；手上的工作全部完成（还在等后台任务不算）；有内容需要用户尽快查看或决定，或者比常规内容更重要',
     '- Bash / shell 命令首行写 `# desc: <一句中文说明>`',
     '- 所有飞书 / Lark 相关的内容由通道插件处理，除了以上约定，你不需要做任何额外的事情',
   ].join('\n')

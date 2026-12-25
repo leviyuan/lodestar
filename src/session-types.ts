@@ -33,12 +33,16 @@ export interface TurnState {
   trigger: AgentTurnTrigger
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
-  /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已截到 10 个字）。 */
+  /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已截到 15 个字）。 */
   agentNotice?: string
   /** 收尾之前已经推送过通知标签；页脚据此显示 🔔。 */
   agentNoticeSent?: boolean
-  /** 标签写完后这一轮迟迟不收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
+  /** 标签写完后这一轮还没收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
   agentNoticeTimer?: ReturnType<typeof setTimeout>
+  /** 中途的通知正在写摘要、加急。手机显示的是加急那一刻的摘要，所以下一条通知、收尾和群列表预览都让着它。 */
+  agentNoticePush?: Promise<void>
+  /** 中途插过话的人，和发起人一起收通知。 */
+  steeredBy?: Set<string>
   /** 冷启动首轮「📥 收到 (N) 🚀」面板的输入原文与标题里的账号标注。进程就绪后
    *  用实际分配结果重绘这块面板，其他 turn 不带账号标注。 */
   userInputs?: string[]
@@ -132,6 +136,8 @@ export interface TurnState {
   currentAssistantText: string
   /** 当前流式段已扫描 [[send: ...]] 标记的安全字节游标，确保完整标记一闭合即触发一次，不重扫已发标记。 */
   currentAssistantOutboundOffset?: number
+  /** 换卡时新卡还没接手，正文只攒着不入卡：`open` 这一段还在写，`ended` 已经写完，新卡接手时入卡。 */
+  assistantHold?: 'open' | 'ended'
   // Per-segment raw text. File markers are admitted during delta handling;
   // turn close finalizes the prose and publishes the independent file receipt.
   segmentTexts: Map<string, string>

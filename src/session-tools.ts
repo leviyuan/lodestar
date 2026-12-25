@@ -321,7 +321,7 @@ export function addTool(s: Session, toolUseId: string, name: string, input: any)
 
 /** 与 toolCallElement 的面板 header 同构的预览行(⏳ 状态、不带 resolvedNote)。 */
 function toolSummaryToPreview(turn: TurnState | null, name: string, input: any): void {
-  if (!turn) return
+  if (!turn || turn.agentNoticePush) return
   const raw = cards.summarizeToolInput(name, input)
   const summary = raw.length > 80 ? raw.slice(0, 80) + '…' : raw
   const toolName = cards.displayToolName(name)

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { closeSync, ftruncateSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { channelInstructions } from './instructions'
+import { channelInstructions, STEERING_NOTE } from './instructions'
 import { FileDeliveryBatch } from './file-delivery'
 import type { CardWriteFailure } from './cardkit'
 import type { FileDeliverySnapshot } from './file-delivery-types'
@@ -287,6 +287,9 @@ async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<vo
   }
 }
 
+/** 执行中追加的消息送进任务时，末尾附一句提示。 */
+const noted = (text: string): string => `${text}\n\n${STEERING_NOTE}`
+
 describe('Session in-flight user guidance', () => {
   function running(provider: 'codex' | 'claude' | 'dsh' = 'codex') {
     const session = new Session('steering', 'chat_id') as any
@@ -312,7 +315,7 @@ describe('Session in-flight user guidance', () => {
       try {
         await session.onUserMessage('请先检查这里', ['/tmp/context.txt'], 'ou_user', 'om_guidance')
         await session.steeringSend
-        expect(steered).toEqual([['[file: /tmp/context.txt]\n请先检查这里', [], expect.any(String), 'user_message']])
+        expect(steered).toEqual([[noted('[file: /tmp/context.txt]\n请先检查这里'), [], expect.any(String), 'user_message']])
         expect(proc.sentTexts).toEqual([])
         expect(session.currentTurn).toBe(turn)
         expect(session.pendingMidTurnMsgs).toEqual([])
@@ -330,6 +333,7 @@ describe('Session in-flight user guidance', () => {
         expect(nextCard.body.elements[0].header.title.content).toBe('📥 追加 (1) #1')
         expect(JSON.stringify(nextCard)).toContain('请先检查这里')
         expect(JSON.stringify(nextCard)).not.toContain('前卡写满')
+        expect(JSON.stringify(nextCard)).not.toContain(STEERING_NOTE)
         expect(turn.cardId).not.toBe('card_steering')
         expect(cardkit.isDisposed('card_steering')).toBe(true)
         expect(session.turnCounter).toBe(1)
@@ -370,7 +374,7 @@ describe('Session in-flight user guidance', () => {
         expect(proc.input.size).toBe(1)
         const { value } = await proc.input.next()
         expect(value.priority).toBe('next')
-        expect(value.message.content).toEqual([{ type: 'text', text: '先看日志' }])
+        expect(value.message.content).toEqual([{ type: 'text', text: noted('先看日志') }])
         expect(sentCards).toHaveLength(1)
         expect(deletedReactions).toEqual([])
         native({ type: 'command_lifecycle', command_uuid: value.uuid, state: 'started' })
@@ -523,7 +527,7 @@ describe('Session in-flight user guidance', () => {
       nativeActive = true
       proc.emit('turn_started', { turn_id: 'active' })
       await session.steeringSend
-      expect(sent).toEqual(['during startup'])
+      expect(sent).toEqual([noted('during startup')])
       expect(session.pendingMidTurnMsgs).toEqual([])
       expect(proc.sentTexts).toEqual([])
     } finally { await session.closeTurnCard('测试收尾') }
@@ -549,7 +553,7 @@ describe('Session in-flight user guidance', () => {
       decline()
       await session.steeringSend
       await session.steeringSend
-      expect(sent).toEqual(['during the turn switch'])
+      expect(sent).toEqual([noted('during the turn switch')])
       expect(attempts).toBe(2)
       expect(session.pendingMidTurnMsgs).toEqual([])
       expect(proc.sentTexts).toEqual([])
@@ -590,10 +594,11 @@ describe('Session in-flight user guidance', () => {
       await session.onUserMessage('first')
       await session.onUserMessage('second', ['/tmp/second.txt'])
       await session.onUserMessage('third')
-      expect(sent).toEqual(['first'])
+      expect(sent).toEqual([noted('first')])
       acknowledge(true)
       await waitUntil(() => session.steeringSend === null && sent.length === 2)
-      expect(sent).toEqual(['first', '[file: /tmp/second.txt]\nsecond\n\nthird'])
+      // 几条一起送时只附一次。
+      expect(sent).toEqual([noted('first'), noted('[file: /tmp/second.txt]\nsecond\n\nthird')])
       expect(sentCards).toEqual([])
       proc.emit('user_input_consumed', { inputId: ids[0] })
       proc.emit('assistant_text', { text: 'between the inputs', parentToolUseId: null })
@@ -607,6 +612,17 @@ describe('Session in-flight user guidance', () => {
       expect(JSON.stringify(sentCards[1])).toContain('second')
       expect(JSON.stringify(sentCards[1])).toContain('third')
       expect(JSON.stringify(sentCards[1])).not.toContain('first')
+    } finally { await session.closeTurnCard('测试收尾') }
+  })
+
+  test('a slash command sent mid-task goes exactly as typed', async () => {
+    const { session, proc } = running('claude')
+    const sent: string[] = []
+    proc.steerUserText = async (text: string) => { sent.push(text); return true }
+    try {
+      await session.onUserMessage('/review src')
+      await session.steeringSend
+      expect(sent).toEqual(['/review src'])
     } finally { await session.closeTurnCard('测试收尾') }
   })
 
@@ -841,7 +857,7 @@ describe('Session in-flight user guidance', () => {
       proc.emit('user_input_consumed', { inputId: [...session.submittedSteering.keys()][0] })
       proc.emit('input_batch_end', { itemId: 'next-reasoning' })
       await waitUntil(() => session.steeringBoundary === null)
-      expect(steered).toEqual(['送达一次即可'])
+      expect(steered).toEqual([noted('送达一次即可')])
       expect(turn.cardId).toBe('card_steering')
       expect(turn.cardRotationFailed).toBe(false)
       expect(session.pendingMidTurnMsgs).toEqual([])
@@ -11102,6 +11118,36 @@ describe('Session phone notifications', () => {
     .map(call => JSON.parse(call.body.settings).config.summary?.content)
     .filter(content => content !== undefined)
 
+  /** 某张卡上写过的全部元素。 */
+  const written = (cardId: string): string => JSON.stringify(calls
+    .filter(call => call.path.startsWith(`/cards/${cardId}/elements`)).map(call => call.body))
+
+  /** 记下每次加急发给谁、手机上显示什么：显示的是飞书处理加急那一刻的卡片摘要，所以处理前后各看一次。 */
+  function recordPushes(handling: () => Promise<unknown> = () => new Promise(resolve => setTimeout(resolve, 5))) {
+    const pushes: Array<{ messageId: string; to: string[]; shown: string }> = []
+    const cardOf = (messageId: string) => `card_status_${calls.findIndex(call =>
+      call.path === '/cards/id_convert' && call.body.message_id === messageId) + 1}`
+    const spy = spyOn(feishu, 'urgentApp').mockImplementation(async (messageId: string, to: string[]) => {
+      const before = summaries(cardOf(messageId)).at(-1)
+      await handling()
+      const after = summaries(cardOf(messageId)).at(-1)
+      pushes.push({ messageId, to, shown: before === after ? before : `${before} → ${after}` })
+      return true
+    })
+    return { pushes, restore: () => spy.mockRestore() }
+  }
+
+  /** 只缩短等待收尾的那 2 秒（和群列表预览的节流），其余计时照旧。 */
+  function shortWaits() {
+    const realSetTimeout = globalThis.setTimeout
+    const delays: number[] = []
+    const spy = spyOn(globalThis, 'setTimeout').mockImplementation(((run: any, ms?: number, ...args: any[]) => {
+      if (ms === 2_000) delays.push(ms)
+      return realSetTimeout(run, ms === 2_000 ? 30 : ms === 1_500 ? 1 : ms, ...args)
+    }) as any)
+    return { delays, restore: () => spy.mockRestore() }
+  }
+
   /** 卡片最后一次写入的页脚文字。 */
   const footerOf = (cardId: string): string => calls
     .filter(call => call.method === 'PUT' && call.path === `/cards/${cardId}/elements/footer`)
@@ -11158,16 +11204,14 @@ describe('Session phone notifications', () => {
       // 后台任务还在跑也照模型的判断推送。
       proc.emit('bg_task_started', { task_id: 'srv', description: '开发服务器', task_type: 'local_bash' })
       proc.emit('bg_task_updated', { task_id: 'srv', patch: { is_backgrounded: true } })
-      say('先跑一遍\n[[notify: 先别看]]')
-      say('全部通过。\n\n[[notify: 测试全部通过]]')
+      say('[[notify: 先别看]]\n全部通过。\n\n[[notify: 测试全部通过]]')
       expect(urgentPushes).toEqual([])
       proc.emit('result', {})
       await settled()
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
-      // 一轮写了几个标签以最后一个为准。
+      // 一条消息里写了几个标签以最后一个为准。
       expect(summaryAtPush).toEqual(['测试全部通过（probe[fix-bell]*修铃铛）'])
       // 卡片上只在页脚最末尾（第二行额度之后）留一个铃铛，标签那一行不显示。
-      const written = (id: string) => JSON.stringify(calls.filter(call => call.path.startsWith(`/cards/${id}/elements`)).map(call => call.body))
       expect(written(cardId)).toContain('全部通过。')
       expect(footerOf(cardId)).toMatch(/^✅ ⏱ [^\n🔔]+\n└ 入 [^\n🔔]+ ｜ 🔔$/u)
       for (const hidden of ['[[notify', '先别看', '测试全部通过']) expect(written(cardId)).not.toContain(hidden)
@@ -11253,18 +11297,12 @@ describe('Session phone notifications', () => {
 
   test('a turn that keeps going after the tag is notified without waiting for its end, and only once', async () => {
     const { session, proc, say, settled, ask } = wiredClaude('probe-mid-turn')
-    // 只缩短等待收尾的那 5 秒，其余计时照旧。
-    const realSetTimeout = globalThis.setTimeout
-    const delays: number[] = []
-    const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((run: any, ms?: number, ...args: any[]) => {
-      if (ms === 5_000) delays.push(ms)
-      return realSetTimeout(run, ms === 5_000 ? 30 : ms, ...args)
-    }) as any)
+    const timers = shortWaits()
     try {
       const turn = await ask('部署')
       say('先备份了，需要你确认窗口。\n[[notify: 请确认窗口]]')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'sleep 1' }, parentToolUseId: null })
-      expect(delays).toEqual([5_000])
+      expect(timers.delays).toEqual([2_000])
       await waitUntil(() => urgentPushes.length === 1)
       expect(session.currentTurn).toBe(turn)
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
@@ -11278,7 +11316,234 @@ describe('Session phone notifications', () => {
       expect(summaries(turn.cardId).at(-1)).toStartWith('✅')
       expect(footerOf(turn.cardId)).toEndWith(' ｜ 🔔')
     } finally {
-      timers.mockRestore()
+      timers.restore()
+      session.dispose()
+    }
+  })
+
+  test('a question answered in the middle of a task is pushed right away, and the final summary pushes again', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-mid-answer')
+    const timers = shortWaits()
+    const { pushes, restore } = recordPushes()
+    const inputIds: string[] = []
+    proc.steerUserText = async (_text: string, _files: string[], id: string) => { inputIds.push(id); return true }
+    try {
+      const turn = await ask('重构登录模块')
+      const firstCard = turn.cardId
+      // 发起人自己也插了话，通知仍只发一份。
+      await session.onUserMessage('先别动数据库', [], 'ou_user', 'om_remark')
+      await session.steeringSend
+      await session.onUserMessage('端口是多少？', [], 'ou_colleague', 'om_question')
+      await waitUntil(() => inputIds.length === 2)
+      for (const inputId of inputIds) proc.emit('user_input_consumed', { inputId })
+      say('端口是 8080。\n[[notify: 端口是 8080]]')
+      proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'bun test' }, parentToolUseId: null })
+      await waitUntil(() => pushes.length === 1)
+      // 任务还在继续，回答已经在为这句提问新开的卡上；发起人和提问的人都收到。
+      expect(session.currentTurn).toBe(turn)
+      expect(turn.cardId).not.toBe(firstCard)
+      expect(written(turn.cardId)).toContain('端口是 8080。')
+      const answered = { messageId: turn.messageId, to: ['ou_user', 'ou_colleague'] }
+      expect(pushes).toEqual([{ ...answered, shown: '端口是 8080（probe-mid-answer）' }])
+      proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
+      say('重构完成。\n[[notify: 登录模块已重构]]')
+      proc.emit('result', {})
+      await settled()
+      await waitUntil(() => pushes.length === 2)
+      expect(pushes[1]).toEqual({ ...answered, shown: '登录模块已重构（probe-mid-answer）' })
+      expect(written(turn.cardId)).not.toContain('[[notify')
+      expect(footerOf(turn.cardId)).toEndWith(' ｜ 🔔')
+    } finally {
+      restore()
+      timers.restore()
+      session.dispose()
+    }
+  })
+
+  test('when the card for an interjected question cannot be sent, the answer goes to the current card and is pushed right away', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-steer-failed')
+    const timers = shortWaits()
+    const { pushes, restore } = recordPushes()
+    let send: ReturnType<typeof spyOn> | undefined
+    let inputId = ''
+    proc.steerUserText = async (_text: string, _files: string[], id: string) => { inputId = id; return true }
+    try {
+      const turn = await ask('重构登录模块')
+      const { cardId, messageId } = turn
+      await session.onUserMessage('端口是多少？', [], 'ou_user', 'om_question')
+      await waitUntil(() => !!inputId)
+      send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+      proc.emit('user_input_consumed', { inputId })
+      say('端口是 8080。\n[[notify: 端口是 8080]]')
+      await waitUntil(() => pushes.length === 1)
+      expect(session.currentTurn).toBe(turn)
+      expect(turn.cardId).toBe(cardId)
+      expect(written(cardId)).toContain('端口是 8080。')
+      expect(pushes).toEqual([{ messageId, to: ['ou_user'], shown: '端口是 8080（probe-steer-failed）' }])
+      proc.emit('result', {})
+      await settled()
+      expect(pushes).toHaveLength(1)
+    } finally {
+      send?.mockRestore()
+      restore()
+      timers.restore()
+      session.dispose()
+    }
+  })
+
+  test('messages tagged in quick succession are each pushed with their own words, even when the turn ends meanwhile', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-quick')
+    const { pushes, restore } = recordPushes()
+    try {
+      const turn = await ask('部署')
+      say('可以回滚。\n[[notify: 可以回滚]]')
+      say('旧版本已备份。\n[[notify: 旧版本已备份]]')
+      proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'true' }, parentToolUseId: null })
+      proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
+      say('部署完成。\n[[notify: 部署完成]]')
+      proc.emit('result', {})
+      await settled()
+      await waitUntil(() => pushes.length === 3)
+      expect(pushes).toEqual(['可以回滚', '旧版本已备份', '部署完成']
+        .map(text => ({ messageId: turn.messageId, to: ['ou_user'], shown: `${text}（probe-quick）` })))
+      // 中途那条没等到自己的计时，这一轮就结束了：由收尾推送。
+      const next = await ask('再部署')
+      say('先说结论。\n[[notify: 先看结论]]')
+      say('没有别的了。')
+      proc.emit('result', {})
+      await settled()
+      await waitUntil(() => pushes.length === 4)
+      expect(pushes[3]).toEqual({ messageId: next.messageId, to: ['ou_user'], shown: '先看结论（probe-quick）' })
+    } finally {
+      restore()
+      session.dispose()
+    }
+  })
+
+  test('the running preview does not replace the words of a push that is still being delivered', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-preview')
+    const timers = shortWaits()
+    let deliver!: () => void
+    const delivered = new Promise<void>(resolve => { deliver = resolve })
+    const { pushes, restore } = recordPushes(() => delivered)
+    try {
+      const turn = await ask('巡检')
+      say('磁盘快满了。\n[[notify: 磁盘快满了]]')
+      await waitUntil(() => summaries(turn.cardId).at(-1) === '磁盘快满了（probe-preview）')
+      proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'df -h' }, parentToolUseId: null })
+      proc.emit('assistant_text', { text: '继续清理日志', parentToolUseId: null })
+      await new Promise(resolve => setTimeout(resolve, 30))
+      deliver()
+      await waitUntil(() => pushes.length === 1)
+      expect(pushes[0]!.shown).toBe('磁盘快满了（probe-preview）')
+      // 推完以后群列表照常显示进展。
+      proc.emit('assistant_text', { text: '，已完成一半', parentToolUseId: null })
+      await waitUntil(() => summaries(turn.cardId).at(-1) === '继续清理日志，已完成一半')
+      proc.emit('result', {})
+      await settled()
+      expect(pushes).toHaveLength(1)
+    } finally {
+      deliver()
+      restore()
+      timers.restore()
+      session.dispose()
+    }
+  })
+
+  test('a tagged message that needs a new card appears there above the next tool and is pushed there, without waiting for more output', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-rotate')
+    const timers = shortWaits()
+    const { pushes, restore } = recordPushes()
+    const count = spyOn(cardkit, 'getElementCount')
+    try {
+      const turn = await ask('长任务')
+      const oldCard = turn.cardId
+      count.mockReturnValue(50)
+      // Claude 的一段文字整段到达，换卡刚开始它就写完了；紧接着又写了一段，再去干活。
+      say('第一条回答。\n[[notify: 第一条]]')
+      count.mockRestore()
+      expect(turn.rotating).not.toBeNull()
+      say('第二条回答。\n[[notify: 第二条]]')
+      proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'sleep 600' }, parentToolUseId: null })
+      await waitUntil(() => pushes.length === 2)
+      expect(session.currentTurn).toBe(turn)
+      expect(turn.cardId).not.toBe(oldCard)
+      const to = { messageId: turn.messageId, to: ['ou_user'] }
+      expect(pushes).toEqual([{ ...to, shown: '第一条（probe-rotate）' }, { ...to, shown: '第二条（probe-rotate）' }])
+      const inserted = calls.filter(call => call.method === 'POST' && call.path === `/cards/${turn.cardId}/elements`)
+        .map(call => String(call.body.elements))
+      expect(inserted.findIndex(element => element.includes('第一条回答。\\n\\n第二条回答。'))).toBe(0)
+      expect(inserted.findIndex(element => element.includes('sleep 600'))).toBe(1)
+      expect(written(oldCard)).not.toContain('回答')
+      expect(written(turn.cardId)).not.toContain('[[notify')
+      proc.emit('result', {})
+      await settled()
+      expect(pushes).toHaveLength(2)
+    } finally {
+      count.mockRestore()
+      restore()
+      timers.restore()
+      session.dispose()
+    }
+  })
+
+  test('once the new card has taken over, finished messages no longer wait for the old card to close', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-takeover')
+    const count = spyOn(cardkit, 'getElementCount')
+    const baseFetch = globalThis.fetch
+    let closeOld!: () => void
+    const oldClosed = new Promise<void>(resolve => { closeOld = resolve })
+    try {
+      const turn = await ask('长任务')
+      const oldCard = turn.cardId
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).includes(`/cards/${oldCard}/settings`)) await oldClosed
+        return baseFetch(input, init)
+      }) as typeof fetch
+      count.mockReturnValue(50)
+      say('换卡前的一段。')
+      count.mockRestore()
+      await waitUntil(() => turn.cardId !== oldCard)
+      say('换卡后的一段。')
+      await waitUntil(() => written(turn.cardId).includes('换卡后的一段。'))
+      expect(turn.rotating).not.toBeNull()
+      expect(written(turn.cardId).indexOf('换卡前的一段。')).toBeLessThan(written(turn.cardId).indexOf('换卡后的一段。'))
+      closeOld()
+      proc.emit('result', {})
+      await settled()
+    } finally {
+      closeOld()
+      count.mockRestore()
+      globalThis.fetch = baseFetch
+      session.dispose()
+    }
+  })
+
+  test('a message finished while a new card failed to open is still written and pushed when the turn closes', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-rotate-failed')
+    const { pushes, restore } = recordPushes()
+    const count = spyOn(cardkit, 'getElementCount')
+    let send: ReturnType<typeof spyOn> | undefined
+    try {
+      const turn = await ask('长任务')
+      const { cardId, messageId } = turn
+      send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
+      count.mockReturnValue(50)
+      say('最终结论。\n[[notify: 请看结论]]')
+      count.mockRestore()
+      await waitUntil(() => turn.cardRotationFailed)
+      proc.emit('result', {})
+      await settled()
+      expect(turn.cardId).toBe(cardId)
+      expect(calls.filter(call => call.method === 'POST' && call.path === `/cards/${cardId}/elements`
+        && String(call.body.elements).includes('最终结论。'))).toHaveLength(1)
+      expect(written(cardId)).not.toContain('[[notify')
+      await waitUntil(() => pushes.length === 1)
+      expect(pushes).toEqual([{ messageId, to: ['ou_user'], shown: '请看结论（probe-rotate-failed）' }])
+    } finally {
+      send?.mockRestore()
+      count.mockRestore()
+      restore()
       session.dispose()
     }
   })
@@ -11300,9 +11565,9 @@ describe('Session phone notifications', () => {
         }
         await waitUntil(() => urgentPushes.length === 1)
         // 计时到点：提问或审批正等着用户，它已经推过，摘要也是它的。
-        clearTimeout(turn.agentNoticeTimer)
-        await session.pushAgentNotice(turn)
+        session.pushAgentNotice(turn)
         expect(turn.agentNotice).toBeUndefined()
+        expect(turn.agentNoticePush).toBeUndefined()
         expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
         expect(summaries(turn.cardId).at(-1)).toBe(kind === 'question'
           ? '❓ 发到哪个环境？（probe-tag-question）' : '🔐 等审批: Bash · rm -rf dist（probe-tag-approval）')
@@ -11326,6 +11591,9 @@ describe('Session phone notifications', () => {
       await closeWith(session, tagged('stopped'), '🛑 打断', {})
       await closeWith(session, tagged('exited'), '🛑 Claude Code 已退出', {})
       await closeWith(session, tagged('intervened'), '⚠️ Claude Code 出错,用户已介入')
+      // 打断时还有一段没写完、里面也带标签：同样都作废。
+      await closeWith(session, { ...tagged('cut_off'), currentAssistantSegmentId: 'assistant_0',
+        currentAssistantText: '写到一半。\n[[notify: 半截]]' }, '🛑 打断', {})
       expect(urgentPushes).toEqual([])
       expect(lastUserMessageSenderCalls).toEqual([])
       await closeWith(session, tagged('failed'), '⚠️ Claude Code 撞限额', { hasFreshResult: true, forcePush: true })
@@ -12205,7 +12473,7 @@ describe('Session with Antigravity CLI', () => {
       await waitUntil(() => prompts().length === 1 && JSON.stringify(calls).includes('sleep 5'), 10_000)
       await session.onUserMessage('补充：顺便跑一下测试', [], 'ou_user', 'om_agy_followup')
       await waitUntil(() => idle() && prompts().length === 2 && JSON.stringify(calls).includes('测试也跑了。'), 10_000)
-      expect(prompts()[1]).toBe('补充：顺便跑一下测试')
+      expect(prompts()[1]).toBe(noted('补充：顺便跑一下测试'))
       const written = JSON.stringify(calls) + JSON.stringify(sentCards)
       expect(written).toContain('📥 追加')
       expect(written).toContain('已按补充处理。')
@@ -12362,7 +12630,7 @@ describe('Session with Antigravity CLI', () => {
       expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
       await session.onUserMessage('补充', [], 'ou_user', 'om_agy_catalog_2')
       await waitUntil(() => idle() && prompts().length === 2 && JSON.stringify(calls).includes('已按补充处理。'), 10_000)
-      expect(prompts()[1]).toBe('补充')
+      expect(prompts()[1]).toBe(noted('补充'))
       expect(setModel()).toEqual(['gemini-4-neon-xhigh'])
       await session.onUserMessage('下一条', [], 'ou_user', 'om_agy_catalog_3')
       await waitUntil(() => idle() && prompts().length === 3 && JSON.stringify(calls).includes('换模型后回答。'), 10_000)
@@ -12867,9 +13135,9 @@ describe('Session with Antigravity CLI', () => {
       expect(prompts()).toEqual(['现在啥状态？'])
       // 后台命令占着这一轮、迟迟不收尾：通知标签到时先推送，收尾不重复。
       expect(session.currentTurn.agentNotice).toBe('已挂好监听')
-      clearTimeout(session.currentTurn.agentNoticeTimer)
-      await session.pushAgentNotice(session.currentTurn)
-      await session.pushAgentNotice(session.currentTurn)
+      session.pushAgentNotice(session.currentTurn)
+      session.pushAgentNotice(session.currentTurn)
+      await waitUntil(() => !session.currentTurn.agentNoticePush)
       expect(urgentPushes).toEqual([[session.currentTurn.messageId, ['ou_user']]])
       const beforeStop = insertedInto(cardId)
       const toolIdx = beforeStop.findIndex(el => el.includes('"element_id":"tool_0"'))
@@ -12935,7 +13203,7 @@ describe('Session with Antigravity CLI', () => {
       await waitUntil(() => sentLocalFiles.length === 2, 10_000)
       expect(sentLocalFiles).toEqual([['chat_id', qr], ['chat_id', qr]])
       expect(idle()).toBe(false)
-      expect(prompts()).toEqual(['上线后把码发我并继续盯工单', '我们自己的兴趣卡码也给我发一个'])
+      expect(prompts()).toEqual(['上线后把码发我并继续盯工单', noted('我们自己的兴趣卡码也给我发一个')])
     } finally {
       await session.stop('测试收尾', { announce: false })
       rmSync(dir, { recursive: true, force: true })
@@ -12955,7 +13223,7 @@ describe('Session with Antigravity CLI', () => {
       await session.onUserMessage('新消息', [], 'ou_user', 'om_agy_ws_2')
       await waitUntil(() => idle() && JSON.stringify(calls).includes('REPLY-TO-USER'), 10_000)
       // 并入唤醒：没有等 3 秒的静默期另开一轮，agy 只收到这两条输入；唤醒的尾巴与回复都上了卡，回复在后。
-      expect(prompts()).toEqual(['开始', '新消息'])
+      expect(prompts()).toEqual(['开始', noted('新消息')])
       const written = JSON.stringify(calls) + JSON.stringify(sentCards)
       expect(written).toContain('📥 追加')
       expect(written).toContain('WAKE-TAIL')

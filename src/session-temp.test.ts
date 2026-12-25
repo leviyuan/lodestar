@@ -25,6 +25,7 @@ import {
 } from './feishu-test-mock'
 import * as feishu from './feishu'
 import * as btwNote from './btw-note'
+import { STEERING_NOTE } from './instructions'
 import { autoBtwEnabled, setAutoBtw } from './auto-btw'
 
 // feishu-test-mock 必须先注册，session-temp 才会拿到共享的 Feishu 替身。
@@ -986,6 +987,24 @@ describe('session-temp Codex stopped-session history', () => {
       bindingState: 'changed',
     })
     expect(sentTexts.some(text => text.includes('正在从历史会话'))).toBe(false)
+  })
+
+  test('rs 显示最近一条输入时，不带执行中追加消息附的那句提示', async () => {
+    const h = makeHarness('resume-steered')
+    const sent = `端口是多少？\n\n${STEERING_NOTE}`
+    const entry = { provider: 'codex' as const, cwd: '/workspace/project', ts: Date.now(), status: 'idle' }
+    // 原生记录会把换行并成空格，也可能截掉后半句。
+    h.state.history = [
+      { ...entry, sessionId: 'flat-thread', preview: 'flat-input', lastPreview: sent.replace(/\s+/g, ' ') },
+      { ...entry, sessionId: 'cut-thread', preview: 'cut-input', lastPreview: sent.slice(0, 30) },
+    ]
+
+    await showResumeList(h.session, 'ou_owner')
+    const card = JSON.stringify(sentCards[0])
+    expect(card.split('🏁 `端口是多少？`')).toHaveLength(3)
+    const value = pickerValue(sentCards[0], 'flat-input')
+    const result = await onResumeSelect(h.session, value.panelId, value.choiceId, 'ou_owner')
+    expect(result.resumePresentation).toMatchObject({ selectedPreview: 'flat-input', selectedLastPreview: '端口是多少？' })
   })
 
   test('rs 点击时本群已 running 则拒绝且不 rollback', async () => {

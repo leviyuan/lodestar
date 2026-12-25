@@ -81,8 +81,8 @@ export function extractSendMarkerPaths(text: string): string[] {
   return scanSendMarkerPaths(text, 0).paths
 }
 
-/** 通知文字上限 10 个字：半角字符（英文、数字、空格）两个算一个字。 */
-const NOTIFY_MAX_COLUMNS = 20
+/** 通知文字上限 15 个字：半角字符（英文、数字、空格）两个算一个字。 */
+const NOTIFY_MAX_COLUMNS = 30
 
 /** 按显示宽度截断（全角算两列），超出的截掉并加 `…`。 */
 export function clipColumns(text: string, maxColumns: number): string {
@@ -119,7 +119,7 @@ function notifyTags(text: string): Array<{ start: number; end: number; text: str
   return outsideFences(text, tags)
 }
 
-/** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 10 个字截断。没有为 undefined。 */
+/** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 15 个字截断。没有为 undefined。 */
 export function agentNoticeText(text: string): string | undefined {
   const notice = notifyTags(text).at(-1)?.text
   return notice ? clipColumns(notice, NOTIFY_MAX_COLUMNS) : undefined
