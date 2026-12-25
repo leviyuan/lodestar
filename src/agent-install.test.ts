@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, expect, test } from 'bun:test'
 import { AGENT_INSTALLER_RECORD, AgentInstallTerminationError, installAgentPackages, terminateWindowsInstaller } from './agent-install'
 
-/** Windows CI (AGENTS.md): settle first, then assert. Bun on Windows can spin inside
+/** Windows CI (src/AGENTS.md): settle first, then assert. Bun on Windows can spin inside
  * expect(promise).rejects while the promise waits on a timer or a retry. */
 async function rejection(promise: Promise<unknown>): Promise<Error> {
   const outcome = await promise.then(() => undefined, (error: unknown) => error)
