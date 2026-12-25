@@ -7,7 +7,10 @@ import { terminateProcessTree } from './process-tree'
 
 /** Native Codex registers these tools from model metadata, independently of
  * tools.experimental_request_user_input.enabled. Restrict only the per-process
- * catalog; keep the selected model, native Code Mode and every other field. */
+ * catalog; keep the selected model, native Code Mode and every other field but
+ * the model's own Default-mode text: native sends it instead of the instructions
+ * Lodestar passes with each turn, and a session resumed from the main Agent would
+ * keep its old permission to ask questions. */
 const USER_INTERACTION_TOOLS = new Set([
   'request_user_input', 'request_user_input_async',
   'send_user_message_async', 'send_message_to_user_async',
@@ -26,6 +29,7 @@ export function restrictCodexInputTools(raw: unknown): Record<string, unknown> {
       throw new Error(`Codex raw model ${model.slug} has invalid experimental_supported_tools`)
     }
     model.experimental_supported_tools = model.experimental_supported_tools.filter((tool: string) => !USER_INTERACTION_TOOLS.has(tool))
+    if (model.model_messages?.collaboration_modes) model.model_messages.collaboration_modes.default = null
   }
   return catalog
 }

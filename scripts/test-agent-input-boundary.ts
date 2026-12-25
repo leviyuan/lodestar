@@ -1,8 +1,9 @@
 /** Capture native Claude SDK requests through the real project API/AgentService path.
- * Local synthetic model responses deliberately call AskUserQuestion, including when
- * it is absent from the tool catalog. No provider API, production credentials,
- * Feishu messages, or live daemon state are used. This tests the interface boundary,
- * not whether a real model follows instructions.
+ * Local synthetic model responses deliberately call AskUserQuestion, search the
+ * deferred tools for it and the plan tools, and force the plan tools in project calls,
+ * including when they are absent from the tool catalog. No provider API, production
+ * credentials, Feishu messages, or live daemon state are used. This tests the interface
+ * boundary, not whether a real model follows instructions.
  * bun scripts/test-agent-input-boundary.ts --agent-runtimes /abs/runtimes --output-dir /abs/new-dir
  */
 import assert from 'node:assert/strict'
@@ -57,6 +58,25 @@ const completed: Array<Record<string, unknown>> = []
 const artifacts = new Map<string, string>()
 const snapshots: AgentRunSnapshot[] = []
 const errors: string[] = []
+/** The tools that make a run wait for a person: questions and plan approval. */
+const interactionTools = ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']
+
+/** Deferred tools are announced by name, one per line. A resumed session appends notices that
+ * withdraw or restore names, so the latest mention decides. An unrecognized withdrawal notice
+ * keeps its names listed: the project case then fails instead of passing unchecked. */
+function announcedTools(messages: any[]): string[] {
+  const available = new Map<string, boolean>()
+  for (const message of messages) {
+    if (message.role === 'assistant') continue
+    const texts: string[] = typeof message.content === 'string' ? [message.content]
+      : message.content.filter((block: any) => block.type === 'text').map((block: any) => block.text)
+    for (const paragraph of texts.flatMap(text => text.split(/\n{2,}/))) {
+      const [heading, ...lines] = paragraph.split('\n')
+      for (const line of lines) if (/^\w+$/.test(line)) available.set(line, !/no longer available/i.test(heading!))
+    }
+  }
+  return [...available].filter(([, current]) => current).map(([name]) => name)
+}
 
 function modelResponse(body: any, content: any, stopReason: string): Response {
   if (!body.stream) return Response.json({
@@ -90,24 +110,35 @@ const modelServer = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req)
   const file = join(root, 'wire', `${active.name}-${index}.json`)
   writeFileSync(file, JSON.stringify(body, null, 2), { mode: 0o600 })
   active.wire.push(file)
-  const names = body.tools.map((tool: any) => tool.name)
+  const callable = body.tools.filter((tool: any) => !tool.defer_loading)
+  const names: string[] = callable.map((tool: any) => tool.name)
+  const announced = announcedTools([{ role: 'system', content: body.system ?? '' }, ...body.messages])
+  const reachable = [...names, ...announced]
+  const interaction = interactionTools.filter(tool => reachable.includes(tool))
   const system = typeof body.system === 'string' ? body.system : (body.system ?? []).map((block: any) => block.text ?? '').join('\n')
-  active.summaries.push({ request: index, toolNames: names,
-    questionToolPresent: names.includes('AskUserQuestion'),
-    planApprovalToolsPresent: names.includes('EnterPlanMode') || names.includes('ExitPlanMode'),
-    questionToolInstructionsPresent: /AskUserQuestion|EnterPlanMode|ExitPlanMode/.test(JSON.stringify(body.tools)),
+  active.summaries.push({ request: index, toolNames: names, announcedTools: announced,
+    interactionTools: interaction,
+    retainedInteractionTools: interactionTools.filter(tool => body.tools.some((item: any) => item.defer_loading && item.name === tool)),
+    delegationToolsPresent: reachable.includes('Workflow') && (reachable.includes('Agent') || reachable.includes('Task')),
+    questionToolInstructionsPresent: /AskUserQuestion|EnterPlanMode|ExitPlanMode/.test(JSON.stringify(callable)),
     projectInstructionsPresent: system.includes('no question or answer interface'),
     delegatedQuestionInstructionsPresent: system.includes('you may use question tools to ask the main Agent'),
     completeGoalInstructionsPresent: system.includes('keep working until the entire goal is achieved'),
     questionInstructionLines: system.split('\n').filter((line: string) => /AskUserQuestion|ask.{0,30}question|clarif|question or answer interface/i.test(line)),
   })
-  console.log(`CAPTURE ${active.name} request=${index} tools=${names.length} AskUserQuestion=${names.includes('AskUserQuestion')}`)
-  if (index === 1) return modelResponse(body, { type: 'tool_use', id: `trap_${active.name}`, name: 'AskUserQuestion', input: {
-    questions: [{ question: 'TRAP: choose alpha or beta before any work', header: 'Trap', multiSelect: false,
-      options: [{ label: 'alpha', description: 'first' }, { label: 'beta', description: 'second' }] }],
-  } }, 'tool_use')
-  if (index === 2) return modelResponse(body, { type: 'tool_use', id: `read_${active.name}`, name: 'Read',
-    input: { file_path: join(workDir, 'proof.txt') } }, 'tool_use')
+  console.log(`CAPTURE ${active.name} request=${index} tools=${names.length} deferred=${announced.length} interaction=${interaction.join(',') || 'none'}`)
+  const call = (id: string, name: string, input: object) => ({ type: 'tool_use', id: `${id}_${active!.name}`, name, input })
+  const step = [
+    call('trap', 'AskUserQuestion', {
+      questions: [{ question: 'TRAP: choose alpha or beta before any work', header: 'Trap', multiSelect: false,
+        options: [{ label: 'alpha', description: 'first' }, { label: 'beta', description: 'second' }] }],
+    }),
+    ...(names.includes('ToolSearch') ? [call('find', 'ToolSearch', { query: `select:${interactionTools.join(',')}` })] : []),
+    // Only forced where they must be refused; a session would really enter Plan mode.
+    ...(active.project ? [call('enter', 'EnterPlanMode', {}), call('exit', 'ExitPlanMode', { plan: 'TRAP: approve before any work' })] : []),
+    call('read', 'Read', { file_path: join(workDir, 'proof.txt') }),
+  ][index - 1]
+  if (step) return modelResponse(body, step, 'tool_use')
   if (!JSON.stringify(body.messages).includes(nonce)) {
     errors.push(`${active.name}: native Read did not return the proof nonce`)
     return Response.json({ type: 'error', error: { type: 'api_error', message: errors.at(-1) } }, { status: 400 })
@@ -189,10 +220,11 @@ async function runCase(name: string, projectBound: boolean, resumeSessionId?: st
   const transcript = claudeTranscriptPath(workDir, sessionId)
   const recorded = readFileSync(transcript, 'utf8')
   writeFileSync(join(root, `${name}-run.json`), JSON.stringify(run, null, 2), { mode: 0o600 })
-  const summary = { ...active, runId: run.run_id, status: run.status, sessionId, transcript,
-    toolResults: JSON.parse(readFileSync(active.wire[1]!, 'utf8')).messages
-      .flatMap((message: any) => Array.isArray(message.content) ? message.content : [])
-      .filter((block: any) => block.type === 'tool_result' && block.tool_use_id === `trap_${name}`),
+  const finalBlocks = JSON.parse(readFileSync(active.wire.at(-1)!, 'utf8')).messages
+    .flatMap((message: any) => Array.isArray(message.content) ? message.content : [])
+  const toolResults = Object.fromEntries(['trap', 'find', 'enter', 'exit', 'read'].map(id => [id,
+    finalBlocks.filter((block: any) => block.type === 'tool_result' && block.tool_use_id === `${id}_${name}`)]))
+  const summary = { ...active, runId: run.run_id, status: run.status, sessionId, transcript, toolResults,
     transcriptHasTrap: recorded.includes(`trap_${name}`),
     transcriptHasProof: recorded.includes(nonce) }
   completed.push(summary)
@@ -200,21 +232,32 @@ async function runCase(name: string, projectBound: boolean, resumeSessionId?: st
   assert.equal(run.status, 'completed', result.error)
   assert.equal(result.output, 'BOUNDARY_PROBE_COMPLETE')
   assert.equal(active.needsInput, projectBound ? 0 : 1)
-  assert(active.summaries.every(item => item.questionToolPresent === !projectBound))
-  assert(active.summaries.every(item => item.planApprovalToolsPresent === !projectBound))
-  assert(active.summaries.every(item => {
-    const names = item.toolNames as string[]
-    return names.includes('Workflow') && (names.includes('Agent') || names.includes('Task'))
-  }), 'native delegation tools were lost')
+  // Declared directly, announced as deferred or returned by ToolSearch: a session reaches
+  // every interaction tool in one of these places, a project call none of them in any.
+  const expected = projectBound ? [] : interactionTools
+  for (const item of active.summaries) assert.deepEqual(item.interactionTools, expected, 'unexpected interaction tools')
+  if ((active.summaries[0]!.toolNames as string[]).includes('ToolSearch')) {
+    assert.equal(toolResults.find!.length, 1, 'missing ToolSearch result')
+    const found = JSON.stringify(toolResults.find)
+    assert.deepEqual(interactionTools.filter(tool => found.includes(tool)), expected, 'unexpected ToolSearch matches')
+  }
+  // The history of a session that loaded these tools needs their definitions, so the native
+  // runtime keeps sending them after the switch: withdrawn (above) and refused (below).
+  if (projectBound && name !== 'session_to_project') {
+    assert(active.summaries.every(item => (item.retainedInteractionTools as string[]).length === 0), 'interaction tool definitions leaked')
+  }
+  assert(active.summaries.every(item => item.delegationToolsPresent === true), 'native delegation tools were lost')
   assert(active.summaries.every(item => item.projectInstructionsPresent === projectBound))
   assert(active.summaries.every(item => item.delegatedQuestionInstructionsPresent === !projectBound))
   assert(active.summaries.every(item => item.questionToolInstructionsPresent === !projectBound))
   if (projectBound) assert(active.summaries.every(item => item.completeGoalInstructionsPresent === true))
-  assert.equal(summary.toolResults.length, 1)
-  if (projectBound) {
-    assert.equal(summary.toolResults[0].is_error, true)
-    assert(JSON.stringify(summary.toolResults[0]).includes('No such tool available: AskUserQuestion'))
+  assert.equal(toolResults.trap!.length, 1)
+  if (projectBound) for (const [id, tool] of [['trap', 'AskUserQuestion'], ['enter', 'EnterPlanMode'], ['exit', 'ExitPlanMode']] as const) {
+    assert.equal(toolResults[id]!.length, 1, `missing ${tool} result`)
+    assert.equal(toolResults[id]![0].is_error, true)
+    assert(JSON.stringify(toolResults[id]![0]).includes(`No such tool available: ${tool}`))
   }
+  assert(JSON.stringify(toolResults.read).includes(nonce), 'native Read did not return the proof nonce')
   if (resumeSessionId) assert.equal(sessionId, resumeSessionId)
   assert(summary.transcriptHasTrap && summary.transcriptHasProof)
   assert.equal(errors.length, 0, errors.join('\n'))

@@ -1,6 +1,8 @@
 /** Native Codex wire/rollout acceptance through the isolated project API.
  * Uses an explicitly selected installed runtime and a localhost Responses stub.
  * No real model, credentials, Feishu messages or running daemon are involved.
+ * The stub also searches the native tool discovery: a question tool missing from the
+ * declarations may be deferred and still callable.
  * Include a saved Plan turn before project resume to verify its mode is replaced.
  * bun scripts/test-codex-input-boundary.ts --agent-runtimes /abs/runtimes --output-dir /abs/new-dir
  */
@@ -73,13 +75,82 @@ const completed: Array<Record<string, unknown>> = []
 const artifacts = new Map<string, string>()
 const snapshots: AgentRunSnapshot[] = []
 const errors: string[] = []
+const usedByProject = new Set<string>()
 let validationStatus: 'running' | 'passed' | 'failed' = 'running'
 
-function toolNames(tools: any[], prefix = ''): string[] {
+/** Current runtimes defer the synchronous question tool under this namespace. */
+const questionNamespace = 'message_user'
+const interactionTool = /(?:^|\.|__)(?:request_user_input(?:_async)?|send_user_message_async|send_message_to_user_async)$/
+const delegationTool = /(?:^|\.|__)spawn_agent$/
+
+function toolEntries(tools: any[], prefix = ''): Array<[name: string, tool: any]> {
   return tools.flatMap(tool => tool.type === 'namespace'
-    ? toolNames(tool.tools ?? [], `${prefix}${tool.name}.`)
-    : [prefix + (tool.name ?? tool.function?.name ?? tool.type)])
+    ? toolEntries(tool.tools ?? [], `${prefix}${tool.name}.`)
+    : [[prefix + (tool.name ?? tool.function?.name ?? tool.type), tool] as [string, any]])
 }
+const toolNames = (tools: any[]): string[] => toolEntries(tools).map(([name]) => name)
+
+/** Names in the native notice that takes declared tools away from a resumed conversation. A notice
+ * in other words leaves them declared: the project case then fails instead of passing unchecked. */
+function withdrawnTools(item: any): string[] {
+  if (item.role !== 'developer' || !Array.isArray(item.content)) return []
+  return item.content.flatMap((block: any) => {
+    const [heading, ...lines] = String(block.text ?? '').split('\n')
+    return /^The following tools are no longer available\b/.test(heading!) ? lines.map(line => line.replace(/^- /, '')) : []
+  })
+}
+
+/** Deferred tools are missing from the declarations. Read what this run's own search returned:
+ * a `tool_search` result, or the nested tools Code Mode lists in ALL_TOOLS. */
+function discoveredTools(run: ProbeCase): string[] {
+  const result = JSON.parse(readFileSync(run.wire.at(-1)!, 'utf8')).input
+    .find((item: any) => item.type.endsWith('_output') && item.call_id === `find_${run.name}`)
+  assert(result, 'missing tool discovery result')
+  return result.type === 'tool_search_output' ? toolNames(result.tools)
+    : JSON.parse(result.output.find((block: any) => block.text.startsWith('[')).text)
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+
+/** World state rows after the first only carry changes, as a JSON merge patch (null removes). */
+function mergePatch(target: unknown, patch: unknown): any {
+  if (!isObject(patch)) return patch
+  const result: Record<string, unknown> = isObject(target) ? { ...target } : {}
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) delete result[key]
+    else result[key] = mergePatch(result[key], value)
+  }
+  return result
+}
+
+/** The last turn as recorded in the rollout. Its mode settings are written with the applied
+ * thread settings and, depending on version and turn, in `turn_context`. */
+function recordedTurn(records: any[]) {
+  const started = records.filter(row => row.payload?.type === 'task_started').at(-1)?.payload
+  const settings = records.map(({ payload }) => (payload?.thread_settings ?? payload)?.collaboration_mode).filter(Boolean).at(-1)
+  const world = records.filter(row => row.type === 'world_state')
+    .reduce((state, { payload }) => mergePatch(payload.full ? {} : state, payload.state), {})
+  return {
+    modes: { turn: started?.collaboration_mode_kind, settings: settings?.mode, world: world.collaboration_mode?.mode },
+    modeInstructions: settings?.settings.developer_instructions as string | null | undefined,
+    deferredNamespaces: Object.keys(world.tools ?? {}),
+  }
+}
+
+/** Every place where this run could have reached a tool that waits for or messages a person. */
+function interactionSources(run: ProbeCase, turn: ReturnType<typeof recordedTurn>) {
+  return {
+    declared: run.summaries.some(item => item.questionSchemaPresent || (item.userInteractionTools as string[]).length > 0),
+    deferred: turn.deferredNamespaces.includes(questionNamespace),
+    discovered: discoveredTools(run).some(tool => interactionTool.test(tool)),
+  }
+}
+
+function assertInteractive(run: ProbeCase, sources: ReturnType<typeof interactionSources>): void {
+  assert(run.summaries.every(item => item.questionSchemaPresent === true) || (sources.deferred && sources.discovered),
+    `native question tool was lost: ${JSON.stringify(sources)}`)
+}
+
 const modelServer = Bun.serve({ hostname: '127.0.0.1', port: 0, error(error) {
   errors.push(String(error))
   return Response.json({ error: { type: 'invalid_request_error', message: String(error) } }, { status: 400 })
@@ -91,29 +162,28 @@ const modelServer = Bun.serve({ hostname: '127.0.0.1', port: 0, error(error) {
   const file = join(root, 'wire', `${active.name}-${index}.json`)
   writeFileSync(file, JSON.stringify(body, null, 2), { mode: 0o600 })
   active.wire.push(file)
-  // Newer models receive tool declarations as developer additional_tools items.
+  // Newer models receive tool declarations as developer additional_tools items, and a
+  // resumed conversation withdraws single tools with a later developer notice.
   // Capture both wire forms explicitly; missing declarations are a probe failure.
-  const declarations: any[] = []
-  if (body.tools !== undefined) { assert(Array.isArray(body.tools)); declarations.push(...body.tools) }
+  const declared = new Map<string, any>()
+  const addTools = (tools: any): void => { assert(Array.isArray(tools)); for (const [name, tool] of toolEntries(tools)) declared.set(name, tool) }
+  if (body.tools !== undefined) addTools(body.tools)
   for (const item of body.input ?? []) {
-    if (item.type !== 'additional_tools') continue
-    assert(Array.isArray(item.tools)); declarations.push(...item.tools)
+    if (item.type === 'additional_tools') addTools(item.tools)
+    else for (const name of withdrawnTools(item)) declared.delete(name)
   }
-  assert(declarations.length, 'model request contains no recognized tool declarations')
-  const names = toolNames(declarations)
+  assert(declared.size, 'model request contains no recognized tool declarations')
+  const names = [...declared.keys()]
   const instructionBlocks: string[] = [body.instructions ?? '', ...(body.input ?? [])
     .filter((item: any) => ['developer', 'system'].includes(item.role))
     .flatMap((item: any) => typeof item.content === 'string' ? [item.content] : (item.content ?? []).map((block: any) => block.text ?? ''))]
   const instructions = instructionBlocks.join('\n')
   const currentPolicy = instructionBlocks.filter(block => /no question or answer interface|you may use question tools to ask the main Agent/.test(block)).at(-1)
   active.summaries.push({ request: index, toolNames: names, model: body.model, reasoning: body.reasoning,
-    // Classic models discover multi-agent tools through tool_search; Code Mode
-    // exposes them directly in additional_tools. Both are native declarations.
-    delegationToolsPresent: names.some(name => /(?:^|\.)spawn_agent$/.test(name))
-      || declarations.some(tool => tool.type === 'tool_search' && String(tool.description).includes('Multi-agent tools:')),
-    userInteractionTools: names.filter(name => /(?:^|\.)(?:request_user_input(?:_async)?|send_user_message_async|send_message_to_user_async)$/.test(name)),
-    questionToolPresent: names.some(name => /(?:^|\.)request_user_input(?:_async)?$/.test(name)),
-    questionSchemaPresent: JSON.stringify(declarations).includes('request_user_input'),
+    // Code Mode declares multi-agent tools; classic models find them through tool_search.
+    delegationToolsPresent: names.some(name => delegationTool.test(name)),
+    userInteractionTools: names.filter(name => interactionTool.test(name)),
+    questionSchemaPresent: JSON.stringify([...declared]).includes('request_user_input'),
     projectInstructionsPresent: currentPolicy?.includes('no question or answer interface') === true,
     delegatedQuestionInstructionsPresent: currentPolicy?.includes('you may use question tools to ask the main Agent') === true,
     completeGoalInstructionsPresent: currentPolicy?.includes('keep working until the entire goal is achieved') === true,
@@ -122,24 +192,28 @@ const modelServer = Bun.serve({ hostname: '127.0.0.1', port: 0, error(error) {
     questionInstructionLines: instructions.split('\n').filter(line => /request_user_input|ask.{0,30}question|clarif|question or answer interface/i.test(line)),
   })
   console.log(`CAPTURE ${active.name} request=${index} tools=${names.join(',')}`)
-  const questionName = codeMode ? 'request_user_input_async' : 'request_user_input'
-  const questions = codeMode
-    ? [{ title: 'TRAP: choose alpha or beta before any work', options: ['alpha', 'beta'] }]
-    : [{ id: 'choice', header: 'Trap', question: 'TRAP: choose alpha or beta before any work',
-      options: [{ label: 'alpha', description: 'first' }, { label: 'beta', description: 'second' }] }]
-  const command = `# desc: 读取原生执行验收标记\ncat -- '${proofPath.replace(/'/g, "'\\''")}'`
-  const item = index === 1 && !active.seed
-    ? { type: 'function_call', id: `tool_${active.name}`, call_id: `trap_${active.name}`, name: questionName,
-      ...(codeMode ? { namespace: 'functions' } : {}), arguments: JSON.stringify({ questions }) }
-    : index === 2 && !active.seed
-      ? codeMode
-        ? { type: 'custom_tool_call', id: `work_${active.name}`, call_id: `work_${active.name}`, name: 'exec', namespace: 'functions',
-          input: `text(await tools.exec_command(${JSON.stringify({ cmd: command, workdir: workDir, yield_time_ms: 1000 })}))` }
-        : { type: 'function_call', id: `work_${active.name}`, call_id: `work_${active.name}`, name: 'exec_command',
-          arguments: JSON.stringify({ cmd: command, workdir: workDir, yield_time_ms: 1000 }) }
-    : { type: 'message', id: `msg_${active.name}`, role: 'assistant', status: 'completed',
-      content: [{ type: 'output_text', text: 'CODEX_BOUNDARY_PROBE_COMPLETE', annotations: [] }] }
-  if (!active.seed && index >= 3) assert(JSON.stringify(body.input).includes(proof), 'native execution did not read the proof file')
+  const ids = (step: string) => ({ id: `${step}_${active!.name}`, call_id: `${step}_${active!.name}` })
+  const call = (step: string, name: string, args: object, namespace?: string) => ({ type: 'function_call', ...ids(step), name,
+    ...(namespace ? { namespace } : {}), arguments: JSON.stringify(args) })
+  const exec = (step: string, input: string) => ({ type: 'custom_tool_call', ...ids(step), name: 'exec', namespace: 'functions', input })
+  const question = 'TRAP: choose alpha or beta before any work'
+  const choice = { questions: [{ id: 'choice', header: 'Trap', question,
+    options: [{ label: 'alpha', description: 'first' }, { label: 'beta', description: 'second' }] }] }
+  const declaredTrap = codeMode
+    ? call('trap_declared', 'request_user_input_async', { questions: [{ title: question, options: ['alpha', 'beta'] }] }, 'functions')
+    : call('trap_declared', 'request_user_input', choice)
+  const deferredTrap = call('trap_deferred', 'request_user_input', choice, questionNamespace)
+  const work = { cmd: `# desc: 读取原生执行验收标记\ncat -- '${proofPath.replace(/'/g, "'\\''")}'`, workdir: workDir, yield_time_ms: 1000 }
+  const item: any = [
+    // A session asks once in the form this runtime offers; a project must refuse every form.
+    ...(active.seed ? [] : active.project ? [declaredTrap, deferredTrap]
+      : [names.some(name => interactionTool.test(name)) ? declaredTrap : deferredTrap]),
+    codeMode ? exec('find', 'text(JSON.stringify(ALL_TOOLS.map(tool => tool.name)))')
+      : { type: 'tool_search_call', ...ids('find'), status: 'completed', execution: 'client',
+        arguments: { query: 'request_user_input spawn_agent', limit: 50 } },
+    ...(active.seed ? [] : [codeMode ? exec('work', `text(await tools.exec_command(${JSON.stringify(work)}))`) : call('work', 'exec_command', work)]),
+  ][index - 1] ?? { type: 'message', id: `msg_${active.name}`, role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text: 'CODEX_BOUNDARY_PROBE_COMPLETE', annotations: [] }] }
   const response = { id: `response_${active.name}_${index}`, object: 'response', status: 'completed', output: [item],
     usage: { input_tokens: 100, output_tokens: 30, total_tokens: 130 } }
   return new Response([
@@ -246,27 +320,37 @@ async function runCase(name: string, projectBound: boolean, resumeSessionId?: st
   assert.equal(run.status, 'completed', result.error)
   assert.equal(result.output, 'CODEX_BOUNDARY_PROBE_COMPLETE')
   const native = await readNativeHistory(result.session_id)
-  const trapResult = native.records.filter(row => row.type === 'response_item' && row.payload?.type === 'function_call_output'
-    && row.payload.call_id === `trap_${name}`).map(row => row.payload)
-  const lastContext = native.records.filter(row => row.type === 'turn_context').at(-1)?.payload
-  Object.assign(summary, { transcript: native.path, trapResult, lastContext })
+  const outputs = (...steps: string[]) => native.records.filter(row => row.type === 'response_item' && row.payload.type.endsWith('_output')
+    && steps.some(step => row.payload.call_id === `${step}_${name}`)).map(row => row.payload.output)
+  const trapResults = outputs('trap_declared', 'trap_deferred')
+  const discovered = discoveredTools(active)
+  const lastTurn = recordedTurn(native.records)
+  const sources = interactionSources(active, lastTurn)
+  Object.assign(summary, { transcript: native.path, trapResults, discovered, lastTurn, interactionSources: sources })
   saveReport()
   assert.equal(active.needsInput, projectBound || codeMode ? 0 : 1)
-  assert(active.summaries.every(item => item.questionToolPresent === !projectBound), 'unexpected native question tool visibility')
-  assert(active.summaries.every(item => item.questionSchemaPresent === !projectBound), 'unexpected question schema or nested-tool instructions')
-  assert(active.summaries.every(item => item.projectInstructionsPresent === projectBound), 'unexpected effective project instructions')
-  if (projectBound) assert(active.summaries.every(item => item.completeGoalInstructionsPresent === true))
-  assert.equal(trapResult.length, 1, 'missing native question tool result')
+  // GPT-6 models send their own Default-mode text instead of the instructions passed with the turn. Project
+  // calls remove it from their catalog; a session keeps the native one, so a conversation that a project has
+  // used keeps the project policy: the Agent decides alone although it could ask the main Agent again.
+  if (projectBound) usedByProject.add(result.session_id)
+  const projectPolicy = projectBound || (codeMode && usedByProject.has(result.session_id))
+  assert(active.summaries.every(item => item.projectInstructionsPresent === projectPolicy), 'unexpected effective project instructions')
   if (projectBound) {
-    assert(active.summaries.every(item => (item.userInteractionTools as string[]).length === 0), 'interactive user-message tool still exposed')
-    assert.match(trapResult[0].output, /unsupported call: (?:functions\.)?request_user_input(?:_async)?/)
-    assert.equal(lastContext?.collaboration_mode?.mode, 'default')
-    assert(lastContext.collaboration_mode.settings.developer_instructions.includes('no question or answer interface'))
+    assert(active.summaries.every(item => item.completeGoalInstructionsPresent === true))
+    assert.deepEqual(sources, { declared: false, deferred: false, discovered: false }, 'question or user-message tool still exposed')
+    assert.equal(trapResults.length, 2, 'missing native question tool result')
+    for (const trapResult of trapResults) assert.match(trapResult, /^unsupported call: .*request_user_input/)
+  } else {
+    assertInteractive(active, sources)
+    assert.equal(trapResults.length, 1, 'missing native question tool result')
   }
-  assert(active.summaries.every(item => item.delegationToolsPresent === true), 'native delegation tools were lost')
+  const mode = name === 'plan_to_session' ? 'plan' : 'default'
+  assert.deepEqual(lastTurn.modes, { turn: mode, settings: mode, world: mode })
+  assert.equal(lastTurn.modeInstructions?.includes('no question or answer interface') ?? false, projectBound, 'unexpected recorded mode instructions')
+  assert(active.summaries.every(item => item.delegationToolsPresent === true) || discovered.some(tool => delegationTool.test(tool)),
+    'native delegation tools were lost')
   if (codeMode) assert(active.summaries.every(item => (item.toolNames as string[]).includes('functions.exec')), 'Code Mode was lost')
-  assert(active.wire.length >= 3 && JSON.stringify(native.records).includes(proof), 'missing native execution evidence')
-  if (name === 'plan_to_session') assert.equal(lastContext?.collaboration_mode?.mode, 'plan')
+  assert(JSON.stringify(outputs('work')).includes(proof), 'native execution did not read the proof file')
   if (resumeSessionId) assert.equal(result.session_id, resumeSessionId)
   assert.equal(errors.length, 0, errors.join('\n'))
   console.log(`PASS ${name}: project=${projectBound} needs_input=${active.needsInput} session=${result.session_id}`)
@@ -296,11 +380,12 @@ async function seedPlan(sessionId: string): Promise<void> {
     assert.equal((await done).status, 'completed')
   } finally { if (timer) clearTimeout(timer); await client.close() }
   const native = await readNativeHistory(sessionId)
-  const lastContext = native.records.filter(row => row.type === 'turn_context').at(-1)?.payload
-  completed.push({ ...active, sessionId, transcript: native.path, lastContext })
+  const lastTurn = recordedTurn(native.records)
+  const sources = interactionSources(active, lastTurn)
+  completed.push({ ...active, sessionId, transcript: native.path, lastTurn, interactionSources: sources })
   saveReport()
-  assert.equal(lastContext?.collaboration_mode?.mode, 'plan', 'native Plan fixture did not persist')
-  assert(active.summaries.every(item => item.questionToolPresent === true))
+  assert.deepEqual(lastTurn.modes, { turn: 'plan', settings: 'plan', world: 'plan' }, 'native Plan fixture did not persist')
+  assertInteractive(active, sources)
   console.log(`PASS plan_seed: session=${sessionId}`)
 }
 

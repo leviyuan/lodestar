@@ -2,14 +2,18 @@ import { expect, test } from 'bun:test'
 import { codexInputFeaturesToDisable, restrictCodexInputTools } from './codex-input-policy'
 
 test('restricts interaction declarations without changing native model, Code Mode, prompts or other tools', () => {
+  const modelMessages = { instructions_template: 'keep', collaboration_modes: { default: 'native default mode', plan: 'native plan mode' } }
   const catalog = { schema_revision: 'keep', models: [{ slug: 'model-A', tool_mode: 'code_mode_only',
     base_instructions: 'native prompt', default_reasoning_level: 'xhigh', context_window: 258400,
     experimental_supported_tools: ['shell', 'request_user_input_async', 'send_user_message_async', 'send_message_to_user_async', 'web'],
-    new_native_field: { keep: true },
-  }, { slug: 'model-B', experimental_supported_tools: [] }] }
+    new_native_field: { keep: true }, model_messages: modelMessages,
+  }, { slug: 'model-B', experimental_supported_tools: [], model_messages: { collaboration_modes: null } },
+  { slug: 'model-C', experimental_supported_tools: [] }] }
   const before = structuredClone(catalog)
   const result = restrictCodexInputTools(catalog)
-  expect(result).toEqual({ ...catalog, models: [{ ...catalog.models[0], experimental_supported_tools: ['shell', 'web'] }, catalog.models[1]] })
+  // Without the model's own Default-mode text, native sends the instructions passed with the turn.
+  expect(result).toEqual({ ...catalog, models: [{ ...catalog.models[0], experimental_supported_tools: ['shell', 'web'],
+    model_messages: { ...modelMessages, collaboration_modes: { default: null, plan: 'native plan mode' } } }, ...catalog.models.slice(1)] })
   expect(catalog).toEqual(before)
 })
 
