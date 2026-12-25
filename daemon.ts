@@ -1587,8 +1587,8 @@ async function boot(): Promise<void> {
     }, delayMs)
   }
 
-  // Retired clients are re-closed for a while because close() cannot cancel an
-  // in-flight connect (see src/ws-retire.ts).
+  // Retired clients are re-closed for a while: close() of an older SDK cannot
+  // cancel an in-flight connect (see src/ws-retire.ts).
   const wsRetirement = createWsRetirement<lark.WSClient>({
     close: client => client.close({ force: true }),
     onCloseError: e => logError('daemon.websocket.old_close_failed', e),

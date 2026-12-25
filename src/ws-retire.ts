@@ -1,6 +1,6 @@
 /** Bookkeeping for Feishu WSClients replaced by a rebuild.
  *
- * The SDK's `close()` cannot cancel a connect attempt that is already in
+ * SDK 1.73's `close()` could not cancel a connect attempt that is already in
  * flight: the endpoint request and handshake complete afterwards, open a new
  * socket and (on the start path) even fire `onReady`. Such a "closed" client
  * becomes a second live long connection. A retired client is therefore closed
