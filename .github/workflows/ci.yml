@@ -14,10 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  quality:
-    name: Typecheck, test, and build
+  # 两种顺序各在自己的机器上完整跑一遍，与类型检查、构建并行，等待时间约为先后跑的一半。
+  # 随机顺序查的是测试文件之间互相影响，不能再拆成几份分开跑。
+  tests:
+    name: Test (${{ matrix.order }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - order: default order
+            script: test
+          - order: fixed randomized order
+            script: test:randomized
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -31,14 +41,30 @@ jobs:
           bun-version: 1.3.11
       - name: Install locked dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+      - name: Test
+        run: bun run ${{ matrix.script }}
+
+  quality:
+    name: Typecheck, build, and package audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
       - name: Check security dependency declarations
         run: bun scripts/sync-security-deps.ts --check
       - name: Typecheck
         run: bun run typecheck
-      - name: Test
-        run: bun run test
-      - name: Test with fixed randomized order
-        run: bun run test:randomized
       - name: Build distributable entry points
         run: bun run build
       - name: Audit installed release package
