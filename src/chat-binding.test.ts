@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { PerKeyActor } from './card-action-runtime'
 import { FeishuRequestError } from './feishu-retry'
 import {
   createChatBindingRuntime, conflictText, takenOverNoticeText,
@@ -247,6 +248,50 @@ describe('bind command', () => {
     expect(h.texts).toHaveLength(1)
   })
 
+  test('two groups taking each other\'s name both finish, and their queues move on', async () => {
+    const actor = new PerKeyActor()
+    const h = harness({
+      // 群 A 原名 foo、群 B 原名 bar，随后两个群互换了名字。
+      bindings: { foo: 'oc_a', bar: 'oc_b' },
+      runExclusive: (chatId, task) => actor.enqueueWithin(chatId, task, 40),
+    })
+    const message = (chatId: string, sessionName: string) => actor.enqueue(chatId, async () => {
+      // 群名查询：两条消息都已经占着自己群的队列。
+      await Bun.sleep(5)
+      return h.runtime.admit(chatId, sessionName, 'bind')
+    })
+    expect(await Promise.all([message('oc_a', 'bar'), message('oc_b', 'foo')])).toEqual([false, false])
+    // Whatever each group sends next still gets its turn.
+    expect(await Promise.all([actor.enqueue('oc_a', async () => 'a'), actor.enqueue('oc_b', async () => 'b')])).toEqual(['a', 'b'])
+    // Each group is told what happened to its own command.
+    for (const [chatId, name] of [['oc_a', 'bar'], ['oc_b', 'foo']] as const) {
+      const taken = h.bindings.get(name) === chatId
+      expect(h.texts.filter(([to, text]) => to === chatId && text.startsWith(taken ? '✅ 本群已接管' : '❌ 没有接管'))).toHaveLength(1)
+    }
+    expectNoIds(h.texts)
+  })
+
+  test('gives up when the old group stays busy: says so, and the binding stays where it was', async () => {
+    const actor = new PerKeyActor()
+    const original = fakeSession('foo', 'oc_original')
+    const h = harness({
+      bindings: { foo: 'oc_original' },
+      sessions: [original],
+      runExclusive: (chatId, task) => actor.enqueueWithin(chatId, task, 20),
+    })
+    let release!: () => void
+    const busy = actor.enqueue('oc_original', () => new Promise<void>(resolve => { release = resolve }))
+    expect(await h.runtime.admit('oc_new', 'foo', 'bind')).toBe(false)
+    expect(h.texts).toEqual([['oc_new', expect.stringMatching(/^❌ 没有接管「foo」：.*没有轮到；请稍后重试$/)]])
+    expect(h.errors).toEqual(['chat-binding: takeover not committed'])
+    release()
+    await busy
+    await actor.enqueue('oc_original', async () => {})
+    // The abandoned takeover never runs later.
+    expect(h.bindings.get('foo')).toBe('oc_original')
+    expect(original.disposed).toBe(false)
+  })
+
   test('in the bound group, or for a name nobody holds, it only answers or binds', async () => {
     const h = harness({ bindings: { foo: 'oc_main' } })
     expect(await h.runtime.admit('oc_main', 'foo', 'bind')).toBe(false)
@@ -379,7 +424,7 @@ describe('daemon wiring for same-name groups', () => {
       bindSessionToChat: 'feishu.bindSessionToChat',
       readChat: 'feishu.readBoundChat',
       tempLeaseChatId: 'name => feishu.listTempSessionLeases().find(lease => lease.sessionName === name)?.chatId ?? null',
-      runExclusive: '(chatId, task) => chatActor.enqueue(chatId, task)',
+      runExclusive: 'runInChat',
       sendText: 'feishu.sendText',
       persistRecovery: '() => sessionRecovery.persist()',
       log: 'log',

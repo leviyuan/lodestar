@@ -12,7 +12,8 @@
  *
  * `bind` 让本群显式接管绑定：别的群仍有该会话名的运行中会话时拒绝（先在那里 kill），btw/fk 为别的群登记的临时会话名
  * 不能接管。接管在原群的串行队列里提交（与原群的消息、卡片操作互斥），退役原群已停止的 Session（旧卡片不能再把它启动），
- * 并在原群留一句说明。提示文案不带 chat_id 或成员 ID，日志只记固定字面量。
+ * 并在原群留一句说明。进原群队列的等待有上限：两个群互相 `bind` 对方的名字时，各自占着本群队列等对方，没有上限就永远卡住。
+ * 提示文案不带 chat_id 或成员 ID，日志只记固定字面量。
  */
 import { feishuErrorDetails, redactMemberIds } from './feishu-errors'
 import { sanitizeSessionName } from './session-name'
@@ -47,7 +48,7 @@ export interface ChatBindingDeps<TSession extends ChatBindingSession> {
   readChat(chatId: string): Promise<BoundChatRead>
   /** btw/fk 建群时为该临时会话名登记的群；没有为 null。 */
   tempLeaseChatId(sessionName: string): string | null
-  /** 与该群的消息、卡片操作串行（daemon 的 chatActor）。 */
+  /** 与该群的消息、卡片操作串行（daemon 的 `runInChat`）；限时内没轮到就抛错，任务不再执行。 */
   runExclusive<T>(chatId: string, task: () => Promise<T>): Promise<T>
   sendText(chatId: string, text: string): Promise<unknown>
   /** 刷新 alive marker。 */
@@ -171,20 +172,26 @@ export function createChatBindingRuntime<TSession extends ChatBindingSession>(
         return `✅ 本群已绑定「${sessionName}」。`
       }
       // 在原群的队列里提交：原群排在前面的消息或卡片操作（例如正在启动会话）先跑完，提交时再核对一次。
-      const outcome = await deps.runExclusive(bound, async () => {
-        if (deps.boundChatIdForSession(sessionName) !== bound) return 'changed' as const
-        if (runningElsewhere(sessionName, chatId)) return 'running' as const
-        deps.bindSessionToChat(sessionName, chatId)
-        // 原群已停止的 Session 退役：它的旧卡片（历史会话、模型面板等）不能再在原群把同一会话启动起来。
-        const previous = deps.registry.get(bound)
-        if (previous && previous.sessionName === sessionName && !previous.isRunning()) {
-          previous.dispose()
-          deps.registry.delete(bound)
-          try { deps.persistRecovery() }
-          catch (error) { deps.logError('chat-binding: recovery marker write failed', error) }
-        }
-        return 'taken' as const
-      })
+      let outcome: 'changed' | 'running' | 'taken'
+      try {
+        outcome = await deps.runExclusive(bound, async () => {
+          if (deps.boundChatIdForSession(sessionName) !== bound) return 'changed' as const
+          if (runningElsewhere(sessionName, chatId)) return 'running' as const
+          deps.bindSessionToChat(sessionName, chatId)
+          // 原群已停止的 Session 退役：它的旧卡片（历史会话、模型面板等）不能再在原群把同一会话启动起来。
+          const previous = deps.registry.get(bound)
+          if (previous && previous.sessionName === sessionName && !previous.isRunning()) {
+            previous.dispose()
+            deps.registry.delete(bound)
+            try { deps.persistRecovery() }
+            catch (error) { deps.logError('chat-binding: recovery marker write failed', error) }
+          }
+          return 'taken' as const
+        })
+      } catch (error) {
+        deps.logError('chat-binding: takeover not committed', error)
+        return `❌ 没有接管「${sessionName}」：${reasonOf(error)}`
+      }
       if (outcome === 'changed') continue
       if (outcome === 'running') return runningText
       deps.log('chat-binding: taken over')

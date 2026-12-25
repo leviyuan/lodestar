@@ -271,7 +271,7 @@ process.on('uncaughtException', e => {
 const sessions = new Map<string, Session>()  // key = chatId
 const agentService = new AgentService()
 const chatActor = new PerKeyActor()
-/** 从别的群进入某群 actor（wt 删除 WT 群与其临时群）的等待上限：持有本群 actor 再等别的群可能成环，超时就放弃、报错重试。 */
+/** 从别的群进入某群 actor（wt 删除 WT 群与其临时群、`bind` 接管）的等待上限：持有本群 actor 再等别的群可能成环，超时就放弃、报错重试。 */
 const CROSS_CHAT_ACTOR_WAIT_MS = 30_000
 const runInChat = <T>(chatId: string, task: () => Promise<T>): Promise<T> =>
   chatActor.enqueueWithin(chatId, task, CROSS_CHAT_ACTOR_WAIT_MS)
@@ -509,7 +509,7 @@ const chatBinding = createChatBindingRuntime<Session>({
   bindSessionToChat: feishu.bindSessionToChat,
   readChat: feishu.readBoundChat,
   tempLeaseChatId: name => feishu.listTempSessionLeases().find(lease => lease.sessionName === name)?.chatId ?? null,
-  runExclusive: (chatId, task) => chatActor.enqueue(chatId, task),
+  runExclusive: runInChat,
   sendText: feishu.sendText,
   persistRecovery: () => sessionRecovery.persist(),
   log,
