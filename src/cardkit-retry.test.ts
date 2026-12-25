@@ -257,9 +257,39 @@ test('repeated ambiguous UUIDs can recover within one minute without duplicate i
   `)
 })
 
-test('a consumed UUID without an uncertain attempt does not authorize a new mutation identity', async () => {
+test('a retry rejected for its sequence is confirmed once more instead of being reported as a lost write', async () => {
   await runIsolated(`
     for (const method of ['POST', 'PUT', 'PATCH']) {
+      const failures = [], applied = []
+      cardkit.recordCardCreated('card', 1, (_code, failure) => failures.push(failure))
+      calls.length = 0; delays.length = 0
+      // The first attempt advances the card but is answered with an internal error. The retry repeats its sequence.
+      let sequence = 0
+      respond = async call => {
+        if (call.body.sequence <= sequence) return Response.json({ code: 300317, msg: 'ErrMsg: sequence number compare failed;' })
+        sequence = call.body.sequence
+        applied.push(call.method)
+        return Response.json(applied.length === 1 ? { code: 300308, msg: 'Server Internal Error' } : { code: 0 })
+      }
+      const landed = method === 'POST'
+        ? await cardkit.addElementChecked('card', element('final result'))
+        : method === 'PUT'
+          ? await cardkit.replaceElementChecked('card', 'tool_19', element('final result'))
+          : await cardkit.patchSettingsChecked('card', { config: { streaming_mode: false } }, failure => failures.push(failure))
+      assert.equal(landed, true)
+      // The inserted element is confirmed by replacing it, never by inserting it again.
+      assert.deepEqual(applied, [method, method === 'POST' ? 'PUT' : method])
+      assert.deepEqual(calls.map(call => call.body.sequence), [1, 1, 2])
+      assert.equal(cardkit.isDeadElement('card', 'tool_19'), false)
+      assert.deepEqual(failures, [])
+      await cardkit.dispose('card')
+    }
+  `)
+})
+
+test('a repeat rejection without an uncertain attempt does not authorize a new mutation identity', async () => {
+  await runIsolated(`
+    for (const rejection of [200770, 300317]) for (const method of ['POST', 'PUT', 'PATCH']) {
       for (const prior of [undefined, 99991400, 230020, 200810, 'http429']) {
         const failures = []
         cardkit.recordCardCreated('card', 1, (_code, failure) => failures.push(failure))
@@ -270,7 +300,7 @@ test('a consumed UUID without an uncertain attempt does not authorize a new muta
               ? new Response('rate limited', { status: 429 })
               : Response.json({ code: prior, msg: 'rate limited' })
           }
-          return Response.json({ code: 200770, msg: 'this UUID has been recently consumed' },
+          return Response.json({ code: rejection, msg: 'this mutation was seen before' },
             { headers: { 'x-tt-logid': 'unproven-consumption' } })
         }
         const landed = method === 'POST'
@@ -283,7 +313,7 @@ test('a consumed UUID without an uncertain attempt does not authorize a new muta
         assert.equal(new Set(calls.map(call => call.raw)).size, 1)
         assert.ok(calls.every(call => call.method === method))
         assert.equal(failures.length, 1)
-        assert.equal(failures[0].code, 200770)
+        assert.equal(failures[0].code, rejection)
         assert.equal(failures[0].logId, 'unproven-consumption')
         assert.equal(cardkit.getElementCount('card'), 1)
         assert.deepEqual(delays, prior === undefined ? [60000] : [3000, 57000])

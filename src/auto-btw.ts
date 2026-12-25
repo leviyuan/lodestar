@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs'
 import { logError } from './log'
 import { AUTO_BTW_FILE } from './paths'
-import { writeJsonStateAtomic } from './state-store'
+import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 
 let enabled: Set<string> | null = null
 
@@ -13,7 +13,10 @@ function names(): Set<string> {
     if (!Array.isArray(raw) || raw.some(name => typeof name !== 'string')) throw new Error('auto btw state format invalid')
     enabled = new Set(raw as string[])
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') logError('auto btw state load failed', error)
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logError('auto btw state load failed', error)
+      keepUnreadableState(AUTO_BTW_FILE, error, '自动 BTW 的开关')
+    }
     enabled = new Set()
   }
   return enabled

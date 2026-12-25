@@ -912,6 +912,10 @@ export class CodexProcess extends EventEmitter {
         this.emit('rate_limits_updated', params.rateLimits)
         return
       }
+      case 'model/rerouted': {
+        this.handleModelRerouted(params)
+        return
+      }
       case 'configWarning':
       case 'warning':
       case 'guardianWarning':
@@ -945,6 +949,19 @@ export class CodexProcess extends EventEmitter {
       logUnhandledAppServerEvent('NOTIFICATION')
     }
     this.emit('raw', { method, params })
+  }
+
+  /** 原生按名字比对请求的模型和上游回报的模型。回报的只是同一模型带日期的快照名（中转站常见）时，不算换了模型。 */
+  private handleModelRerouted(params: any): void {
+    const { fromModel, toModel, reason } = params ?? {}
+    if (typeof fromModel !== 'string' || typeof toModel !== 'string' || !fromModel || !toModel) {
+      logUnhandledAppServerEvent('MODEL_REROUTED_MALFORMED')
+      return
+    }
+    const family = (model: string): string => model.toLowerCase().replace(/-\d{4}-\d{2}-\d{2}$/, '')
+    if (family(fromModel) === family(toModel)) return
+    logDiagnostic('codex-process: upstream answered with another model')
+    this.emit('model_rerouted', { fromModel, toModel, reason: typeof reason === 'string' && reason ? reason : null })
   }
 
   private handleItemStarted(params: any): void {

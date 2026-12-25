@@ -185,6 +185,69 @@ describe('bare Codex account commands', () => {
     expect(logged).not.toHaveBeenCalled()
   })
 
+  test('a new turn on a replaced process does not count the resumed history as its own usage', () => {
+    const s = session()
+    const proc = new Proc() as any; procs.push(proc); s.wireProc(proc)
+    const total = (tokens: number) => ({ total_tokens: tokens, input_tokens: tokens })
+    const turn = (before: number | null, after: number) => {
+      proc.lastTotalUsage = before === null ? null : total(before)
+      proc.emit('turn_started', { turn_id: 't', thread_id: 'shared-thread' })
+      proc.lastTotalUsage = total(after)
+      proc.emit('token_usage', { totalUsage: total(after) })
+      proc.lastResult = { subtype: 'success', is_error: false }
+      proc.emit('result', { subtype: 'success', is_error: false })
+      return (s as any).lastTurnUsage?.input_tokens
+    }
+    expect(turn(null, 1_000)).toBe(1_000)
+    // The next message starts a new process that resumes the thread; it has reported no totals yet.
+    proc.emit('codex_account_changed', { accountId: 'b', previousAccountId: 'default', diagnostics: [] })
+    expect(turn(null, 1_300)).toBeUndefined()
+    expect(turn(1_300, 1_450)).toBe(150)
+  })
+
+  describe('an upstream model reroute', () => {
+    const notice = { fromModel: 'shared-model', toModel: 'gpt-5.2', reason: 'highRiskCyberActivity' }
+    const titles = () => sentCards.map((card: any) => card.header.title.content)
+    function rerouted(proc = new Proc()) {
+      const s = session()
+      procs.push(proc); s.proc = proc; s.wireProc(proc)
+      s.currentTurn = { provider: 'codex', model: 'shared-model', effort: 'high' }
+      return { s, proc }
+    }
+
+    test('shows the answering model in this turn only and alerts once per account and model pair', async () => {
+      const { s, proc } = rerouted()
+      bindProcessCodexAccount(proc, 'default')
+      proc.emit('model_rerouted', notice)
+      await Bun.sleep(0)
+      expect(titles()).toEqual(['⚠️ 安全改道 · 实际由 gpt-5.2 回答'])
+      expect(JSON.stringify(sentCards[0])).toContain('OpenAI 认为账号 Codex·')
+      expect(s.modelLine()).toBe('codex · gpt-5.2/high')
+      // A flagged account is rerouted again on every turn: the footer says so, the group is not told twice.
+      s.currentTurn = null
+      expect(s.modelLine()).toBe('codex · shared-model/high')
+      s.currentTurn = { provider: 'codex', model: 'shared-model', effort: 'high' }
+      proc.emit('model_rerouted', notice)
+      await Bun.sleep(0)
+      expect(s.modelLine()).toBe('codex · gpt-5.2/high')
+      expect(sentCards).toHaveLength(1)
+      // Another account, or another answering model, is news.
+      bindProcessCodexAccount(proc, store.ensure('replacement').id)
+      proc.emit('model_rerouted', notice)
+      proc.emit('model_rerouted', { ...notice, toModel: 'gpt-5.1' })
+      await Bun.sleep(0)
+      expect(titles().slice(1)).toEqual(['⚠️ 安全改道 · 实际由 gpt-5.2 回答', '⚠️ 安全改道 · 实际由 gpt-5.1 回答'])
+    })
+
+    test('an API source without a subscription account is not described as flagged', async () => {
+      const { proc } = rerouted()
+      proc.emit('model_rerouted', notice)
+      await Bun.sleep(0)
+      expect(titles()).toEqual(['⚠️ 实际由 gpt-5.2 回答'])
+      expect(JSON.stringify(sentCards[0])).not.toContain('OpenAI')
+    })
+  })
+
   test('explicit account inspection still explains skipped accounts after a successful selection', async () => {
     const account = store.ensure('备用账号')
     const reason = '周重置时间 MISS 或已过期'

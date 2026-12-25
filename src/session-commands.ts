@@ -76,6 +76,81 @@ async function restartWithStatus(
   }
 }
 
+/** `stop`：打断正在执行的这一轮，并撤掉排在它后面的消息；进程保留。 */
+async function stopCurrentTurn(s: Session, cancelledFiles: boolean): Promise<void> {
+  // Soft barge-out: interrupt the current turn (if any) AND drop
+  // the pending-message count so a stack of type-ahead doesn't
+  // refire after the interrupt. Subprocess stays alive. Note: the
+  // SDK keeps its OWN internal queue of the user-text frames we
+  // already sendText'd — interrupt should also flush that side,
+  // but the daemon can't reach into it directly; in practice the
+  // sendInterrupt() control_request causes the SDK to discard
+  // queued input alongside the in-flight call.
+  // stop 只打断当前回合，真正后台化的工作照常跑完，结束后后端会自己续一轮汇报。
+  const backgroundContinues = s.hasBackgroundedWork()
+  s.clearStaleIdleQueueState('stop')
+  s.clearMultiMsgBuffer('stop command')
+  // 卡片还没落地（openTurnCard 在途）时 stop 同样打断这一轮：开卡方落地后以「🛑 打断」收尾、
+  // 不再提交输入；后端已开始的轮次由 stopOpeningTurn 一并中断。
+  const stoppedOpening = s.stopOpeningTurn()
+  // 开卡失败后无卡续写的恢复轮/⏰ 轮同样是正在执行的 turn：打断它，排在它后面的消息一并取消。
+  const stoppedCardless = !stoppedOpening && s.stopCardlessTurn()
+  const sdkQueued = s.pendingUserMessageCount > 0
+  if (!stoppedOpening && !stoppedCardless && !s.currentTurn && !sdkQueued && s.pendingMidTurnMsgs.length === 0) {
+    if (cancelledFiles) {
+      await s.closeTurnCard('🛑 已取消未完成的文件上传')
+      // 聊天附件收尾时已经说过（附没发出的文件名）就不再重复；只有云空间文件时由这里说。
+      await s.announceFileCancellation()
+      return
+    }
+    const statusCard = await s.openStatusCard('stop', '⚪ 当前没有正在执行的 turn', 'grey')
+    if (statusCard) {
+      await s.closeStatusCard(statusCard, '⚪ 无正在执行的 turn')
+    } else {
+      await feishu.sendText(s.chatId, '⚪ 当前没有正在执行的 turn')
+    }
+    return
+  }
+  // Cancelled queued msgs: remove the OneSecond (no longer waiting)
+  // and stamp a CrossMark (explicit cancelled state, distinct from
+  // a natural release where reactions just disappear). Cancelled
+  // mid-batch msgs get the same treatment.
+  // 用 `seen` Set 去重 —— mid-turn buffer 跟 pendingReactionIds 的
+  // msgId 重叠(onUserMessage 进 buffer 时同时 trackReaction),
+  // 两次 addReaction(CrossMark) 会在飞书侧渲染两个 ❌ (P0-1)。
+  const seen = new Set<string>()
+  for (const [msgId, rid] of [
+    ...s.pendingReactionIds.entries(),
+    ...s.currentBatchReactionIds.entries(),
+  ]) {
+    if (rid) void feishu.deleteReaction(msgId, rid)
+    void feishu.addReaction(msgId, 'CrossMark')
+    seen.add(msgId)
+  }
+  // Mid-turn buffer never reached SDK — cancel those too.
+  for (const msg of s.pendingMidTurnMsgs) {
+    if (msg.msgId && !seen.has(msg.msgId)) void feishu.addReaction(msg.msgId, 'CrossMark')
+  }
+  s.pendingUserMessageCount = 0
+  s.pendingMidTurnMsgs = []
+  s.pendingTurnInputs = []
+  // 后台任务还在跑时留着发送者：它们结束后续跑的那一轮要通知这个人。
+  if (!backgroundContinues) s.lastUserOpenId = ''
+  s.pendingReactionIds = new Map()
+  s.currentBatchReactionIds = new Map()
+  // 开卡窗口里的这一轮交给开卡方收尾，卡片落地即显示「🛑 打断」，与正常打断一致。
+  if (stoppedOpening && !sdkQueued) return
+  // 无卡续写的这一轮已由 stopCardlessTurn 打断；没有卡可写「🛑 打断」，改发一条文字。
+  if (stoppedCardless && !sdkQueued) {
+    await feishu.sendText(s.chatId, '🛑 已打断（这一轮未能建卡，它的输出不再推送）')
+    return
+  }
+  // 这一轮已经结束、只是卡片还没落地：没有可打断的，落地后照常收尾；打断会把暂存的 result 一起丢掉，卡片就没人收了。
+  if (!s.currentTurn && s.openingTurn && !stoppedOpening) return
+  // 主动封口：footer 改成 🛑 打断、停止计时、streaming_mode 翻回 false，否则卡片会僵在运行中状态。
+  await s.interruptTurn()
+}
+
 /** Run a bare-text control command (`hi`, `stop`, `kill`, `restart`, `clear`, `compact`, `model`)
  * plus their two-letter aliases where applicable.
  * Returns true if the command was consumed (don't forward to Codex).
@@ -278,7 +353,6 @@ export async function runCommand(
       return true
     case 'stop': {
       const cancelledFiles = s.cancelFileDeliveries('用户停止了任务')
-      await s.cancelAgentRuns('stop command')
       if (s.proc?.turnRetry?.reason === 'quota') {
         const card = await s.openStatusCard('stop', '🛑 停止额度等待')
         try {
@@ -293,83 +367,16 @@ export async function runCommand(
         }
         return true
       }
-      // Soft barge-out: interrupt the current turn (if any) AND drop
-      // the pending-message count so a stack of type-ahead doesn't
-      // refire after the interrupt. Subprocess stays alive. Note: the
-      // SDK keeps its OWN internal queue of the user-text frames we
-      // already sendText'd — interrupt should also flush that side,
-      // but the daemon can't reach into it directly; in practice the
-      // sendInterrupt() control_request causes the SDK to discard
-      // queued input alongside the in-flight call.
-      // stop 只打断当前回合，真正后台化的工作照常跑完，结束后后端会自己续一轮汇报。
-      const backgroundContinues = s.hasBackgroundedWork()
-      s.clearStaleIdleQueueState('stop')
-      s.clearMultiMsgBuffer('stop command')
-      // 卡片还没落地（openTurnCard 在途）时 stop 同样打断这一轮：开卡方落地后以「🛑 打断」收尾、
-      // 不再提交输入；后端已开始的轮次由 stopOpeningTurn 一并中断。
-      const stoppedOpening = s.stopOpeningTurn()
-      // 开卡失败后无卡续写的恢复轮/⏰ 轮同样是正在执行的 turn：打断它，排在它后面的消息一并取消。
-      const stoppedCardless = !stoppedOpening && s.stopCardlessTurn()
-      const sdkQueued = s.pendingUserMessageCount > 0
-      if (!stoppedOpening && !stoppedCardless && !s.currentTurn && !sdkQueued && s.pendingMidTurnMsgs.length === 0) {
-        if (cancelledFiles) {
-          await s.closeTurnCard('🛑 已取消未完成的文件上传')
-          // 聊天附件收尾时已经说过（附没发出的文件名）就不再重复；只有云空间文件时由这里说。
-          await s.announceFileCancellation()
-          return true
-        }
-        const statusCard = await s.openStatusCard('stop', '⚪ 当前没有正在执行的 turn', 'grey')
-        if (statusCard) {
-          await s.closeStatusCard(statusCard, '⚪ 无正在执行的 turn')
-        } else {
-          await feishu.sendText(s.chatId, '⚪ 当前没有正在执行的 turn')
-        }
-        return true
+      // 先打断主任务，不等委派任务：它们要逐个确认进程退出，可能好几秒，也可能失败，都不能让主任务接着跑。
+      const [stopped, delegated] = await Promise.allSettled([
+        stopCurrentTurn(s, cancelledFiles),
+        s.cancelAgentRuns('stop command'),
+      ])
+      if (delegated.status === 'rejected') {
+        logError('session-commands: delegated run cancellation failed', delegated.reason)
+        await feishu.sendTextRaw(s.chatId, `⚠️ 有委派任务未能确认停止：${messageOf(delegated.reason)}`)
       }
-      // Cancelled queued msgs: remove the OneSecond (no longer waiting)
-      // and stamp a CrossMark (explicit cancelled state, distinct from
-      // a natural release where reactions just disappear). Cancelled
-      // mid-batch msgs get the same treatment.
-      // 用 `seen` Set 去重 —— mid-turn buffer 跟 pendingReactionIds 的
-      // msgId 重叠(onUserMessage 进 buffer 时同时 trackReaction),
-      // 两次 addReaction(CrossMark) 会在飞书侧渲染两个 ❌ (P0-1)。
-      const seen = new Set<string>()
-      for (const [msgId, rid] of [
-        ...s.pendingReactionIds.entries(),
-        ...s.currentBatchReactionIds.entries(),
-      ]) {
-        if (rid) void feishu.deleteReaction(msgId, rid)
-        void feishu.addReaction(msgId, 'CrossMark')
-        seen.add(msgId)
-      }
-      // Mid-turn buffer never reached SDK — cancel those too.
-      for (const msg of s.pendingMidTurnMsgs) {
-        if (msg.msgId && !seen.has(msg.msgId)) void feishu.addReaction(msg.msgId, 'CrossMark')
-      }
-      s.pendingUserMessageCount = 0
-      s.pendingMidTurnMsgs = []
-      s.pendingTurnInputs = []
-      // 后台任务还在跑时留着发送者：它们结束后续跑的那一轮要通知这个人。
-      if (!backgroundContinues) s.lastUserOpenId = ''
-      s.pendingReactionIds = new Map()
-      s.currentBatchReactionIds = new Map()
-      // 开卡窗口里的这一轮交给开卡方收尾，卡片落地即显示「🛑 打断」，与正常打断一致。
-      if (stoppedOpening && !sdkQueued) return true
-      // 无卡续写的这一轮已由 stopCardlessTurn 打断；没有卡可写「🛑 打断」，改发一条文字。
-      if (stoppedCardless && !sdkQueued) {
-        await feishu.sendText(s.chatId, '🛑 已打断（这一轮未能建卡，它的输出不再推送）')
-        return true
-      }
-      // Tag the imminent SDK `result` so the result handler does not
-      // repaint the footer after this stop path already closed the card.
-      // Must be set BEFORE sendInterrupt — the result can land next tick.
-      s.userInterrupted = true
-      s.interrupt()
-      // 主动封口,把 footer 改成 🛑 打断、停止 footer 状态计时、把 streaming_mode
-      // 翻回 false,否则卡片会僵在运行中状态。SDK 的 post-interrupt
-      // result 也会进 closeTurnCard,但 currentTurn 已被这里置空,那条
-      // 路径会 early-return,不会重画 footer。
-      await s.closeTurnCard('🛑 打断')
+      if (stopped.status === 'rejected') throw stopped.reason
       return true
     }
     case 'kill':

@@ -276,6 +276,13 @@ export function getWrittenContentElementIds(cardId: string): string[] {
   return s ? [...s.contentFingerprints.keys()].filter(id => !s.deadElements.has(id)) : []
 }
 
+/** The card already shows exactly this element: its last confirmed write had the same content. */
+export function hasLandedContent(cardId: string, elementId: string, element: object): boolean {
+  const s = cards.get(cardId)
+  return !!s && !s.deadElements.has(elementId)
+    && s.contentFingerprints.get(elementId) === contentFingerprint(neutralizeMarkdownImagesInCard(element))
+}
+
 /** 最新版本未写入或元素已删除；换卡时据此保留尚未显示的内容。 */
 export function isDeadElement(cardId: string, elementId: string): boolean {
   return cards.get(cardId)?.deadElements.has(elementId) ?? false
@@ -374,14 +381,17 @@ async function call(method: string, path: string, body: object, recovery: Feishu
   }, { api: 'cardkit', recovery })
 }
 
-function isUuidConsumedFailure(error: unknown): boolean {
-  return error instanceof FeishuRequestError && (error.code === 200770 || error.code === '200770')
+/** Feishu has seen this mutation before: its UUID is consumed (200770), or its
+ * sequence is no longer newer than the card's (300317, what a retry gets when
+ * the first attempt advanced the card but its acknowledgement was lost). */
+function isRepeatedMutationFailure(error: unknown): boolean {
+  return error instanceof FeishuRequestError && [200770, 300317].includes(Number(error.code))
 }
 
 function isAmbiguousMutationFailure(error: unknown): boolean {
-  // A consumed UUID rejects this attempt; it says nothing about whether the
+  // Being a repeat rejects this attempt; it says nothing about whether the
   // previous attempt actually applied the content.
-  if (isUuidConsumedFailure(error)) return false
+  if (isRepeatedMutationFailure(error)) return false
   if (error instanceof FeishuRequestError) {
     // Rate limits and interaction-in-progress rejections did not commit it. A
     // malformed 2xx acknowledgement, however, cannot prove it was rejected.
@@ -392,9 +402,9 @@ function isAmbiguousMutationFailure(error: unknown): boolean {
 }
 
 /** PUT and settings PATCH assign an absolute state. After an ambiguous attempt
- * followed by a consumed UUID, confirm with a new identity inside the same
- * queue slot and recovery deadline. Each identity needs its own evidence of an
- * uncertain response; a consumed UUID alone never authorizes a new write. */
+ * whose retry is rejected as a repeat, confirm with a new identity inside the
+ * same queue slot and recovery deadline. Each identity needs its own evidence of
+ * an uncertain response; that rejection alone never authorizes a new write. */
 async function callStateMutation(method: 'PUT' | 'PATCH', path: string, body: object, recovery: CardWriteWindow): Promise<void> {
   let confirming = false
   for (;;) {
@@ -406,7 +416,7 @@ async function callStateMutation(method: 'PUT' | 'PATCH', path: string, body: ob
       if (confirming) log('cardkit uncertain write confirmed')
       return
     } catch (error) {
-      if (!uncertain || !isUuidConsumedFailure(error)) throw error
+      if (!uncertain || !isRepeatedMutationFailure(error)) throw error
       if (!await recovery.waitForRetry(`cardkit confirm ${method} ${path}`, error, MUTATION_CONFIRM_DELAY_MS)) throw error
       confirming = true
     }
@@ -425,9 +435,9 @@ function insertionTarget(s: CardState, opts: ElementPlacement): string | undefin
 }
 
 /** A failed POST may already exist remotely. Retry keeps its UUID; only an
- * observed ambiguous attempt followed by Duplicate ID or a consumed UUID
- * authorizes a PUT. Consumed UUID evidence is local to this request; an
- * unsolicited duplicate remains a real validation failure. */
+ * observed ambiguous attempt followed by Duplicate ID or a repeat rejection
+ * authorizes a PUT. Repeat evidence is local to this request; an unsolicited
+ * duplicate remains a real validation failure. */
 async function insertOrReconcile(elementId: string | undefined, element: object, opts: ElementPlacement, recovery: CardWriteWindow): Promise<void> {
   const s = recovery.card
   const { cardId } = s
@@ -449,7 +459,7 @@ async function insertOrReconcile(elementId: string | undefined, element: object,
   } catch (error) {
     const failure = error as CardKitRequestError
     const duplicate = elementId && s.uncertainAdds.has(elementId) && isDuplicateElementFailure(failure?.code, failure)
-    if (!elementId || !(duplicate || (uncertain && isUuidConsumedFailure(error)))) throw error
+    if (!elementId || !(duplicate || (uncertain && isRepeatedMutationFailure(error)))) throw error
     if (!await recovery.waitForRetry(`cardkit reconcile uncertain add ${cardId} element=${elementId}`, error, MUTATION_CONFIRM_DELAY_MS)) throw error
     recovery.reconcilingAdd = true
   }

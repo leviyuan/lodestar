@@ -68,7 +68,7 @@ import { config } from './src/config'
 import { log, logError, logDiagnostic } from './src/log'
 import { startAgentAutoUpdates } from './src/agent-updates'
 import { DEBUG_CTX_FILE, DEBUG_SOCK_FILE, PID_FILE } from './src/paths'
-import { writeJsonStateAtomic } from './src/state-store'
+import { takeUnreadableStateNotices, writeJsonStateAtomic } from './src/state-store'
 import { pruneStaleAttachmentDirs, removeAttachmentDir } from './src/attachments'
 import { scrubLegacyDeliveryReceipts } from './src/file-delivery-runtime'
 import { codexConfigFile, pruneLodestarProjectTrust } from './src/codex-config'
@@ -602,6 +602,8 @@ async function handleMessage(data: any, receivedAt = Date.now()): Promise<void> 
   const sessionName = feishu.sanitizeSessionName(groupName)
   // 改绑与 `bind` 都在建 Session、记活跃时间和执行命令之前：被拒的同名群不建会话、不接走恢复意图。
   if (!await chatBinding.admit(chatId, sessionName, message.message_type === 'text' ? String(contentObjForDebug.text ?? '') : '')) return
+  // 启动时读不出来的状态文件：告诉第一个说话的群，每个文件只说一次。
+  for (const notice of takeUnreadableStateNotices()) void feishu.sendTextRaw(chatId, notice)
   const session = sessionFor(chatId, sessionName)
   try { sessionActivity.recordUserMessage(chatId, createTime, receivedAt) }
   catch (error) {

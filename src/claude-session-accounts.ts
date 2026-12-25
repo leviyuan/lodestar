@@ -13,7 +13,7 @@
 
 import { readFileSync } from 'node:fs'
 import { CLAUDE_SESSION_ACCOUNTS_FILE } from './paths'
-import { writeJsonStateAtomic } from './state-store'
+import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { logError } from './log'
 
 /** Diagnostic metadata is FIFO-bounded so a long-lived project cannot grow it without limit. */
@@ -26,16 +26,16 @@ function load(): Map<string, string> {
   const loaded = new Map<string, string>()
   try {
     const parsed: unknown = JSON.parse(readFileSync(CLAUDE_SESSION_ACCOUNTS_FILE, 'utf8'))
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      for (const [sessionId, accountId] of Object.entries(parsed)) {
-        if (!sessionId || typeof accountId !== 'string' || !accountId) continue
-        loaded.set(sessionId, accountId)
-      }
-    } else {
-      logError('claude session account map load failed', new Error('state must be an object'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('state must be an object')
+    for (const [sessionId, accountId] of Object.entries(parsed)) {
+      if (!sessionId || typeof accountId !== 'string' || !accountId) continue
+      loaded.set(sessionId, accountId)
     }
   } catch (error: any) {
-    if (error?.code !== 'ENOENT') logError('claude session account map load failed', error)
+    if (error?.code !== 'ENOENT') {
+      logError('claude session account map load failed', error)
+      keepUnreadableState(CLAUDE_SESSION_ACCOUNTS_FILE, error)
+    }
   }
   accounts = loaded
   return loaded

@@ -480,3 +480,26 @@ test('a join Feishu parks for approval or rejects as an invalid ID is reported a
     assert.deepEqual(await feishu.ensureWorktreeChatForSession('project[review]', member), { chatId: 'oc_ext_wt', created: false, joined: true })
   `)
 })
+
+test('a group creation that gets no answer says the group may already exist', async () => {
+  await runIsolated(`
+    ${IDS}
+    feishu.client.im.chat.list = async () => ({ code: 0, data: { items: [] } })
+    let calls = 0
+    // The request signal's expiry, then the SDK transport's own.
+    const expiries = [
+      new DOMException('The operation timed out.', 'TimeoutError'),
+      Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' }),
+    ]
+    feishu.client.im.chat.create = async () => { throw expiries[calls++ % 2] }
+    const uncertain = error => {
+      assert.match(error.message, /群可能已经建好/)
+      return true
+    }
+    await assert.rejects(feishu.ensureTempChatForSession('project*0821-1303', member, 'create'), uncertain)
+    await assert.rejects(feishu.ensureTempChatForSession('project*修登录', member, 'reuse'), uncertain)
+    await assert.rejects(feishu.ensureWorktreeChatForSession('project[login]', member), uncertain)
+    // Never repeated by itself: a second request could build a second group.
+    assert.equal(calls, 3)
+  `)
+})

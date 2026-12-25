@@ -52,6 +52,9 @@ import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-ses
 import { LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
 import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-transcript'
 
+/** 空闲进程结束输入后自行退出的等待上限；实测几毫秒，SessionEnd hook 等会更久。 */
+const IDLE_EXIT_GRACE_MS = 1_000
+
 type QueueWaiter<T> = (value: IteratorResult<T>) => void
 
 class AsyncQueue<T> implements AsyncIterableIterator<T> {
@@ -823,8 +826,7 @@ export class ClaudeAgentProcess extends EventEmitter {
         this.sessionLease = acquireClaudeSessionLease({
           historyRoot: join((env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')).normalize('NFC'), 'projects'),
           sessionId: this.nativeSessionId,
-          isActive: () => this.turnActive || this.inputTurnPending || this.nativeTurnPending
-            || this.compactionPending || this.steeringInputs.size > 0,
+          isActive: () => this.isBusy(),
           ...(this.opts.forkSession && this.opts.resumeSessionId ? { sourceSessionId: this.opts.resumeSessionId } : {}),
           ...(this.opts.forkSession && this.opts.resumeSessionAt ? { sourceCheckpointId: this.opts.resumeSessionAt } : {}),
         })
@@ -1022,8 +1024,16 @@ export class ClaudeAgentProcess extends EventEmitter {
     return this.alive
   }
 
+  private isBusy(): boolean {
+    return this.turnActive || this.inputTurnPending || this.nativeTurnPending
+      || this.compactionPending || this.steeringInputs.size > 0
+  }
+
   async kill(timeoutMs = 5000): Promise<void> {
     if (!this.alive) return
+    // SDK close() 立即停止读取，原生退出前的最后一条消息（对话记录没写进磁盘）会丢。空闲时先只结束输入、让它自己退出；
+    // 还没跑过一轮的进程没有新记录，SDK 又会为它的首个 result 保留输入，不等。
+    const drain = this.lastResult.subtype !== null && !this.isBusy()
     this.expectedExit = true
     this.denyPendingPermissions('claude process is stopping')
     // Hard process stop: queued user turns belong to the discarded process
@@ -1033,6 +1043,7 @@ export class ClaudeAgentProcess extends EventEmitter {
       this.finishExit(null, null)
       return
     }
+    if (drain && await this.waitForExit(Math.min(IDLE_EXIT_GRACE_MS, timeoutMs))) return
 
     let closeError: Error | null = null
     try {
@@ -1304,7 +1315,7 @@ export class ClaudeAgentProcess extends EventEmitter {
       }
       this.finishExit(null, null)
     } catch (e) {
-      if (this.expectedExit && this.abortController.signal.aborted) {
+      if (this.expectedExit) {
         this.finishExit(null, null)
         return
       }
@@ -1521,6 +1532,13 @@ export class ClaudeAgentProcess extends EventEmitter {
         return
       case 'permission_denied':
         logDiagnostic('claude-agent-process: permission denied')
+        return
+      case 'session_writes_lost':
+        logDiagnostic('claude-agent-process: native session writes lost')
+        // `global_config` 只是 ~/.claude.json 的改动，与对话内容无关。
+        if (Array.isArray(raw.lost) && raw.lost.includes('transcript')) {
+          this.safeEmit('session_writes_lost', { errorCode: typeof raw.error_code === 'string' ? raw.error_code : null })
+        }
         return
       case 'local_command_output':
         if (typeof raw.content === 'string') this.safeEmit('local_command_output', { text: raw.content })

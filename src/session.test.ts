@@ -2143,9 +2143,8 @@ describe('Session whitespace-only assistant blocks', () => {
       .flatMap(call => JSON.parse(call.body.elements).map((element: any) => element.element_id as string))
     const replaced = written.filter(call => call.method === 'PUT').map(call => call.path.split('/').pop())
     expect(added.filter(id => id.startsWith('assistant_'))).toEqual(['assistant_0'])
-    expect(replaced).toContain('assistant_0')
-    // The second block never created `assistant_1`, so nothing may address it.
-    expect(replaced).not.toContain('assistant_1')
+    // The first block is already shown as it is, and the second never created `assistant_1`: closing writes neither.
+    expect(replaced.filter(id => id!.startsWith('assistant_'))).toEqual([])
     session.dispose()
   })
 })
@@ -5490,6 +5489,92 @@ describe('Session card size capacity', () => {
       }
     })
   }
+
+  test('a tool result returning while an earlier paragraph moves still finishes its panel, and shown text is not written again', async () => {
+    const session = new Session('rotate-tool-window', 'chat_id') as any
+    const oldId = 'card_tool_window_old'
+    const newId = 'card_tool_window_new'
+    const turn = turnState(oldId)
+    turn.provider = 'claude'
+    turn.userOpenId = ''
+    session.proc = new FakeAgentProc('claude', 'window-session')
+    session.currentTurn = turn
+    let migrationStarted!: () => void
+    let releaseMigration!: () => void
+    const started = new Promise<void>(resolve => { migrationStarted = resolve })
+    const gate = new Promise<void>(resolve => { releaseMigration = resolve })
+    cardkit.recordCardCreated(oldId, 1)
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname.replace('/open-apis/cardkit/v1', '')
+      const method = String(init?.method ?? 'GET')
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, path, body })
+      const moving = method === 'POST' && String(body?.elements).includes('rejected paragraph')
+      if (moving && path === `/cards/${newId}/elements`) {
+        migrationStarted()
+        await gate
+      }
+      return Response.json(moving && path === `/cards/${oldId}/elements` ? { code: 300121, msg: 'rejected' }
+        : path === '/cards/id_convert' ? { code: 0, data: { card_id: newId } } : { code: 0, data: {} })
+    }) as typeof fetch
+    try {
+      session.appendAssistant('shown paragraph')
+      session.finalizeCurrentAssistantSegment()
+      session.appendAssistant('rejected paragraph')
+      session.finalizeCurrentAssistantSegment()
+      sessionTools.addTool(session, 'bash-1', 'Bash', { command: '# desc: 跑测试\nbun test' })
+      await cardkit.flush(oldId)
+      session.startMidTurnRotate(turn)
+      await started
+      sessionTools.completeTool(session, 'bash-1', 'all green', false)
+      releaseMigration()
+      await turn.rotating
+      await cardkit.flush(newId)
+      const written = (cardId: string, elementId: string) => calls.filter(call =>
+        call.path === `/cards/${cardId}/elements/${elementId}`
+        || call.path === `/cards/${cardId}/elements` && String(call.body?.elements).includes(`"${elementId}"`))
+      const panel = JSON.stringify(written(newId, 'tool_0').at(-1)?.body)
+      expect(panel).toContain('all green')
+      expect(panel).toContain('✅')
+      // The old card already shows this paragraph: closing the page must not send it once more.
+      expect(written(oldId, 'assistant_0').map(call => call.method)).toEqual(['POST'])
+    } finally {
+      releaseMigration()
+      if (turn.rotating) await turn.rotating
+      session.stopFooterStatus(turn)
+      await cardkit.dispose(oldId)
+      await cardkit.dispose(newId)
+    }
+  })
+
+  test('the file changes kept with a checkpoint cover every card of the turn and leave out failed edits', () => {
+    const session = new Session('rotate-file-writes', 'chat_id') as any
+    session.selectedProvider = 'claude'
+    const proc = new FakeAgentProc('claude', 'writes-session')
+    session.proc = proc
+    session.wireProc(proc)
+    const turn = turnState('card_writes_first')
+    turn.provider = 'claude'
+    turn.userOpenId = ''
+    session.currentTurn = turn
+    const edit = (id: string, path: string, isError = false) => {
+      sessionTools.addTool(session, id, 'Edit', { file_path: path, old_string: 'a', new_string: `new ${id}` })
+      sessionTools.completeTool(session, id, isError ? 'String to replace not found' : 'ok', isError)
+    }
+    edit('e1', '/repo/first-card.ts')
+    edit('e2', '/repo/failed.ts', true)
+    // A page switch starts a new set of tool panels.
+    turn.cardId = 'card_writes_second'
+    turn.toolByUseId = new Map()
+    turn.toolBatches = new Map()
+    edit('e3', '/repo/second-card.ts')
+    proc.emit('result', { is_error: false, checkpoint: { provider: 'claude', kind: 'message', id: 'uuid-1',
+      source: { provider: 'claude', sessionId: 'writes-session', cwd: session.workDir } } })
+    expect(turnAnchorsBySession.get(session.sessionName)!.at(-1)!.writes).toEqual([
+      { tool: 'Edit', path: '/repo/first-card.ts', body: 'new e1' },
+      { tool: 'Edit', path: '/repo/second-card.ts', body: 'new e3' },
+    ])
+  })
 
   for (const provider of ['codex', 'claude'] as const) {
     test(`${provider} preserves live deltas and whitespace while earlier paragraphs migrate`, async () => {
@@ -9808,6 +9893,120 @@ describe('Session lifecycle reliability', () => {
     )).toBe(true)
   })
 
+  describe('the message after an unexpected exit', () => {
+    /** An idle session whose process holds a saved conversation; every spawn records what it was asked to open. */
+    function idleConversation(provider: 'codex' | 'claude' | 'dsh' | 'agy', sessionId = `${provider}-talk`) {
+      const session = new Session(`crash-${provider}`, 'chat_id') as any
+      const proc = new FakeAgentProc(provider, sessionId) as any
+      session.selectedProvider = provider
+      session.selectedTokenSourceId = null
+      Object.defineProperty(session, 'workDir', { value: process.cwd() })
+      session.proc = proc
+      session.wireProc(proc)
+      proc.emit('init', { session_id: sessionId })
+      session.status = 'idle'
+      session.turnCounter = 3
+      turnAnchorsBySession.set(session.sessionName, [{ turn: 3, preview: '上一条' } as any])
+      const launches: any[] = [], started: any[] = []
+      session.spawnAgent = () => {
+        launches.push(session.pendingConversationLaunch)
+        const next = new FakeAgentProc(provider, sessionId) as any
+        started.push(next)
+        return next
+      }
+      const crash = async (from = session.proc) => {
+        from.alive = false
+        from.emit('exit', { code: 1, signal: null, expected: false })
+        await session.lifecycleTail
+      }
+      const saved = { kind: 'resume', source: { provider, sessionId, cwd: process.cwd() } }
+      return { session, proc, launches, started, crash, saved }
+    }
+    const lastText = () => sentTexts.at(-1) ?? ''
+
+    for (const provider of ['codex', 'claude', 'dsh', 'agy'] as const) {
+      test(`${provider}: continues the same conversation`, async () => {
+        const { session, launches, started, crash, saved } = idleConversation(provider)
+        await crash()
+        expect(lastText()).toContain('直接发消息会接着原来的对话继续，要重新开始请发 hi。')
+        await session.onUserMessage('继续', [], 'ou_user', 'om_next')
+        expect(launches).toEqual([saved])
+        expect(started[0].sentTexts).toEqual(['继续'])
+        // Turn numbers and the bk/fk history belong to the conversation that goes on.
+        expect(session.turnCounter).toBe(4)
+        expect(turnAnchorsBySession.get(session.sessionName)).toHaveLength(1)
+        // The replacement process does not replay token totals.
+        expect(session.usageTotalsSeedUnknown).toBe(true)
+        // One crash continues once: after an explicit kill a message opens a new conversation as before.
+        await session.stop('已终止', { announce: false })
+        await session.onUserMessage('新话题', [], 'ou_user', 'om_after_kill')
+        expect(launches).toEqual([saved, null])
+      })
+    }
+
+    test('hi, kill or another source chosen after the crash open a new conversation', async () => {
+      for (const leave of [
+        (session: any) => session.start({ announce: false }),
+        (session: any) => session.stop('已终止', { announce: false }),
+        (session: any) => session.applyModelSelection('claude', 'other-model', null, 'other-source'),
+      ]) {
+        const { session, launches, crash } = idleConversation('claude')
+        await crash()
+        await leave(session)
+        if (session.proc) { await session.stop('已终止', { announce: false }) }
+        launches.length = 0
+        await session.onUserMessage('新话题', [], 'ou_user', 'om_next')
+        expect(launches).toEqual([null])
+      }
+    })
+
+    test('a process that never received a message does not bring back the conversation before it', async () => {
+      const { session, launches, crash } = idleConversation('claude')
+      await session.stop('已终止', { announce: false })
+      await session.start({ announce: false })
+      session.proc.sessionId = null
+      expect(session.lastSessionId).toBe('claude-talk')
+      await crash()
+      expect(lastText()).toEndWith('发消息会开始新对话。')
+      launches.length = 0
+      await session.onUserMessage('新话题', [], 'ou_user', 'om_next')
+      expect(launches).toEqual([null])
+    })
+
+    test('a failed continuation says so and is tried again, never replaced by a new conversation', async () => {
+      const { session, launches, crash, saved } = idleConversation('dsh')
+      await crash()
+      const spawn = session.spawnAgent
+      session.spawnAgent = () => {
+        const next = spawn()
+        next.initialization = Promise.reject(new Error('会话文件读不出来'))
+        next.initialization.catch(() => {})
+        return next
+      }
+      await session.onUserMessage('继续', [], 'ou_user', 'om_first')
+      const footers = calls.filter(call => call.path.endsWith('/elements/footer')).map(call => JSON.stringify(call.body))
+      expect(footers.at(-1)).toContain('会话文件读不出来')
+      expect(footers.at(-1)).toContain('原来的对话没有接上：重发会再试一次，要重新开始请发 hi')
+      session.spawnAgent = spawn
+      await session.onUserMessage('继续', [], 'ou_user', 'om_again')
+      expect(launches).toEqual([saved, saved])
+      expect(session.proc.sentTexts).toEqual(['继续'])
+    })
+
+    test('counts the messages that were still waiting for the Agent', async () => {
+      const { session, crash } = idleConversation('codex')
+      const turn = turnState('card_crash_queue')
+      session.currentTurn = turn
+      cardkit.recordCardCreated(turn.cardId, 1)
+      session.pendingMidTurnMsgs = [
+        { text: '第二条', wireText: '第二条', userOpenId: 'ou_user', msgId: '' },
+        { text: '第三条', wireText: '第三条', userOpenId: 'ou_user', msgId: '' },
+      ]
+      await crash()
+      expect(lastText()).toContain('有 2 条消息还没送给 Agent，请重发。')
+    })
+  })
+
   test('a three-hour turn uses hours in both the final footer and chat-list preview', async () => {
     const session = new Session('long-turn-duration', 'chat_id') as any
     const turn = turnState('card_long_turn_duration')
@@ -12010,7 +12209,7 @@ describe('Session phone notifications', () => {
         proc.emit('exit', { code: 1, signal: null, expected: false })
         await waitUntil(() => sentTexts.length === 1 && urgentPushes.length === Number(waiting))
         expect(sentTexts).toEqual([
-          `⚠️ Claude 异常退出 (code=1, signal=null)。回复任意消息将重新启动。${waiting ? '（probe-idle-crash）' : ''}`,
+          `⚠️ Claude 异常退出 (code=1, signal=null)。发消息会开始新对话。${waiting ? '（probe-idle-crash）' : ''}`,
         ])
         expect(urgentPushes).toEqual(waiting ? [['om_text', ['ou_user']]] : [])
       } finally {
@@ -12694,7 +12893,7 @@ describe('Session with Antigravity CLI', () => {
     proc.emit('exit', { code: 1, signal: null, expected: false, reason })
     await waitUntil(() => sentTexts.some(text => text.includes('authentication required')))
     expect(sentTexts.find(text => text.includes('authentication required')))
-      .toBe(`⚠️ Antigravity 异常退出 (code=1, signal=null)：${reason}。回复任意消息将重新启动。`)
+      .toBe(`⚠️ Antigravity 异常退出 (code=1, signal=null)：${reason}。发消息会开始新对话。`)
     expect(session.status).toBe('stopped')
     session.dispose()
   })

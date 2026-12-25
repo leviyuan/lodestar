@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { basename, dirname } from 'node:path'
 
 const PRIVATE_FILE_MODE = 0o600
 const PRIVATE_EXECUTABLE_MODE = 0o700
@@ -82,6 +82,40 @@ export function writeExecutableFileAtomic(filePath: string, content: string | Ui
   writeFileAtomicWithMode(filePath, content, PRIVATE_EXECUTABLE_MODE)
 }
 
+/** 启动后没能读出来的状态文件 → 原件留底的路径。 */
+const unreadable = new Map<string, string>()
+let unreadableNotices: string[] = []
+
+/**
+ * 状态文件在，却读不出来（没有权限、内容损坏、格式不符）：调用方按空白继续，但内存里的表并不完整，
+ * 直接写回会把原来的记录全部盖掉。登记后，下一次 `writeJsonStateAtomic` 先把原件改名留底。
+ * `holds` 是给用户看的内容名，会生成一条群内说明；省略时只留底、不打扰用户。
+ */
+export function keepUnreadableState(filePath: string, error: unknown, holds?: string): void {
+  if (unreadable.has(filePath)) return
+  const kept = `${filePath}.unreadable-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-')}`
+  unreadable.set(filePath, kept)
+  if (!holds) return
+  // 解析错误的原文可能带着文件里的片段，而看到说明的群不一定与它有关。
+  const reason = error instanceof SyntaxError ? '内容不是合法的 JSON'
+    : (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error))
+  unreadableNotices.push(`⚠️ Lodestar 启动时读不出${holds}（${reason}），先按空白继续。原文件没有丢，会保留为数据目录里的 ${basename(kept)}；修好后换回原名 ${basename(filePath)} 再重启，就能恢复。`)
+}
+
+/** 取走还没告诉用户的说明；每个文件只说一次。 */
+export function takeUnreadableStateNotices(): string[] {
+  const notices = unreadableNotices
+  unreadableNotices = []
+  return notices
+}
+
 export function writeJsonStateAtomic(filePath: string, value: unknown): void {
+  const kept = unreadable.get(filePath)
+  if (kept) {
+    // 留不下原件就不写，由调用方报告保存失败。
+    try { renameSync(filePath, kept) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    unreadable.delete(filePath)
+  }
   writeStateFileAtomic(filePath, JSON.stringify(value, null, 2) + '\n')
 }

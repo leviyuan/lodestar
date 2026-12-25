@@ -12,7 +12,7 @@
 
 import { readFileSync } from 'node:fs'
 import { CLAUDE_TASK_LISTS_FILE } from './paths'
-import { writeJsonStateAtomic } from './state-store'
+import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { logError } from './log'
 import type { TaskBoardEntry, TaskListMirror } from './cards/task-board'
 
@@ -75,19 +75,19 @@ function load(): Map<string, StoredTaskList> {
   const loaded = new Map<string, StoredTaskList>()
   try {
     const parsed: unknown = JSON.parse(readFileSync(CLAUDE_TASK_LISTS_FILE, 'utf8'))
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      let invalid = false
-      for (const [sessionId, raw] of Object.entries(parsed)) {
-        const list = sessionId ? storedList(raw) : null
-        if (list) loaded.set(sessionId, list)
-        else invalid = true
-      }
-      if (invalid) logError('claude task list map entry invalid', new Error('entry skipped'))
-    } else {
-      logError('claude task list map load failed', new Error('state must be an object'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('state must be an object')
+    let invalid = false
+    for (const [sessionId, raw] of Object.entries(parsed)) {
+      const list = sessionId ? storedList(raw) : null
+      if (list) loaded.set(sessionId, list)
+      else invalid = true
     }
+    if (invalid) logError('claude task list map entry invalid', new Error('entry skipped'))
   } catch (error: any) {
-    if (error?.code !== 'ENOENT') logError('claude task list map load failed', error)
+    if (error?.code !== 'ENOENT') {
+      logError('claude task list map load failed', error)
+      keepUnreadableState(CLAUDE_TASK_LISTS_FILE, error)
+    }
   }
   lists = loaded
   return loaded

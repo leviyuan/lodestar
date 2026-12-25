@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { writeExecutableFileAtomic, writeJsonStateAtomic, writeStateFileAtomic } from './state-store'
+import { dirname, join } from 'node:path'
+import {
+  keepUnreadableState, takeUnreadableStateNotices, writeExecutableFileAtomic, writeJsonStateAtomic, writeStateFileAtomic,
+} from './state-store'
 
 const roots: string[] = []
 afterEach(() => {
@@ -52,5 +54,61 @@ describe('atomic state store', () => {
     writeStateFileAtomic(file, 'model = "x"\n', { mode: 0o644 })
     expect(readFileSync(file, 'utf8')).toBe('model = "x"\n')
     if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o644)
+  })
+
+  describe('a state file that exists but cannot be read', () => {
+    const damaged = (content = '{"项目":"oc_1"') => {
+      const file = target('map.json')
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, content)
+      return file
+    }
+    const kept = (file: string) => readdirSync(dirname(file)).filter(name => name.startsWith('map.json.unreadable-'))
+
+    test('is moved aside before the first write and explained once', () => {
+      const file = damaged()
+      keepUnreadableState(file, new SyntaxError('Unexpected token, "other-project oc_1" is not valid JSON'), '各项目绑定的群')
+      // A second load of the same file must not announce or move it again.
+      keepUnreadableState(file, new SyntaxError('Unexpected token, "other-project oc_1" is not valid JSON'), '各项目绑定的群')
+      // Untouched until something has to be saved: a restart may still read it.
+      expect(readFileSync(file, 'utf8')).toBe('{"项目":"oc_1"')
+
+      writeJsonStateAtomic(file, { 新项目: 'oc_2' })
+      writeJsonStateAtomic(file, { 新项目: 'oc_3' })
+      expect(kept(file)).toHaveLength(1)
+      expect(readFileSync(join(dirname(file), kept(file)[0]!), 'utf8')).toBe('{"项目":"oc_1"')
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ 新项目: 'oc_3' })
+
+      const notices = takeUnreadableStateNotices()
+      expect(notices).toHaveLength(1)
+      expect(notices[0]).toContain('读不出各项目绑定的群（内容不是合法的 JSON）')
+      expect(notices[0]).toContain(kept(file)[0]!)
+      expect(notices[0]).not.toContain(dirname(file))
+      expect(takeUnreadableStateNotices()).toEqual([])
+    })
+
+    test('without a user-facing name is kept silently, and one removed meanwhile does not block saving', () => {
+      const silent = damaged(), gone = damaged()
+      keepUnreadableState(silent, new Error('bad shape'))
+      keepUnreadableState(gone, new Error('bad shape'))
+      rmSync(gone)
+      writeJsonStateAtomic(silent, {})
+      writeJsonStateAtomic(gone, {})
+      expect([kept(silent).length, kept(gone).length]).toEqual([1, 0])
+      expect(readFileSync(gone, 'utf8')).toBe('{}\n')
+      expect(takeUnreadableStateNotices()).toEqual([])
+    })
+
+    test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('is never overwritten when it cannot be moved aside', () => {
+      const file = damaged()
+      keepUnreadableState(file, new Error('bad shape'))
+      chmodSync(dirname(file), 0o500)
+      try { expect(() => writeJsonStateAtomic(file, {})).toThrow() }
+      finally { chmodSync(dirname(file), 0o700) }
+      expect(readFileSync(file, 'utf8')).toBe('{"项目":"oc_1"')
+      // The next write still keeps it.
+      writeJsonStateAtomic(file, {})
+      expect(kept(file)).toHaveLength(1)
+    })
   })
 })

@@ -56,6 +56,7 @@ import {
   type AgyReasoningEffort,
   type ClaudeReasoningEffort,
   type ModelRefusalNotice,
+  type ModelReroutedNotice,
 } from './agent-process'
 import { config } from './config'
 import { createAgentProcess } from './agent-launch'
@@ -494,6 +495,8 @@ export class Session {
     inputs: string[]; inputIds: string[]; collecting: boolean; start: () => void
     reactionOwners: Array<{ batch: Array<{ msgId: string }>; reactions: Map<string, string> }>
     events: Array<() => void>
+    /** 本轮的 result 已在换卡期间到达（暂存在 events 里）。 */
+    resultReceived?: boolean
   } | null = null
   /** 下一个 turn 的 user inputs 暂存区。所有 sendUserText 的 wireText 在
    * sendUserText 之前 push 这里;openTurnCard 创建 turn 时一次性取走 + clear。
@@ -1276,6 +1279,8 @@ export class Session {
   private codexQuotaWaitLaunch: Exclude<ConversationLaunch, { kind: 'fresh' }> | null = null
   /** Durable Claude fork intent until first SDK init returns a new session id. */
   private pendingConversationMaterialization: PendingConversationLaunch | null = null
+  /** 异常退出的进程当时承载的对话。下一条普通消息接着它继续；新进程起来、`kill` 或换来源后作废，`hi` 开新对话。 */
+  private crashedSessionId: string | null = null
   /** 最近一个 turn 的用户输入预览(首条文本,recordTurnAnchor 用;openTurnCard 时设)。 */
   private lastTurnUserPreview = ''
   /** A very fast Codex turn can complete before the asynchronous authoritative
@@ -1285,6 +1290,17 @@ export class Session {
     proc: AgentProcess
     anchor: feishu.TurnAnchor
   }> = []
+
+  /** 只认已经保存了恢复点、并且就是这个进程正在承载的对话：刚启动还没收到消息的进程不能把更早的对话接回来，
+   * 运行中已改选别的后端或来源的，与正常结束后一样开新对话。 */
+  private rememberCrashedConversation(proc: AgentProcess): void {
+    const ref = this.lastSessionRef
+    if (!ref || ref.provider !== proc.provider || ref.sessionId !== (proc.sessionId ?? proc.resumedSessionId)
+      || proc.tokenSourceId !== this.selectedTokenSourceId) return
+    this.crashedSessionId = ref.sessionId
+    // 与重启续接一致：所有 Claude 账号都没额度时优先沿用原来的账号。
+    this.claudeResumeAccountId = processClaudeAccount(proc) ?? undefined
+  }
 
   private pendingMaterializationLaunch(): ConversationLaunch | null {
     const pending = this.pendingConversationMaterialization
@@ -1465,6 +1481,7 @@ export class Session {
       throw error
     }
     if (previousConversation) this.pendingConversationMaterialization = null
+    if (previousConversation || nextSourceId !== this.selectedTokenSourceId) this.crashedSessionId = null
     if (provider !== 'codex' || nextSourceId !== 'codex-sub') this.codexQuotaWaitLaunch = null
     this.selectedProvider = provider
     this.selectedTokenSourceId = nextSourceId
@@ -1640,15 +1657,41 @@ export class Session {
         logError('session: model refusal notice update failed', error)
       }
     }
+    await this.sendModelNotice(card, cards.modelRefusalNoticeText(notice), sent => this.rememberRefusalNotice(notice.uuid, sent))
+  }
+
+  /** 发一张模型提醒卡；卡片发不出去时改发同样内容的纯文本。 */
+  private async sendModelNotice(card: object, text: string, onSent?: (messageId: string) => void): Promise<void> {
     let failure: unknown
     const sent = await feishu.sendCard(this.chatId, card, error => { failure = error })
-    if (sent) {
-      this.rememberRefusalNotice(notice.uuid, sent)
-      return
-    }
-    logDiagnostic('session: model refusal notice card failed')
-    await feishu.sendTextRaw(this.chatId,
-      `${cards.modelRefusalNoticeText(notice)}\n（提醒卡发送失败，改发文字：${formatChatFeishuError(failure)}）`)
+    if (sent) return onSent?.(sent)
+    logDiagnostic('session: model notice card failed')
+    await feishu.sendTextRaw(this.chatId, `${text}\n（提醒卡发送失败，改发文字：${formatChatFeishuError(failure)}）`)
+  }
+
+  /** 「对话记录没存下来」的提醒。进程退出时才会有，停止会话要等它发完，否则 daemon 停机会把它截断。 */
+  private writesLostNotice: Promise<unknown> | null = null
+
+  private announceWritesLost(errorCode: string | null): void {
+    const cause = errorCode === 'ENOSPC' ? '磁盘已满' : errorCode === 'EDQUOT' ? '磁盘配额已用完' : `写入磁盘失败（${errorCode ?? '原因 MISS'}）`
+    this.writesLostNotice = feishu.sendTextRaw(this.chatId,
+      `⚠️ ${cause}，Claude Code 有一部分对话记录没存下来，续接后它可能不记得这段内容。请先清理磁盘空间。`)
+      .catch(error => logError('session: lost writes notice failed', error))
+  }
+
+  /** 本进程已提醒过的换模型（账号、请求的模型、实际回答的模型）。 */
+  private readonly announcedReroutes = new Set<string>()
+
+  /** Codex 上游换了模型来回答：本轮 footer 写实际回答的模型，并在群里单独发一张提醒卡。不改 `proc.lastModel`
+   * （会话设置没变，账号额度也按它记账）。账号被标记后每一轮都会这样，同样的情况每个进程只提醒一次。 */
+  private async announceModelReroute(proc: AgentProcess, notice: ModelReroutedNotice): Promise<void> {
+    if (this.currentTurn) this.currentTurn.model = notice.toModel
+    const account = this.accountAssignmentLabel(proc)
+    const key = [account, notice.fromModel, notice.toModel].join('\n')
+    if (this.announcedReroutes.has(key)) return
+    this.announcedReroutes.add(key)
+    const source = { account, flagged: notice.reason === 'highRiskCyberActivity' && boundCodexAccount(proc) !== null }
+    await this.sendModelNotice(cards.modelRerouteNoticeCard(notice, source), cards.modelRerouteNoticeText(notice, source))
   }
 
   /** 原生降级通知 uuid → 已发提醒卡的 message_id，供后续撤回它的通知原地改写；只留最近几条。 */
@@ -1868,6 +1911,8 @@ export class Session {
   }
 
   private attachProc(proc: AgentProcess): void {
+    this.crashedSessionId = null
+    this.announcedReroutes.clear()
     this.submittedSteering.clear()
     this.steeringBoundary?.start()
     this.steeringBoundary = null
@@ -1989,6 +2034,7 @@ export class Session {
   // ── Lifecycle ──────────────────────────────────────────────────────
   private resetFreshConversationState(): void {
     this.daemonRestoreRequired = false
+    this.crashedSessionId = null
     this.codexQuotaWaitLaunch = null
     this.turnCounter = 0
     this.pendingConversationMaterialization = null
@@ -2172,7 +2218,8 @@ export class Session {
       this.resetFreshConversationState()
     }
     this.status = 'starting'
-    report?.(this.withModelAndAccount(`🚀 启动 ${this.backendLabel()}`, null))
+    report?.(this.withModelAndAccount(
+      this.pendingConversationLaunch?.kind === 'resume' ? '🔁 恢复上一会话' : `🚀 启动 ${this.backendLabel()}`, null))
     let proc: AgentProcess
     try {
       proc = this.spawnAgent()
@@ -2491,6 +2538,7 @@ export class Session {
     const announce = !chatGone && (opts.announce ?? true)
     const report = opts.onStatus
     this.daemonRestoreRequired = false
+    this.crashedSessionId = null
     const proc = this.proc
     // Close admission before delegated cancellation can await network/process
     // cleanup. The old main process must not create replacements during it.
@@ -2583,7 +2631,9 @@ export class Session {
     // Feishu/CardKit failure skip finishProcStop: that would leave
     // stoppingProc set without blockedProc and turn later inputs into a black
     // hole whose backend events are deliberately ignored.
-    const cleanupResults = await Promise.allSettled([this.resetBackgroundTasks(chatGone), turnClose, merging])
+    const cleanupResults = await Promise.allSettled([
+      this.resetBackgroundTasks(chatGone), turnClose, merging, this.writesLostNotice,
+    ])
     const cleanupErrors = cleanupResults
       .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       .map(result => result.reason)
@@ -3280,7 +3330,7 @@ export class Session {
       checkpoint,
       preview: redactPersonIdentifiers(this.lastTurnUserPreview.slice(0, 80)),
       ts: Date.now(),
-      writes: this.collectTurnWrites(),
+      writes: this.currentTurn?.fileWrites ?? [],
     }
     this.lastTurnUserPreview = ''
     if (proc.provider === 'codex' && proc.isConversationResumable?.() !== true) {
@@ -3325,16 +3375,6 @@ export class Session {
   private discardPendingCodexTurnAnchors(proc: AgentProcess, _reason: string): void {
     if (proc.provider !== 'codex') return
     this.pendingCodexTurnAnchors = this.pendingCodexTurnAnchors.filter(pending => pending.proc !== proc)
-  }
-
-  private collectTurnWrites(): feishu.TurnWrite[] {
-    const turn = this.currentTurn
-    if (!turn) return []
-    const out: feishu.TurnWrite[] = []
-    for (const t of turn.toolByUseId.values()) {
-      out.push(...cards.writeLogEntriesFromToolInput(t.name, t.input))
-    }
-    return out
   }
 
   worktreeProjectName(): string {
@@ -3641,6 +3681,19 @@ export class Session {
     ].filter(Boolean).join('\n'))
   }
 
+  /** stop 打断已经开卡的这一轮：卡片以「🛑 打断」收尾，后端停下这一轮。后端还欠这一轮的 result 时才置
+   * `userInterrupted`（那条 result 按打断丢弃，不重画已收尾的卡片）；result 已经到了的——卡片还在收尾，或事件
+   * 暂存在追加消息的换卡里、随打断作废——不会再有第二条，置上会把下一轮的 result 吞掉，下一张卡永远收不了尾。
+   * 先摘下卡片再打断：后端可能当场给出 result，那时 `currentTurn` 只会是打断之后新开的一轮。 */
+  interruptTurn(): Promise<void> {
+    const finished = this.status === 'idle' || !!this.steeringBoundary?.resultReceived
+    this.userInterrupted = !finished
+    const closing = this.closeTurnCard('🛑 打断')
+    this.interrupt()
+    if (finished) this.status = 'idle'
+    return closing
+  }
+
   interrupt(): void {
     this.steeringGeneration++
     this.submittedSteering.clear()
@@ -3717,7 +3770,24 @@ export class Session {
   }
 
   private async startColdUserTurn(text: string, wireText: string, userOpenId: string): Promise<void> {
-    if (!this.pendingConversationMaterialization) this.resetFreshConversationState()
+    // 待生成的 Claude 分支有自己的启动意图；否则上一个进程异常退出时接着那段对话，其余情况是新对话。
+    const crashed = !this.pendingConversationMaterialization && this.lastSessionRef?.sessionId === this.crashedSessionId
+      ? this.lastSessionRef : null
+    if (crashed) this.usageTotalsSeedUnknown = true
+    else if (!this.pendingConversationMaterialization) this.resetFreshConversationState()
+    const bootStatus = this.withModelAndAccount(crashed ? '🔁 恢复上一会话' : `🚀 启动 ${this.backendLabel()}`, null)
+    const boot = async (onStatus: (status: string) => void): Promise<boolean> => {
+      this.pendingConversationLaunch = crashed ? { kind: 'resume', source: crashed } : null
+      let ok = false
+      try {
+        ok = await this.startUnlocked({ announce: false, freshConversationStateAlreadyReset: true, onStatus })
+        return ok
+      } finally {
+        this.pendingConversationLaunch = null
+        // 没接上时仍记着原对话：重发会再试一次。
+        if (!ok && crashed) this.crashedSessionId = crashed.sessionId
+      }
+    }
     this.pendingTurnInputs.push(text)
     const openOwner = this.beginTurnOpen()
     try {
@@ -3735,29 +3805,17 @@ export class Session {
         // 消息。卡片已经收尾，启动失败改发文字说明。
         await this.closeTurnCard('🛑 打断', { unsubmitted: true })
         let lastStatus = ''
-        const started = await this.startUnlocked({
-          announce: false,
-          freshConversationStateAlreadyReset: true,
-          onStatus: status => { lastStatus = status },
-        })
+        const started = await boot(status => { lastStatus = status })
         if (!started) await feishu.sendText(this.chatId, lastStatus.startsWith('❌') ? lastStatus : '❌ 启动失败')
         return
       }
-      const bootTimer = this.startFooterTimer(
-        turn.cardId,
-        this.withModelAndAccount(`🚀 启动 ${this.backendLabel()}`, null),
-        status => this.withModel(status),
-      )
-      let lastBootStatus = this.withModelAndAccount(`🚀 启动 ${this.backendLabel()}`, null)
+      const bootTimer = this.startFooterTimer(turn.cardId, bootStatus, status => this.withModel(status))
+      let lastBootStatus = bootStatus
       let ok: boolean
       try {
-        ok = await this.startUnlocked({
-          announce: false,
-          freshConversationStateAlreadyReset: true,
-          onStatus: status => {
-            lastBootStatus = status
-            bootTimer.setStatus(status)
-          },
+        ok = await boot(status => {
+          lastBootStatus = status
+          bootTimer.setStatus(status)
         })
       } finally { bootTimer.stop() }
       await cardkit.flush(turn.cardId)
@@ -3766,7 +3824,9 @@ export class Session {
         this.pendingMidTurnMsgs = []
         this.pendingTurnInputs = []
         this.releaseAllReactions()
-        const close = this.closeTurnCard(lastBootStatus.startsWith('❌') ? lastBootStatus : '❌ 启动失败', { forcePush: true })
+        const failure = lastBootStatus.startsWith('❌') ? lastBootStatus : '❌ 启动失败'
+        const close = this.closeTurnCard(
+          crashed ? `${failure}。原来的对话没有接上：重发会再试一次，要重新开始请发 hi` : failure, { forcePush: true })
         this.lastUserOpenId = ''
         await close
         return
@@ -4553,6 +4613,7 @@ export class Session {
               return
             }
             boundary.events.push(dispatch)
+            if (event === 'result') boundary.resultReceived = true
             // Native user items can span multiple stdio frames. Finish the
             // input run on actual Agent activity, never an elapsed debounce
             // interval, an RPC receipt, or a quota/usage notification.
@@ -4799,6 +4860,9 @@ export class Session {
     on('codex_account_changed', ({ previousAccountId }) => {
       this.pendingAsks.clear()
       this.pendingPermissions.clear()
+      // The replacement process resumes the thread without replaying its token totals. An interrupted task keeps the
+      // baseline it already has (its continuation is a `retry`); a new turn on that process must not count from zero.
+      if (previousAccountId !== null) this.usageTotalsSeedUnknown = true
       // Unused-account diagnostics remain available in explicit account inspection.
       // A cold start that waited for quota opened its 🚀 header at 选号中 and already tried its own redraw;
       // name the account it finally got. Without a wait, startColdUserTurn redraws after sending the input.
@@ -4847,9 +4911,16 @@ export class Session {
       }
       void feishu.sendTextRaw(this.chatId, `⚠️ ${this.backendLabel(p.provider)} 输入处理错误：${error}`)
     })
+    // 原生退出前才报告，这时进程多半正在停止，`on` 会按停止中丢弃，所以直接监听。
+    p.on('session_writes_lost', ({ errorCode }) => this.announceWritesLost(errorCode))
     on('model_refusal', notice => {
       void this.announceModelRefusal(notice).catch(error => {
         logError('session: model refusal notice failed', error)
+      })
+    })
+    on('model_rerouted', notice => {
+      void this.announceModelReroute(p, notice).catch(error => {
+        logError('session: model reroute notice failed', error)
       })
     })
     on('user_input_consumed', ({ inputId }) => this.onSteeringInputConsumed(p, epoch, inputId))
@@ -5044,7 +5115,8 @@ export class Session {
         this.userInterrupted = false
         this.discardOrphanAssistant()
         this.bgResumePending = false
-        this.status = 'idle'
+        // 打断后立即发来的消息可能已经开了新的一轮，那一轮还在跑。
+        this.status = this.currentTurn ? 'working' : 'idle'
         return
       }
       this.settleForegroundTurnSubagents(p.provider, snapshot.result.is_error === true)
@@ -5250,6 +5322,7 @@ export class Session {
       const wasWaitingForWork = !hadOpenTurn && !expected
         && (this.openingTurn || this.bgResumeCardless || this.unclaimedClaudeInit || this.backgroundTasks.some(cards.isAwaitedBgTask))
       const exitRecipient = this.lastUserOpenId
+      const undelivered = this.pendingMidTurnMsgs.length
       if (this.currentTurn) {
         void this.closeTurnCard(terminalSuffix, { forcePush: !expected }).catch(e => {
           logError('session: process-exit current main-card close failed', e)
@@ -5259,6 +5332,8 @@ export class Session {
         .catch(e => {
           logError('session: process-exit main-card close failed', e)
         })
+      if (!expected) this.rememberCrashedConversation(p)
+      const continues = !!(this.crashedSessionId || this.pendingConversationMaterialization)
       this.detachProc(p)
       // 进程死了,残留的孤儿正文再不兜底就永远丢了(非用户主动停止的崩溃
       // 路径;stop/restart 已在 kill 前 null 掉 this.proc,走上面的 stale
@@ -5302,7 +5377,11 @@ export class Session {
         // it marks unexpected is user-visible, including code=0 or SIGTERM;
         // filtering those values hid real upstream shutdowns in the past.
         if (!expected) {
-          const crashText = `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。回复任意消息将重新启动。`
+          const crashText = [
+            `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。`,
+            undelivered ? `有 ${undelivered} 条消息还没送给 Agent，请重发。` : '',
+            continues ? '直接发消息会接着原来的对话继续，要重新开始请发 hi。' : '发消息会开始新对话。',
+          ].join('')
           const crashMsgId = await feishu.sendText(this.chatId,
             wasWaitingForWork ? cards.urgentPreview(this.sessionName, crashText) : crashText)
           if (wasWaitingForWork && crashMsgId) {
@@ -6272,7 +6351,8 @@ export class Session {
           turn.segmentTexts.set(reSegId, fullText)
           // 与主路径共用 checked 原文写入 + 原子公式替换；保留 task board
           // 和其他双后端轮转状态，不在这里复制一套公式事务。
-          await this.addCompletedAssistantSegment(turn, reSegId, fullText)
+          // 只排队、不等写完：swap 到工具搬完必须同步，否则这期间回来的工具结果在新旧两份簿子里都找不到，面板停在 ⏳。
+          void this.addCompletedAssistantSegment(turn, reSegId, fullText)
         }
         // 新卡接手:切卡期间已经写完的那一段先入卡,工具面板排在它后面;之后的段照常定稿。
         this.releaseAssistantHold(turn)
@@ -6325,11 +6405,9 @@ export class Session {
             if (!fullText.trim()) continue
             if (cardkit.isDeadElement(oldCardId, segId)) continue
             if (oldRendered?.has(segId)) continue
-            await cardkit.replaceElement(
-              oldCardId,
-              segId,
-              this.completedAssistantElement(segId, fullText),
-            )
+            const element = this.completedAssistantElement(segId, fullText)
+            if (cardkit.hasLandedContent(oldCardId, segId, element)) continue
+            await cardkit.replaceElement(oldCardId, segId, element)
           }
           const compactNote = turn.contextCompactCount > 0
             ? ` · 🚨 压缩×${turn.contextCompactCount}`
@@ -7422,6 +7500,7 @@ export class Session {
     // describes the conversation card. Admitted uploads keep their turn owner
     // and finish below; stop/restart cancel them through the session registry.
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
+    sessionAsk.dropOpenRequests(this)
     this.currentTurn = null
     if (!opts.unsubmitted) sessionTools.finishTurnTaskList(this, turn.provider)
     else this.taskTouchedBeforeCard = false
@@ -7568,7 +7647,9 @@ export class Session {
         continue
       }
       if (renderedHere?.has(segId)) continue
-      await cardkit.replaceElement(cardId, segId, this.completedAssistantElement(segId, fullText))
+      const element = this.completedAssistantElement(segId, fullText)
+      if (cardkit.hasLandedContent(cardId, segId, element)) continue
+      await cardkit.replaceElement(cardId, segId, element)
     }
     // 续卡发送失败不代表旧卡上的正文失败。只补发未落地的段，避免重复发送已确认的内容。
 

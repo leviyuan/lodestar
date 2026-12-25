@@ -2,7 +2,7 @@
 
 import type { AgentProvider, AgentReasoningEffort, AgentTurnTrigger } from './agent-process'
 import type { ConversationBranchBase, ConversationLaunch, ConversationRouting } from './conversation'
-import type { TurnAnchor } from './feishu'
+import type { TurnAnchor, TurnWrite } from './feishu'
 import type { FileDeliveryHandle } from './file-delivery-types'
 
 export interface TurnState {
@@ -10,7 +10,7 @@ export interface TurnState {
   /** 本轮开卡时实际运行的后端快照。持久模型选择可指向下一轮，不能反过来
    * 改写已经在跑的 turn footer。 */
   provider: AgentProvider
-  /** 原生安全拦截把会话换到降级模型时，改为实际接着回答的模型。 */
+  /** 原生安全拦截把会话换到降级模型、或 Codex 上游换了模型时，改为实际回答的模型。 */
   model: string | null
   effort: AgentReasoningEffort | null
   /** 本轮已提醒过的子 Agent 局部降级（原模型→降级模型），同一对只发一次提醒卡。 */
@@ -48,6 +48,8 @@ export interface TurnState {
   userInputs?: string[]
   userInputAccountLabel?: string
   toolCount: number
+  /** 本轮写成功的文件改动，供 `bk`/`fk` 列出。换卡会清空 `toolByUseId`，所以在结果回来时就记下。 */
+  fileWrites?: TurnWrite[]
   /** `output` / `isError` are filled in by completeTool and kept so
    * card rotation can rebuild unfinished or failed tool panels. */
   toolByUseId: Map<string, {

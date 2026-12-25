@@ -918,6 +918,59 @@ describe('Claude shutdown reliability', () => {
     expect(exits).toEqual([{ code: null, signal: null, expected: true }])
   })
 
+  describe('after a finished turn', () => {
+    /** Reads its input to the end, prints its last lines and exits, like the CLI. */
+    function idleProcess(lastLines: any[], exits = true) {
+      const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
+      const seen: any[] = []
+      let closed!: () => void
+      const closing = new Promise<void>(resolve => { closed = resolve })
+      proc.started = true
+      proc.lastResult = { ...proc.lastResult, subtype: 'success' }
+      proc.query = {
+        close: () => { seen.push('close'); closed() },
+        async *[Symbol.asyncIterator]() {
+          while (!(await proc.input.next()).done) { /* drained */ }
+          if (!exits) await closing
+          yield* lastLines
+        },
+      }
+      proc.on('session_writes_lost', (event: any) => seen.push(event))
+      proc.on('exit', (event: any) => seen.push(event))
+      void proc.readLoop(proc.query)
+      return { proc, seen }
+    }
+    const lost = (kinds: string[]) => ({ type: 'system', subtype: 'session_writes_lost', error_code: 'ENOSPC', lost: kinds,
+      transcript_session_ids: ['native'], uuid: 'lost-1', session_id: 'native' })
+    const exit = { code: null, signal: null, expected: true }
+
+    test('the lines native prints while exiting are still read: a full disk is reported', async () => {
+      const { proc, seen } = idleProcess([lost(['global_config', 'transcript'])])
+      await proc.kill()
+      expect(seen).toEqual([{ errorCode: 'ENOSPC' }, exit])
+    })
+
+    test('lost changes to the global config alone say nothing about the conversation', async () => {
+      const { proc, seen } = idleProcess([lost(['global_config'])])
+      await proc.kill()
+      expect(seen).toEqual([exit])
+    })
+
+    test('a process that does not exit by itself is still closed', async () => {
+      const { proc, seen } = idleProcess([], false)
+      await proc.kill(20)
+      expect(seen).toEqual(['close', exit])
+    })
+
+    test('a running turn is closed at once', async () => {
+      const { proc, seen } = idleProcess([], false)
+      proc.turnActive = true
+      const killed = proc.kill()
+      expect(seen).toEqual(['close'])
+      await killed
+    })
+  })
+
   test('does not fabricate SIGKILL success when SDK close/abort never exits', async () => {
     const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
     const exits: any[] = []

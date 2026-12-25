@@ -285,6 +285,18 @@ describe('full delegated Agent runner', () => {
     }
   })
 
+  test('a model swapped by the upstream is visible in the delegated progress', async () => {
+    const proc = new FakeProcess() as any
+    proc.provider = 'codex'
+    const progress: any[] = []
+    const handle = collectAgentTurn(proc, 'do work', { onProgress: step => progress.push(step) }, () => {})
+    proc.emit('model_rerouted', { fromModel: 'gpt-6.3-astra', toModel: 'gpt-5.2', reason: 'highRiskCyberActivity' })
+    expect(progress).toMatchObject([{ phase: 'info', tool: 'Codex 换了模型', detail: '请求 gpt-6.3-astra，实际由 gpt-5.2 回答' }])
+    proc.emit('result', { is_error: false })
+    await handle.done
+    expect(proc.listenerCount('model_rerouted')).toBe(0)
+  })
+
   test('long-running work completes with its entire output beyond the old truncation threshold', async () => {
     const proc = new FakeProcess() as any
     const now = Date.now()

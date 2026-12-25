@@ -13,7 +13,7 @@ const FORWARDED_EVENTS = ['error', 'conversation_materialized', 'conversation_ma
   'user_input_consumed', 'input_batch_end',
   'token_usage', 'turn_plan_updated', 'plan_delta', 'context_compacted', 'rate_limits_updated',
   'thread_goal_updated', 'thread_goal_cleared', 'assistant_text', 'assistant_block_stop',
-  'tool_use', 'tool_result', 'can_use_tool', 'hook_callback', 'bg_task_started', 'bg_task_progress',
+  'tool_use', 'tool_result', 'can_use_tool', 'hook_callback', 'model_rerouted', 'bg_task_started', 'bg_task_progress',
   'bg_task_updated', 'bg_task_settled', 'subagent_step', 'raw'] as const
 
 const emptyResult = (): CodexResultMeta => ({ cost_usd: null, cost_delta_usd: null, duration_ms: null,
@@ -45,6 +45,10 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
   private retryCount = 0
   private ownRetry: AgentTurnRetry | null = null
   private result: CodexResultMeta | null = null
+  /** 选号或换号没有完成时留下的启动参数：旧进程已停（或从未启动），已有的会话已经落盘。下一条消息据此重新选号、
+   * 续接原会话；一次额度查询失败不能让之后每条消息都报同一个错。 */
+  private relaunch: { launch: ConversationLaunch; preferred?: string | null } | null = null
+  /** 已执行的任务没有落盘、无从续接：之后的消息一律拒绝，不能悄悄换成新会话。 */
   private fault: Error | null = null
   private readonly inputs: Array<{ text: string; files: string[] }> = []
   private lastSession: string | null = null
@@ -98,6 +102,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
 
   sendInitialize(): void {
     if (this.ready) return
+    this.relaunch = { launch: this.opts.launch, preferred: this.opts.preferred }
     this.ready = this.launch(this.opts.launch, this.opts.preferred)
     // The exact transaction is still rejected for Session; workers also need a terminal result.
     void this.ready.catch(error => { if (!this.lifetime.signal.aborted) this.fail(error) })
@@ -189,6 +194,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     this.lifetime.signal.throwIfAborted()
     this.lastSession = child.sessionId
     this.starting = false
+    this.relaunch = null
     this.ownRetry = null
     if (!this.initialized) {
       this.initialized = true
@@ -243,7 +249,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     })
     child.on('exit', event => {
       if (this.inner !== child || this.closed) return
-      if ((this.recovery || this.shutdown) && event.expected) return
+      if ((this.recovery || this.relaunch || this.shutdown) && event.expected) return
       this.lifetime.abort(new Error('Codex 进程退出'))
       this.closed = true
       this.emit('exit', event)
@@ -267,6 +273,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     const launch: ConversationLaunch = resumable
       ? { kind: 'resume', source: { provider: 'codex', sessionId: child.sessionId!, cwd: this.opts.workDir } }
       : this.opts.launch
+    this.relaunch = { launch }
     await child.kill()
     if (child.isAlive()) throw new Error('旧 Codex 进程退出未确认，不能启动下一账号')
     for (const task_id of this.backgroundTasks) this.emit('bg_task_settled', {
@@ -286,9 +293,30 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     this.drainInputs()
   }
 
+  /** 上次选号或换号没有完成（`relaunch`），下一条消息到了：重新来一次，成功后送入这条消息。 */
+  private retryLaunch({ launch, preferred }: NonNullable<typeof this.relaunch>): void {
+    const recovery = Promise.resolve().then(async () => {
+      const previous = this.inner
+      if (previous?.isAlive()) {
+        await previous.kill()
+        if (previous.isAlive()) throw new Error('旧 Codex 进程退出未确认，不能启动下一账号')
+      }
+      this.lifetime.signal.throwIfAborted()
+      await (this.ready = this.launch(launch, preferred))
+      this.lifetime.signal.throwIfAborted()
+      this.recovery = null
+      this.drainInputs()
+    }).catch(error => { if (!this.lifetime.signal.aborted) this.fail(error) })
+      .finally(() => { if (this.recovery === recovery) this.recovery = null })
+    this.recovery = recovery
+    this.notice('重新选择账号')
+  }
+
   private fail(cause: unknown): void {
     const error = cause instanceof Error ? cause : new Error(String(cause))
-    this.fault = error
+    if (!this.relaunch) this.fault = error
+    this.starting = false
+    this.recovery = null
     this.ownRetry = null
     this.inputs.length = 0
     this.result = { ...emptyResult(), is_error: true, subtype: 'codex_account_failed' }
@@ -301,12 +329,13 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
     this.result = null
     this.inputs.push({ text, files: [...files] })
     if (!this.ready) this.sendInitialize()
+    else if (this.relaunch && !this.starting && !this.recovery) this.retryLaunch(this.relaunch)
     if (!this.starting && !this.recovery) this.drainInputs()
   }
   async steerUserText(text: string, files: string[] = [], inputId?: string): Promise<boolean> {
     if (this.fault) throw this.fault
     if (this.closed || this.lifetime.signal.aborted) throw new Error('Codex 进程已关闭')
-    if (this.starting || this.recovery || !this.inner) return false
+    if (this.starting || this.recovery || this.relaunch || !this.inner) return false
     if (!this.inner.steerUserText) throw new Error('Codex 进程未提供追加输入接口')
     return this.inner.steerUserText(text, files, inputId)
   }

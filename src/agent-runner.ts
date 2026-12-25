@@ -1,4 +1,4 @@
-import { AnswerNotRepresentableError, type AgentProcess, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
+import { AnswerNotRepresentableError, type AgentProcess, type AgentReasoningEffort, type AgentTurnRetry, type ModelReroutedNotice } from './agent-process'
 import { assertAgentIdentityIdAllowed, assertAgentSourceAllowed, type AgentIdentity } from './agent-identities'
 import { createAgentProcess } from './agent-launch'
 import { rememberAgentSession } from './agent-session-registry'
@@ -153,6 +153,7 @@ export function collectAgentTurn(
     if (!proc.isAlive()) proc.off('error', onError)
     proc.off('turn_retry', onRetry)
     proc.off('codex_account_changed', onAccount)
+    proc.off('model_rerouted', onRerouted)
     proc.off('result', onResult)
     proc.off('exit', onExit)
   }
@@ -294,6 +295,10 @@ export function collectAgentTurn(
         : `正在重试 #${retry.attempt}`,
     })
   }
+  const onRerouted = (notice: ModelReroutedNotice) => emitProgress({
+    at: new Date().toISOString(), phase: 'info', tool: 'Codex 换了模型',
+    detail: `请求 ${notice.fromModel}，实际由 ${notice.toModel} 回答`,
+  })
   const onResult = (result: { is_error?: boolean; error?: unknown; subtype?: unknown; checkpoint?: unknown }) => {
     const error = result?.is_error
       ? new Error(String(result.error ?? result.subtype ?? proc.lastResult.subtype ?? 'delegated agent failed'))
@@ -316,6 +321,7 @@ export function collectAgentTurn(
   proc.on('error', onError)
   proc.on('turn_retry', onRetry)
   proc.on('codex_account_changed', onAccount)
+  proc.on('model_rerouted', onRerouted)
   proc.on('result', onResult)
   proc.on('exit', onExit)
   try {

@@ -60,6 +60,14 @@ export interface ModelRefusalNotice {
   retracted: string[]
 }
 
+/** Codex `model/rerouted`：这一轮实际由 `toModel` 回答，会话设置的模型不变；原生每轮至多报一次。 */
+export interface ModelReroutedNotice {
+  fromModel: string
+  toModel: string
+  /** 原生给的原因，目前只有 `highRiskCyberActivity`（上游只要回报了别的模型名就这么写，中转站也一样）。 */
+  reason: string | null
+}
+
 /** A Codex retry keeps the logical task open while waiting or reconnecting. */
 export interface AgentTurnRetry {
   phase: 'waiting' | 'retrying'
@@ -228,6 +236,10 @@ export type AgentProcessEventMap = {
   thinking_progress: { estimatedTokens: number }
   /** Claude only：安全分类器拦截了一次回复（见 ModelRefusalNotice）。 */
   model_refusal: ModelRefusalNotice
+  /** Claude only：磁盘写满或配额用完，有对话记录没存下来，续接后会缺这一段。原生在退出前才报告。 */
+  session_writes_lost: { errorCode: string | null }
+  /** Codex only：上游换了模型来回答这一轮（见 ModelReroutedNotice）。 */
+  model_rerouted: ModelReroutedNotice
   /** Selection succeeded; diagnostics describe unused accounts and are for logs, not proactive alerts. */
   codex_account_changed: { accountId: string; previousAccountId: string | null; diagnostics: string[] }
   token_usage: TokenUsageUpdated

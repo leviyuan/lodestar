@@ -70,6 +70,31 @@ test('SDK diagnostics preserve header request IDs and HTTP response messages', a
   `)
 })
 
+test('an SDK request outside a recovery window gives up instead of waiting forever for an answer', async () => {
+  await runIsolated(`
+    const { createServer } = await import('node:http')
+    // Accepts the request and never answers, as a half-open connection does.
+    const server = createServer(() => {})
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    globalThis.setTimeout = originalSetTimeout
+    const originalTimeout = AbortSignal.timeout
+    const limits = []
+    // Shorten only the clock: the limit asked for is checked below.
+    AbortSignal.timeout = ms => { limits.push(ms); return originalTimeout.call(AbortSignal, 50) }
+    try {
+      await assert.rejects(
+        feishu.client.httpInstance.get('http://127.0.0.1:' + server.address().port + '/im/v1/chats'),
+        error => error.name === 'TimeoutError',
+      )
+      assert.deepEqual(limits, [15000])
+    } finally {
+      AbortSignal.timeout = originalTimeout
+      server.closeAllConnections()
+      server.close()
+    }
+  `)
+})
+
 test('send and upload failure callbacks expose the final Feishu message and log ID', async () => {
   await runIsolated(`
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')

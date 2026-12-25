@@ -48,7 +48,7 @@ import { setAutoBtw } from './auto-btw'
 import { sync as spawnSync } from 'cross-spawn'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { scrubAgentHostEnv } from './agent-env'
-import { writeJsonStateAtomic } from './state-store'
+import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
 import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
 import { CARD_JSON_MAX_BYTES, neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
@@ -111,7 +111,9 @@ export function loadTempSessionLeases(): void {
       })
     }
   } catch (error: any) {
-    if (error?.code !== 'ENOENT') logError('feishu temporary-session leases load failed', error)
+    if (error?.code === 'ENOENT') return
+    logError('feishu temporary-session leases load failed', error)
+    keepUnreadableState(TEMP_SESSION_LEASES_FILE, error, '临时群登记')
   }
 }
 
@@ -176,14 +178,16 @@ const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: 
     await waitForMessageSlot(chatId, recovery)
     cancel?.throwIfAborted()
   }
-  const timeout = recovery?.timeoutMs(RAW_FETCH_TIMEOUT_MS)
-  const signal = timeout === undefined ? undefined : AbortSignal.timeout(timeout)
+  // Axios itself never gives up on a connection that stays open without an answer, and callers outside a
+  // recovery window hold their chat's queue meanwhile. A window only shortens the limit to the time left.
+  const timeout = recovery ? recovery.timeoutMs(RAW_FETCH_TIMEOUT_MS) : RAW_FETCH_TIMEOUT_MS
+  const signal = AbortSignal.timeout(timeout)
   try {
     // Use the original transport so the SDK's default options and request
     // interceptors (including its User-Agent) remain unchanged.
     const response = await lark.defaultHttpInstance.request({
       ...options,
-      ...(timeout === undefined ? {} : { timeout, signal }),
+      timeout, signal,
       $return_headers: true,
     } as any) as any
     const details = feishuErrorDetails({ data: response.data, headers: response.headers })
@@ -202,7 +206,7 @@ const sdkRequest: SdkHttp['request'] = async <T = any, R = T, D = any>(options: 
     }
     return ((options as any).$return_headers ? response : response.data) as R
   } catch (error) {
-    if (signal?.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
+    if (signal.aborted && signal.reason?.name === 'TimeoutError') throw signal.reason
     // Preserve the SDK/Axios object, including permission scopes and retry data.
     if (error instanceof Error) {
       const details = feishuErrorDetails(error)
@@ -343,11 +347,14 @@ export const preferredChatForSession = new Map<string, string>()
 export function loadSessionChatMap(): void {
   try {
     const obj = JSON.parse(readFileSync(SESSION_CHAT_MAP_FILE, 'utf8'))
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('chat map must contain an object')
     for (const [name, id] of Object.entries(obj)) {
       if (typeof id === 'string') preferredChatForSession.set(name, id)
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu chat bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu chat bindings load failed', e)
+    keepUnreadableState(SESSION_CHAT_MAP_FILE, e, '各项目绑定的群')
   }
 }
 
@@ -461,7 +468,9 @@ export function loadSessionResumeMap(): void {
       }
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu resume bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu resume bindings load failed', e)
+    keepUnreadableState(SESSION_RESUME_MAP_FILE, e, '各群上次对话的位置')
   }
 }
 
@@ -818,7 +827,9 @@ export function loadSessionTurnsMap(): void {
     if (scrubbed) saveSessionTurnsMapChecked()
   } catch (e: any) {
     // ENOENT(首次启动无文件)静默;其他(JSON 损坏等)要暴露,符合 no-fallbacks。
-    if (e?.code !== 'ENOENT') logError('feishu turn anchors load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu turn anchors load failed', e)
+    keepUnreadableState(SESSION_TURNS_MAP_FILE, e, ' fk、bk 用的历史轮次')
   }
 }
 
@@ -961,6 +972,7 @@ const selectedModelByName = new Map<string, SessionModelSelection>()
 export function loadSessionModelMap(): void {
   try {
     const obj = JSON.parse(readFileSync(SESSION_MODEL_MAP_FILE, 'utf8'))
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('model map must contain an object')
     for (const [name, selection] of Object.entries(obj)) {
       if (typeof selection === 'string' && selection.trim()) {
         selectedModelByName.set(name, {
@@ -999,7 +1011,9 @@ export function loadSessionModelMap(): void {
       })
     }
   } catch (e: any) {
-    if (e?.code !== 'ENOENT') logError('feishu model bindings load failed', e)
+    if (e?.code === 'ENOENT') return
+    logError('feishu model bindings load failed', e)
+    keepUnreadableState(SESSION_MODEL_MAP_FILE, e, '各群选用的模型和账号')
   }
 }
 
@@ -1325,6 +1339,23 @@ function chatCreateData(sessionName: string, userOpenId: string, ownerOpenId?: s
   }
 }
 
+/** 发出建群请求，返回新群 ID。超时不等于没建成：飞书可能已经处理，只是应答没有回来，如实告诉用户。 */
+async function requestChatCreate(sessionName: string, userOpenId: string, ownerOpenId?: string): Promise<string> {
+  const res = await client.im.chat.create({
+    params: { user_id_type: 'open_id', uuid: randomUUID() },
+    data: chatCreateData(sessionName, userOpenId, ownerOpenId),
+  }).catch((error: unknown) => {
+    // The request signal and Axios both time the same limit; either may fire first.
+    const { name, code } = error as { name?: unknown; code?: unknown }
+    if (name !== 'TimeoutError' && code !== 'ECONNABORTED') throw error
+    throw new Error('飞书没有及时回应建群请求，群可能已经建好；请先看看飞书里有没有这个群，没有再重试', { cause: error })
+  })
+  if (res.code && res.code !== 0) throw sdkApiError('feishu chat.create', res)
+  const chatId = res.data?.chat_id
+  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  return chatId
+}
+
 const TEMP_OWNER_REQUIREMENT = '外部联系人新建的群须由本企业成员当群主'
 const TEMP_OWNER_REMEDY = '请把当前群转让给本企业成员后重试，或由本企业成员发起。'
 
@@ -1396,15 +1427,7 @@ export async function ensureChatForSession(
   // 这里只会建一个仅含外部用户的内部群——与本意相反，宁可报错让用户重试。
   if (joinOnly) throw new Error(`同名群已不存在，请重试：${sessionName}`)
 
-  const res = await client.im.chat.create({
-    params: { user_id_type: 'open_id', uuid: randomUUID() },
-    data: chatCreateData(sessionName, userOpenId, ownerOpenId),
-  })
-  if (res.code && res.code !== 0) {
-    throw sdkApiError('feishu chat.create', res)
-  }
-  const chatId = res.data?.chat_id
-  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  const chatId = await requestChatCreate(sessionName, userOpenId, ownerOpenId)
   chatNameCache.set(chatId, sessionName)
   bindSessionToChat(sessionName, chatId)
   return { chatId, created: true, joined: true }
@@ -1424,18 +1447,7 @@ export async function createTempChatForSession(
   const existing = await findNormalChatIdByName(sessionName)
   if (existing) throw new Error(`temporary group name already exists: ${sessionName}`)
   const hint = externalGroupHint(userOpenId, ownerOpenId, null, externalRequester)
-  const res = await withTempChatErrors(hint, async () => {
-    const res = await client.im.chat.create({
-      params: { user_id_type: 'open_id', uuid: randomUUID() },
-      data: chatCreateData(sessionName, userOpenId, ownerOpenId),
-    })
-    if (res.code && res.code !== 0) {
-      throw sdkApiError('feishu chat.create', res)
-    }
-    return res
-  })
-  const chatId = res.data?.chat_id
-  if (!chatId) throw new Error('feishu chat.create returned no chat_id')
+  const chatId = await withTempChatErrors(hint, () => requestChatCreate(sessionName, userOpenId, ownerOpenId))
   chatNameCache.set(chatId, sessionName)
   bindSessionToChat(sessionName, chatId)
   return { chatId, created: true, joined: true }

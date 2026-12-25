@@ -56,7 +56,7 @@ test('lastUserMessageSender reads the newest human message from the real chat ta
   expect(code, stderr).toBe(0)
 })
 
-// Spec: at most 5 pages, all inside one shared 20-second read window (src/AGENTS.md).
+// Spec: at most 5 pages, all inside one shared 20-second read window (src/guides/session.md).
 test('lastUserMessageSender stops after five pages and keeps every page inside one 20-second window', async () => {
   const proc = Bun.spawn([process.execPath, '--eval', `
     import assert from 'node:assert/strict'

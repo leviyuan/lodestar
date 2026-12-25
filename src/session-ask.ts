@@ -105,6 +105,14 @@ export function cancelAsk(s: Session, toolUseId: string, reason: string): void {
   refreshPendingAsks(s)
 }
 
+/** 这一轮结束（打断、出错、进程退出）时，没答完的提问和没批的审批都作废：提问留着，下一条群消息会被当成它的答案吃掉。
+ * 从最后一题往前收：先撤排队的题，当前这题撤掉时就不会再去显示、推送下一题。 */
+export function dropOpenRequests(s: Session): void {
+  for (const toolUseId of [...s.pendingAsks.keys()].reverse()) cancelAsk(s, toolUseId, '本轮已结束')
+  s.pendingPermissions.clear()
+  if (s.status === 'awaiting_permission') s.status = 'working'
+}
+
 /** Funnel an arbitrary chat message into the *current* question
  * of the oldest pending ask as a `customText` answer. Multi-
  * question semantics: from the user's perspective, the chat

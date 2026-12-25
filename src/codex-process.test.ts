@@ -2018,6 +2018,34 @@ describe('codex rollout incremental reader', () => {
   })
 })
 
+describe('Codex upstream model reroute', () => {
+  function rerouted(params: Record<string, unknown>) {
+    const { proc, events } = makeCodexProtocolHarness()
+    proc.sessionId = 'thread'
+    proc.lastModel = 'gpt-6.3-astra'
+    proc.handleNotification('model/rerouted', { threadId: 'thread', turnId: 'turn', reason: 'highRiskCyberActivity', ...params })
+    // The session keeps its configured model, and account quota is booked under it.
+    expect(proc.lastModel).toBe('gpt-6.3-astra')
+    return events
+  }
+
+  test('another answering model is reported with both names and the native reason', () => {
+    expect(rerouted({ fromModel: 'gpt-6.3-astra', toModel: 'gpt-5.2' })).toEqual([
+      ['model_rerouted', { fromModel: 'gpt-6.3-astra', toModel: 'gpt-5.2', reason: 'highRiskCyberActivity' }],
+    ])
+  })
+
+  // Native compares the names literally: a relay that answers with the dated snapshot name triggers it on every turn.
+  test.each([
+    ['a dated snapshot of the same model', { fromModel: 'gpt-6.3-astra', toModel: 'gpt-6.3-astra-2026-11-20' }],
+    ['the alias of a dated model', { fromModel: 'gpt-6.3-astra-2026-11-20', toModel: 'GPT-6.3-astra' }],
+    ['a subagent thread', { threadId: 'child', fromModel: 'gpt-6.3-astra', toModel: 'gpt-5.2' }],
+    ['a notification without the answering model', { fromModel: 'gpt-6.3-astra' }],
+  ])('%s is not reported', (_label, params) => {
+    expect(rerouted(params)).toEqual([])
+  })
+})
+
 describe('codex process compaction notifications', () => {
   test('detects explicit thread compaction notifications', () => {
     const notice = contextCompactionNoticeFromNotification('thread/compacted', {

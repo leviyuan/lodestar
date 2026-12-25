@@ -349,6 +349,9 @@ export function completeTool(s: Session, toolUseId: string, content: any, isErro
     meta.input = { ...meta.input, ...Object.fromEntries(Object.entries(finalInput).filter(([, value]) => value !== undefined)) }
   }
   const output = toolResultText(content)
+  if (!isError && meta.output === undefined) {
+    (s.currentTurn.fileWrites ??= []).push(...cards.writeLogEntriesFromToolInput(meta.name, meta.input))
+  }
   // Stash on the meta so rotation can rebuild unfinished or failed
   // panels after this result lands.
   meta.output = output
