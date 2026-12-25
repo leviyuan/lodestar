@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { publishVerifiedPackage, readNpmPackageLifecycle } from './publish-verified-package.mjs'
@@ -176,4 +176,20 @@ test('lifecycle timeout and malformed responses are reported without leaking req
     fetch: async () => { throw new Error('Bearer synthetic-token') } })).rejects.toThrow('网络或重定向错误')
   await expect(readNpmPackageLifecycle('@leviyuan/lodestar', '1.2.3', { token: 'synthetic-token',
     fetch: async () => new Response('private-response-body') })).rejects.toThrow('不是有效 JSON')
+})
+
+test('publishing waits for every check, and the resume workflow looks for exactly those jobs and steps', () => {
+  interface Job { name: string; needs?: string[]; strategy?: { matrix: { include: Array<{ order: string }> } }; steps: Array<{ id?: string; name: string; with?: { script?: string } }> }
+  const jobs = (file: string) => (Bun.YAML.parse(readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), 'utf8')) as { jobs: Record<string, Job> }).jobs
+  const { publish, ...checks } = jobs('release.yml')
+  expect(publish!.needs!.sort()).toEqual(Object.keys(checks).sort())
+  const steps = new Map<string, string[]>()
+  for (const job of Object.values(checks)) {
+    const names = job.strategy?.matrix.include.map(({ order }) => job.name.replace('${{ matrix.order }}', order)) ?? [job.name]
+    for (const name of names) steps.set(name, job.steps.map(step => step.name))
+  }
+  const script = jobs('resume-release.yml').publish!.steps.find(step => step.id === 'verified')!.with!.script!
+  const evidence = JSON.parse(/const evidence = (\{[^;]*\});/.exec(script)![1]!) as Record<string, string[]>
+  expect(Object.keys(evidence).sort()).toEqual([...steps.keys()].sort())
+  for (const [name, required] of Object.entries(evidence)) expect(steps.get(name)).toEqual(expect.arrayContaining(required))
 })

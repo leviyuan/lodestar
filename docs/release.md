@@ -10,7 +10,7 @@
 4. 打并推送标签：`git tag v0.21.31 && git push github v0.21.31`。标签必须与 `version` 一致，且指向要发布的提交（工作流会校验）。
 5. 触发工作流：`gh workflow run release.yml -f tag=v0.21.31`。
 6. 等待结果：`gh run watch`，或 `gh run list --workflow=release.yml --limit 1`。
-   工作流依次做：校验标签/版本 → 探测两个仓库身份 → 安装锁定依赖并检查安全依赖声明 → `bun run ci` → `npm pack` → tarball 验收（`test-codex-plugin-upgrade`、`npm audit --omit=dev`、`check-installed-package`）→ 上传制品 → 发布 npm → 发布 GitHub Packages。
+   三个作业同时开始：两遍测试（默认顺序、固定乱序）各用一台机器；「验收发布包」依次校验标签/版本 → 探测两个仓库身份 → 安装锁定依赖并检查安全依赖声明 → 生产依赖审计、类型检查、构建 → `npm pack` → tarball 验收（`test-codex-plugin-upgrade`、`npm audit --omit=dev`、`check-installed-package`）→ 上传制品。三个都通过后，「发布两个包仓库」下载同一份制品，按验收清单核对哈希，再发布 npm 与 GitHub Packages。npm 接受上传后常要几分钟才能查到，作业会一直等到远端哈希一致。
 7. 发布成功后建 GitHub Release（中文撰写，简洁直接）：
 
    ```bash
@@ -34,6 +34,6 @@
 
 - 本机 npm 是 12.x，`npm pack` 会因 `bundleDependencies`（`mathjax-full`）与 `overrides`（含 `@xmldom/xmldom`）冲突报 `EBUNDLEOVERRIDE`。发布包由工作流的 Node 22 环境生成；需要本地验收制品时才用 `npx npm@11.6.2 pack --json`，不要改 `package.json` 去绕开；其余验收步骤（`test-codex-plugin-upgrade.ts`、`check-installed-package.ts`）可直接用 npm 12 运行。
 - 本机没有 `NODE_AUTH_TOKEN`，`gh` 的 OAuth 令牌也没有 `write:packages` 权限；本地 `npm publish` 和 `npm view --registry=https://npm.pkg.github.com` 都会 401，这不代表发布流程有问题。
-- 发布中断但制品已验收时，用 `续发已验收版本`（`resume-release.yml`）传 `tag`、`run_id`、`attempt` 复用已验收制品，不重新打包；同一版本续发只核对远端完整性。
+- 只有「发布两个包仓库」失败时，`gh run rerun <run-id> --failed` 会用同一份制品重发，不重跑测试和打包。发布脚本本身要改时，改好推送 `main`，再用 `续发已验收版本`（`resume-release.yml`）传 `tag`、`run_id`、`attempt` 复用已验收制品；它按作业名和步骤名核对原运行的验收证据，改 `release.yml` 里的名字要一起改。同一版本续发只核对远端完整性。
 - `src/pid-guard.test.ts` 的 Linux 专用用例曾因进程刚 exec 时 `/proc/<pid>/cmdline` 短暂为空而偶发失败（报「命令行为空」）。守卫现在会重读空命令行，并把僵尸进程与内核线程视为不存在。若仍遇到这一条失败，确认日志只有它后 `gh run rerun <run-id> --failed` 重跑即可，不要为此改版本或移动已推送的 tag。
 - `scripts/publish-verified-package.mjs` 只接受 `npm pack --json` 生成的清单（含 `name`、`version`、`filename`、`integrity`），并在 `NODE_AUTH_TOKEN` 缺失时直接拒绝发布。

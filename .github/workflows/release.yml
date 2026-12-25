@@ -15,11 +15,47 @@ concurrency:
   group: lodestar-release-${{ inputs.tag }}
   cancel-in-progress: false
 
+# 续发工作流（resume-release.yml）按这里的作业名和步骤名核对验收证据，改名要一起改。
 jobs:
-  publish:
-    name: 验收并发布两个包仓库
+  # 两种顺序各在自己的机器上完整跑一遍，与打包验收同时进行；全部通过才发布。
+  tests:
+    name: 测试（${{ matrix.order }}）
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - order: 默认顺序
+            script: test
+          - order: 固定乱序
+            script: test:randomized
+    steps:
+      - name: 检出指定版本
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: 配置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: 配置 Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - name: 安装锁定的开发依赖
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: 测试
+        run: bun run ${{ matrix.script }}
+
+  package:
+    name: 验收发布包
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      manifest: ${{ steps.pack.outputs.manifest }}
     steps:
       - name: 检出指定版本
         uses: actions/checkout@v4
@@ -70,9 +106,13 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts
       - name: 检查安全依赖声明
         run: bun scripts/sync-security-deps.ts --check
-      - name: 执行发布前完整检查
-        run: bun run ci
+      - name: 审计、类型检查与构建
+        run: |
+          bun run audit:production
+          bun run typecheck
+          bun run build
       - name: 打包并验收实际安装结果
+        id: pack
         run: |
           # desc: 打包并验证安装审计与插件缓存自动升级修复
           mkdir -p "$RUNNER_TEMP/lodestar-release/pack" "$RUNNER_TEMP/lodestar-release/install"
@@ -81,12 +121,42 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/lodestar-release/install" --ignore-scripts --no-fund --no-audit "$RUNNER_TEMP"/lodestar-release/pack/*.tgz
           npm audit --prefix "$RUNNER_TEMP/lodestar-release/install" --omit=dev
           bun scripts/check-installed-package.ts "$RUNNER_TEMP/lodestar-release/install"
+          manifest="$(jq -c 'map({name, version, filename, integrity})' "$RUNNER_TEMP/lodestar-release/pack.json")"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
       - name: 保存已验收的发布包
+        id: artifact
         uses: actions/upload-artifact@v4
         with:
           name: lodestar-${{ inputs.tag }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/lodestar-release/pack/*.tgz
           if-no-files-found: error
+
+  publish:
+    name: 发布两个包仓库
+    needs: [tests, package]
+    runs-on: ubuntu-latest
+    # 每个仓库最多等 15 分钟确认完整性。
+    timeout-minutes: 40
+    steps:
+      - name: 检出指定版本
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: 配置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.2
+      - name: 下载已验收的发布包
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/lodestar-release/pack
+      - name: 取得验收清单
+        env:
+          MANIFEST: ${{ needs.package.outputs.manifest }}
+        run: printf '%s\n' "$MANIFEST" > "$RUNNER_TEMP/lodestar-release/pack.json"
       - name: 发布 npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
