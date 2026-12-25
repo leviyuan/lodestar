@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { scrubAgentHostEnv } from './agent-env'
 import type { RelayConfig } from './config'
+import { terminateProcessTree } from './process-tree'
 import type { UsageSnapshotUnified, UsageWindowUnified } from './token-source'
 import { boundedRetryAfterMs } from './usage-cache'
 
@@ -81,11 +82,14 @@ export async function readRelayUsage(siteId: string, cfg: RelayConfig, protocol:
   return new Promise<UsageSnapshotUnified>((resolve) => {
     let stdout = '', stderr = '', settled = false
     // Like Agent processes, the script never sees the daemon's own secrets and state paths.
-    const child = spawn(script, [], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'], shell: false,
+    // Its own process group (Windows: taskkill /T): what the script started, such as a hanging curl, is stopped with it.
+    const child = spawn(script, [], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32',
       env: scrubAgentHostEnv({ ...process.env, LODESTAR_RELAY_USAGE: '1' }) })
     const finish = (value: UsageSnapshotUnified) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
     const stop = (reason: string) => {
-      child.kill('SIGTERM')
+      if (!terminateProcessTree(child, 'SIGTERM')) {
+        try { process.kill(-child.pid!, 'SIGTERM') } catch { child.kill('SIGTERM') }
+      }
       // A grandchild that inherited the pipes can outlive the script; release our ends now.
       child.stdout.destroy(); child.stderr.destroy()
       stdout = ''

@@ -6,6 +6,7 @@ import { fetchRelayModels, relayApiRoot, type RelayModelRecord, type RelayProtoc
 import { readRelayUsage } from './relay-usage-script'
 import { declaredDshCatalog, queryDshRuntime } from './dsh-runtime'
 import { scrubAnthropicEnv, scrubDshEnv, type TokenSource, type TokenSourceModel } from './token-source'
+import { failedModelCatalog } from './token-source-errors'
 import type { CodexApiProvider } from './codex-process'
 import type { DshModel } from './dsh-protocol'
 
@@ -79,6 +80,17 @@ function dshModels(models: readonly TokenSourceModel[], native: readonly DshMode
   })
 }
 
+/** openai 站点的 Codex 与 DSH 视图共用一个账号：同时刷新时目录只读一遍，余额脚本只跑一次。 */
+const siteReads = new Map<string, Promise<unknown>>()
+function sharedRead<T>(key: readonly string[], read: () => Promise<T>): Promise<T> {
+  const id = JSON.stringify(key)
+  const pending = siteReads.get(id) as Promise<T> | undefined
+  if (pending) return pending
+  const promise = read().finally(() => siteReads.delete(id))
+  siteReads.set(id, promise)
+  return promise
+}
+
 /** 各站点上次返回模型的次序（按地址）。 */
 const siteOrders = new Map<string, { ids: string[]; shuffled: boolean }>()
 
@@ -142,7 +154,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       if (!source.enabled) { source.modelCatalogState = { status: 'disabled', updatedAt: Date.now() }; return }
       source.modelCatalogState = { status: 'loading', updatedAt: null }
       try {
-        const upstream = await fetchRelayCatalog(base, key, protocol!)
+        const upstream = await sharedRead(['models', protocol!, base, key], () => fetchRelayCatalog(base, key, protocol!))
         const configured = list(cfg.models)
         const custom = list(cfg.custom_models)
         const ids = [...new Set([...upstream.map(entry => entry.id), ...configured, ...custom])]
@@ -164,7 +176,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
         source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
       } catch (error) {
         source.models = []
-        source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+        source.modelCatalogState = failedModelCatalog(error)
       }
     },
     spawnEnv(baseEnv, selectedModel) {
@@ -199,7 +211,9 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
       if (models.length) env.LODESTAR_DSH_MODELS = JSON.stringify(models)
       return env
     },
-    readUsage() { return readRelayUsage(siteId, cfg, protocol ?? 'unknown') },
+    readUsage() {
+      return sharedRead(['usage', siteId, base, key, cfg.balance_script ?? ''], () => readRelayUsage(siteId, cfg, protocol ?? 'unknown'))
+    },
   }
   return source
 }

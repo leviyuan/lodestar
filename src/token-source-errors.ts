@@ -1,4 +1,5 @@
 import { redactUrlCredentials } from './agent-visible-text'
+import type { TokenSourceModelCatalogState } from './token-source'
 
 /** 给配置向导、群命令与模型目录共用的错误说明；保留诊断，但不回显凭据（含代理等 URL 里的账号密码）。 */
 export function tokenSourceErrorMessage(error: unknown, secrets: Array<string | undefined> = []): string {
@@ -29,4 +30,11 @@ export function tokenSourceErrorMessage(error: unknown, secrets: Array<string | 
     hint = '账号未返回可用模型，请检查套餐和模型权限'
   }
   return hint && !detail.startsWith(hint) ? `${hint}（${detail}）` : detail
+}
+
+/** 目录读取失败的状态；上游要求的等待随错误带来。 */
+export function failedModelCatalog(error: unknown): TokenSourceModelCatalogState {
+  const retryAfterMs = (error as { retryAfterMs?: number } | null | undefined)?.retryAfterMs
+  return { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }) }
 }

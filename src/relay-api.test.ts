@@ -26,6 +26,12 @@ test.each([
   expect(message).not.toContain('relay-key')
 })
 
+test('a failure keeps the wait the site asked for', async () => {
+  globalThis.fetch = (async () => Response.json({ message: 'slow down' }, { status: 429, headers: { 'retry-after': '3600' } })) as unknown as typeof fetch
+  const error = await fetchRelayModels('https://gateway.test', 'relay-key', 'openai').then(() => undefined, error => error)
+  expect(error.retryAfterMs).toBe(3_600_000)
+})
+
 test('a site that lists models is working, whatever else its answer says', async () => {
   for (const body of [
     [{ id: 'm-1' }], { models: [{ id: 'm-1' }] }, { code: 'success', data: [{ id: 'm-1' }] }, { code: 20000, message: 'ok', data: [{ id: 'm-1' }] },

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -89,6 +89,21 @@ echo '{"state":"ok","kind":"balance","windows":[]}'`)
     LODESTAR_DATA_DIR: '/private/data', LODESTAR_RESTART_CONTINUE_CHAT_ID: 'oc_private', RELAY_TEST_KEEP: 'kept' })
   expect(result.exitCode, result.stderr).toBe(0)
   expect(JSON.parse(result.stdout)).toEqual({ state: 'ok', kind: 'balance', windows: [] })
+})
+
+test.skipIf(process.platform === 'win32')('stopping the script also stops what it started', async () => {
+  // Like a balance request that hangs: the script waits for a foreground child.
+  const pidFile = join(root, 'child.pid')
+  const path = script('child.sh', `cat >/dev/null
+sleep 60 & echo $! > "${pidFile}"
+head -c 1100000 /dev/zero | tr '\\0' x
+wait`)
+  const result = read(path, 'key')
+  expect(JSON.parse(result.stdout).reason).toBe('余额脚本输出超过 1MB')
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  const alive = () => { try { process.kill(pid, 0); return true } catch { return false } }
+  for (let attempt = 0; attempt < 50 && alive(); attempt++) await Bun.sleep(20)
+  expect(alive()).toBe(false)
 })
 
 test.skipIf(process.platform === 'win32')('output past 1MB stops the script and reads as unavailable without buffering the rest', () => {

@@ -11,6 +11,7 @@ import { logError } from './log'
 import { openRouterModelExcluded, openRouterModelPreset, openRouterModelVisibilityKey, selectOpenRouterDefaultModels } from './openrouter-defaults'
 import { fetchApiModelData } from './token-source-model-api'
 import { UsageReadCache, usageCredentialKey, usageRetryAfter } from './usage-cache'
+import { failedModelCatalog } from './token-source-errors'
 
 const DEFAULT_BASE_URL = 'https://openrouter.ai/api'
 const TIMEOUT_MS = 10_000
@@ -201,8 +202,7 @@ registerTokenSourceFactory({
           source.modelSelection!.availableModels = catalog
           source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (error) {
-          const message = messageOf(error)
-          source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: message }
+          source.modelCatalogState = failedModelCatalog(error)
         }
       },
       spawnEnv(baseEnv, selectedModel) {

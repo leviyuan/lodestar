@@ -5,6 +5,7 @@ import { DSH_HOME_DIR } from './paths'
 import type { DshModel } from './dsh-protocol'
 import { fetchDeepseekBalance, fetchDeepseekModelIds } from './token-source-deepseek'
 import { modelList } from './token-source-visibility'
+import { failedModelCatalog } from './token-source-errors'
 
 registerTokenSourceFactory({
   kind: 'deepseek-harness', configSectionId: 'deepseek-harness',
@@ -59,7 +60,7 @@ registerTokenSourceFactory({
           source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (error) {
           source.models = []
-          source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+          source.modelCatalogState = failedModelCatalog(error)
           throw error
         }
       },

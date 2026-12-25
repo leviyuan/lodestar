@@ -253,7 +253,7 @@ export function cachedTokenSource(
       if (source.modelCatalogState?.status === 'ready' && !isUsageAuthError(error)) {
         source.modelCatalogState = { ...source.modelCatalogState, error }
       } else publish(next)
-      throw failure ?? new Error(error)
+      throw failure ?? Object.assign(new Error(error), { retryAfterMs: next.modelCatalogState?.retryAfterMs })
     }
     const becameEnabled = !committed.enabled && next.enabled
     publish(next)

@@ -34,6 +34,8 @@ export interface TokenSourceModelCatalogState {
   status: 'idle' | 'loading' | 'ready' | 'disabled' | 'failed'
   updatedAt: number | null
   error?: string
+  /** 上游要求的等待（Retry-After），后台刷新据此推迟下一次。 */
+  retryAfterMs?: number
 }
 
 // ── 统一用量(codex 5h/weekly、glm 5h/monthly 归一) ────────────────────

@@ -117,6 +117,27 @@ describe('generic relay token sources', () => {
     })
   })
 
+  test('the Codex and DSH views of one site read its catalog once per refresh, a new Key reads again', async () => {
+    const keys: string[] = []
+    globalThis.fetch = (async (_input: unknown, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get('authorization')!)
+      await Bun.sleep(1)
+      return Response.json({ data: [{ id: 'model-a' }] })
+    }) as unknown as typeof fetch
+    const base_url = `https://${crypto.randomUUID()}.test`
+    const refresh = async (api_key: string) => {
+      const views = (['codex', 'dsh'] as const).map(agent => buildRelayTokenSource('site', { api_key, base_url, protocol: 'openai' }, agent, async () => []))
+      await Promise.all(views.map(view => view.refreshModels()))
+      expect(views.map(view => [view.modelCatalogState?.status, view.models.map(model => model.model)])).toEqual([['ready', ['model-a']], ['ready', ['model-a']]])
+    }
+    await refresh('one')
+    expect(keys.splice(0)).toEqual(['Bearer one', 'Bearer one'])
+    await refresh('one')
+    expect(keys.splice(0)).toEqual(['Bearer one'])
+    await Promise.all([refresh('one'), refresh('two')])
+    expect(keys.sort()).toEqual(['Bearer one', 'Bearer two'])
+  })
+
   test.each([
     ['a top-level message', 401, { message: '无效的令牌' }],
     ['error.message', 401, { error: { message: '无效的令牌', type: 'new_api_error' } }],

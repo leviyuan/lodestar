@@ -6,6 +6,7 @@ import { declaredDshCatalog } from './dsh-runtime'
 import { fetchGlmUsage, isGlmBaseUrl } from './glm-usage'
 import { glmUsageToUnified } from './token-source-glm'
 import { modelList, customModelEfforts } from './token-source-visibility'
+import { failedModelCatalog } from './token-source-errors'
 
 /** Coding Plan 的 OpenAI 入口，与 Claude 的 Anthropic 入口共用同一账号。 */
 export function glmCodingBaseUrl(raw: string): string {
@@ -87,7 +88,7 @@ registerTokenSourceFactory({
           source.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (error) {
           source.models = []; allowedModels = []
-          source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+          source.modelCatalogState = failedModelCatalog(error)
           throw error
         }
       },

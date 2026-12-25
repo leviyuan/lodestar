@@ -360,6 +360,23 @@ describe('Codex device-code login controller', () => {
     }
   })
 
+  test('the account can sign in again once a login process that failed to close has exited', async () => {
+    const stuck = new Client(); stuck.closeError = new Error('process still alive')
+    const next = new Client()
+    const clients = [stuck, next]
+    const manager = new CodexLogins(() => clients.shift()!, 1000, () => {})
+    const handle = await manager.start('a', owner)
+    await manager.cancel('a', owner)
+    await expect(handle.done).rejects.toThrow('process still alive')
+    await expect(manager.start('a', owner)).rejects.toThrow('已有登录任务')
+    stuck.alive = false
+    stuck.emit('closed', new Error('exit'))
+    expect(manager.pending(owner)).toEqual([])
+    const again = await manager.start('a', owner)
+    await manager.cancel('a', owner)
+    await expect(again.done).rejects.toThrow('登录已取消')
+  })
+
   test('failed cleanup remains visible and blocks another credential writer', async () => {
     const client = new Client(); client.closeError = new Error('process still alive')
     const manager = new CodexLogins(() => client, 1000, () => {})

@@ -2,6 +2,7 @@ import type { TokenSourceConfig } from './config'
 import type { TokenSource } from './token-source'
 import { CLAUDE_REASONING_EFFORTS, type AgentReasoningEffort } from './agent-process'
 import { CODEX_REASONING_EFFORTS } from './codex-process'
+import { failedModelCatalog } from './token-source-errors'
 
 export function modelList(value: string | undefined): string[] {
   return [...new Set((value ?? '').split(',').map(model => model.trim()).filter(Boolean))]
@@ -33,7 +34,7 @@ export function withModelVisibility(source: TokenSource, cfg: TokenSourceConfig)
     try { await refresh() }
     catch (error) {
       source.models = []
-      source.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: error instanceof Error ? error.message : String(error) }
+      source.modelCatalogState = failedModelCatalog(error)
       throw error
     }
     if (source.modelCatalogState?.status !== 'ready') return

@@ -269,11 +269,10 @@ export class CodexLogins {
     attempt.client.off('protocolError', attempt.closed)
     try { await attempt.client.close() }
     catch (cause) { error = new Error([error?.message, `登录进程关闭失败：${asError(cause).message}`].filter(Boolean).join('；')) }
-    // Never permit a second writer while a failed-to-close login process is still alive.
-    if (!attempt.client.isAlive()) {
-      this.attempts.delete(attempt.accountId)
-      attempt.releaseAuth()
-    }
+    const release = () => { this.attempts.delete(attempt.accountId); attempt.releaseAuth() }
+    // Never permit a second writer while a failed-to-close login process is still alive; its exit frees the account.
+    if (attempt.client.isAlive()) attempt.client.on('closed', release)
+    else release()
     if (error) attempt.reject(error)
     else if (account) attempt.resolve(account)
     else attempt.reject(new Error('登录结束但账号信息缺失'))

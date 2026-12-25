@@ -23,6 +23,7 @@ import { fetchGlmModels, CLAUDE_EFFORTS } from './token-source-models'
 import { resolveModelWithWindow, observedContextWindow } from './context-window-observe'
 import { verifyModelExists } from './model-existence'
 import { fetchGlmAnthropicModelIds, glmAnthropicBaseUrl, GLM_ANTHROPIC_BASE_URL } from './glm-models'
+import { failedModelCatalog } from './token-source-errors'
 
 type Env = Record<string, string | undefined>
 
@@ -141,7 +142,7 @@ registerTokenSourceFactory({
           ts.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (e: any) {
           ts.models = []
-          ts.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: e?.message ?? String(e) }
+          ts.modelCatalogState = failedModelCatalog(e)
         }
       },
       spawnEnv(base: Env): Env {

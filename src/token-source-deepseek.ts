@@ -32,6 +32,7 @@ import { verifyModelExists } from './model-existence'
 import { logError, logDiagnostic } from './log'
 import { fetchApiModelData } from './token-source-model-api'
 import { UsageReadCache, usageCredentialKey, usageRetryAfter } from './usage-cache'
+import { failedModelCatalog } from './token-source-errors'
 
 type Env = Record<string, string | undefined>
 
@@ -184,7 +185,7 @@ registerTokenSourceFactory({
           ts.modelCatalogState = { status: 'ready', updatedAt: Date.now() }
         } catch (e: any) {
           ts.models = []
-          ts.modelCatalogState = { status: 'failed', updatedAt: Date.now(), error: e?.message ?? String(e) }
+          ts.modelCatalogState = failedModelCatalog(e)
         }
       },
       spawnEnv(base: Env): Env {

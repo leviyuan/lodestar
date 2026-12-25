@@ -1,6 +1,5 @@
 import { networkFetch } from './network'
-import { tokenSourceErrorMessage } from './token-source-errors'
-import { describeApiError } from './token-source-model-api'
+import { describeApiError, modelApiError } from './token-source-model-api'
 
 export type RelayProtocol = 'anthropic' | 'openai'
 
@@ -47,7 +46,7 @@ export async function fetchRelayModels(base: string, key: string, protocol: Rela
   if (!key.trim()) throw new Error('中转站 API Key 缺失')
   const root = relayApiRoot(base)
   try { return await requestRelayModels(root, key, `中转站 ${protocol} 模型目录`) }
-  catch (error) { throw new Error(tokenSourceErrorMessage(error, [key])) }
+  catch (error) { throw modelApiError(error, [key]) }
 }
 
 async function requestRelayModels(root: string, key: string, label: string): Promise<RelayModelRecord[]> {
@@ -62,8 +61,8 @@ async function requestRelayModels(root: string, key: string, label: string): Pro
   const rows = response.ok ? modelRows(payload) : undefined
   if (!rows?.length) {
     // 列出了模型就算成功；没有模型时才看正文里的错误，站点各自的 code 约定不影响正常目录。
-    const failure = describeApiError(label, response.status, payload)
-    if (!response.ok || failure.failed) throw new Error(failure.text)
+    const failure = describeApiError(label, response, payload)
+    if (!response.ok || failure.failed) throw failure.error
     throw new Error(rows ? '中转站模型目录为空' : '中转站模型目录缺少 models 或 data 数组')
   }
   const seen = new Set<string>()

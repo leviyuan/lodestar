@@ -88,3 +88,35 @@ test('failures and recoveries say which kind of source they belong to, never whi
     'model catalog refresh recovered source=relay-anthropic-claude',
   ])
 })
+
+test('a catalog that answers with Retry-After is not asked again before that', () => {
+  const script = `
+    import assert from 'node:assert/strict'
+    import { config } from './src/config'
+    import { startBackgroundRefresh, stopBackgroundRefresh } from './src/background-refresh'
+    import { getTokenSource } from './src/token-source'
+    import { buildTokenSourcesFromConfig } from './src/token-source-builtins'
+    config.token_sources = { glm: { api_key: 'k' }, 'dsh-glm': { api_key: 'k' }, deepseek: { api_key: 'k' }, 'deepseek-harness': { api_key: 'k' }, openrouter: { api_key: 'k' } }
+    config.relays = { site: { api_key: 'k', base_url: 'https://gateway.test', protocol: 'anthropic' } }
+    buildTokenSourcesFromConfig()
+    globalThis.fetch = async () => Response.json({ error: { message: 'slow down' } }, { status: 429, headers: { 'retry-after': '3600' } })
+    const timers = new Map()
+    const real = globalThis.setTimeout
+    for (const id of ['glm', 'dsh-glm', 'deepseek', 'openrouter', 'relay:site:claude']) {
+      const source = getTokenSource(id)
+      await assert.rejects(source.refreshModels(), /slow down/, id)
+      const delays = []
+      globalThis.setTimeout = (fn, delay) => { delays.push(delay); return { unref() {} } }
+      startBackgroundRefresh(); stopBackgroundRefresh()
+      globalThis.setTimeout = real
+      timers.set(id, delays.filter(delay => delay > 3_590_000 && delay <= 3_600_000).length)
+    }
+    // Every source refreshed so far is due in an hour, the others still at once.
+    assert.deepEqual([...timers.values()], [1, 2, 3, 4, 5])
+    process.exit(0)
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
