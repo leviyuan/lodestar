@@ -473,7 +473,7 @@ export async function runSetup(): Promise<void> {
   console.log(`${C.green}✓ Claude Code / SDK 已更新${C.reset}: ${C.dim}${agentBin('claude', 'claude')}${C.reset}`)
   console.log()
   console.log(`${C.dim}下一步可选配 GLM Coding Plan 自动写入路由; 不配则用本机 Claude Code 现有配置。${C.reset}`)
-  console.log(`${C.dim}使用 Claude 订阅时，在本机运行 \`claude auth login\`；完成后在 model 面板选择 Claude Code 订阅。${C.reset}`)
+  console.log(`${C.dim}使用 Claude 订阅时，在本机运行 \`lodestar claude default auth login\`；完成后在 model 面板选择 Claude Code 订阅。${C.reset}`)
 
   // ── Step 2/4 ──────────────────────────────────────────────────
   step(2, 4, 'GLM Coding Plan (推荐, 可选)')
