@@ -96,7 +96,7 @@ function authError(message: string): Error {
 function nativeIdentity(info: AccountInfo): string {
   if (!info.subscriptionType?.trim() || info.apiProvider !== 'firstParty'
     || (info.apiKeySource && info.apiKeySource !== 'none')) {
-    throw authError('Claude 账号未通过原生第一方订阅认证；请先在该账号目录完成 claude auth login')
+    throw authError('Claude 账号未通过原生第一方订阅认证；请先在本机运行 lodestar claude 备注名 auth login（默认账号写 default）')
   }
   if (!info.email?.trim()) throw authError('Claude 原生认证未返回稳定账号身份，不能收录或复用该账号的额度缓存')
   return digest(JSON.stringify([info.email.trim().normalize('NFC').toLowerCase(), info.organization?.trim().normalize('NFC') ?? '']))

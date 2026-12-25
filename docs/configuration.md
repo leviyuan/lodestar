@@ -6,6 +6,8 @@
 
 支持 Windows、macOS 和 Linux，需要 Node.js 22.19+（22.x）或 Node 24+。Bun 用于源码开发和构建；发布包由 Node 运行。
 
+git 不是必需的：没装时照常启动和使用，只有 `wt`（[独立工作区](usage.md#独立工作区)）用不了，启动提示和 `hi` 里会有一行提醒。装好 git 后重启 Lodestar 即可使用 `wt`。
+
 DeepSeek Harness 子进程沿用同一 Node 要求（22.19+ 或 24+）；可通过其账号配置的 `bin` 指定 Node 可执行文件。源码用 Bun 运行时 Bun 会自动加载 `.env`/`.env.local`，npm 安装的 Node 入口不会自动加载，请通过 systemd、launchd 或 shell 显式设置环境变量。
 
 ```bash
@@ -15,7 +17,7 @@ lodestar
 
 npm 12 起默认不执行依赖包的安装脚本，装完会提示 `@leviyuan/lodestar` 和 `protobufjs` 的脚本被拦截。这不影响使用：Lodestar 的安装脚本只清理旧版残留并打印升级提示，清理在 daemon 启动和使用账号时也会做。想让它执行，安装时加 `--allow-scripts=@leviyuan/lodestar,protobufjs`；`lodestar update` 会自动加上。
 
-向导会配置 Claude Code、可选的 GLM API key、项目目录和飞书应用，并启动 daemon；也可以同时配置 Codex 登录。GLM Key 不是安装必填项，Codex 订阅也不依赖它。飞书应用在弹出的浏览器页面里确认一次就能建好，见[飞书应用](#飞书应用)。
+向导会配置 Claude Code、可选的 GLM API key、项目目录和飞书应用，并启动 daemon；也可以同时配置 Codex 登录。GLM Key 不是安装必填项，Codex 订阅也不依赖它；跳过 Codex 的话，以后在群里发 `codex-login` 会自动安装并登录。飞书应用在弹出的浏览器页面里确认一次就能建好，见[飞书应用](#飞书应用)。
 
 填写 GLM Key 后，向导先验证凭据和模型目录，通过后才写入配置；失败会显示原因并保留已有配置，可重新输入或直接回车跳过。安装完成后可在群内用 `glm-setup <api_key>` 补配智谱国内站账号；Z.ai 用 `glm-setup https://api.z.ai/api/anthropic <api_key>`。其他账号命令见[模型与账号](models.md#配置-api-key)。
 
@@ -77,7 +79,7 @@ lodestar version                                      # 3. 确认新版本已生
 
 `lodestar update` 先用 npm 全局安装最新的 Lodestar，再以子进程运行**新装版本**的 `lodestar update --agents-only` 更新 Agent，因此新版本对安装逻辑的修改在这次更新中就会生效；`lodestar update --agents-only` 直接在当前进程内更新。命令不会重启 daemon：检测到 daemon 仍在运行时会提示用对应服务管理器重启，旧进程重启前继续运行旧版 Lodestar。
 
-daemon 启动时不检查 Agent 版本，也不安装或更新 Agent。自动更新默认关闭；首次安装缺少运行文件或需要更新时，运行 `lodestar update --agents-only`。手动更新和显式开启的自动更新都选择上游 `latest`，独立于 Lodestar 发版，不设置兼容版本白名单。
+daemon 启动时不检查 Agent 版本，也不安装或更新 Agent。自动更新默认关闭；首次安装缺少运行文件或需要更新时，运行 `lodestar update --agents-only`；只缺 Codex 时在群里发 `codex-login` 也行，会先安装再登录。手动更新和显式开启的自动更新都选择上游 `latest`，独立于 Lodestar 发版，不设置兼容版本白名单。
 
 Codex、Claude、DSH 在 `[runtime.agent_auto_update]` 下分别设置 `codex`、`claude`、`dsh` 开关，未设置的项均为 `false`。设为 `true` 的 Agent 在 daemon 运行满 6 小时后首次检查，之后每 6 小时独立检查，启动阶段仍不检查；一个 Agent 更新较慢或失败不阻塞其他 Agent。daemon 停止时在停机时限内等待进行中的自动更新结束。旧版布尔总开关按原值兼容映射为三项并提示迁移，不可与新配置表混用。
 

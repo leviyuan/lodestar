@@ -273,7 +273,8 @@ export function cardActionDedupeIdentity(data: any): CardActionDedupeIdentity {
     ...(eventId ? { deliveryKey: `event\u0000${eventId}` } : {}),
     businessKey: `semantic\u0000${cardActionSemanticKey(data)}`,
     // 单聊面板的刷新可以一再点：处理中的双击仍按 inflight 合并，处理完马上能再刷。
-    ...(['agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply', 'p2p_panel_refresh'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
+    // 「启用」只是重查并给出下一步，处理好之后要能在原卡上再点。
+    ...(['token_source_enable', 'agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply', 'p2p_panel_refresh'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
   }
 }
 

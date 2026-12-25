@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
+import { logDiagnostic, logError } from './log'
 
 export interface WorktreeEntry {
   slug: string
@@ -36,6 +37,31 @@ export interface WorktreeInstructionsFile {
   path: string
   content: string
   slug: string
+}
+
+/** git is optional: Lodestar itself only uses it for `wt` and for a new project's `git init`.
+ * Looks for the file on PATH instead of running it, because every session start asks. */
+export function gitInstalled(): boolean {
+  const name = process.platform === 'win32' ? 'git.exe' : 'git'
+  return (process.env.PATH ?? '').split(delimiter)
+    .some(dir => dir !== '' && existsSync(join(dir.replace(/^"|"$/g, ''), name)))
+}
+
+/** `git init` for a new project directory. The project works without a repository, so neither a missing
+ * git nor one that fails or hangs may keep its session from starting. */
+export async function initProjectRepository(projectDir: string, timeoutMs = 10_000): Promise<void> {
+  if (!gitInstalled()) return
+  await new Promise<void>(resolveInit => {
+    const child = spawn('git', ['init', '-q'], { cwd: projectDir, stdio: 'ignore', windowsHide: true, env: process.env })
+    const timer = setTimeout(() => {
+      logDiagnostic('worktree: project git init timeout')
+      child.kill()
+      resolveInit()
+    }, timeoutMs)
+    const finish = (): void => { clearTimeout(timer); resolveInit() }
+    child.once('error', error => { logError('worktree: project git init failed', error); finish() })
+    child.once('exit', finish)
+  })
 }
 
 const WORK_BRANCH_PREFIX = 'work/'
@@ -258,6 +284,8 @@ function managedWorktreeInstructionContext(
   projectDir: string,
   projectName: string,
 ): { path: string; slug: string } | null {
+  // Runs on every session start. The project's own directory is never a managed worktree, so git is not needed there.
+  if (sameWorktreePath(workDir, projectDir)) return null
   const branch = currentGitBranchForOptionalInstructions(workDir)
   if (!branch?.startsWith(WORK_BRANCH_PREFIX)) return null
   const slug = branch.slice(WORK_BRANCH_PREFIX.length)
@@ -275,7 +303,7 @@ function currentGitBranchForOptionalInstructions(workDir: string): string | null
   try {
     return git(workDir, ['branch', '--show-current']).trim() || null
   } catch (e) {
-    if (isNotGitRepositoryError(e)) return null
+    if (isNotGitRepositoryError(e) || !gitInstalled()) return null
     throw e
   }
 }
@@ -353,8 +381,12 @@ function git(cwd: string, args: string[]): string {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      // Without it Bun searches the PATH this process was started with, not the one `gitInstalled` reads.
+      env: process.env,
     })
   } catch (e) {
+    if (!gitInstalled()) throw new Error('本机没有 git；安装并重启 Lodestar 后才能用 wt')
     throw new Error(errorMessage(e))
   }
 }

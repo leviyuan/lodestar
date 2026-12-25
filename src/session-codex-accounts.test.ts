@@ -1265,6 +1265,36 @@ describe('bare Codex account commands', () => {
     expect(cardViews.at(-1)?.phase).toBe('selected')
   })
 
+  test('login on a device without Codex installs it first, then goes on with the same card', async () => {
+    const s = session()
+    const steps: string[] = []
+    let failure: Error | null = new Error('Codex 安装失败，可重新发送 codex-login 再试\nspawn npm ENOENT')
+    spies.push(spyOn(codexLogins, 'ensureInstalled').mockImplementation(async onInstall => {
+      await onInstall()
+      steps.push('install')
+      if (failure) throw failure
+    }), spyOn(loginModule, 'requireDefaultCodexLogin').mockImplementation(async () => { steps.push('check default') }),
+      spyOn(codexLogins, 'start').mockImplementation(async id => { steps.push(`start ${id}`); throw new Error('device-code sentinel') }))
+    await runAndSettle(s, 'codex-login', 'owner')
+    expect(steps).toEqual(['install'])
+    expect(cardViews.map(view => view.message)).toEqual(['正在获取设备码…', '本机还没有 Codex，正在安装，通常需要一两分钟…',
+      'Codex 安装失败，可重新发送 codex-login 再试'])
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'error', details: expect.stringContaining('spawn npm ENOENT') })
+
+    failure = null; steps.length = 0; cardViews.length = 0
+    await runAndSettle(s, 'codex-login', 'owner')
+    expect(steps).toEqual(['install', 'start default'])
+    expect(cardViews.map(view => view.message)).toEqual(['正在获取设备码…', '本机还没有 Codex，正在安装，通常需要一两分钟…',
+      '正在获取设备码…', 'device-code sentinel'])
+
+    steps.length = 0; cardViews.length = 0
+    await runAndSettle(s, 'codex-login 工作', 'owner')
+    expect(steps).toEqual(['install', 'check default', `start ${store.find('工作').id}`])
+    expect(cardViews.map(view => view.message)).toEqual(['正在检查默认账号登录状态…', '本机还没有 Codex，正在安装，通常需要一两分钟…',
+      '正在检查默认账号登录状态…', '正在获取设备码…', 'device-code sentinel'])
+    expect(cardViews.slice(0, -1).every(view => view.phase === 'connecting' && view.flow === 'login')).toBe(true)
+  })
+
   test('named login refuses a missing or unconfirmed default before creating records or requesting a code', async () => {
     const s = session()
     const existing = store.ensure('已存在账号')

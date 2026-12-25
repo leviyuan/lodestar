@@ -2204,7 +2204,7 @@ export class Session {
     if (!existsSync(this.workDir)) {
       report?.(`🆕 创建项目目录 ~/${this.sessionName}`)
       if (announce) await feishu.sendText(this.chatId, `🆕 目录 ~/${this.sessionName} 不存在，正在创建…`)
-      try { feishu.provisionProject(this.workDir) }
+      try { await feishu.provisionProject(this.workDir) }
       catch (e) {
         this.status = 'stopped'
         this.opts.onLifecycleChange?.()

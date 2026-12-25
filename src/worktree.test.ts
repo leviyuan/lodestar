@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'bun:test'
 
 import {
   ensureProjectWorktree,
+  gitInstalled,
+  initProjectRepository,
   listProjectWorktrees,
   readWorktreeInstructionsForManagedBranch,
   removeProjectWorktreeIfClean,
@@ -33,6 +35,69 @@ describe('worktree temp groups', () => {
     expect(tempChatNamesUnderWorktree(names, 'x[feature]')).toEqual(['x[feature]*0821-1337', 'x[feature]*修复登录'])
     expect(tempChatNamesUnderWorktree(names, 'x')).toEqual(['x*修复登录'])
     expect(tempChatNamesUnderWorktree([], 'x[feature]')).toEqual([])
+  })
+})
+
+describe('computers without git', () => {
+  const path = process.env.PATH
+  afterEach(() => { process.env.PATH = path })
+  /** Only this directory is on PATH; `script` makes it a git that runs that shell code. */
+  function onlyPath(script?: string): string {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'lodestar-no-git-')))
+    roots.push(dir)
+    if (script !== undefined) writeFileSync(join(dir, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+    process.env.PATH = dir
+    return dir
+  }
+
+  test('reading the optional instructions never fails, and wt says what is missing', () => {
+    const { repo } = initRepo()
+    const result = ensureProjectWorktree(repo, 'feishu', 'prompt-work')
+    writeFileSync(join(result.worktreePath, 'agents.prompt.md'), '# extra rules\n')
+    expect(gitInstalled()).toBe(true)
+
+    onlyPath()
+    expect(gitInstalled()).toBe(false)
+    expect(readWorktreeInstructionsForManagedBranch(repo, repo, 'feishu')).toBeNull()
+    expect(readWorktreeInstructionsForManagedBranch(result.worktreePath, repo, 'feishu')).toBeNull()
+    expect(() => ensureProjectWorktree(repo, 'feishu', 'other')).toThrow('本机没有 git；安装并重启 Lodestar 后才能用 wt')
+    expect(() => listProjectWorktrees(repo, 'feishu')).toThrow('本机没有 git')
+  })
+
+  test.skipIf(process.platform === 'win32')('the project directory itself is not looked up with git', () => {
+    const { repo } = initRepo()
+    const marker = join(onlyPath('echo run >> "$0.used"; echo "fatal: detected dubious ownership" >&2; exit 128'), 'git.used')
+    expect(readWorktreeInstructionsForManagedBranch(repo, repo, 'feishu')).toBeNull()
+    expect(existsSync(marker)).toBe(false)
+    // A git that is there but fails stays visible where its answer matters.
+    expect(() => listProjectWorktrees(repo, 'feishu')).toThrow('dubious ownership')
+    expect(existsSync(marker)).toBe(true)
+  })
+
+  test('a new project directory gets a repository only when git is there', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'lodestar-wt-init-'))
+    roots.push(root)
+    for (const name of ['with', 'without']) mkdirSync(join(root, name))
+    await initProjectRepository(join(root, 'with'))
+    expect(existsSync(join(root, 'with', '.git'))).toBe(true)
+    onlyPath()
+    await initProjectRepository(join(root, 'without'))
+    expect(existsSync(join(root, 'without', '.git'))).toBe(false)
+  })
+
+  test.skipIf(process.platform === 'win32')('a git that fails or never answers does not hold up the project', async () => {
+    const dir = onlyPath('exit 3')
+    await initProjectRepository(dir)
+    writeFileSync(join(dir, 'git'), '#!/bin/sh\necho $$ > "$0.pid"\nexec /bin/sleep 30\n', { mode: 0o755 })
+    const started = performance.now()
+    await initProjectRepository(dir, 300)
+    expect(performance.now() - started).toBeLessThan(5_000)
+    const pid = Number(readFileSync(join(dir, 'git.pid'), 'utf8'))
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(pid, 0) } catch { return }
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    throw new Error('the unresponsive git is still running')
   })
 })
 

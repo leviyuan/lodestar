@@ -1,6 +1,7 @@
 import { AppServerOnce, invalidateCodexUsage, requestCodexControlWithRetry } from './usage'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 import { observeCodexAccountEmail } from './codex-account-info'
+import { hasInstalledAgentRuntime, updateAgentRuntime } from './agent-updates'
 import { log, logError } from './log'
 
 export interface CodexLoginClient {
@@ -114,6 +115,8 @@ interface Attempt {
 export class CodexLogins {
   private attempts = new Map<string, Attempt>()
   private stopping = false
+  private installing: Promise<void> | undefined
+  private installAbort = new AbortController()
   constructor(
     private createClient: (accountId: string) => CodexLoginClient = accountId => new AppServerOnce({ accountId, login: true }),
     private waitMs = 15 * 60_000,
@@ -123,7 +126,29 @@ export class CodexLogins {
       observeCodexAccountEmail(id, account, codexAccounts.revision(id))
     },
     private stateWaitMs = 10_000,
+    private runtime = {
+      installed: () => hasInstalledAgentRuntime('codex'),
+      install: async (signal: AbortSignal): Promise<void> => { await updateAgentRuntime('codex', { signal }) },
+    },
   ) {}
+
+  /** A device whose setup skipped Codex has no Codex to sign in with: an explicit `codex-login` installs it first.
+   * Logins started meanwhile share that installation. `onInstall` runs only when one is needed. */
+  async ensureInstalled(onInstall: () => Promise<void>): Promise<void> {
+    if (this.runtime.installed()) return
+    await onInstall()
+    const { signal } = this.installAbort
+    if (signal.aborted) throw new Error('服务退出，登录已取消')
+    this.installing ??= this.runtime.install(signal).finally(() => { this.installing = undefined })
+    try { await this.installing }
+    catch (error) {
+      if (signal.aborted) throw new Error('服务退出，登录已取消')
+      throw new Error(`Codex 安装失败，可重新发送 codex-login 再试\n也可以在本机终端运行 lodestar update --agents-only\n${asError(error).message}`, { cause: error })
+    }
+  }
+
+  /** Shutdown first waits for commands already accepted, and one of them may be waiting for this installation. */
+  cancelInstall(): void { this.installAbort.abort(new Error('服务退出')) }
 
   async start(accountId: string, owner: CodexLoginOwner): Promise<CodexLoginHandle> {
     if (this.stopping) throw new Error('服务正在退出，无法开始登录')
@@ -255,6 +280,9 @@ export class CodexLogins {
   }
   async shutdown(): Promise<void> {
     this.stopping = true
+    this.cancelInstall()
+    // The command reports its own installation failure; here only the installer's cleanup is awaited.
+    await this.installing?.catch(() => {})
     const results = await Promise.allSettled([...this.attempts.values()].map(async attempt => {
       await this.cancelAttempt(attempt, '服务退出，登录已取消')
       if (attempt.client.isAlive()) await attempt.client.close()

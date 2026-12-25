@@ -18,7 +18,6 @@ import { AGENT_PROVIDERS, isAgentProvider, isAgyReasoningEffort, isDshReasoningE
 
 import * as lark from '@larksuiteoapi/node-sdk'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { execSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { constants, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { open, type FileHandle } from 'node:fs/promises'
@@ -51,6 +50,7 @@ import { scrubAgentHostEnv } from './agent-env'
 import { keepUnreadableState, writeJsonStateAtomic } from './state-store'
 import { profileForWorkspace, resolveWorkspaceDir } from './workspace'
 import { SESSION_NAME_MAX, mainSessionName, normalizeTempRole, stripTempSuffix, tempProjectName, tempRoleChatName } from './session-name'
+import { initProjectRepository } from './worktree'
 import { CARD_JSON_MAX_BYTES, neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
 import {
   validateConversationLaunch,
@@ -2647,9 +2647,9 @@ export async function uploadAndSend(chatId: string, filePath: string, signal?: A
 // Bootstrap ~/{name}: create the directory and `git init`. Codex project trust
 // is passed per launch with `-c` (codex-process.ts); it must not be accumulated
 // in the shared ~/.codex/config.toml, which the backend Agent can read.
-export function provisionProject(workDir: string): void {
+export async function provisionProject(workDir: string): Promise<void> {
   mkdirSync(workDir, { recursive: true })
-  try { execSync('git init -q', { cwd: workDir, stdio: 'ignore' }) } catch {}
+  await initProjectRepository(workDir)
 }
 
 export function isOpenAIChatGPTAuthenticated(accountId = DEFAULT_CODEX_ACCOUNT): boolean {

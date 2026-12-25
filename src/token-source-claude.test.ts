@@ -230,7 +230,7 @@ test('Claude subscription coexists with other accounts and refreshes authoritati
     await source.refreshModels()
     assert.equal(source.enabled, false)
     assert.equal(source.modelCatalogState.status, 'disabled')
-    assert.match(source.modelCatalogState.error, /claude auth login/)
+    assert.match(source.modelCatalogState.error, /lodestar claude default auth login/)
     assert.deepEqual(source.models, [])
     assert.deepEqual(source.modelSelection.availableModels, [])
 
@@ -408,7 +408,7 @@ test('Claude subscription quota uses authenticated native control and keeps the 
     quotaNow += 300_000
     const loggedOut = await source.readUsage()
     assert.equal(loggedOut.state, 'no_credentials')
-    assert.match(loggedOut.reason, /claude auth login/)
+    assert.match(loggedOut.reason, /lodestar claude default auth login/)
     assert.deepEqual(queries.at(-1).requests, [])
     account = { subscriptionType: 'Claude Max', apiProvider: 'vertex' }
     quotaNow += 300_000

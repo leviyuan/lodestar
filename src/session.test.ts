@@ -3322,6 +3322,27 @@ describe('Session provider switching', () => {
     session.dispose()
   })
 
+  test('a computer without git starts sessions with one line about it', async () => {
+    const session = new Session('probe', 'chat_id') as any
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-session-no-git-'))
+    // An existing directory next to the project's own, so the lookup would really ask git.
+    Object.defineProperty(session, 'workDir', { value: dir })
+    const path = process.env.PATH
+    const notice = '⚠️ 没有检测到 git：wt 用不了，其他功能照常'
+    try {
+      expect(session.withWorktreeInstructionNotice('✅ 已就绪')).toBe('✅ 已就绪')
+      process.env.PATH = dir
+      expect(session.spawnDeveloperInstructions()).toBe(channelInstructions(session.currentProvider()))
+      expect(session.delegatedAgentDeveloperInstructions('claude')).toBe('')
+      expect(session.withWorktreeInstructionNotice('✅ 已就绪')).toBe(`✅ 已就绪\n${notice}`)
+      expect((await session.buildConsoleOpts()).worktreeInstructionNotice).toBe(notice)
+    } finally {
+      process.env.PATH = path
+      session.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('keeps selected provider resume id from being overwritten by stale backend events', () => {
     const session = new Session('probe', 'chat_id') as any
     const proc = new FakeAgentProc('codex', 'codex-thread-1')

@@ -186,7 +186,7 @@ export function cachedTokenSource(
   if (old?.identity === identity) {
     if (previous!.modelCatalogState?.status === 'ready') restoreCatalog(committed, previous!, cfg)
     else if (committed.enabled && !previous!.enabled && previous!.modelCatalogState?.status === 'disabled'
-      && !/runtime 未安装|未检测到 /.test(previous!.modelCatalogState.error ?? '')) {
+      && !/未安装|未检测到 /.test(previous!.modelCatalogState.error ?? '')) {
       committed.enabled = false
       committed.modelCatalogState = { ...previous!.modelCatalogState }
     }

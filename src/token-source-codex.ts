@@ -53,7 +53,7 @@ export function codexUsageToUnified(s: UsageSnapshot): UsageSnapshotUnified {
 }
 
 const CODEX_DISABLED_REASON = 'Codex 订阅已在 Lodestar 中禁用；将 [token_source.codex-sub] 的 enabled 改为 true 或删除该行后启用'
-const CODEX_RUNTIME_MISSING_REASON = 'codex runtime 未安装，请运行 lodestar update --agents-only'
+const CODEX_RUNTIME_MISSING_REASON = 'Codex 未安装；发送 codex-login 会自动安装并登录'
 const CODEX_AUTH_MISSING_REASON = 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权'
 let confirmedDefaultRevision: string | null = null
 

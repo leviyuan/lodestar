@@ -34,7 +34,7 @@ export function defaultOpus(models: TokenSource['models']): string {
 
 export function validateClaudeSubscriptionAccount(account: AccountInfo): void {
   if (!account.subscriptionType?.trim()) {
-    throw Object.assign(new Error('Claude Code 订阅未登录；请在本机运行 claude auth login，完成后等待后台刷新，发送 md 查看状态'),
+    throw Object.assign(new Error('Claude Code 订阅未登录；请在本机运行 lodestar claude default auth login，完成后等待后台刷新，发送 md 查看状态'),
       { code: 'CLAUDE_SUBSCRIPTION_AUTH_MISSING' })
   }
   if (account.apiProvider !== 'firstParty' || (account.apiKeySource && account.apiKeySource !== 'none')) {

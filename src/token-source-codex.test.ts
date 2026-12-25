@@ -169,10 +169,24 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.equal(usageCalls, 0)
     assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'),
-      { state: 'network', reason: 'codex runtime 未安装，请运行 lodestar update --agents-only' })
+      { state: 'network', reason: 'Codex 未安装；发送 codex-login 会自动安装并登录' })
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
-    assert.match(sentTexts.at(-1), /codex runtime 未安装.*lodestar update --agents-only/)
-    assert.equal(sentCards.length, 0)
+    assert.equal(sentTexts.length, 0)
+    assert.match(JSON.stringify(sentCards.at(-1)), /本机还没有 Codex。发送 codex-login 会先自动安装/)
+    assert.equal(modelCalls, 0)
+
+    // 1b. Codex was installed meanwhile but nobody signed in: the cached reason still says "not installed" for up to two
+    //     hours, so the button checks again and names the login that is really missing.
+    process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = savedRuntime
+    assert.match(registry.getTokenSource('codex-sub').modelCatalogState.error, /未安装/)
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.equal(modelCalls, 1)
+    assert.equal(sentTexts.length, 0)
+    assert.match(JSON.stringify(sentCards.at(-1)), /Codex 还没有登录。发送 codex-login，按卡片提示/)
+    assert.doesNotMatch(JSON.stringify(sentCards.at(-1)), /安装/)
+    delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    modelCalls = 0
+    sentCards.length = 0
 
     // 2. Device where \`lodestar update\` installed codex runtime, but user never logged into Codex.
     process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = savedRuntime
@@ -186,6 +200,21 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'), { state: 'no_credentials' })
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
     assert.equal(sentCards.length, 1)
+
+    // 2b. A failed check is shown with its own reason, and signing in outside Lodestar is noticed on the next click.
+    modelBehavior = 'probe_crash'
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.match(sentTexts.at(-1), /当前不可用.*exited code=1[\\s\\S]*再点一次「启」/)
+    modelBehavior = 'ok'
+    await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.match(sentTexts.at(-1), /已启用/)
+    assert.equal(sentCards.length, 1)
+    // Back to a signed-out device for the cases below.
+    await new Promise(resolve => setTimeout(resolve, 20))
+    modelBehavior = 'auth_missing'
+    await registry.refreshAllTokenSourceModels()
+    assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    usageCalls = 0
 
     // Non-credential config edits keep codex-sub disabled instead of resurrecting Codex·默认 MISS.
     config.token_sources['codex-sub'] = { display: 'Codex' }

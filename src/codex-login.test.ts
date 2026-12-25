@@ -49,6 +49,68 @@ class Client extends EventEmitter {
 }
 const owner = { chatId: 'chat-test', userOpenId: 'user-test' }
 
+describe('first login on a device without Codex', () => {
+  function runtime() {
+    const state = { installed: false, installs: 0, failure: null as Error | null, signal: null as AbortSignal | null, cleaned: false }
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    const manager = new CodexLogins(() => new Client(), 1000, () => {}, 1000, {
+      installed: () => state.installed,
+      install: async signal => {
+        state.installs++
+        state.signal = signal
+        await Promise.race([gate, new Promise<void>((_resolve, reject) => signal.addEventListener('abort', () => {
+          setTimeout(() => { state.cleaned = true; reject(new Error('Agent runtime install aborted')) }, 5)
+        }))])
+        if (state.failure) throw state.failure
+        state.installed = true
+      },
+    })
+    return { manager, state, finish }
+  }
+
+  test('an installed Codex is used as it is', async () => {
+    const { manager, state } = runtime()
+    state.installed = true
+    await manager.ensureInstalled(async () => { throw new Error('must not announce an installation') })
+    expect(state.installs).toBe(0)
+  })
+
+  test('logins started together announce and share one installation', async () => {
+    const { manager, state, finish } = runtime()
+    let announced = 0
+    const waiting = Promise.all([manager.ensureInstalled(async () => { announced++ }), manager.ensureInstalled(async () => { announced++ })])
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(state).toMatchObject({ installs: 1, installed: false })
+    finish(); await waiting
+    expect(announced).toBe(2)
+    expect(state).toMatchObject({ installs: 1, installed: true })
+  })
+
+  test('a failed installation keeps its reason and the next login tries again', async () => {
+    const { manager, state, finish } = runtime()
+    state.failure = new Error('npm install exited code=1')
+    finish()
+    await expect(manager.ensureInstalled(async () => {})).rejects.toThrow(/^Codex 安装失败，可重新发送 codex-login 再试\n.*lodestar update --agents-only\nnpm install exited code=1$/)
+    state.failure = null
+    await manager.ensureInstalled(async () => {})
+    expect(state).toMatchObject({ installs: 2, installed: true })
+  })
+
+  test('shutdown cancels the installation at once and waits for its cleanup', async () => {
+    const { manager, state } = runtime()
+    const waiting = manager.ensureInstalled(async () => {}).then(() => 'installed', error => error.message)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    manager.cancelInstall()
+    expect(state.signal?.aborted).toBe(true)
+    await manager.shutdown()
+    expect(state.cleaned).toBe(true)
+    expect(await waiting).toBe('服务退出，登录已取消')
+    await expect(manager.ensureInstalled(async () => {})).rejects.toThrow('服务退出，登录已取消')
+    expect(state.installs).toBe(1)
+  })
+})
+
 describe('default account prerequisite for named login', () => {
   test('accepts native ChatGPT auth without requiring files, quota or models', async () => {
     const client = new Client()

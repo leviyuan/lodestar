@@ -151,7 +151,7 @@ test('Claude subscription commands persist a global switch and report auth and s
     assert.equal(modelQueries, 0)
     await onTokenSourceEnable(session, 'claude-sub')
     assert.match(sentTexts.at(-1), /claude-sub on/)
-    assert.doesNotMatch(sentTexts.at(-1), /claude auth login/)
+    assert.doesNotMatch(sentTexts.at(-1), /auth login/)
 
     assert.equal(await runCommand(session, 'claude-sub on'), true)
     await Promise.all((await import('./src/session-commands')).pendingSourceCommands())
@@ -166,7 +166,7 @@ test('Claude subscription commands persist a global switch and report auth and s
     await registry.getTokenSource('claude-sub').refreshModels()
     await runCommand(session, 'claude-sub on')
     await Promise.all((await import('./src/session-commands')).pendingSourceCommands())
-    assert.match(sentTexts.at(-1), /MISS.*claude auth login/)
+    assert.match(sentTexts.at(-1), /MISS.*lodestar claude default auth login/)
     assert.equal(loadConfig().token_sources['claude-sub'].enabled, true)
     assert.equal(registry.getTokenSource('claude-sub').enabled, false)
 

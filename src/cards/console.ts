@@ -206,9 +206,9 @@ export function consoleUsageContent(
   if (usage === undefined) return '**📊 订阅额度**　_加载中…_'
   switch (usage.state) {
     case 'no_credentials':
-      return '**📊 Codex 额度**　未登录 ChatGPT — 运行 `codex login`'
+      return '**📊 Codex 额度**　未登录 ChatGPT — 发送 `codex-login`'
     case 'auth_failed':
-      return '**📊 Codex 额度**　当前不是 ChatGPT 登录 — 请运行 `codex login`'
+      return '**📊 Codex 额度**　当前不是 ChatGPT 登录 — 发送 `codex-login`'
     case 'rate_limited':
       return '**📊 Codex 额度**　API 429 限流,稍后重试'
     case 'network':

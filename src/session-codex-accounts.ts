@@ -230,10 +230,16 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
     }
     if (command !== 'login') throw new Error('未知 Codex 账号命令')
     if (!userOpenId) throw new Error('无法确认登录发起者')
+    let installed = false
+    await codexLogins.ensureInstalled(async () => {
+      installed = true
+      await card.update({ phase: 'connecting', flow: 'login', name, message: '本机还没有 Codex，正在安装，通常需要一两分钟…' })
+    })
     if (namedLogin) {
+      if (installed) await card.update({ phase: 'connecting', flow: 'login', name, message: '正在检查默认账号登录状态…' })
       await requireDefaultCodexLogin()
-      await card.update({ phase: 'connecting', flow: 'login', name, message: '正在获取设备码…' })
     }
+    if (namedLogin || installed) await card.update({ phase: 'connecting', flow: 'login', name, message: '正在获取设备码…' })
     const account = codexAccounts.ensure(argument)
     if (codexLogins.pending(owner).includes(account.id)) {
       throw new Error(`已有登录任务，请完成授权或发送 codex-login-cancel ${account.id === 'default' ? 'default' : account.name}`)

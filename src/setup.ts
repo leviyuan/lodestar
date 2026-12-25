@@ -473,7 +473,11 @@ export async function runSetup(): Promise<void> {
     console.error('请直接在 cmd / PowerShell / Terminal 里跑,不要 pipe 或重定向 stdin。')
     process.exit(1)
   }
+  // 输入不关闭，进程就不会退出：某一步报错后窗口会一直停在那里。
+  try { await runWizard() } finally { rl.close() }
+}
 
+async function runWizard(): Promise<void> {
   if (existsSync(CONFIG_FILE)) {
     console.log(`${C.yellow}发现已有配置: ${CONFIG_FILE}${C.reset}`)
     console.log('  1  核对飞书应用，缺的权限和事件在浏览器里补上（不改这份配置）')
@@ -483,10 +487,7 @@ export async function runSetup(): Promise<void> {
       const { feishu } = (await import('./config')).config
       await completeFeishuApp({ appId: feishu.app_id, appSecret: feishu.app_secret, domain: feishu.domain }, false)
     }
-    if (choice !== '2') {
-      rl.close()
-      return
-    }
+    if (choice !== '2') return
   }
 
   header('Lodestar 安装向导')
@@ -555,11 +556,11 @@ export async function runSetup(): Promise<void> {
       if (ok && isCodexChatGPTLoggedIn(codexBin)) {
         console.log(`${C.green}✓ Codex 已登录 ChatGPT${C.reset}`)
       } else {
-        console.log(`${C.yellow}Codex 登录未完成 — 不影响默认 Claude 后端; 需要时随时跑 codex login。${C.reset}`)
+        console.log(`${C.yellow}Codex 登录未完成，不影响默认的 Claude Code；需要时在群里发送 codex-login。${C.reset}`)
       }
     }
   } else {
-    console.log(`${C.dim}已跳过 Codex (需要时随时跑 codex login, 群里发 model 切)。${C.reset}`)
+    console.log(`${C.dim}已跳过 Codex；需要时在群里发送 codex-login，会自动安装并登录。${C.reset}`)
   }
 
   // ── Step 3/4 ──────────────────────────────────────────────────
@@ -636,6 +637,4 @@ export async function runSetup(): Promise<void> {
     console.log(`手动运行: ${C.cyan}lodestar${C.reset}`)
   }
   console.log()
-
-  rl.close()
 }

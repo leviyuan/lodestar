@@ -2,7 +2,7 @@
 
 ## 产品约定
 
-- 禁止在 daemon 启动时检查、安装或更新 Agent，自动更新默认关闭。Antigravity CLI 由用户自行安装，agy 自己管理更新，Lodestar 不安装、不更新它。手动或显式开启的定期更新选择上游 `latest`，不等待 Lodestar 发版，不设置兼容版本白名单或旧版本上限。用户接受新版可能不兼容；发生不兼容时明确报错，由后续 Lodestar 更新适配，不能为规避适配而锁旧、降级、回退或恢复“先兼容验收才更新”的门槛。开发锁文件只记录测试依赖快照，不限制生产 Agent 更新。
+- 禁止在 daemon 启动时检查、安装或更新 Agent，自动更新默认关闭。用户发 `codex-login` 而本机没有 Codex 时才由 daemon 安装（见 [codex.md](codex.md)），只装缺的，不借机更新已有安装。Antigravity CLI 由用户自行安装，agy 自己管理更新，Lodestar 不安装、不更新它。手动或显式开启的定期更新选择上游 `latest`，不等待 Lodestar 发版，不设置兼容版本白名单或旧版本上限。用户接受新版可能不兼容；发生不兼容时明确报错，由后续 Lodestar 更新适配，不能为规避适配而锁旧、降级、回退或恢复“先兼容验收才更新”的门槛。开发锁文件只记录测试依赖快照，不限制生产 Agent 更新。
 - 按 `[runtime.agent_auto_update]` 的 `codex`、`claude`、`dsh` 三个独立开关每 6 小时更新对应 Agent，首次检查也在 6 小时后；三项默认关闭，各自防止重叠执行，失败互不阻塞。旧布尔总开关按原值兼容转换并提示迁移，不与新表混用。
 - `lodestar update --agents-only` 在当前进程立即安装/更新。不带参数的 `lodestar update`（`update-run.ts`）先安装新版 Lodestar 包，再以子进程运行新装入口的 `--agents-only`，让新版自带的安装逻辑执行本次 Agent 更新。顶层 `lodestar --agents-only`（`src/cli-main.ts` 分发到 update）是跨版本协议：已发布的旧版 update 会这样调用新装入口，不能删除或改名；0.24 及更早的旧版调用的是自己已移除的入口，必然失败，靠 postinstall 与 `docs/configuration.md` 的迁移提示让用户再运行一次 `lodestar update --agents-only`。
 - 实际程序和 SDK 从独立版本目录加载；安装成功直接启用，新进程使用新版，已有进程保留其运行目录。更新成功后只保留当前与最近两个版本目录，并清理中断或取消安装遗留的 `.install-*` 临时目录与过期锁目录；仍被运行中进程使用的目录不删除，无法核对进程的平台跳过清理，清理问题不使更新失败。遗留临时目录须同时满足没有进程引用、安装时记录的安装器 PID 已确认退出才删除，没有 PID 记录的满 24 小时才删除。

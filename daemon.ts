@@ -174,6 +174,8 @@ function requestShutdown(reason: string, exitCode: number): Promise<void> {
   const agentUpdatesStopped = (step(() => stopAgentAutoUpdates?.()) ?? Promise.resolve()).then(
     () => ({ status: 'fulfilled' as const, value: undefined }), reason => ({ status: 'rejected' as const, reason }),
   )
+  // A `codex-login` still installing Codex is drained below, so its installation must end first.
+  step(() => codexLogins.cancelInstall())
   // Seal both message and action admission synchronously before taking the
   // dynamic work snapshot. Already-admitted tails remain drainable.
   step(() => chatActor.close())
