@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-shell-env'
 import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { DshOpenOptions } from './dsh-protocol.ts'
-import { DSH_PROTOCOL_VERSION } from './dsh-protocol.ts'
+import { DSH_PROTOCOL_VERSION, dshLine } from './dsh-protocol.ts'
 
 export const name = 'lodestar-bridge'
 export const inject = ['agents', 'llm', 'agentDefaultModel', 'sessionPersistence', 'tools', 'systemPrompt', 'userQuestions', 'compaction', 'shellEnv', 'attachments', 'sdkAppStartup']
@@ -51,7 +51,7 @@ export function apply(ctx: Context): void {
   const steeringInputs = new Map<MessageId, string>()
   const questions = new Map<string, { resolve: (answer: any) => void; reject: (error: Error) => void }>()
   const notify = (method: string, params: unknown): void => {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
+    process.stdout.write(dshLine({ jsonrpc: '2.0', method, params }))
   }
   const fail = (error: unknown): void => {
     const message = nativeErrorMessage(error)
@@ -99,7 +99,16 @@ export function apply(ctx: Context): void {
       notify('settled', { sessionId: rootId, event: end })
     }).catch(error => { settledSeq = end.seq; fail(error) }).finally(() => { settling = undefined; settle() })
   }
+  // A cancelled turn never continues into the next one. The next input can start its turn before
+  // `settle` has flushed the cancelled one, which would then never be reported: the host would take
+  // the new turn's settlement for it and leave the new turn open.
+  const settleCancelled = (): void => {
+    if (!lastEnd || lastEnd.data.reason.kind !== 'aborted' || lastEnd.seq <= settledSeq) return
+    settledSeq = lastEnd.seq
+    notify('settled', { sessionId: rootId, event: lastEnd })
+  }
   ctx.on('session/event', (session, event) => {
+    if (session.id === rootId && event.type === 'turn/start') settleCancelled()
     const inputId = session.id === rootId && event.type === 'user/message'
       ? steeringInputs.get(event.data.id) : undefined
     if (inputId && event.type === 'user/message') steeringInputs.delete(event.data.id)
@@ -327,7 +336,7 @@ export function apply(ctx: Context): void {
         if (params.content.some((part: any) => part.type === 'image')) {
           const model = (isSteering ? turnRoute : selected)!.model
           const routeInfo = await ctx.llm.resolveModelInfo(PROVIDER, model)
-          if (!routeInfo.inputModalities?.includes('image')) throw new Error(`DSH model ${model} does not accept images`)
+          if (!routeInfo.inputModalities?.includes('image')) throw new Error(`当前模型 ${model} 不支持图片，请换用支持图片的模型，或去掉图片后重发`)
         }
         const content = await ctx.attachments.admitPromptContent(params.content)
         // Admission is asynchronous; cancel/shutdown or turn completion may
@@ -406,9 +415,9 @@ export function apply(ctx: Context): void {
       }
     } catch (error) { fail(error); return }
     void dispatch(request.method, request.params).then(
-      result => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\n'),
-      error => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id,
-        error: { code: -32603, message: error instanceof Error ? error.message : String(error) } }) + '\n'),
+      result => process.stdout.write(dshLine({ jsonrpc: '2.0', id: request.id, result })),
+      error => process.stdout.write(dshLine({ jsonrpc: '2.0', id: request.id,
+        error: { code: -32603, message: error instanceof Error ? error.message : String(error) } })),
     )
   })
   ctx.effect(() => () => { lines.close() })

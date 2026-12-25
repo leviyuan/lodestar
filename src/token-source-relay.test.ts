@@ -39,6 +39,33 @@ describe('generic relay token sources', () => {
     expect(dsh.spawnEnv({ OPENAI_API_KEY: 'old' }, 'model-a').OPENAI_API_KEY).toBeUndefined()
   })
 
+  test('a DSH view shows the native names and efforts and starts DSH again only when the site lists another model', async () => {
+    const starts: string[] = []
+    const query = async (opts: { env: Record<string, string | undefined> }) => {
+      starts.push(opts.env.LODESTAR_DSH_MODELS!)
+      return JSON.parse(opts.env.LODESTAR_DSH_MODELS!).map((model: string) => ({
+        model, display: `原生 ${model}`, efforts: ['high', 'max'], defaultEffort: 'high', isDefault: false, contextWindow: 200_000,
+      }))
+    }
+    const site = `site-${crypto.randomUUID()}`
+    // The registry builds a new source for every refresh.
+    const refreshed = async () => {
+      const dsh = buildRelayTokenSource(site, { api_key: 'relay-key', base_url: 'https://gateway.test/v1', protocol: 'openai' }, 'dsh', query as any)
+      await dsh.refreshModels()
+      expect(dsh.modelCatalogState?.status).toBe('ready')
+      return dsh.models.map(model => [model.model, model.display, model.efforts, model.defaultEffort])
+    }
+    const first = await refreshed()
+    expect(first).toEqual([
+      ['model-a', '原生 model-a', ['high', 'max'], 'high'], ['model-b', '原生 model-b', ['high', 'max'], 'high'],
+    ])
+    expect(await refreshed()).toEqual(first)
+    expect(starts).toEqual(['["model-a","model-b"]'])
+    globalThis.fetch = (async () => Response.json({ data: [{ id: 'model-c' }] })) as unknown as typeof fetch
+    expect(await refreshed()).toEqual([['model-c', '原生 model-c', ['high', 'max'], 'high']])
+    expect(starts).toEqual(['["model-a","model-b"]', '["model-c"]'])
+  })
+
   test('invalid relay addresses stay disabled and expose a diagnostic', () => {
     const source = buildRelayTokenSource('bad', { api_key: 'key', base_url: 'not a url', protocol: 'openai' }, 'codex')
     expect(source.enabled).toBe(false)
@@ -103,4 +130,52 @@ test('the registry fails every colliding Codex view, leaves the other views alon
     assert.equal(state('relay:foo.bar:codex').error, undefined)
   `], { stdout: 'pipe', stderr: 'pipe' })
   expect(result.exitCode, result.stderr.toString()).toBe(0)
+})
+
+test('scheduled refreshes and config changes do not start DSH again while a site lists the same models', () => {
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', `
+    import assert from 'node:assert/strict'
+    import { mock } from 'bun:test'
+    const runtime = await import('./src/dsh-runtime')
+    const { declaredDshCatalog } = runtime
+    const starts = []
+    const query = async ({ env }) => {
+      const models = JSON.parse(env.LODESTAR_DSH_MODELS)
+      starts.push([env.LODESTAR_DSH_PROVIDER, ...models].join(' '))
+      return models.map(model => ({ model, display: model, efforts: ['high'], defaultEffort: 'high', isDefault: false, contextWindow: null }))
+    }
+    mock.module('./src/dsh-runtime', () => ({ ...runtime, declaredDshCatalog: (id, env) => declaredDshCatalog(id, env, query) }))
+    // This site lists its models in another order on every request.
+    let listed = ['model-a', 'model-b', 'model-c']
+    globalThis.fetch = async input => {
+      if (!String(input).includes('gateway.test')) return Response.json({ data: [{ id: 'glm-5.3' }] })
+      listed = [...listed.slice(1), listed[0]]
+      return Response.json({ data: listed.map(id => ({ id })) })
+    }
+    const { config } = await import('./src/config')
+    const registry = await import('./src/token-source')
+    const { buildTokenSourcesFromConfig } = await import('./src/token-source-builtins')
+    config.token_sources = { 'dsh-glm': { api_key: 'glm-key' } }
+    config.relays = { site: { api_key: 'relay-key', base_url: 'https://gateway.test', protocol: 'openai' } }
+    const refresh = async () => {
+      for (const id of ['dsh-glm', 'relay:site:dsh']) {
+        const source = registry.getTokenSource(id)
+        await source.refreshModels()
+        assert.equal(source.modelCatalogState.status, 'ready', id + ' ' + source.modelCatalogState.error)
+      }
+    }
+    buildTokenSourcesFromConfig()
+    for (let round = 0; round < 3; round++) await refresh()
+    assert.deepEqual(starts, ['zai-coding-cn glm-5.3', 'openai-relay model-b model-c model-a'])
+    config.relays = { site: { ...config.relays.site, display: '新名字' } }
+    buildTokenSourcesFromConfig()
+    await refresh()
+    assert.equal(starts.length, 2)
+    listed = [...listed, 'model-d']
+    await refresh()
+    assert.equal(starts.length, 3)
+    assert.match(starts[2], /model-d/)
+    process.exit(0)
+  `], { stdout: 'pipe', stderr: 'pipe' })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })

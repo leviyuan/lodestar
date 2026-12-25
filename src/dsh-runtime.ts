@@ -11,7 +11,7 @@ import type { ChildProcess } from 'node:child_process'
 import type { ProjectProfile } from './config'
 import { envRuleName, scrubAgentHostEnv } from './agent-env'
 import { DSH_HOME_DIR } from './paths'
-import { DSH_PROTOCOL_VERSION, type DshNotification } from './dsh-protocol'
+import { DSH_PROTOCOL_VERSION, dshLine, type DshModel, type DshNotification } from './dsh-protocol'
 import { agentRuntimeRoot } from './agent-updates'
 import { log, logError } from './log'
 import { terminateProcessTree } from './process-tree'
@@ -84,6 +84,11 @@ function projectMcpRows(cwd: string, profile?: ProjectProfile): object[] {
     if (!config) throw new Error(`DSH does not support MCP transport ${server.type} for ${serverName}`)
     return { id: `lodestar-mcp-${serverName}`, name: '@deepseek-ai/dsh-mcp-client', config: { ...config, failOnStartupError: true } }
   })
+}
+
+/** The child answered this request with an error and is still running; transport failures are plain errors. */
+export class DshRpcError extends Error {
+  constructor(readonly detail: string) { super(`DSH RPC error: ${detail}`) }
 }
 
 /** Child ownership and stdio transport, shared by session and catalog callers. */
@@ -225,7 +230,7 @@ export class DshRuntime extends EventEmitter {
         reject(new Error(`DSH ${method} timed out after ${timeoutMs}ms\n${this.stderr}`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      this.child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n', error => {
+      this.child.stdin!.write(dshLine({ jsonrpc: '2.0', id, method, params }), error => {
         if (error) this.transportFailure(error)
       })
     })
@@ -239,7 +244,7 @@ export class DshRuntime extends EventEmitter {
         if (!pending) { log('dsh.response_unmatched'); return }
         this.pending.delete(frame.id)
         clearTimeout(pending.timer)
-        if (frame.error) pending.reject(new Error(`DSH RPC error: ${frame.error.message}`))
+        if (frame.error) pending.reject(new DshRpcError(String(frame.error.message)))
         else if ('result' in frame) pending.resolve(frame.result)
         else pending.reject(new Error('DSH response has neither result nor error'))
       } else if (typeof frame.method === 'string' && frame.params && typeof frame.params === 'object') {
@@ -299,4 +304,24 @@ export async function queryDshRuntime(opts: DshRuntimeOptions, method: 'model/li
   }
   if (failure) throw failure
   return result
+}
+
+/** 模型由宿主声明的 DSH 来源（GLM、中转站）。它们的原生目录只由声明和已安装的 DSH 决定，不联网；两者都没变就沿用上次的
+ * 结果，不为每次定时刷新启动一个进程。结果按来源 id 记在模块内：每次刷新都新建来源实例，记在实例里永远用不上。
+ * 比较时不看模型顺序和默认模型：有的中转站每次返回的顺序都不同，排第一的又当默认模型；显示名与档位不受它们影响，
+ * 但结果里的 isDefault 因此不可用。查询失败不记，下次照常重查。 */
+const declaredCatalogs = new Map<string, { key: string; models: DshModel[] }>()
+export async function declaredDshCatalog(sourceId: string, env: Record<string, string | undefined>,
+  query: typeof queryDshRuntime = queryDshRuntime): Promise<DshModel[]> {
+  let key: string | null = null
+  try {
+    const declared = env.LODESTAR_DSH_MODELS && JSON.stringify(JSON.parse(env.LODESTAR_DSH_MODELS).sort())
+    key = JSON.stringify([agentRuntimeRoot('dsh'), env.LODESTAR_DSH_NODE ?? '',
+      dshProviderPatches({ ...env, LODESTAR_DSH_MODELS: declared, LODESTAR_DSH_DEFAULT_MODEL: undefined })])
+  } catch { /* 没装或装坏了 DSH、声明有误：没有可比的内容，由下面的查询报错。 */ }
+  const last = declaredCatalogs.get(sourceId)
+  if (last && last.key === key) return last.models
+  const models: DshModel[] = await query({ cwd: DSH_HOME_DIR, env, profile: { loadProjectMcp: false } }, 'model/list')
+  if (key !== null) declaredCatalogs.set(sourceId, { key, models })
+  return models
 }

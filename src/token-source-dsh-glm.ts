@@ -2,9 +2,7 @@ import { fetchApiModelData } from './token-source-model-api'
 import { config, type TokenSourceConfig } from './config'
 import { isDshReasoningEffort } from './agent-process'
 import { registerTokenSourceFactory, scrubDshEnv, tokenSourceRuntimeModels, type TokenSource } from './token-source'
-import { queryDshRuntime } from './dsh-runtime'
-import type { DshModel } from './dsh-protocol'
-import { DSH_HOME_DIR } from './paths'
+import { declaredDshCatalog } from './dsh-runtime'
 import { fetchGlmUsage, isGlmBaseUrl } from './glm-usage'
 import { glmUsageToUnified } from './token-source-glm'
 import { modelList, customModelEfforts } from './token-source-visibility'
@@ -76,8 +74,7 @@ registerTokenSourceFactory({
             const version = (id: string) => Number(id.match(/\d+(?:\.\d+)?/)?.[0] ?? -1)
             source.defaultModel = [...account].sort((a, b) => version(b.model) - version(a.model))[0]!.model
           }
-          const native: DshModel[] = await queryDshRuntime({ cwd: DSH_HOME_DIR,
-            env: source.spawnEnv(process.env), profile: { loadProjectMcp: false } }, 'model/list')
+          const native = await declaredDshCatalog(source.id, source.spawnEnv(process.env))
           source.models = entries.map(entry => {
             const match = native.find(model => model.model === entry.model)
             const request = customModelEfforts(source, cfg)

@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DshRuntime, profileProvidesAskUser } from './dsh-runtime'
+import { declaredDshCatalog, DshRuntime, profileProvidesAskUser } from './dsh-runtime'
 import * as logModule from './log'
 import * as processTree from './process-tree'
 
@@ -168,5 +168,73 @@ describe('DSH shutdown', () => {
       if (saved === undefined) delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
       else process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = saved
     }
+  })
+})
+
+describe('DSH catalogs declared by the host', () => {
+  const relay = (patch: Record<string, string> = {}) => ({
+    LODESTAR_DSH_PROVIDER: 'openai-relay', LODESTAR_DSH_OPENAI_API_KEY: 'key-1', LODESTAR_DSH_BASE_URL: 'https://gateway.test/v1',
+    LODESTAR_DSH_DEFAULT_MODEL: 'model-a', LODESTAR_DSH_MODELS: '["model-a"]', ...patch,
+  })
+  const saved = process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+  const useRuntime = (root: string | undefined) => {
+    if (root === undefined) delete process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT
+    else process.env.LODESTAR_TEST_AGENT_RUNTIME_ROOT = root
+  }
+  afterEach(() => useRuntime(saved))
+  // Results stay in the module for the life of the process, so every test names sources of its own.
+  const sourceId = () => `relay:${crypto.randomUUID()}:dsh`
+
+  test('DSH starts again only when what it was given, or the installed DSH, changed', async () => {
+    useRuntime(runtimeRoot())
+    const query = mock(async (opts: any) => JSON.parse(opts.env.LODESTAR_DSH_MODELS).map((model: string) => ({ model })))
+    const source = sourceId()
+    const catalog = (env: Record<string, string>) => declaredDshCatalog(source, env, query as any)
+    expect(await catalog(relay())).toEqual([{ model: 'model-a' }] as any)
+    // Nothing the answer depends on: the same declaration again, and a new API key.
+    expect(await catalog(relay())).toEqual([{ model: 'model-a' }] as any)
+    expect(await catalog(relay({ LODESTAR_DSH_OPENAI_API_KEY: 'key-2' }))).toEqual([{ model: 'model-a' }] as any)
+    expect(query).toHaveBeenCalledTimes(1)
+    const both = { LODESTAR_DSH_MODELS: '["model-a","model-b"]' }
+    expect(await catalog(relay(both))).toEqual([{ model: 'model-a' }, { model: 'model-b' }] as any)
+    // Some sites list their models in another order every time, and the first one is the default.
+    await catalog(relay({ LODESTAR_DSH_MODELS: '["model-b","model-a"]', LODESTAR_DSH_DEFAULT_MODEL: 'model-b' }))
+    expect(query).toHaveBeenCalledTimes(2)
+    let starts = 2
+    const changes: Record<string, string>[] = [{ LODESTAR_DSH_BASE_URL: 'https://other.test/v1' }, { LODESTAR_DSH_NODE: '/opt/node' }]
+    for (const change of changes) {
+      await catalog(relay({ ...both, ...change }))
+      await catalog(relay({ ...both, ...change }))
+      expect(query).toHaveBeenCalledTimes(++starts)
+    }
+    // An update installs into a directory of its own.
+    useRuntime(runtimeRoot())
+    await catalog(relay({ ...both, LODESTAR_DSH_NODE: '/opt/node' }))
+    expect(query).toHaveBeenCalledTimes(starts + 1)
+    // Another source keeps a result of its own.
+    await declaredDshCatalog(sourceId(), relay({ ...both, LODESTAR_DSH_NODE: '/opt/node' }), query as any)
+    await catalog(relay({ ...both, LODESTAR_DSH_NODE: '/opt/node' }))
+    expect(query).toHaveBeenCalledTimes(starts + 2)
+  })
+
+  test('a failed start is not remembered, and neither is a missing DSH', async () => {
+    useRuntime(runtimeRoot())
+    const failures: Error[] = [new Error('DSH runtime failed')]
+    const query = mock(async () => {
+      const failure = failures.shift()
+      if (failure) throw failure
+      return [{ model: 'model-a' }]
+    })
+    const source = sourceId()
+    const outcome = () => declaredDshCatalog(source, relay(), query as any).then(models => models.length, error => error.message)
+    expect(await outcome()).toBe('DSH runtime failed')
+    expect(await outcome()).toBe(1)
+    expect(query).toHaveBeenCalledTimes(2)
+    // Without an installed DSH there is no version to compare, so the query itself reports it, every time.
+    useRuntime(undefined)
+    failures.push(new Error('dsh runtime 未安装'), new Error('dsh runtime 未安装'))
+    expect(await outcome()).toBe('dsh runtime 未安装')
+    expect(await outcome()).toBe('dsh runtime 未安装')
+    expect(query).toHaveBeenCalledTimes(4)
   })
 })

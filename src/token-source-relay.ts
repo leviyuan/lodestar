@@ -4,8 +4,7 @@ import { CODEX_REASONING_EFFORTS } from './codex-process'
 import { isDshReasoningEffort } from './agent-process'
 import { fetchRelayModels, relayApiRoot, type RelayProtocol } from './relay-api'
 import { readRelayUsage } from './relay-usage-script'
-import { queryDshRuntime } from './dsh-runtime'
-import { DSH_HOME_DIR } from './paths'
+import { declaredDshCatalog, queryDshRuntime } from './dsh-runtime'
 import { scrubAnthropicEnv, scrubDshEnv, type TokenSource, type TokenSourceModel } from './token-source'
 import type { CodexApiProvider } from './codex-process'
 import type { DshModel } from './dsh-protocol'
@@ -137,8 +136,7 @@ export function buildRelayTokenSource(siteId: string, cfg: RelayConfig, agent: R
           // DSH model discovery needs a route before source.defaultModel is
           // committed. Bootstrap the child with the first catalog model; the
           // selected/default model is published after native discovery.
-          const native = await dshCatalogQuery({ cwd: DSH_HOME_DIR,
-            env: source.spawnEnv(process.env, models[0]?.model), profile: { loadProjectMcp: false } }, 'model/list')
+          const native = await declaredDshCatalog(source.id, source.spawnEnv(process.env, models[0]?.model), dshCatalogQuery)
           source.models = dshModels(models, Array.isArray(native) ? native : [])
         } else source.models = models
         source.defaultModel = source.models.find(model => model.origin !== 'custom')?.model ?? source.models[0]?.model ?? ''

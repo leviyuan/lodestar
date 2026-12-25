@@ -7,7 +7,8 @@ test('DSH relay model discovery bootstraps with the first catalog model', async 
   const originalFetch = globalThis.fetch
   globalThis.fetch = (async () => Response.json({ data: [{ id: 'model-a', name: 'Model A' }] })) as unknown as typeof fetch
   try {
-    const source = buildRelayTokenSource('site', {
+    // Native catalogs are kept per source for the life of the process.
+    const source = buildRelayTokenSource(`site-${crypto.randomUUID()}`, {
       api_key: 'key', base_url: 'https://gateway.test/v1', protocol: 'openai',
     }, 'dsh', async (opts: { env: Record<string, string | undefined> }) => {
       capturedEnv = opts.env

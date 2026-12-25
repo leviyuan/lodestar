@@ -35,9 +35,10 @@ api_key="test-key"
       fetchCodexModels: async () => [model('codex-upstream'), ...(promoted ? [model('custom-test')] : [])],
       fetchNativeClaudeModels: async () => [model('opus')], fetchGlmModels: async () => [model('GLM-5.3')],
     }))
-    mock.module(${modulePath('dsh-runtime.ts')}, () => ({ DshRuntime: class {}, queryDshRuntime: async (opts) => [
-      { ...model(opts.env.LODESTAR_DSH_PROVIDER === 'deepseek-official' ? 'deepseek-v4-flash' : 'glm-5.3'), isDefault: true, contextWindow: 200000 },
-    ] }))
+    mock.module(${modulePath('dsh-runtime.ts')}, () => ({ DshRuntime: class {},
+      queryDshRuntime: async () => [{ ...model('deepseek-v4-flash'), isDefault: true, contextWindow: 200000 }],
+      declaredDshCatalog: async () => [{ ...model('glm-5.3'), isDefault: true, contextWindow: 200000 }],
+    }))
     globalThis.fetch = async (input) => {
       const url = String(input)
       return Response.json({ data: url.includes('openrouter') ? [{ id: 'vendor/upstream', name: 'Upstream',

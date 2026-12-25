@@ -482,10 +482,8 @@ describe('DSH native runtime through Lodestar bridge', () => {
       const timer = setTimeout(() => reject(new Error('DSH runtime was not terminated after a failure')), 8_000)
       proc.once('exit', () => { clearTimeout(timer); resolve() })
     })
-    // A missing attachment rejects inside sendUserText's submission chain, which
-    // reports the failure; `fail()` must still kill the child even though the
-    // error listener throws.
-    proc.sendUserText('read a missing attachment', ['/nonexistent/lodestar-attachment.png'])
+    // `fail()` must still kill the child even though the error listener throws.
+    ;(proc as any).runtime.emit('failure', new Error('transport failure'))
     await exited
     expect(proc.isAlive()).toBe(false)
   }, 15_000)
@@ -735,6 +733,29 @@ describe('DSH native runtime through Lodestar bridge', () => {
     proc.sendUserText('second task')
     expect(await done).toMatchObject({ is_error: false })
     expect(f.requests).toHaveLength(2)
+  }, 30_000)
+
+  test('every stopped input is settled exactly once, and before the next message starts its own turn', async () => {
+    const f = await fixture(async () => { await Bun.sleep(80); return completion({ content: 'done' }) })
+    const proc = f.processFor()
+    const events: string[] = []
+    proc.on('result', result => events.push(result.subtype))
+    proc.on('turn_started', () => events.push('turn'))
+    await proc.initializationPromise()
+    // The stop lands in the same tick, so no native turn ever starts for the input.
+    proc.sendUserText('stopped at once')
+    proc.sendInterrupt()
+    await Bun.sleep(100)
+    expect(events.splice(0)).toEqual(['interrupted'])
+    // The next message arrives while the cancelled native turn is still being persisted.
+    const started = new Promise<void>(resolve => proc.once('turn_started', () => resolve()))
+    proc.sendUserText('stopped while running')
+    await started
+    proc.sendInterrupt()
+    const settled = new Promise<void>(resolve => proc.on('result', result => { if (result.subtype === 'completed') resolve() }))
+    proc.sendUserText('next message')
+    await settled
+    expect(events).toEqual(['turn', 'aborted', 'turn', 'completed'])
   }, 30_000)
 
   test('steering is unavailable before startup and while idle without submitting a prompt', async () => {
@@ -1042,16 +1063,56 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(JSON.stringify(results[0])).toContain('scoped-context-ok')
   }, 30_000)
 
-  test('fails visibly when an attached image cannot be admitted', async () => {
-    const f = await fixture(() => completion({ content: 'must not reach model' }))
+  test('an image that cannot be used fails only its own turn; the session keeps its context and takes the next message', async () => {
+    const f = await fixture((_body, count) => completion({ content: `reply ${count}` }))
     const badImage = join(f.dir, 'invalid.png')
-    await writeFile(badImage, 'not an image')
+    await writeFile(badImage, '<html>not an image</html>')
+    const goodImage = join(f.dir, 'shot.png')
+    await writeFile(goodImage, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'))
     const proc = f.processFor()
+    const errors: Error[] = []
+    proc.on('error', error => errors.push(error))
     await proc.initializationPromise()
-    const result = nextResult(proc)
-    proc.sendUserText('read the image', [badImage])
-    expect(await result).toMatchObject({ is_error: true })
-    expect(f.requests).toHaveLength(0)
+    const send = async (text: string, files: string[] = []) => {
+      const results: any[] = []
+      const collect = (result: any) => results.push(result)
+      proc.on('result', collect)
+      const done = nextResult(proc)
+      proc.sendUserText(text, files)
+      await done
+      await Bun.sleep(50)
+      proc.off('result', collect)
+      expect(results).toHaveLength(1)
+      return results[0]
+    }
+    expect(await send('remember the blue lighthouse')).toMatchObject({ is_error: false })
+    const rejected = [
+      [await send('look at this', [badImage]), '不是 PNG'],
+      [await send(`continue with [file: ${join(f.dir, 'expired.png')}]`), '图片附件无法读取'],
+      [await send('look at this', [goodImage]), '不支持图片'],
+    ] as const
+    for (const [result, reason] of rejected) {
+      expect(result).toMatchObject({ is_error: true })
+      expect(result.error).toContain(reason)
+    }
+    expect(f.requests).toHaveLength(1)
+    expect(await send('carry on')).toMatchObject({ is_error: false })
+    expect(requestUserTexts(f.requests[1]).join('\n')).toContain('remember the blue lighthouse')
+    expect(errors).toEqual([])
+    expect(proc.isAlive()).toBe(true)
+  }, 30_000)
+
+  test('text with Unicode line separators survives the line-delimited protocol in both directions', async () => {
+    const text = 'first\u2028second\u2029third'
+    const f = await fixture(() => completion({ content: text }))
+    const proc = f.processFor()
+    const said: string[] = []
+    proc.on('assistant_text', ({ text }) => said.push(text))
+    const done = nextResult(proc)
+    proc.sendUserText(text)
+    expect(await done).toMatchObject({ is_error: false })
+    expect(requestUserTexts(f.requests[0]).join('')).toContain(text)
+    expect(said.join('')).toBe(text)
   }, 30_000)
 
   test('admits a JPEG downloaded by Feishu under a .png filename', async () => {
