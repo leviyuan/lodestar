@@ -969,6 +969,31 @@ describe('Claude shutdown reliability', () => {
       expect(seen).toEqual(['close'])
       await killed
     })
+
+    test('a running turn is asked to shut down first, and its last lines are read', async () => {
+      const { proc, seen } = idleProcess([lost(['transcript'])])
+      proc.turnActive = true
+      // The request travels over the same stdin: once the input ended it could not be sent.
+      proc.query.shutDownForHostClosing = async () => { seen.push(proc.input.closed ? 'too late' : 'shut down') }
+      await proc.kill()
+      expect(seen).toEqual(['shut down', { errorCode: 'ENOSPC' }, exit])
+    })
+
+    test('a shutdown request that is refused or has no effect is followed by a close', async () => {
+      for (const [answer, timeoutMs] of [
+        // Refused: closed at once, without waiting for an exit that will not come.
+        [() => Promise.reject(new Error('unsupported')), 60_000],
+        [() => Promise.resolve(), 20],
+      ] as const) {
+        const { proc, seen } = idleProcess([], false)
+        proc.turnActive = true
+        proc.query.shutDownForHostClosing = answer
+        const began = Date.now()
+        await proc.kill(timeoutMs)
+        expect(seen).toEqual(['close', exit])
+        expect(Date.now() - began).toBeLessThan(2_000)
+      }
+    })
   })
 
   test('does not fabricate SIGKILL success when SDK close/abort never exits', async () => {

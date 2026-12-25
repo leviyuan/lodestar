@@ -54,6 +54,8 @@ import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-tra
 
 /** 空闲进程结束输入后自行退出的等待上限；实测几毫秒，SessionEnd hook 等会更久。 */
 const IDLE_EXIT_GRACE_MS = 1_000
+/** 收到关闭请求后自行退出的等待上限；实测空闲约半秒，有任务或命令在跑约 2.6 秒。 */
+const NATIVE_SHUTDOWN_GRACE_MS = 4_000
 
 type QueueWaiter<T> = (value: IteratorResult<T>) => void
 
@@ -976,6 +978,15 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.requestNativeInterrupt()
   }
 
+  /** 请原生进程结束它启动的命令、写完对话记录再退出；要在输入关闭之前发出。记录里写的是“关闭时被中断”，不像 `interrupt()`
+   * 记成用户拒绝，让续接后的模型停下来等用户。SDK 的公开声明里没有这个方法；没有时返回 null，请求失败时得到 false。 */
+  private requestNativeShutdown(): Promise<false> | null {
+    const query = this.query as (Query & { shutDownForHostClosing?(): Promise<void> }) | null
+    if (!query?.shutDownForHostClosing) return null
+    const request = query.shutDownForHostClosing()
+    return new Promise(resolve => { request.catch(() => resolve(false)) })
+  }
+
   private requestNativeInterrupt(): void {
     // The runtime supports cancel_queued, while the SDK public declaration
     // still omits the options argument. Cancel both already-written messages
@@ -1031,11 +1042,13 @@ export class ClaudeAgentProcess extends EventEmitter {
 
   async kill(timeoutMs = 5000): Promise<void> {
     if (!this.alive) return
-    // SDK close() 立即停止读取，原生退出前的最后一条消息（对话记录没写进磁盘）会丢。空闲时先只结束输入、让它自己退出；
-    // 还没跑过一轮的进程没有新记录，SDK 又会为它的首个 result 保留输入，不等。
+    // 先请原生进程自己退出，等不到才用 SDK close()：它立即停止读取，退出前的最后一条消息（对话记录没写进磁盘）会丢；
+    // 有任务或命令在跑时，它 2 秒就报告已退出，Windows 上旧进程其实还会再干 5 秒活，它启动的命令之后也一直留着。
+    // SDK 没有关闭请求时只能结束输入，空闲的才会自己退出；还没跑过一轮的没有新记录，SDK 又为它的首个 result 保留输入，不等。
     const drain = this.lastResult.subtype !== null && !this.isBusy()
     this.expectedExit = true
     this.denyPendingPermissions('claude process is stopping')
+    const refused = this.requestNativeShutdown()
     // Hard process stop: queued user turns belong to the discarded process
     // generation and must never drain during the SDK abort window.
     this.input.abort()
@@ -1043,7 +1056,9 @@ export class ClaudeAgentProcess extends EventEmitter {
       this.finishExit(null, null)
       return
     }
-    if (drain && await this.waitForExit(Math.min(IDLE_EXIT_GRACE_MS, timeoutMs))) return
+    const grace = Math.min(refused ? NATIVE_SHUTDOWN_GRACE_MS : drain ? IDLE_EXIT_GRACE_MS : 0, timeoutMs)
+    if (grace > 0 && await Promise.race([this.waitForExit(grace), ...(refused ? [refused] : [])])) return
+    if (refused) logDiagnostic('claude-agent-process: native shutdown incomplete; closing')
 
     let closeError: Error | null = null
     try {
