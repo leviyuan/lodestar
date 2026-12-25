@@ -8188,6 +8188,32 @@ describe('Session background tasks in shared delegation cards', () => {
     }
   })
 
+  test('stop settles the task rows while the process is still exiting', async () => {
+    const session = new Session('background-stop-order', 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'session-1')
+    session.proc = proc
+    session.wireProc(proc)
+    session.backgroundTasks = [makeRunningTask('running')]
+    await session.refreshBackgroundCardFull()
+    let exit!: () => void
+    const exiting = new Promise<void>(resolve => { exit = resolve })
+    const kill = proc.kill.bind(proc)
+    proc.kill = async () => { await exiting; await kill() }
+    const written = calls.length
+    const stopping = session.stop('daemon SIGTERM', { announce: false })
+    try {
+      // 任务行写完才清空；停机的时限很短，不能等进程退出后才开始写。
+      await waitUntil(() => session.backgroundTasks.length === 0)
+      expect(proc.isAlive()).toBe(true)
+      expect(JSON.stringify(calls.slice(written))).toContain('🛑')
+    } finally {
+      exit()
+      await stopping
+      await session.agentCards.closeChat('chat_id')
+    }
+    expect(proc.isAlive()).toBe(false)
+  })
+
   test('a failed terminal update remains visible and can be retried without duplicate rows', async () => {
     const session = new Session('background-update-failure', 'chat_id') as any
     session.backgroundTasks = [makeRunningTask('running')]

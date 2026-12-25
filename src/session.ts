@@ -2627,6 +2627,9 @@ export class Session {
     this.currentTurnUsageBaseline = null
     this.currentTurnUsageBaselineKnown = false
     this.usageTotalsSeedUnknown = false
+    // 进程的普通事件已不再处理，它名下的任务不会再变：任务行的收尾与结束进程同时进行。launchd 默认只给 5 秒退出时间，
+    // 逐行写卡排在后面，daemon 停机时会来不及写完，卡上一直显示运行中。
+    const backgroundClose = Promise.allSettled([this.resetBackgroundTasks(chatGone)])
     let killError: unknown = null
     try { await proc.kill() }
     catch (e) { killError = e }
@@ -2643,9 +2646,9 @@ export class Session {
     // Feishu/CardKit failure skip finishProcStop: that would leave
     // stoppingProc set without blockedProc and turn later inputs into a black
     // hole whose backend events are deliberately ignored.
-    const cleanupResults = await Promise.allSettled([
-      this.resetBackgroundTasks(chatGone), turnClose, merging, this.writesLostNotice,
-    ])
+    const cleanupResults = [
+      ...await backgroundClose, ...await Promise.allSettled([turnClose, merging, this.writesLostNotice]),
+    ]
     const cleanupErrors = cleanupResults
       .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
       .map(result => result.reason)

@@ -289,7 +289,8 @@ test('a live process keeps one start identity while the wall clock steps; none w
   }
   expect(await processStartId(child.pid)).toBeNull()
   expect(await processStartId(0)).toBeNull()
-})
+  // Each identity on Windows is one PowerShell start: usually 0.3 s, several seconds on a slow runner.
+}, 30_000)
 
 test('start identities compare exactly on Linux and within a second where they are clock times', async () => {
   const { sameProcessStart } = await import('./pid-guard')

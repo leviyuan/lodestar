@@ -1112,7 +1112,8 @@ test('a lock is reclaimed only when its PID now has another start identity, what
     clock.mockRestore()
     live.kill()
   }
-})
+  // Each identity on Windows is one PowerShell start: usually 0.3 s, several seconds on a slow runner.
+}, 30_000)
 
 test('a failed start-identity query is asked again after a backoff, not remembered as an answer', async () => {
   const live = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 60_000)'])
