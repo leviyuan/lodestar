@@ -99,7 +99,6 @@ import {
   contextTokensFromUsage,
 } from './context-window'
 import {
-  agentNoticeLabel,
   agentNoticeText,
   extractSendMarkerPaths,
   isLodestarConfigFile,
@@ -285,6 +284,11 @@ interface CardlessReport {
 /** 正常结束，或因排队消息转交新卡（这一轮的回复同样写完了）；打断、出错、退出不算。 */
 function endsNormally(suffix: string | undefined): boolean {
   return !suffix || suffix === MID_TURN_HANDOFF_SUFFIX
+}
+
+/** 出错收尾：立即加急；有排队消息时先不推，它们没能接上才补推这张卡。 */
+function endsInError(suffix: string | undefined): boolean {
+  return !!suffix && /^[⚠❌]/u.test(suffix)
 }
 
 /** 读取 `[runtime].live_elapsed`;缺 runtime 时回退 bucket(测试 mock 常只 stub claude)。 */
@@ -4343,7 +4347,7 @@ export class Session {
       return
     }
     cardkit.cancelSummary(turn.cardId)
-    await cardkit.patchSettings(turn.cardId, { config: { summary: { content: agentNoticeLabel(text) } } })
+    await cardkit.patchSettings(turn.cardId, { config: { summary: { content: cards.urgentPreview(this.sessionName, text) } } })
     const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
     // 期间已收尾则由收尾推送，又写了新标签则由新的计时推送。
     if (this.currentTurn !== turn || turn.agentNotice !== text) return
@@ -5088,7 +5092,7 @@ export class Session {
         if (suffix && hasMidTurn && isError) {
           cardlessMidTurnError = (async () => {
             await orphanFlush
-            const msgId = await feishu.sendTextRaw(this.chatId, suffix)
+            const msgId = await feishu.sendTextRaw(this.chatId, cards.urgentPreview(this.sessionName, suffix))
             return msgId ? { messageId: msgId, userOpenId: sender } : null
           })()
         } else if (suffix || wasCardless) {
@@ -5291,10 +5295,9 @@ export class Session {
         // it marks unexpected is user-visible, including code=0 or SIGTERM;
         // filtering those values hid real upstream shutdowns in the past.
         if (!expected) {
-          const crashMsgId = await feishu.sendText(
-            this.chatId,
-            `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。回复任意消息将重新启动。`,
-          )
+          const crashText = `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。回复任意消息将重新启动。`
+          const crashMsgId = await feishu.sendText(this.chatId,
+            wasWaitingForWork ? cards.urgentPreview(this.sessionName, crashText) : crashText)
           if (wasWaitingForWork && crashMsgId) {
             const recipient = await this.resolveNotificationRecipient(exitRecipient)
             if (recipient) await feishu.urgentApp(crashMsgId, [recipient], undefined, { notice: 'error', provider: p.provider })
@@ -5337,7 +5340,7 @@ export class Session {
     if (!turn || turn.provider !== 'codex' || !turn.messageId || turn.quotaWaitNotified) return
     if (retry?.reason !== 'quota' || retry.phase !== 'waiting') return
     turn.quotaWaitNotified = true
-    const summary = `⏳ ${this.backendLabel('codex')} ${retry.message}`
+    const summary = cards.urgentPreview(this.sessionName, `⏳ ${this.backendLabel('codex')} ${retry.message}`)
     void (async () => {
       const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
       if (this.currentTurn !== turn || !turn.quotaWaitNotified) return
@@ -5359,7 +5362,9 @@ export class Session {
     report: CardlessReport | null,
     senderHint = this.lastUserOpenId,
   ): Promise<void> {
-    const terminalId = terminalSuffix ? await feishu.sendTextRaw(this.chatId, terminalSuffix) : null
+    const terminalId = terminalSuffix
+      ? await feishu.sendTextRaw(this.chatId, forcePush ? cards.urgentPreview(this.sessionName, terminalSuffix) : terminalSuffix)
+      : null
     const messageId = forcePush ? terminalId
       : report?.notice && endsNormally(terminalSuffix) ? report.messageId : null
     if (!messageId) return
@@ -6937,7 +6942,7 @@ export class Session {
     const notice = agentNoticeText(text)
     if (!display && !notice) return null
     const messageId = await feishu.sendText(this.chatId, [
-      ...(notice ? [agentNoticeLabel(notice)] : []),
+      ...(notice ? [cards.urgentPreview(this.sessionName, notice)] : []),
       ...(display ? [`📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`] : []),
     ].join('\n'))
     return messageId ? { messageId, notice: notice !== undefined } : null
@@ -7549,9 +7554,6 @@ export class Session {
     }
     if (turn.contextCompactCount > 0) line1Parts.push(`🚨 压缩×${turn.contextCompactCount}`)
     if (turn.outboundSentPaths.size > 0) line1Parts.push(`📎 ${turn.outboundSentPaths.size}`)
-    // 加急接口不带文字，手机显示的是卡片摘要：模型要求通知时摘要只写它给的那几个字，卡片上只在页脚留一个 🔔。
-    const notice = endsNormally(suffix) && turn.agentNotice ? agentNoticeLabel(turn.agentNotice) : undefined
-    if (notice || turn.agentNoticeSent) line1Parts.push('🔔')
     const modelLabel = this.modelLine(turn)
     if (modelLabel) line1Parts.push(modelLabel)
     const footerLine1 = line1Parts.join(' ｜ ')
@@ -7567,12 +7569,17 @@ export class Session {
             turn.model,
           ))
       : ''
-    const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
-    const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(notice ? { suffix: notice } : {
+    // 加急接口不带文字，手机显示的是卡片摘要：模型要求通知时摘要只写它给的那几个字，🔔 只留在卡片页脚的最末尾；
+    // 会加急的收尾都在摘要开头写会话名。
+    const notice = endsNormally(suffix) ? turn.agentNotice : undefined
+    const preview = (text: string) => notice || endsInError(suffix) ? cards.urgentPreview(this.sessionName, text) : text
+    const footer = (footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1)
+      + (notice || turn.agentNoticeSent ? ' ｜ 🔔' : '')
+    const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(notice ? { suffix: preview(notice) } : {
       durationSec: elapsed,
       outputTokens: opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined,
-      suffix,
-    }), { footer: suffix ? '结果见消息' : '✅', summary: notice ?? (suffix ? '已结束' : '✅') })
+      suffix: suffix && preview(suffix),
+    }), { footer: suffix ? '结果见消息' : '✅', summary: preview(notice ?? (suffix ? '已结束' : '✅')) })
     if (!result.ok) {
       logError('session: terminal card transaction incomplete', result.detail)
       await feishu.sendTextRaw(

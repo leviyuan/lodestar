@@ -47,9 +47,9 @@ export function announceAsk(s: Session, toolUseId: string): void {
   pending.announcementVersion = announcementVersion
   const question = pending.questions[pending.currentIdx]?.question.trim() ?? ''
   const preview = question.length > 40 ? question.slice(0, 40) + '…' : question
-  const summary = pending.questions.length > 1
+  const summary = cards.urgentPreview(s.sessionName, pending.questions.length > 1
     ? `❓ 待回答 ${pending.questions.length} 题${preview ? `: ${preview}` : ''}`
-    : preview ? `❓ ${preview}` : '❓ 等你回答问题'
+    : preview ? `❓ ${preview}` : '❓ 等你回答问题')
   void (async () => {
     cardkit.cancelSummary(turn.cardId)
     await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })

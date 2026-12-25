@@ -176,17 +176,17 @@ export function renderPermission(s: Session, req: CanUseToolRequest): void {
   s.pendingPermissions.set(req.request_id, { toolUseId, permissionSuggestions: req.permission_suggestions })
   paintPermission(s, req.request_id)
   // Phone push — Codex is blocked until the user approves/denies.
-  // Set summary to "🔐 等审批: <tool>(<input summary>)" so the lock-
-  // screen notification shows which tool needs approval.
+  // Set summary to "<session> · 🔐 等审批: <tool> · <input summary>" so the
+  // lock-screen notification shows which session and tool need approval.
   if (turn.messageId) {
     const inputSummary = cards.summarizeToolInput(meta.name, meta.input)
     const toolName = cards.displayToolName(meta.name)
     const tail = inputSummary && inputSummary.length > 30
       ? inputSummary.slice(0, 30) + '…'
       : inputSummary
-    const summary = tail
+    const summary = cards.urgentPreview(s.sessionName, tail
       ? `🔐 等审批: ${toolName} · ${tail}`
-      : `🔐 等审批: ${toolName}`
+      : `🔐 等审批: ${toolName}`)
     void (async () => {
       cardkit.cancelSummary(turn.cardId)
       await cardkit.patchSettings(turn.cardId, { config: { summary: { content: summary } } })

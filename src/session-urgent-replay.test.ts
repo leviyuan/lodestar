@@ -300,8 +300,8 @@ for (const tagged of [true, false]) {
       } finally { convert.mockRestore() }
       expect(sentTexts).toHaveLength(1)
       expect(sentTexts[0]).toContain('final report')
-      // 手机通知显示的是消息开头，所以通知文字放在首行。
-      expect(sentTexts[0].startsWith('🔔 已完成\n')).toBe(tagged)
+      // 手机通知显示的是消息开头，所以会话名和通知文字放在首行。
+      expect(sentTexts[0].startsWith(`${session.sessionName} · 已完成\n`)).toBe(tagged)
       expect(urgentPushes).toEqual(tagged ? [['om_text', ['ou_user']]] : [])
     } finally { session.dispose() }
   })

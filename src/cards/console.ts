@@ -1024,6 +1024,11 @@ function inlineCode(s: string): string {
   return inlineCodeSpan(s)
 }
 
+/** 手机加急只显示那条消息的预览（卡片摘要或文字开头），不带群名；并行多个任务时靠开头的会话名分辨。 */
+export function urgentPreview(sessionName: string, text: string): string {
+  return `${sessionName} · ${text}`
+}
+
 /** Settings patch applied when a turn finishes — flips streaming off
  * and updates the chat-list preview with `⏱ duration · 📶 NK`
  * (or just the suffix if interrupted before a result event). */
