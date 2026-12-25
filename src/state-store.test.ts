@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -64,6 +64,8 @@ describe('atomic state store', () => {
       return file
     }
     const kept = (file: string) => readdirSync(dirname(file)).filter(name => name.startsWith('map.json.unreadable-'))
+    // 同一进程里别的测试文件也会读坏掉的状态文件，留下的说明不算在这里。
+    beforeEach(() => { takeUnreadableStateNotices() })
 
     test('is moved aside before the first write and explained once', () => {
       const file = damaged()
