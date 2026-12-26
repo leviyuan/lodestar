@@ -23,8 +23,8 @@ export function worktreeSessionDir(s: Session): string {
   return feishu.resolveProjectDir(s.sessionName)
 }
 
-export function spawnDeveloperInstructions(s: Session): string {
-  const base = channelInstructions(s.currentProvider())
+export function spawnDeveloperInstructions(s: Session, userMessageTool?: string | null): string {
+  const base = channelInstructions(s.currentProvider(), userMessageTool)
   const extra = worktreeExtraInstruction(s)
   return extra ? `${base}\n${extra}` : base
 }

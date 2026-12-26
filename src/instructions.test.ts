@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { AGENT_PROVIDERS } from './agent-process'
-import { channelInstructions } from './instructions'
+import { USER_MESSAGE_TOOL } from './claude-user-message'
+import { channelInstructions, STEERING_NOTE, withoutSteeringNote, withSteeringNote } from './instructions'
 
 const QUESTION_LINES = {
   codex: '- 当你有问题需要澄清时，使用 request_user_input 工具向用户提问；不要把多选题写成文本',
@@ -16,10 +17,30 @@ describe('channel instructions', () => {
 - 收到的消息中，\`[file: /abs/path]\` 表示附件，有需要可以直接读取
 - 需要交付文件时，检查文件后独占一行输出 \`[[send: /实际绝对路径]]\`
 ${QUESTION_LINES[provider]}
-- 以下消息要在末尾独占一行输出 \`[[notify: <15 字以内说明>]]\`，用户会立刻收到额外的通知：每次回答用户的提问，包括任务进行中插进来的提问；手上的工作全部完成（还在等后台任务不算）；有内容需要用户尽快查看或决定，或者比常规内容更重要
+- 以下消息要在末尾独占一行输出 \`[[notify: <20 字左右说明>]]\`，用户会立刻收到额外的通知：每次回答用户的提问，包括任务进行中插进来的提问；手上的工作全部完成（还在等后台任务不算）；有内容需要用户尽快查看或决定，或者比常规内容更重要
 - Bash / shell 命令首行写 \`# desc: <一句中文说明>\`
 - 所有飞书 / Lark 相关的内容由通道插件处理，除了以上约定，你不需要做任何额外的事情`)
     }
+  })
+
+  test('Claude models get one more line about messages in the middle of a task', () => {
+    const plain = channelInstructions('claude').split('\n')
+    const lines = channelInstructions('claude', USER_MESSAGE_TOOL).split('\n')
+    expect(lines.filter(line => !plain.includes(line))).toEqual([
+      '- 任务还没结束、后面还要继续调用工具时，回答用户插进来的提问，或发带 `[[notify: …]]`、`[[send: …]]` 的消息，都用 `mcp__lodestar__send_to_user` 工具：直接写在两次工具调用之间的话，稍长就会被改写成摘要，标签也会丢。任务结束时的回复照常直接写',
+    ])
+    expect(lines.filter(line => plain.includes(line))).toEqual(plain)
+  })
+
+  test('the note on a mid-task message names the tool only when the process has it', () => {
+    expect(STEERING_NOTE).toBe('（用户在任务进行中发来了这条消息：如果是提问，就先回答，并在这条回答末尾输出通知标签，不要留到最后总结）')
+    expect(withSteeringNote('端口是多少？')).toBe(`端口是多少？\n\n${STEERING_NOTE}`)
+    expect(withSteeringNote('端口是多少？', null)).toBe(`端口是多少？\n\n${STEERING_NOTE}`)
+    const noted = withSteeringNote('端口是多少？', USER_MESSAGE_TOOL)
+    expect(noted).toBe('端口是多少？\n\n（用户在任务进行中发来了这条消息：如果是提问，就先用 mcp__lodestar__send_to_user 工具回答，并在这条回答末尾输出通知标签，不要留到最后总结）')
+    expect(withoutSteeringNote(noted)).toBe('端口是多少？')
+    expect(withoutSteeringNote(withSteeringNote('端口是多少？'))).toBe('端口是多少？')
+    expect(withSteeringNote('/compact', USER_MESSAGE_TOOL)).toBe('/compact')
   })
 
   test('names a different question tool for every backend', () => {

@@ -72,6 +72,8 @@ GLM、DeepSeek、OpenRouter 等来源先清除冲突的 Anthropic 环境变量�
 
 `[projects.<name>]` 的 `cwd` 对所有后端生效；`setting_sources`、`strict_mcp` 用于 Claude，`tools`、`load_project_mcp` 用于 Claude 和 DSH 主会话。Claude 主会话默认发现项目 `.mcp.json`。排除 user settings 的 Claude 会话通过 SDK 本地插件加载 daemon 管理的 Skill，安装内容统一由 `managed-skills.ts` 生成。
 
+主会话跑 Claude 模型时，另带一个进程内 MCP 工具 `mcp__lodestar__send_to_user`：这些模型写在两次工具调用之间的长文字会被服务端改写成摘要，要用户原样看到的话由这个工具发。它不受项目 `tools` 和 `load_project_mcp` 限制，在卡片上按正文显示，不出现工具面板。
+
 `[claude].bin` 可指定包装器，路径无效时启动失败；Windows `.cmd`/`.bat` 通过 shell shim 启动。未指定时使用独立运行目录中的 Claude Agent SDK 默认入口及其自带程序。
 
 ### reclaude 启动器

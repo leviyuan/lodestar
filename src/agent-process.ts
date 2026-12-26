@@ -124,6 +124,8 @@ export interface AgentProcess extends EventEmitter {
    *  stopIdleMismatchedProcess 据此判定跨 source 切换要杀进程换 env(同 provider 也要杀)。
    *  null 仅用于不绑定来源的底层协议或控制查询。 */
   readonly tokenSourceId: string | null
+  /** Claude only：这个进程给了模型一个工具，把话原样发给用户（`claude-user-message.ts`）；内容以 `assistant_text` 到达。 */
+  readonly userMessageTool?: string | null
   sessionId: string | null
   lastAssistantUuid: string | null
   /** Canonical completed turn id when the backend exposes turn-granular forks (Codex). */

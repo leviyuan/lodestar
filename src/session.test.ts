@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events'
 import { closeSync, ftruncateSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { channelInstructions, STEERING_NOTE } from './instructions'
+import { USER_MESSAGE_TOOL } from './claude-user-message'
+import { channelInstructions, STEERING_NOTE, withSteeringNote } from './instructions'
 import { FileDeliveryBatch } from './file-delivery'
 import type { CardWriteFailure } from './cardkit'
 import type { FileDeliverySnapshot } from './file-delivery-types'
@@ -21,6 +22,7 @@ const { cancelCompactionOnArrival } = await import('./session-commands')
 const sessionTools = await import('./session-tools')
 const { CodexRpcResponseError } = await import('./codex-process')
 const { ClaudeAgentProcess } = await import('./claude-agent-process')
+const agentLaunch = await import('./agent-launch')
 const cardkit = await import('./cardkit')
 const { FeishuRecoveryWindow } = await import('./feishu-retry')
 const feishu = await import('./feishu')
@@ -306,6 +308,19 @@ describe('Session in-flight user guidance', () => {
     cardkit.recordCardCreated(turn.cardId, 2)
     return { session, proc, turn }
   }
+
+  test('a message added mid-task asks for the answer through send_to_user when the process has it', async () => {
+    const { session, proc } = running('claude')
+    const steered: string[] = []
+    proc.userMessageTool = USER_MESSAGE_TOOL
+    proc.steerUserText = async (text: string) => { steered.push(text); return true }
+    try {
+      await session.onUserMessage('端口是多少？', [], 'ou_user', 'om_guidance')
+      await session.steeringSend
+      expect(steered).toEqual([withSteeringNote('端口是多少？', USER_MESSAGE_TOOL)])
+      expect(steered[0]).toContain(`用 ${USER_MESSAGE_TOOL} 工具回答`)
+    } finally { session.dispose() }
+  })
 
   for (const provider of ['codex', 'claude', 'dsh'] as const) {
     test(`${provider} waits for native consumption before changing the presentation card`, async () => {
@@ -3542,6 +3557,32 @@ describe('Session provider switching', () => {
     expect(session.spawnDeveloperInstructions()).toBe(channelInstructions('claude'))
     expect(session.spawnDeveloperInstructions()).toContain('AskUserQuestion')
     session.dispose()
+  })
+
+  test('Claude models start with the send_to_user tool and its line, other models without either', () => {
+    const session = new Session('probe', 'chat_id') as any
+    const launches: any[] = []
+    const spy = spyOn(agentLaunch, 'createAgentProcess').mockImplementation(options => {
+      launches.push(options)
+      return { process: new FakeAgentProc('claude') as any, sourceRevision: null }
+    })
+    try {
+      session.selectedProvider = 'claude'
+      for (const [kind, model] of [['claude-subscription', 'opus'], ['glm', 'GLM-5.2']] as const) {
+        session.currentTokenSource = () => ({ id: kind, kind, enabled: true, defaultModel: model })
+        session.selectedTokenSourceId = kind
+        session.selectedModel = model
+        session.selectedEffort = 'max'
+        session.spawnAgent()
+      }
+      expect(launches.map(launch => [launch.model, launch.userMessageTool, launch.developerInstructions])).toEqual([
+        ['opus', true, channelInstructions('claude', USER_MESSAGE_TOOL)],
+        ['GLM-5.2', undefined, channelInstructions('claude')],
+      ])
+    } finally {
+      spy.mockRestore()
+      session.dispose()
+    }
   })
 
   test('a computer without git starts sessions with one line about it', async () => {
@@ -12032,18 +12073,18 @@ describe('Session phone notifications', () => {
     }
   })
 
-  test('the notice box shows the whole text as written, while the push is cut to 15 characters', async () => {
+  test('the notice box shows the whole text as written, while the push is cut to 40 characters', async () => {
     const { session, proc, say, settled, ask } = wiredClaude('probe-long-notice')
     const math = spyOn(mathRender, 'renderMathInText')
     try {
       const turn = await ask('核对')
-      say('核对完了。\n[[notify: 费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交]]')
+      say('核对完了。\n[[notify: 费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交，三张附表的合计也要跟着重新算一遍，算完再发给大家]]')
       proc.emit('result', {})
       await settled()
       // 公式、加粗和尖括号都不生效，照原样显示。
-      expect(inserted(turn.cardId)).toEqual(['核对完了。', '🔔 费用 $x^2$ 里 &#42;第一项&#42; 偏高，请核对 &#60;总表&#62; 再提交'])
+      expect(inserted(turn.cardId)).toEqual(['核对完了。', '🔔 费用 $x^2$ 里 &#42;第一项&#42; 偏高，请核对 &#60;总表&#62; 再提交，三张附表的合计也要跟着重新算一遍，算完再发给大家'])
       expect(math).not.toHaveBeenCalled()
-      expect(summaries(turn.cardId).at(-1)).toBe('费用 $x^2$ 里 *第一项* 偏高，…（probe-long-notice）')
+      expect(summaries(turn.cardId).at(-1)).toBe('费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交，三张附表的合计也要跟着重新算…（probe-long-notice）')
       expect(urgentPushes).toHaveLength(1)
     } finally {
       math.mockRestore()

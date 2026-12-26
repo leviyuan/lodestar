@@ -81,16 +81,17 @@ export function extractSendMarkerPaths(text: string): string[] {
   return scanSendMarkerPaths(text, 0).paths
 }
 
-/** 手机通知和群列表里的通知文字上限 15 个字：半角字符（英文、数字、空格）两个算一个字。 */
-const NOTIFY_MAX_COLUMNS = 30
+/** 推到手机和群列表的文字上限 40 个字，通知标签和出错原因共用：半角字符（英文、数字、空格）两个算一个字。 */
+const PUSH_MAX_COLUMNS = 80
 
-/** 按显示宽度截断（全角算两列），超出的截掉并加 `…`。 */
-export function clipColumns(text: string, maxColumns: number): string {
+/** 太长的截掉并加 `…`，免得把末尾的群名挤掉。手机通知栏只有一行（实测 13 个字），放不下的由手机自己截；
+ * 卡片上的通知框显示全文。 */
+export function clipNotice(text: string): string {
   let columns = 0
   let clipped = ''
   for (const char of text) {
     columns += char.codePointAt(0)! < 0x100 ? 1 : 2
-    if (columns > maxColumns) return `${clipped.trimEnd()}…`
+    if (columns > PUSH_MAX_COLUMNS) return `${clipped.trimEnd()}…`
     clipped += char
   }
   return clipped
@@ -127,11 +128,6 @@ export function agentNoticeText(text: string): string | undefined {
 /** 通知框在段落记录里存成一行标签，和正文走同一条写卡路径；`notifyLineText` 据此认出它。 */
 export function agentNoticeTag(text: string): string {
   return `[[notify: ${text}]]`
-}
-
-/** 手机通知和群列表只放得下 15 个字，超出截断；卡片上的通知框显示全文。 */
-export function clipNotice(text: string): string {
-  return clipColumns(text, NOTIFY_MAX_COLUMNS)
 }
 
 /** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */

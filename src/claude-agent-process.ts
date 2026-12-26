@@ -21,6 +21,7 @@ import {
   type PermissionResult,
 } from '@anthropic-ai/claude-agent-sdk'
 import { agentPackagePath, loadClaudeSdk } from './agent-updates'
+import { ProgressUpdates, USER_MESSAGE_TOOL, userMessageServer } from './claude-user-message'
 import { config, type ProjectProfile } from './config'
 import { scrubAgentHostEnv } from './agent-env'
 import { logError, logDiagnostic } from './log'
@@ -144,6 +145,8 @@ export interface ClaudeSpawnOpts extends Omit<SpawnOpts, 'effort'> {
   controlOnly?: boolean
   /** 只问一句话（起群名备注）：不给工具、不读设置与 MCP、关掉思考、不留会话记录，`appendSystemPrompt` 就是全部系统提示。 */
   textOnly?: boolean
+  /** 给模型 `send_to_user` 工具：任务中途要用户原样看到的话由它发（见 `claude-user-message.ts`）。 */
+  userMessageTool?: boolean
   /** 该进程 spawn 时绑定的 token source id;stopIdleMismatchedProcess 据此判跨 source 重启。 */
   tokenSourceId?: string | null
   /** Start Claude Code through this wrapper (reclaude) instead of directly. */
@@ -685,6 +688,7 @@ const NOTHING_TO_COMPACT_TEXTS = ['Not enough messages to compact', 'No messages
 export class ClaudeAgentProcess extends EventEmitter {
   readonly provider = 'claude' as const
   readonly tokenSourceId: string | null
+  readonly userMessageTool: string | null
 
   private opts: ClaudeSpawnOpts
   private input = new AsyncQueue<SDKUserMessage>(() => { this.nativeInputTaken = true })
@@ -730,6 +734,7 @@ export class ClaudeAgentProcess extends EventEmitter {
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
   private pendingServerToolInputs: PendingServerToolInput[] = []
+  private readonly progressUpdates = new ProgressUpdates()
   private readonly launcherDiagnostics = new LauncherDiagnostics()
 
   /** Latest SDK `background_tasks_changed` level: every live background task,
@@ -762,6 +767,7 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.exitPromise = new Promise(resolve => { this.resolveExit = resolve })
     this.opts = opts
     this.tokenSourceId = opts.tokenSourceId ?? null
+    this.userMessageTool = opts.userMessageTool ? USER_MESSAGE_TOOL : null
     this.lastEffort = opts.effort
     this.lastModel = opts.model ? claudeModelKey(opts.model) : null
   }
@@ -837,13 +843,14 @@ export class ClaudeAgentProcess extends EventEmitter {
       }
       // resolveClaudeExecutableConfig 在 [claude].bin 配错路径时同步抛出;
       // 必须在 try 内调用,确保错误走 error/exit 事件而非穿透到调用方。
-      const { query } = await loadClaudeSdk()
+      const sdk = await loadClaudeSdk()
       if (!this.alive || this.abortController.signal.aborted) return
+      const servers = { ...mcpServers, ...(this.userMessageTool ? userMessageServer(sdk) : {}) }
       // Claude Code 2.1.268+ hides task tracking on newer/unknown models unless
       // the host opts in. The session card consumes these Task tool events.
       env.CLAUDE_CODE_ENABLE_TODO_TOOLS = '1'
       if (this.opts.effort === 'default') env.CLAUDE_CODE_EFFORT_LEVEL = 'unset'
-      this.query = query({
+      this.query = sdk.query({
         prompt: this.opts.validateAccount ? this.validatedInput() : this.input,
         options: {
           cwd: this.opts.workDir,
@@ -874,7 +881,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           tools: textOnly ? [] : toolsOption,
           ...(disallowedTools.length ? { disallowedTools } : {}),
           ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
-          ...(mcpServers ? { mcpServers } : {}),
+          ...(Object.keys(servers).length ? { mcpServers: servers } : {}),
           toolConfig: {
             askUserQuestion: { previewFormat: 'markdown' },
           },
@@ -1714,14 +1721,25 @@ export class ClaudeAgentProcess extends EventEmitter {
         text: content.flatMap((block: any) => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n'),
       })
     }
+    const say = (text: string) => {
+      const uuid = raw.uuid ?? message?.id
+      this.safeEmit('assistant_text', { uuid, text, parentToolUseId })
+      this.safeEmit('assistant_block_stop', { index: uuid, parentToolUseId })
+    }
     for (const block of content) {
       if (!block || typeof block !== 'object') continue
-      if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+      const update = this.progressUpdates.read(raw, block)
+      if (update) {
+        say(update)
+      } else if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
         this.rememberServerToolInput(block.text)
         if (isServerToolScaffoldText(block.text)) continue
-        const uuid = raw.uuid ?? message?.id
-        this.safeEmit('assistant_text', { uuid, text: block.text, parentToolUseId })
-        this.safeEmit('assistant_block_stop', { index: uuid, parentToolUseId })
+        say(block.text)
+      } else if (block.type === 'tool_use' && block.name === USER_MESSAGE_TOOL && typeof block.id === 'string') {
+        // 内容按正文上卡，工具调用和它的回执都不显示。
+        if (!rememberEmittedId(this.emittedToolUseIds, block.id)) continue
+        rememberEmittedId(this.emittedToolResultIds, block.id)
+        if (typeof block.input?.text === 'string' && block.input.text.trim()) say(block.input.text)
       } else if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
         this.emitToolUseOnce(block.id, block.name, block.input ?? {}, parentToolUseId)
       } else if (block.type === 'server_tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {

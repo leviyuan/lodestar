@@ -69,6 +69,8 @@ import { CodexAccountProcess } from './codex-account-process'
 import { waitForLiveCodexUsage } from './codex-live-usage'
 import { claudeAccounts, DEFAULT_CLAUDE_ACCOUNT, processClaudeAccount } from './claude-accounts'
 import { recordClaudeSessionAccount } from './claude-session-accounts'
+import { runsClaudeModel } from './claude-models'
+import { USER_MESSAGE_TOOL } from './claude-user-message'
 import { enrollClaudeAccount } from './claude-account-selection'
 import { countActiveClaudeSessions } from './session-activity'
 import { codexAccountCard } from './cards/codex-account'
@@ -102,7 +104,6 @@ import {
 import {
   agentNoticeTag,
   agentNoticeText,
-  clipColumns,
   clipNotice,
   extractSendMarkerPaths,
   isLodestarConfigFile,
@@ -294,9 +295,9 @@ function endsNormally(suffix: string | undefined): boolean {
 }
 
 /** 出错收尾写进摘要的文字：立即加急；有排队消息时先不推，它们没能接上才补推这张卡。
- * 太长的先截到 40 个字，免得把末尾的群名挤掉，全文在页脚。 */
+ * 全文在页脚。 */
 function errorNotice(suffix: string | undefined): string | undefined {
-  return suffix && /^[⚠❌]/u.test(suffix) ? clipColumns(suffix.replace(/\s+/g, ' '), 80) : undefined
+  return suffix && /^[⚠❌]/u.test(suffix) ? clipNotice(suffix.replace(/\s+/g, ' ')) : undefined
 }
 
 /** 读取 `[runtime].live_elapsed`;缺 runtime 时回退 bucket(测试 mock 常只 stub claude)。 */
@@ -1356,6 +1357,8 @@ export class Session {
     if (this.selectedProvider === 'claude' && ts && !feishu.getSessionModelSelection(this.sessionName)?.tokenSourceId) {
       feishu.bindSessionModelChecked(this.sessionName, 'claude', this.selectedModel, this.selectedEffort, ts.id)
     }
+    const model = ts ? (this.selectedModel ?? ts.defaultModel) : this.modelForSpawn()
+    const userMessageTool = this.selectedProvider === 'claude' && runsClaudeModel(ts?.kind, model)
     const created = createAgentProcess({
       provider: this.selectedProvider,
       workDir: this.workDir,
@@ -1365,13 +1368,14 @@ export class Session {
       ...(claudePool ? { claudeAccountPreference: this.claudeStartAccountOverride ?? null,
         ...(launch.kind === 'fresh' ? {} : { claudeExhaustedFallbackAccountId: this.claudeResumeAccountId }),
         claudeActiveSessions: countActiveClaudeSessions(Session.all, { excludeChatId: this.chatId }) } : {}),
-      model: ts ? (this.selectedModel ?? ts.defaultModel) : this.modelForSpawn(),
+      model,
       effort: this.selectedProvider === 'dsh'
         ? this.dshEffortForSpawn()
         : this.selectedProvider === 'agy' ? this.agyEffortForSpawn()
         : this.selectedProvider === 'claude' ? this.claudeEffortForSpawn() : this.effortForSpawn(),
       launch,
-      developerInstructions: this.spawnDeveloperInstructions(),
+      developerInstructions: this.spawnDeveloperInstructions(userMessageTool ? USER_MESSAGE_TOOL : null),
+      ...(userMessageTool ? { userMessageTool } : {}),
       profile: feishu.projectProfileForDirectory(this.workDir),
       ...(process.env.LODESTAR_DISABLE_SKILL_SYNC === '1' ? {} : { managedSkillPluginPath: MANAGED_CLAUDE_PLUGIN_DIR }),
       hostEnv,
@@ -3403,8 +3407,8 @@ export class Session {
     return sessionWorktree.worktreeProjectDir(this)
   }
 
-  private spawnDeveloperInstructions(): string {
-    return sessionWorktree.spawnDeveloperInstructions(this)
+  private spawnDeveloperInstructions(userMessageTool?: string | null): string {
+    return sessionWorktree.spawnDeveloperInstructions(this, userMessageTool)
   }
 
   delegatedAgentDeveloperInstructions(provider: AgentProvider): string {
@@ -3771,7 +3775,7 @@ export class Session {
     // 下一个空隙接上，合起来只来一次 result。消息已在卡首，不登记换卡；并入时没有新的 init，不占计数。刚被 stop 的那一轮
     // 除外：它的 result 要单独到达并丢弃。
     if (!this.userInterrupted && proc.hasAutonomousTurn?.()
-      && await proc.steerUserText?.(withSteeringNote(text), [], undefined, 'bg_task_resume')) return true
+      && await proc.steerUserText?.(withSteeringNote(text, proc.userMessageTool), [], undefined, 'bg_task_resume')) return true
     this.pendingUserMessageCount++
     try {
       proc.sendUserText(text, [])
@@ -5583,7 +5587,7 @@ export class Session {
       const blocked = this.disabledClaudeSourceMessage(proc.tokenSourceId)
       if (blocked) throw new Error(blocked)
       const text = batch.map(msg => msg.wireText).join('\n\n')
-      accepted = await proc.steerUserText!(withSteeringNote(text), [], inputId, turn.trigger)
+      accepted = await proc.steerUserText!(withSteeringNote(text, proc.userMessageTool), [], inputId, turn.trigger)
       if (!ownsInput()) return
       if (!accepted) {
         // No request was sent (startup, quota recovery, or native turn ended

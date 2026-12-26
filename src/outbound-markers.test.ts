@@ -288,17 +288,20 @@ describe('agent notify tags', () => {
     expect(agentNoticeText('```\n[[notify: 示例]]\n```\n[[notify: 真的完成]]')).toBe('真的完成')
   })
 
-  test('the pushed text is limited to 15 characters, two half-width ones count as one', () => {
-    const fourteen = '一二三四五六七八九十甲乙丙丁'
-    expect(clipNotice(`${fourteen}戊`)).toBe(`${fourteen}戊`)
-    expect(clipNotice(`${fourteen}戊己`)).toBe(`${fourteen}戊…`)
-    expect(clipNotice('v0.26.0 已发布，请重启生效')).toBe('v0.26.0 已发布，请重启生效')
-    expect(clipNotice('all 1234 tests passed on macOS')).toBe('all 1234 tests passed on macOS')
-    expect(clipNotice('all 1234 tests passed on macOS!')).toBe('all 1234 tests passed on macOS…')
+  test('the pushed text is limited to 40 characters, two half-width ones count as one', () => {
+    const most = '一二三四五六七八九十甲乙丙'.repeat(3)
+    expect([...most]).toHaveLength(39)
+    expect(clipNotice(`${most}丁`)).toBe(`${most}丁`)
+    expect(clipNotice(`${most}丁戊`)).toBe(`${most}丁…`)
+    const english = 'all 1234 tests passed on macOS, '.repeat(3)
+    expect(clipNotice(english.slice(0, 80))).toBe(english.slice(0, 80))
+    expect(clipNotice(english.slice(0, 81))).toBe(`${english.slice(0, 80)}…`)
     // 按字符截断，不拆开表情。
-    expect(clipNotice(`${fourteen}🎉🎉`)).toBe(`${fourteen}🎉…`)
+    expect(clipNotice(`${most}🎉🎉`)).toBe(`${most}🎉…`)
+    // 提示词推荐 20 字左右，这个长度不截。
+    expect(clipNotice('登录模块已改完并通过全部测试，请验收后发版')).toBe('登录模块已改完并通过全部测试，请验收后发版')
     // 标签里的文字不截，卡片上的通知框要显示全文。
-    expect(agentNoticeText(`[[notify: ${fourteen}戊己]]`)).toBe(`${fourteen}戊己`)
+    expect(agentNoticeText(`[[notify: ${most}丁戊]]`)).toBe(`${most}丁戊`)
   })
 
   test('a notice box is kept as one tag line that reads back as the same text, and nothing else reads as one', () => {
