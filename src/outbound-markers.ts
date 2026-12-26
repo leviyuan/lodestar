@@ -81,7 +81,7 @@ export function extractSendMarkerPaths(text: string): string[] {
   return scanSendMarkerPaths(text, 0).paths
 }
 
-/** 通知文字上限 15 个字：半角字符（英文、数字、空格）两个算一个字。 */
+/** 手机通知和群列表里的通知文字上限 15 个字：半角字符（英文、数字、空格）两个算一个字。 */
 const NOTIFY_MAX_COLUMNS = 30
 
 /** 按显示宽度截断（全角算两列），超出的截掉并加 `…`。 */
@@ -97,13 +97,13 @@ export function clipColumns(text: string, maxColumns: number): string {
 }
 
 /** 整行就是一个 `[[notify: 文字]]` 时返回其中的文字；提示词把标签写在反引号里，照抄反引号的也算。 */
-function notifyLineText(line: string): string {
+export function notifyLineText(line: string): string {
   let tag = line.trim()
   if (tag.startsWith('`') && tag.endsWith('`')) tag = tag.slice(1, -1).trim()
   const head = /^\[\[notify[:：]/.exec(tag)
   if (!head || !tag.endsWith(']]')) return ''
   const text = tag.slice(head[0].length, -2).trim()
-  return text.includes(']]') ? '' : text
+  return text.includes(']]') || text.includes('\n') ? '' : text
 }
 
 /** 正文里独占一行的通知标签。围栏代码块里的是在讲解或引用，不算。 */
@@ -119,10 +119,19 @@ function notifyTags(text: string): Array<{ start: number; end: number; text: str
   return outsideFences(text, tags)
 }
 
-/** 模型用 `[[notify: 文字]]` 请求的手机通知：取这段正文里最后一个，超过 15 个字截断。没有为 undefined。 */
+/** 模型用 `[[notify: 文字]]` 请求的通知：取这段正文里最后一个，原文不截。没有为 undefined。 */
 export function agentNoticeText(text: string): string | undefined {
-  const notice = notifyTags(text).at(-1)?.text
-  return notice ? clipColumns(notice, NOTIFY_MAX_COLUMNS) : undefined
+  return notifyTags(text).at(-1)?.text
+}
+
+/** 通知框在段落记录里存成一行标签，和正文走同一条写卡路径；`notifyLineText` 据此认出它。 */
+export function agentNoticeTag(text: string): string {
+  return `[[notify: ${text}]]`
+}
+
+/** 手机通知和群列表只放得下 15 个字，超出截断；卡片上的通知框显示全文。 */
+export function clipNotice(text: string): string {
+  return clipColumns(text, NOTIFY_MAX_COLUMNS)
 }
 
 /** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */

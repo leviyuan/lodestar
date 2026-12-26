@@ -9,6 +9,7 @@
 import type { CodexUsage } from '../codex-process'
 import { agentProviderLabel, type AgentProvider } from '../agent-process'
 import { contextPercentSummary, contextTokenRatioLabel } from '../context-window'
+import { escapeInlineMarkdown } from './account-usage'
 import { ELEMENTS, sanitizeMarkdownForCardKit, serializedCardBytes } from './elements'
 import { boundedResultBytes } from './task-content'
 import { formatDuration } from './duration'
@@ -365,6 +366,30 @@ export function mainConversationCard(opts: MainCardOpts) {
         { tag: 'markdown', element_id: ELEMENTS.footer, content: sanitizeMarkdownForCardKit(opts.initialFooter ?? 'Waiting...(0s)') },
       ],
     },
+  }
+}
+
+/** 通知框：Agent 用 `[[notify: 文字]]` 要求推送的那句话。橙色边框里一个铃铛加橙色粗体，比正文大一号，不填底色；
+ * 文字按字面量显示，换行时与首行对齐。只借交互容器的边框：文档写 `behaviors` 必填，留空就点不了。 */
+export function agentNoticeElement(text: string, elementId: string): object {
+  const line = (content: string) => ({ tag: 'markdown', content, text_size: 'heading-4' })
+  return {
+    tag: 'interactive_container',
+    element_id: elementId,
+    has_border: true,
+    border_color: 'orange-400',
+    corner_radius: '8px',
+    padding: '6px 12px',
+    behaviors: [],
+    elements: [{
+      tag: 'column_set',
+      flex_mode: 'none',
+      columns: [
+        { tag: 'column', width: 'auto', elements: [line('🔔')] },
+        { tag: 'column', width: 'weighted', weight: 1,
+          elements: [line(`<font color='orange-500'>**${escapeInlineMarkdown(text)}**</font>`)] },
+      ],
+    }],
   }
 }
 

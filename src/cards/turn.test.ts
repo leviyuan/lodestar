@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { consoleBodyElements, consoleCard, consoleProjectContent, consoleUsageContent, modelChangeStatusCard, modelCustomPromptCard, modelCustomResultPanelElement, modelEffortSelectionCard, modelResultCard, modelResultPanelElement, modelSelectionCard, providerSelectionCard, statusCard, streamingOffSettings, urgentPreview } from './console'
 import {
+  agentNoticeElement,
   askUserQuestionElement,
   contextCompactionElement,
   footerContextPercentLabel,
@@ -579,6 +580,21 @@ describe('main conversation card rendering', () => {
     }) as any
 
     expect(settings.config.summary.content).toBe(`✅ · ⏱ ${label} · 📶 420`)
+  })
+
+  test('a notice box is an orange frame without a fill or a click, with a bell next to bold words read literally', () => {
+    const box = agentNoticeElement('改完了 *别删* <at id=all></at>\n`rm`', 'assistant_3') as any
+    expect(box).toMatchObject({ tag: 'interactive_container', element_id: 'assistant_3', has_border: true, border_color: 'orange-400', behaviors: [] })
+    expect(box.background_style).toBeUndefined()
+    expect(box.elements).toHaveLength(1)
+    expect(box.elements[0].columns.map((column: any) => [column.width, column.elements])).toEqual([
+      ['auto', [{ tag: 'markdown', content: '🔔', text_size: 'heading-4' }]],
+      ['weighted', [{
+        tag: 'markdown',
+        content: "<font color='orange-500'>**改完了 &#42;别删&#42; &#60;at id=all&#62;&#60;/at&#62; &#96;rm&#96;**</font>",
+        text_size: 'heading-4',
+      }]],
+    ])
   })
 
   test('an urgent preview says its words first and names the whole group at the end of the first line', () => {

@@ -35,8 +35,8 @@ export interface TurnState {
   turnNo?: number
   /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已截到 15 个字）。 */
   agentNotice?: string
-  /** 收尾之前已经推送过通知标签；页脚据此显示 🔔。 */
-  agentNoticeSent?: boolean
+  /** 已从正文取下、还没写进卡片的通知框。`at` 是它在 `currentAssistantText` 里的位置，写卡时排在这之前的正文后面。 */
+  pendingNotices?: Array<{ at: number; text: string }>
   /** 标签写完后这一轮还没收尾时先推送的计时，见 `Session.queueAgentNotice`。 */
   agentNoticeTimer?: ReturnType<typeof setTimeout>
   /** 中途的通知正在写摘要、加急。手机显示的是加急那一刻的摘要，所以下一条通知、收尾和群列表预览都让着它。 */

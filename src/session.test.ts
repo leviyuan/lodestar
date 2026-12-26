@@ -11872,6 +11872,17 @@ describe('Session phone notifications', () => {
   const written = (cardId: string): string => JSON.stringify(calls
     .filter(call => call.path.startsWith(`/cards/${cardId}/elements`)).map(call => call.body))
 
+  /** 某张卡上依次插入的内容：正文写原文，通知框写成 `🔔 文字`，其他面板写标签名。 */
+  const inserted = (cardId: string): string[] => calls
+    .filter(call => call.method === 'POST' && call.path === `/cards/${cardId}/elements`)
+    .flatMap(call => JSON.parse(call.body.elements))
+    .map((element: any) => {
+      if (element.tag === 'column_set') return element.columns[0].elements[0].content // 带公式的正文
+      if (element.tag !== 'interactive_container') return element.content ?? element.tag
+      const [bell, words] = element.elements[0].columns.map((column: any) => column.elements[0].content)
+      return `${bell} ${words.match(/^<font color='orange-500'>\*\*(.+)\*\*<\/font>$/)[1]}`
+    })
+
   /** 记下每次加急发给谁、手机上显示什么：显示的是飞书处理加急那一刻的卡片摘要，所以处理前后各看一次。 */
   function recordPushes(handling: () => Promise<unknown> = () => new Promise(resolve => setTimeout(resolve, 5))) {
     const pushes: Array<{ messageId: string; to: string[]; shown: string }> = []
@@ -11961,11 +11972,14 @@ describe('Session phone notifications', () => {
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
       // 一条消息里写了几个标签以最后一个为准。
       expect(summaryAtPush).toEqual(['测试全部通过（probe[fix-bell]*修铃铛）'])
-      // 卡片上只在页脚最末尾（第二行额度之后）留一个铃铛，标签那一行不显示。
-      expect(written(cardId)).toContain('全部通过。')
-      expect(footerOf(cardId)).toMatch(/^✅ ⏱ [^\n🔔]+\n└ 入 [^\n🔔]+ ｜ 🔔$/u)
-      for (const hidden of ['[[notify', '先别看', '测试全部通过']) expect(written(cardId)).not.toContain(hidden)
-      // 推送过的标签不留到下一轮，页脚也没有铃铛。
+      // 卡片上换成正文后面一条单独的通知框，标签那一行和没用上的标签都不显示，页脚没有铃铛。
+      expect(inserted(cardId)).toEqual(['全部通过。', '🔔 测试全部通过'])
+      expect(footerOf(cardId)).toMatch(/^✅ ⏱ [^\n🔔]+\n└ 入 [^\n🔔]+$/u)
+      for (const hidden of ['[[notify', '先别看']) expect(written(cardId)).not.toContain(hidden)
+      // 收尾不会把已经写好的通知框再写一遍。
+      expect(calls.filter(call => call.path.startsWith(`/cards/${cardId}/elements`)
+        && JSON.stringify(call.body).includes('测试全部通过'))).toHaveLength(1)
+      // 推送过的标签不留到下一轮。
       const next = await ask('再问一句')
       say('普通回答')
       proc.emit('result', {})
@@ -11988,12 +12002,13 @@ describe('Session phone notifications', () => {
       await settled()
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
       expect(summaries(turn.cardId).at(-1)).toBe('可以验收了（probe-unfinished-block）')
+      expect(inserted(turn.cardId)).toEqual(['完成。', '🔔 可以验收了'])
     } finally {
       session.dispose()
     }
   })
 
-  test('a segment that is only the tag adds no blank element and is never sent as text, whether or not its block stop arrived', async () => {
+  test('a segment that is only the tag shows just the notice box and is never sent as text, whether or not its block stop arrived', async () => {
     for (const blockStop of [true, false]) {
       urgentPushes.length = 0
       sentTexts.length = 0
@@ -12007,15 +12022,82 @@ describe('Session phone notifications', () => {
         else proc.emit('assistant_text', { text: '[[notify: 已完成]]\n', parentToolUseId: null })
         proc.emit('result', {})
         await settled()
-        const writes = calls.filter(call => call.path.startsWith(`/cards/${turn.cardId}/elements`))
-        expect(JSON.stringify(writes)).toContain('assistant_0')
-        expect(JSON.stringify(writes)).not.toContain('assistant_1')
-        expect(footerOf(turn.cardId)).toEndWith(' ｜ 🔔')
+        expect(inserted(turn.cardId)).toEqual(['结论是 $x$。', 'collapsible_panel', '🔔 已完成'])
+        expect(footerOf(turn.cardId)).not.toContain('🔔')
         expect(sentTexts).toEqual([])
         expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
       } finally {
         session.dispose()
       }
+    }
+  })
+
+  test('the notice box shows the whole text as written, while the push is cut to 15 characters', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-long-notice')
+    const math = spyOn(mathRender, 'renderMathInText')
+    try {
+      const turn = await ask('核对')
+      say('核对完了。\n[[notify: 费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交]]')
+      proc.emit('result', {})
+      await settled()
+      // 公式、加粗和尖括号都不生效，照原样显示。
+      expect(inserted(turn.cardId)).toEqual(['核对完了。', '🔔 费用 $x^2$ 里 &#42;第一项&#42; 偏高，请核对 &#60;总表&#62; 再提交'])
+      expect(math).not.toHaveBeenCalled()
+      expect(summaries(turn.cardId).at(-1)).toBe('费用 $x^2$ 里 *第一项* 偏高，…（probe-long-notice）')
+      expect(urgentPushes).toHaveLength(1)
+    } finally {
+      math.mockRestore()
+      session.dispose()
+    }
+  })
+
+  test('a notice box that no longer fits moves to the next card, and the push goes to that card', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-bar-overflow')
+    const { pushes, restore } = recordPushes()
+    try {
+      const turn = await ask('长任务')
+      const { cardId: oldCard } = turn
+      // 把卡写到只剩约 300 字节：放得下一句正文，放不下通知框。
+      let filler = 0
+      for (let step = 16_384; step >= 1; step /= 2) {
+        const element = { tag: 'markdown', element_id: 'assistant_0', content: '长'.repeat(filler + step) }
+        if (!cardkit.needsPageForFinalElement(oldCard, element)) filler += step
+      }
+      say('长'.repeat(filler - 100))
+      say('好了。\n[[notify: 已完成]]')
+      proc.emit('result', {})
+      await settled()
+      await waitUntil(() => pushes.length === 1)
+      expect(turn.cardId).not.toBe(oldCard)
+      expect(inserted(oldCard).at(-1)).toBe('好了。')
+      expect(inserted(turn.cardId)).toEqual(['🔔 已完成'])
+      expect(pushes).toEqual([{ messageId: turn.messageId, to: ['ou_user'], shown: '已完成（probe-bar-overflow）' }])
+      expect(sentTexts).toEqual([])
+    } finally {
+      restore()
+      session.dispose()
+    }
+  })
+
+  test('a notice box the card rejects is sent as text, without the raw tag', async () => {
+    const { session, proc, say, settled, ask } = wiredClaude('probe-bar-rejected')
+    const baseFetch = globalThis.fetch
+    try {
+      await ask('收尾')
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'POST' && String(init.body).includes('🔔')) return Response.json({ code: 300121, msg: 'rejected' })
+        return baseFetch(input, init)
+      }) as typeof fetch
+      say('改完了。\n[[notify: 已完成]]')
+      proc.emit('result', {})
+      await settled()
+      const kept = sentTexts.filter(text => text.includes('对话卡片正文写入失败'))
+      expect(kept).toHaveLength(1)
+      expect(kept[0]).toEndWith('\n\n🔔 已完成')
+      expect(urgentPushes).toHaveLength(1)
+    } finally {
+      globalThis.fetch = baseFetch
+      session.dispose()
     }
   })
 
@@ -12064,7 +12146,9 @@ describe('Session phone notifications', () => {
       await settled()
       expect(urgentPushes).toHaveLength(1)
       expect(summaries(turn.cardId).at(-1)).toStartWith('✅')
-      expect(footerOf(turn.cardId)).toEndWith(' ｜ 🔔')
+      // 通知框留在它那段正文后面，后来的输出接着往下排。
+      expect(inserted(turn.cardId)).toEqual(['先备份了，需要你确认窗口。', '🔔 请确认窗口', 'collapsible_panel', '继续完成了'])
+      expect(footerOf(turn.cardId)).not.toContain('🔔')
     } finally {
       timers.restore()
       session.dispose()
@@ -12101,8 +12185,9 @@ describe('Session phone notifications', () => {
       await settled()
       await waitUntil(() => pushes.length === 2)
       expect(pushes[1]).toEqual({ ...answered, shown: '登录模块已重构（probe-mid-answer）' })
+      expect(inserted(turn.cardId)).toEqual(['端口是 8080。', '🔔 端口是 8080', 'collapsible_panel', '重构完成。', '🔔 登录模块已重构'])
       expect(written(turn.cardId)).not.toContain('[[notify')
-      expect(footerOf(turn.cardId)).toEndWith(' ｜ 🔔')
+      expect(footerOf(turn.cardId)).not.toContain('🔔')
     } finally {
       restore()
       timers.restore()
@@ -12156,6 +12241,8 @@ describe('Session phone notifications', () => {
       await waitUntil(() => pushes.length === 3)
       expect(pushes).toEqual(['可以回滚', '旧版本已备份', '部署完成']
         .map(text => ({ messageId: turn.messageId, to: ['ou_user'], shown: `${text}（probe-quick）` })))
+      expect(inserted(turn.cardId)).toEqual(['可以回滚。', '🔔 可以回滚', '旧版本已备份。', '🔔 旧版本已备份',
+        'collapsible_panel', '部署完成。', '🔔 部署完成'])
       // 中途那条没等到自己的计时，这一轮就结束了：由收尾推送。
       const next = await ask('再部署')
       say('先说结论。\n[[notify: 先看结论]]')
@@ -12220,10 +12307,9 @@ describe('Session phone notifications', () => {
       expect(turn.cardId).not.toBe(oldCard)
       const to = { messageId: turn.messageId, to: ['ou_user'] }
       expect(pushes).toEqual([{ ...to, shown: '第一条（probe-rotate）' }, { ...to, shown: '第二条（probe-rotate）' }])
-      const inserted = calls.filter(call => call.method === 'POST' && call.path === `/cards/${turn.cardId}/elements`)
-        .map(call => String(call.body.elements))
-      expect(inserted.findIndex(element => element.includes('第一条回答。\\n\\n第二条回答。'))).toBe(0)
-      expect(inserted.findIndex(element => element.includes('sleep 600'))).toBe(1)
+      // 换卡期间两段正文攒在一起，通知框仍各在自己那段后面。
+      expect(inserted(turn.cardId)).toEqual(['第一条回答。', '🔔 第一条', '第二条回答。', '🔔 第二条', 'collapsible_panel'])
+      expect(written(turn.cardId)).toContain('sleep 600')
       expect(written(oldCard)).not.toContain('回答')
       expect(written(turn.cardId)).not.toContain('[[notify')
       proc.emit('result', {})
@@ -12234,6 +12320,37 @@ describe('Session phone notifications', () => {
       restore()
       timers.restore()
       session.dispose()
+    }
+  })
+
+  test('a message that is only a tag and ends while the new card opens still gets its box there, above what follows', async () => {
+    for (const more of [true, false]) {
+      const { session, proc, say, settled, ask } = wiredClaude(`probe-rotate-tag-${more}`)
+      const { pushes, restore } = recordPushes()
+      const count = spyOn(cardkit, 'getElementCount')
+      try {
+        const turn = await ask('长任务')
+        const oldCard = turn.cardId
+        count.mockReturnValue(50)
+        say('[[notify: 先看这个]]')
+        count.mockRestore()
+        expect(turn.rotating).not.toBeNull()
+        // 换卡没结束就接着写了一段；或者就此没有别的正文。
+        if (more) say('\n\n接着干活。')
+        proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'true' }, parentToolUseId: null })
+        proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
+        proc.emit('result', {})
+        await settled()
+        await waitUntil(() => pushes.length === 1)
+        expect(turn.cardId).not.toBe(oldCard)
+        expect(inserted(turn.cardId).filter(element => element !== 'collapsible_panel'))
+          .toEqual(['🔔 先看这个', ...(more ? ['接着干活。'] : [])])
+        expect(written(oldCard)).not.toContain('先看这个')
+      } finally {
+        count.mockRestore()
+        restore()
+        session.dispose()
+      }
     }
   })
 
@@ -12285,8 +12402,7 @@ describe('Session phone notifications', () => {
       proc.emit('result', {})
       await settled()
       expect(turn.cardId).toBe(cardId)
-      expect(calls.filter(call => call.method === 'POST' && call.path === `/cards/${cardId}/elements`
-        && String(call.body.elements).includes('最终结论。'))).toHaveLength(1)
+      expect(inserted(cardId)).toEqual(['最终结论。', '🔔 请看结论'])
       expect(written(cardId)).not.toContain('[[notify')
       await waitUntil(() => pushes.length === 1)
       expect(pushes).toEqual([{ messageId, to: ['ou_user'], shown: '请看结论（probe-rotate-failed）' }])
@@ -12322,11 +12438,11 @@ describe('Session phone notifications', () => {
         expect(summaries(turn.cardId).at(-1)).toBe(kind === 'question'
           ? '❓ 发到哪个环境？（probe-tag-question）' : '🔐 等审批: Bash · rm -rf dist（probe-tag-approval）')
         expect(summaries(turn.cardId).join('\n')).not.toContain('请选环境')
+        expect(inserted(turn.cardId).slice(0, 2)).toEqual(['准备好了。', '🔔 请选环境'])
         await session.closeTurnCard('🛑 打断')
         await settled()
         expect(urgentPushes).toHaveLength(1)
         expect(footerOf(turn.cardId)).toContain('🛑 打断')
-        expect(footerOf(turn.cardId)).not.toContain('🔔')
       } finally {
         session.dispose()
       }
@@ -12341,9 +12457,10 @@ describe('Session phone notifications', () => {
       await closeWith(session, tagged('stopped'), '🛑 打断', {})
       await closeWith(session, tagged('exited'), '🛑 Claude Code 已退出', {})
       await closeWith(session, tagged('intervened'), '⚠️ Claude Code 出错,用户已介入')
-      // 打断时还有一段没写完、里面也带标签：同样都作废。
-      await closeWith(session, { ...tagged('cut_off'), currentAssistantSegmentId: 'assistant_0',
+      // 打断时还有一段没写完、里面也带标签：同样都作废，写过的话照样留在卡上。
+      await closeWith(session, { ...tagged('cut_off'), assistantSegmentCount: 1, currentAssistantSegmentId: 'assistant_0',
         currentAssistantText: '写到一半。\n[[notify: 半截]]' }, '🛑 打断', {})
+      expect(inserted('cut_off')).toEqual(['写到一半。', '🔔 半截'])
       expect(urgentPushes).toEqual([])
       expect(lastUserMessageSenderCalls).toEqual([])
       await closeWith(session, tagged('failed'), '⚠️ Claude Code 撞限额', { hasFreshResult: true, forcePush: true })
@@ -12352,11 +12469,6 @@ describe('Session phone notifications', () => {
       // 排队消息没接上时会补推「用户已介入」那张卡，所以也写群名；打断不推，不写。
       expect(summaries('intervened').at(-1)).toBe('⚠️ Claude Code 出错,用户已介入（probe-abnormal）')
       expect(summaries('stopped').at(-1)).toStartWith('🛑 打断 · ⏱')
-      // 作废的标签不留铃铛；出错推送由错误状态说明。
-      for (const cardId of ['stopped', 'exited', 'intervened', 'failed']) expect(footerOf(cardId)).not.toContain('🔔')
-      // 打断前已经推送过的仍留铃铛；页脚只有一行时跟在模型后面。
-      await closeWith(session, { ...turnState('pushed_then_stopped'), agentNoticeSent: true }, '🛑 打断', {})
-      expect(footerOf('pushed_then_stopped')).toMatch(/^🛑 打断 ⏱ [^\n🔔]+ ｜ codex · [^\n🔔]+ ｜ 🔔$/u)
       // 报错又长又有多行：摘要截短，末尾的群名不会被挤掉，全文留在页脚。
       const detail = '错误详情'.repeat(30)
       await closeWith(session, tagged('long_error'), `⚠️ Claude Code API Error: 400\n${detail}`, { hasFreshResult: true, forcePush: true })
@@ -12373,7 +12485,6 @@ describe('Session phone notifications', () => {
       await closeWith(session, { ...turnState('card_handoff'), agentNotice: '请看结论' }, '📨 转交新卡')
       expect(urgentPushes).toEqual([['om_session_turn', ['ou_user']]])
       expect(summaries('card_handoff').at(-1)).toBe('请看结论（probe-handoff）')
-      expect(footerOf('card_handoff')).toEndWith(' ｜ 🔔')
     } finally {
       session.dispose()
     }
@@ -13900,7 +14011,10 @@ describe('Session with Antigravity CLI', () => {
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0, 10_000)
       await cardkit.flush(cardId)
       expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_0"'))).toHaveLength(1)
-      expect(insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_1"'))).toHaveLength(0)
+      // 通知框跟在这段回复后面，同样只有一条。
+      const segments = insertedInto(cardId).filter(el => el.includes('"element_id":"assistant_'))
+      expect(segments).toHaveLength(2)
+      expect(segments[1]).toContain('已挂好监听')
     } finally { await session.stop('测试收尾', { announce: false }) }
   })
 

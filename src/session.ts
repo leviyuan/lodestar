@@ -100,11 +100,14 @@ import {
   contextTokensFromUsage,
 } from './context-window'
 import {
+  agentNoticeTag,
   agentNoticeText,
   clipColumns,
+  clipNotice,
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
+  notifyLineText,
   scanSendMarkerPaths,
   stripAgentNotices,
 } from './outbound-markers'
@@ -4436,7 +4439,6 @@ export class Session {
       await cardkit.patchSettings(cardId, { config: { summary: { content: cards.urgentPreview(this.sessionName, text) } } })
       const recipient = await this.resolveNotificationRecipient(turn.userOpenId)
       if (waitingForUser()) return
-      turn.agentNoticeSent = true
       if (recipient) await feishu.urgentApp(messageId, [...new Set([recipient, ...turn.steeredBy ?? []])],
         () => !this.stoppingProc && !this.blockedProc, { notice: 'agent', provider: turn.provider, trigger: turn.trigger })
     })().catch(error => logError('session: agent notice failed', error)).finally(() => {
@@ -7065,13 +7067,15 @@ export class Session {
     const notice = agentNoticeText(text)
     if (!display && !notice) return null
     const messageId = await feishu.sendText(this.chatId, [
-      ...(notice ? [cards.urgentPreview(this.sessionName, notice)] : []),
+      ...(notice ? [cards.urgentPreview(this.sessionName, clipNotice(notice))] : []),
       ...(display ? [`📄 后台轮输出(未能建卡,纯文本兜底):\n\n${display}`] : []),
     ].join('\n'))
     return messageId ? { messageId, notice: notice !== undefined } : null
   }
 
   private completedAssistantElement(segId: string, text: string): object {
+    const notice = notifyLineText(text)
+    if (notice) return cards.agentNoticeElement(notice, segId)
     if (mathRender.hasMathSpans(text)) {
       return this.mathAssistantContainer(segId, [{ type: 'markdown', text }])
     }
@@ -7141,7 +7145,7 @@ export class Session {
         return false
       }
 
-      if (mathRender.hasMathSpans(text)) {
+      if (!notifyLineText(text) && mathRender.hasMathSpans(text)) {
         const rp = this.replaceSegmentWithMathImgs(turn, cardId, segId, text)
           .catch(e => logError('session: math render failed', e))
         turn.mathRenderInflight ??= new Map()
@@ -7160,7 +7164,8 @@ export class Session {
 
   /** CardKit 正文写入失败时显式保全完整回复；不伪装卡片成功。 */
   private async sendAssistantTextFallback(text: string, reason: string): Promise<void> {
-    const raw = text.trim()
+    const notice = notifyLineText(text)
+    const raw = notice ? `🔔 ${notice}` : text.trim()
     if (!raw) return
     const message = `⚠️ 对话卡片正文写入失败(${reason}),以下为 agent 原始回复:\n\n${raw}`
     const sent = await feishu.sendText(this.chatId, message)
@@ -7200,17 +7205,35 @@ export class Session {
     this.completeAssistantSegment(turn)
   }
 
-  /** 当前段已写完:去掉通知标签后入卡,清空段游标。只有标签的段与空白段一样不建元素，收尾重绘也跳过。 */
+  /** 当前段已写完:入卡;写了内容才把页脚切回 Working。 */
   private completeAssistantSegment(turn: TurnState): void {
-    const segId = turn.currentAssistantSegmentId
-    if (segId && turn.currentAssistantText?.trim()) {
-      const shown = this.takeAgentNotice(turn)
-      if (shown.trim()) void this.addCompletedAssistantSegment(turn, segId, shown)
-      this.startWorkingFooter(turn)
+    if (this.writeAssistantSegment(turn).length) this.startWorkingFooter(turn)
+  }
+
+  /** 写完的一段入卡,清空段游标。正文一块，通知标签换成的通知框各占一块，紧跟在它那段正文后面；
+   * 空白的不建元素，收尾重绘也跳过。 */
+  private writeAssistantSegment(turn: TurnState): Array<{ segId: string; text: string; landed: Promise<boolean> }> {
+    const text = this.takeAgentNotice(turn)
+    const notices = turn.pendingNotices ?? []
+    turn.pendingNotices = undefined
+    const parts: string[] = []
+    let from = 0
+    for (const notice of notices) {
+      parts.push(text.slice(from, notice.at), agentNoticeTag(notice.text))
+      from = notice.at
     }
+    parts.push(text.slice(from))
+    let ownId = turn.currentAssistantSegmentId
+    const writes = parts.filter(part => part.trim()).map(part => {
+      const segId = ownId ?? cards.ELEMENTS.assistant(turn.assistantSegmentCount++)
+      ownId = null
+      turn.segmentTexts.set(segId, part)
+      return { segId, text: part, landed: this.addCompletedAssistantSegment(turn, segId, part) }
+    })
     turn.currentAssistantSegmentId = null
     turn.currentAssistantText = ''
     turn.currentAssistantOutboundOffset = 0
+    return writes
   }
 
   /** 换卡结束后恢复正常入卡;期间已经写完的那一段现在补上。 */
@@ -7220,12 +7243,16 @@ export class Session {
     if (ended) this.completeAssistantSegment(turn)
   }
 
-  /** 当前段写完时取走其中的通知标签去推送，返回不含标签的正文。 */
+  /** 当前段写完时取走其中的通知标签：文字去推送，同时留一个通知框等着入卡。返回不含标签的正文。 */
   private takeAgentNotice(turn: TurnState): string {
     const text = turn.currentAssistantText
     const notice = agentNoticeText(text)
-    if (notice) this.queueAgentNotice(turn, notice)
     const shown = stripAgentNotices(text)
+    if (notice) {
+      this.queueAgentNotice(turn, clipNotice(notice))
+      // 换卡期间后面的段接在这一段后面，接之前会裁掉段尾空白，位置按裁过的算。
+      ;(turn.pendingNotices ??= []).push({ at: shown.trimEnd().length, text: notice })
+    }
     turn.currentAssistantText = shown
     if (turn.currentAssistantSegmentId) turn.segmentTexts.set(turn.currentAssistantSegmentId, shown)
     return shown
@@ -7644,12 +7671,8 @@ export class Session {
     // 如果最后一个 assistant 段没有等到 block_stop,这里先把内存缓冲的完整
     // 文本作为静态 markdown 插入卡片。
     const fallbackSegments = new Map<string, string>()
-    if (turn.currentAssistantSegmentId && turn.currentAssistantText.trim()) {
-      const segId = turn.currentAssistantSegmentId
-      const shown = this.takeAgentNotice(turn)
-      if (shown.trim() && !await this.addCompletedAssistantSegment(turn, segId, shown)) fallbackSegments.set(segId, shown)
-      turn.currentAssistantSegmentId = null
-      turn.currentAssistantText = ''
+    for (const { segId, text, landed } of this.writeAssistantSegment(turn)) {
+      if (!await landed) fallbackSegments.set(segId, text)
     }
 
     // block_stop handler 是同步 fire-and-forget；先等 raw 容器 checked 写完，
@@ -7730,11 +7753,9 @@ export class Session {
     // 中途的通知还在发：等它加急完再写终态摘要，否则手机显示的是终态。
     await turn.agentNoticePush
     // 加急接口带不了别的内容，手机显示的就是卡片摘要，群列表也是同一段：会加急的收尾只写要说的话和群全名。
-    // 🔔 只留在卡片页脚的最末尾。
     const notice = endsNormally(suffix) ? turn.agentNotice : undefined
     const urgent = notice ?? errorNotice(suffix)
-    const footer = (footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1)
-      + (notice || turn.agentNoticeSent ? ' ｜ 🔔' : '')
+    const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
     const shortSummary = notice ?? (suffix ? '已结束' : '✅')
     const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(urgent ? {
       suffix: cards.urgentPreview(this.sessionName, urgent),

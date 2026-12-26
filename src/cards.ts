@@ -14,6 +14,7 @@ export {
   footerTokenDetailLine,
   footerModelLabel,
   mainConversationCard,
+  agentNoticeElement,
   userInputPanel,
   contextCompactionElement,
   goalDisplaySignature,

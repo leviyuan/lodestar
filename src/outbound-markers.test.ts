@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  agentNoticeTag,
   agentNoticeText,
+  clipNotice,
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
+  notifyLineText,
   openMarkerTail,
   scanSendMarkerPaths,
   stripAgentNotices,
@@ -285,15 +288,28 @@ describe('agent notify tags', () => {
     expect(agentNoticeText('```\n[[notify: 示例]]\n```\n[[notify: 真的完成]]')).toBe('真的完成')
   })
 
-  test('the text is limited to 15 characters, two half-width ones count as one', () => {
+  test('the pushed text is limited to 15 characters, two half-width ones count as one', () => {
     const fourteen = '一二三四五六七八九十甲乙丙丁'
-    expect(agentNoticeText(`[[notify: ${fourteen}戊]]`)).toBe(`${fourteen}戊`)
-    expect(agentNoticeText(`[[notify: ${fourteen}戊己]]`)).toBe(`${fourteen}戊…`)
-    expect(agentNoticeText('[[notify: v0.26.0 已发布，请重启生效]]')).toBe('v0.26.0 已发布，请重启生效')
-    expect(agentNoticeText('[[notify: all 1234 tests passed on macOS]]')).toBe('all 1234 tests passed on macOS')
-    expect(agentNoticeText('[[notify: all 1234 tests passed on macOS!]]')).toBe('all 1234 tests passed on macOS…')
+    expect(clipNotice(`${fourteen}戊`)).toBe(`${fourteen}戊`)
+    expect(clipNotice(`${fourteen}戊己`)).toBe(`${fourteen}戊…`)
+    expect(clipNotice('v0.26.0 已发布，请重启生效')).toBe('v0.26.0 已发布，请重启生效')
+    expect(clipNotice('all 1234 tests passed on macOS')).toBe('all 1234 tests passed on macOS')
+    expect(clipNotice('all 1234 tests passed on macOS!')).toBe('all 1234 tests passed on macOS…')
     // 按字符截断，不拆开表情。
-    expect(agentNoticeText(`[[notify: ${fourteen}🎉🎉]]`)).toBe(`${fourteen}🎉…`)
+    expect(clipNotice(`${fourteen}🎉🎉`)).toBe(`${fourteen}🎉…`)
+    // 标签里的文字不截，卡片上的通知框要显示全文。
+    expect(agentNoticeText(`[[notify: ${fourteen}戊己]]`)).toBe(`${fourteen}戊己`)
+  })
+
+  test('a notice box is kept as one tag line that reads back as the same text, and nothing else reads as one', () => {
+    for (const line of ['[[notify: 已完成]]', '`[[notify： 看 [[这里] ]]`', '[[notify: 数组 a[0]]]', '[[notify: 用 `rs` 续接]]']) {
+      const text = agentNoticeText(`正文\n${line}`)!
+      expect(text).toBeTruthy()
+      expect(notifyLineText(agentNoticeTag(text))).toBe(text)
+    }
+    for (const text of ['', '正文', '正文\n[[notify: 已完成]]', '[[notify: 已完成]]\n正文', '[[notify: 分成\n两行]]']) {
+      expect([text, notifyLineText(text)]).toEqual([text, ''])
+    }
   })
 
   test('the tag line is left out of the shown text, without a doubled blank line, and everything else stays', () => {
