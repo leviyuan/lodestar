@@ -369,7 +369,7 @@ export function mainConversationCard(opts: MainCardOpts) {
   }
 }
 
-/** 通知框：Agent 用 `[[notify: 文字]]` 要求推送的那句话。橙色边框里一个铃铛加橙色粗体，比正文大一号，不填底色；
+/** 通知框：Agent 用 `[[notice: 文字]]` 要求推送的那句话。橙色边框里一个铃铛加橙色粗体，比正文大一号，不填底色；
  * 文字按字面量显示，换行时与首行对齐。只借交互容器的边框：文档写 `behaviors` 必填，留空就点不了。 */
 export function agentNoticeElement(text: string, elementId: string): object {
   const line = (content: string) => ({ tag: 'markdown', content, text_size: 'heading-4' })

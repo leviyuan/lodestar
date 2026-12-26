@@ -17,7 +17,7 @@ describe('channel instructions', () => {
 - 收到的消息中，\`[file: /abs/path]\` 表示附件，有需要可以直接读取
 - 需要交付文件时，检查文件后独占一行输出 \`[[send: /实际绝对路径]]\`
 ${QUESTION_LINES[provider]}
-- 以下消息要在末尾独占一行输出 \`[[notify: <20 字左右说明>]]\`，用户会立刻收到额外的通知：每次回答用户的提问，包括任务进行中插进来的提问；手上的工作全部完成（还在等后台任务不算）；有内容需要用户尽快查看或决定，或者比常规内容更重要
+- 以下消息要在末尾独占一行输出 \`[[notice: <20 字左右说明>]]\`，用户会立刻收到额外的通知：每次回答用户的提问，包括任务进行中插进来的提问；手上的工作全部完成（还在等后台任务不算）；有内容需要用户尽快查看或决定，或者比常规内容更重要
 - Bash / shell 命令首行写 \`# desc: <一句中文说明>\`
 - 所有飞书 / Lark 相关的内容由通道插件处理，除了以上约定，你不需要做任何额外的事情`)
     }
@@ -27,7 +27,7 @@ ${QUESTION_LINES[provider]}
     const plain = channelInstructions('claude').split('\n')
     const lines = channelInstructions('claude', USER_MESSAGE_TOOL).split('\n')
     expect(lines.filter(line => !plain.includes(line))).toEqual([
-      '- 任务还没结束、后面还要继续调用工具时，回答用户插进来的提问，或发带 `[[notify: …]]`、`[[send: …]]` 的消息，都用 `mcp__lodestar__send_to_user` 工具：直接写在两次工具调用之间的话，稍长就会被改写成摘要，标签也会丢。任务结束时的回复照常直接写',
+      '- 任务还没结束、后面还要继续调用工具时，回答用户插进来的提问，或发带 `[[notice: …]]`、`[[send: …]]` 的消息，都用 `mcp__lodestar__send_to_user` 工具：直接写在两次工具调用之间的话，稍长就会被改写成摘要，标签也会丢。任务结束时的回复照常直接写',
     ])
     expect(lines.filter(line => plain.includes(line))).toEqual(plain)
   })

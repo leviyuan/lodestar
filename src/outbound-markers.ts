@@ -3,14 +3,17 @@ import { findMarkdownCodeRanges } from './markdown-code'
 import { CONFIG_FILE } from './paths'
 
 const SEND_MARKER = '[[send:'
-const NOTIFY_MARKER = '[[notify:'
+/** 手机加急通知的标签。`notify` 是旧名，和发通知卡的 `feishu-notify` Skill 容易搞混，已经改掉；
+ * 改名前开始的会话会照着自己的历史继续写旧名，所以仍然认。 */
+const NOTICE_MARKERS = ['[[notice:', '[[notify:']
+const NOTICE_HEAD_RE = /^\[\[(?:notice|notify)[:：]/
 
 /** 定时冲刷不能截断标记。跨增量只记匹配到的前缀和可能的第一个右括号，不重复累计或扫描标记内容。 */
 export function openMarkerTail(text: string): string {
   const close = text.lastIndexOf(']]')
   const line = text.slice(Math.max(text.lastIndexOf('\n') + 1, close < 0 ? 0 : close + 2))
   let tail = ''
-  for (const marker of [SEND_MARKER, NOTIFY_MARKER]) {
+  for (const marker of [SEND_MARKER, ...NOTICE_MARKERS]) {
     if (line.includes(marker)) return line.endsWith(']') ? marker + ']' : marker
     for (let length = marker.length - 1; length > tail.length; length--) {
       if (line.endsWith(marker.slice(0, length))) tail = marker.slice(0, length)
@@ -97,37 +100,37 @@ export function clipNotice(text: string): string {
   return clipped
 }
 
-/** 整行就是一个 `[[notify: 文字]]` 时返回其中的文字；提示词把标签写在反引号里，照抄反引号的也算。 */
-export function notifyLineText(line: string): string {
+/** 整行就是一个 `[[notice: 文字]]` 时返回其中的文字；提示词把标签写在反引号里，照抄反引号的也算。 */
+export function noticeLineText(line: string): string {
   let tag = line.trim()
   if (tag.startsWith('`') && tag.endsWith('`')) tag = tag.slice(1, -1).trim()
-  const head = /^\[\[notify[:：]/.exec(tag)
+  const head = NOTICE_HEAD_RE.exec(tag)
   if (!head || !tag.endsWith(']]')) return ''
   const text = tag.slice(head[0].length, -2).trim()
   return text.includes(']]') || text.includes('\n') ? '' : text
 }
 
 /** 正文里独占一行的通知标签。围栏代码块里的是在讲解或引用，不算。 */
-function notifyTags(text: string): Array<{ start: number; end: number; text: string }> {
-  if (!text.includes('[[notify')) return []
+function noticeTags(text: string): Array<{ start: number; end: number; text: string }> {
+  if (!text.includes('[[noti')) return []
   const tags: Array<{ start: number; end: number; text: string }> = []
   let start = 0
   for (const line of text.split('\n')) {
-    const body = notifyLineText(line)
+    const body = noticeLineText(line)
     if (body) tags.push({ start, end: start + line.length, text: body })
     start += line.length + 1
   }
   return outsideFences(text, tags)
 }
 
-/** 模型用 `[[notify: 文字]]` 请求的通知：取这段正文里最后一个，原文不截。没有为 undefined。 */
+/** 模型用 `[[notice: 文字]]` 请求的通知：取这段正文里最后一个，原文不截。没有为 undefined。 */
 export function agentNoticeText(text: string): string | undefined {
-  return notifyTags(text).at(-1)?.text
+  return noticeTags(text).at(-1)?.text
 }
 
-/** 通知框在段落记录里存成一行标签，和正文走同一条写卡路径；`notifyLineText` 据此认出它。 */
+/** 通知框在段落记录里存成一行标签，和正文走同一条写卡路径；`noticeLineText` 据此认出它。 */
 export function agentNoticeTag(text: string): string {
-  return `[[notify: ${text}]]`
+  return `[[notice: ${text}]]`
 }
 
 /** 正文不显示通知标签：去掉整行；前面已是空行（或在开头）时，后面的空行一并去掉，不留双倍空行。 */
@@ -136,7 +139,7 @@ export function stripAgentNotices(text: string): string {
   // 只记已保留内容的最后两个字符。对拼接中的长字符串查结尾，每次都会整段复制一遍，标签多时是平方级。
   let tail = ''
   let last = 0
-  for (const tag of notifyTags(text)) {
+  for (const tag of noticeTags(text)) {
     const piece = text.slice(last, tag.start)
     kept.push(piece)
     tail = (tail + piece.slice(-2)).slice(-2)

@@ -52,7 +52,7 @@ describe('Claude messages written between tool calls', () => {
 
   test('send_to_user shows its text verbatim and leaves no tool panel', () => {
     const { proc, events, block } = recorder({ userMessageTool: true })
-    const text = '7 个 ls-* 是上次排查留下的临时目录，删掉不影响任何功能。\n\n[[notify: 可以放心删]]'
+    const text = '7 个 ls-* 是上次排查留下的临时目录，删掉不影响任何功能。\n\n[[notice: 可以放心删]]'
     const call = { type: 'tool_use', id: 'say1', name: USER_MESSAGE_TOOL, input: { text } }
     block('claude-opus-5-6', call)
     block('claude-opus-5-6', call)

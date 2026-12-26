@@ -110,7 +110,7 @@ import {
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
-  notifyLineText,
+  noticeLineText,
   scanSendMarkerPaths,
   stripAgentNotices,
 } from './outbound-markers'
@@ -4444,7 +4444,7 @@ export class Session {
     }
   }
 
-  /** 模型在一条消息里写了 `[[notify: 文字]]`：写在最后的由这一轮收尾时推送，中途的过 `AGENT_NOTICE_CLOSE_GRACE_MS`
+  /** 模型在一条消息里写了 `[[notice: 文字]]`：写在最后的由这一轮收尾时推送，中途的过 `AGENT_NOTICE_CLOSE_GRACE_MS`
    * 就推，每条消息各推一次。何时通知完全由模型判断，常规结束不自动推送。 */
   private queueAgentNotice(turn: TurnState, text: string): void {
     this.pushAgentNotice(turn) // 上一条还没推，后面又写了新的：上一条是中途的消息。
@@ -7106,7 +7106,7 @@ export class Session {
   }
 
   private completedAssistantElement(segId: string, text: string): object {
-    const notice = notifyLineText(text)
+    const notice = noticeLineText(text)
     if (notice) return cards.agentNoticeElement(notice, segId)
     if (mathRender.hasMathSpans(text)) {
       return this.mathAssistantContainer(segId, [{ type: 'markdown', text }])
@@ -7177,7 +7177,7 @@ export class Session {
         return false
       }
 
-      if (!notifyLineText(text) && mathRender.hasMathSpans(text)) {
+      if (!noticeLineText(text) && mathRender.hasMathSpans(text)) {
         const rp = this.replaceSegmentWithMathImgs(turn, cardId, segId, text)
           .catch(e => logError('session: math render failed', e))
         turn.mathRenderInflight ??= new Map()
@@ -7196,7 +7196,7 @@ export class Session {
 
   /** CardKit 正文写入失败时显式保全完整回复；不伪装卡片成功。 */
   private async sendAssistantTextFallback(text: string, reason: string): Promise<void> {
-    const notice = notifyLineText(text)
+    const notice = noticeLineText(text)
     const raw = notice ? `🔔 ${notice}` : text.trim()
     if (!raw) return
     const message = `⚠️ 对话卡片正文写入失败(${reason}),以下为 agent 原始回复:\n\n${raw}`

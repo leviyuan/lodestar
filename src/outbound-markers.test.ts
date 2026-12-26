@@ -10,7 +10,7 @@ import {
   extractSendMarkerPaths,
   isLodestarConfigFile,
   normalizeOutboundPath,
-  notifyLineText,
+  noticeLineText,
   openMarkerTail,
   scanSendMarkerPaths,
   stripAgentNotices,
@@ -31,16 +31,18 @@ describe('outbound send markers', () => {
     expect(openMarkerTail('[[ordinary]]')).toBe('')
   })
 
-  test('timer flush waits for a notify tag the same way', () => {
-    let tail = ''
-    for (const character of '[[notify: 测试通过]') {
-      tail = openMarkerTail(tail + character)
-      expect(tail).not.toBe('')
-      expect(tail.length).toBeLessThanOrEqual(10)
+  test('timer flush waits for a notice tag the same way, also under its former name', () => {
+    for (const name of ['notice', 'notify']) {
+      let tail = ''
+      for (const character of `[[${name}: 测试通过]`) {
+        tail = openMarkerTail(tail + character)
+        expect(tail).not.toBe('')
+        expect(tail.length).toBeLessThanOrEqual(name.length + 4)
+      }
+      expect(openMarkerTail(tail + ']')).toBe('')
+      expect(openMarkerTail(tail + '\nnext')).toBe('')
+      expect(openMarkerTail(`done [[send: /a]]\n[[${name.slice(0, 2)}`)).toBe(`[[${name.slice(0, 2)}`)
     }
-    expect(openMarkerTail(tail + ']')).toBe('')
-    expect(openMarkerTail(tail + '\nnext')).toBe('')
-    expect(openMarkerTail('done [[send: /a]]\n[[no')).toBe('[[no')
   })
 
   test('extracts paths that contain square brackets', () => {
@@ -259,33 +261,44 @@ describe('isLodestarConfigFile', () => {
   })
 })
 
-describe('agent notify tags', () => {
+describe('agent notice tags', () => {
   test('a tag alone on its line gives the notice text, the last one wins', () => {
-    expect(agentNoticeText('改完了，测试都过。\n\n[[notify: 测试全部通过]]')).toBe('测试全部通过')
-    expect(agentNoticeText('[[notify:先看方案]]\n后来又跑了一遍\n  [[notify： 可以发布了 ]]  \n')).toBe('可以发布了')
+    expect(agentNoticeText('改完了，测试都过。\n\n[[notice: 测试全部通过]]')).toBe('测试全部通过')
+    expect(agentNoticeText('[[notice:先看方案]]\n后来又跑了一遍\n  [[notice： 可以发布了 ]]  \n')).toBe('可以发布了')
     // 提示词把标签写在反引号里，照抄反引号的也算。
-    expect(agentNoticeText('完成。\n`[[notify: 已完成]]`')).toBe('已完成')
-    expect(agentNoticeText('完成。\r\n[[notify: 已完成]]\r\n')).toBe('已完成')
+    expect(agentNoticeText('完成。\n`[[notice: 已完成]]`')).toBe('已完成')
+    expect(agentNoticeText('完成。\r\n[[notice: 已完成]]\r\n')).toBe('已完成')
   })
 
   test('mentions, code samples, empty and incomplete tags are not requests', () => {
     for (const text of [
       '',
       '没有标签',
-      '用 `[[notify: 已完成]]` 就能通知。',
-      '说明：[[notify: 已完成]]',
-      '[[notify: 已完成]] 之后继续',
-      '[[notify: 一]] [[notify: 二]]',
-      '```\n[[notify: 已完成]]\n```',
-      '```text\n[[notify: 流到一半的围栏]]\n',
-      '~~~\n`[[notify: 已完成]]`\n~~~\n后文',
-      '[[notify:   ]]',
-      '[[notify: 已完成',
-      '[[notify: 已完成\n]]',
+      '用 `[[notice: 已完成]]` 就能通知。',
+      '说明：[[notice: 已完成]]',
+      '[[notice: 已完成]] 之后继续',
+      '[[notice: 一]] [[notice: 二]]',
+      '```\n[[notice: 已完成]]\n```',
+      '```text\n[[notice: 流到一半的围栏]]\n',
+      '~~~\n`[[notice: 已完成]]`\n~~~\n后文',
+      '[[notice:   ]]',
+      '[[notice: 已完成',
+      '[[notice: 已完成\n]]',
+      '[[noticed: 已完成]]',
       '[[notified: 已完成]]',
+      '[[feishu-notify: 已完成]]',
     ]) expect([text, agentNoticeText(text)]).toEqual([text, undefined])
     // 围栏之后的真标签照常生效。
-    expect(agentNoticeText('```\n[[notify: 示例]]\n```\n[[notify: 真的完成]]')).toBe('真的完成')
+    expect(agentNoticeText('```\n[[notice: 示例]]\n```\n[[notice: 真的完成]]')).toBe('真的完成')
+  })
+
+  test('the former name still counts: a resumed conversation copies the tags in its own history', () => {
+    expect(agentNoticeText('改完了。\n\n[[notify: 测试全部通过]]')).toBe('测试全部通过')
+    expect(agentNoticeText('[[notify: 先看方案]]\n又跑了一遍\n`[[notice： 可以发布了]]`')).toBe('可以发布了')
+    expect(agentNoticeText('[[notice: 先看方案]]\n又跑了一遍\n[[notify: 可以发布了]]')).toBe('可以发布了')
+    expect(stripAgentNotices('完成。\n\n[[notify: 甲]]\n[[notice: 乙]]\n\n尾注')).toBe('完成。\n\n尾注')
+    // 写进卡片的通知框一律用现在的名字。
+    expect(agentNoticeTag(agentNoticeText('[[notify: 已完成]]')!)).toBe('[[notice: 已完成]]')
   })
 
   test('the pushed text is limited to 40 characters, two half-width ones count as one', () => {
@@ -301,38 +314,38 @@ describe('agent notify tags', () => {
     // 提示词推荐 20 字左右，这个长度不截。
     expect(clipNotice('登录模块已改完并通过全部测试，请验收后发版')).toBe('登录模块已改完并通过全部测试，请验收后发版')
     // 标签里的文字不截，卡片上的通知框要显示全文。
-    expect(agentNoticeText(`[[notify: ${most}丁戊]]`)).toBe(`${most}丁戊`)
+    expect(agentNoticeText(`[[notice: ${most}丁戊]]`)).toBe(`${most}丁戊`)
   })
 
   test('a notice box is kept as one tag line that reads back as the same text, and nothing else reads as one', () => {
-    for (const line of ['[[notify: 已完成]]', '`[[notify： 看 [[这里] ]]`', '[[notify: 数组 a[0]]]', '[[notify: 用 `rs` 续接]]']) {
+    for (const line of ['[[notice: 已完成]]', '`[[notice： 看 [[这里] ]]`', '[[notice: 数组 a[0]]]', '[[notice: 用 `rs` 续接]]']) {
       const text = agentNoticeText(`正文\n${line}`)!
       expect(text).toBeTruthy()
-      expect(notifyLineText(agentNoticeTag(text))).toBe(text)
+      expect(noticeLineText(agentNoticeTag(text))).toBe(text)
     }
-    for (const text of ['', '正文', '正文\n[[notify: 已完成]]', '[[notify: 已完成]]\n正文', '[[notify: 分成\n两行]]']) {
-      expect([text, notifyLineText(text)]).toEqual([text, ''])
+    for (const text of ['', '正文', '正文\n[[notice: 已完成]]', '[[notice: 已完成]]\n正文', '[[notice: 分成\n两行]]']) {
+      expect([text, noticeLineText(text)]).toEqual([text, ''])
     }
   })
 
   test('the tag line is left out of the shown text, without a doubled blank line, and everything else stays', () => {
-    expect(stripAgentNotices('完成。\n\n[[notify: 已完成]]').trim()).toBe('完成。')
-    for (const gap of ['\n[[notify: 已完成]]\n\n', '\n\n[[notify: 已完成]]\n', '\n\n`[[notify: 已完成]]`\n\n', '\n\n[[notify: 甲]]\n\n[[notify: 乙]]\n\n']) {
+    expect(stripAgentNotices('完成。\n\n[[notice: 已完成]]').trim()).toBe('完成。')
+    for (const gap of ['\n[[notice: 已完成]]\n\n', '\n\n[[notice: 已完成]]\n', '\n\n`[[notice: 已完成]]`\n\n', '\n\n[[notice: 甲]]\n\n[[notice: 乙]]\n\n']) {
       expect(stripAgentNotices(`完成。${gap}尾注`)).toBe('完成。\n\n尾注')
     }
-    expect(stripAgentNotices('完成。\n[[notify: 已完成]]\n尾注')).toBe('完成。\n尾注')
-    expect(stripAgentNotices('[[notify: 甲]]\n\n正文')).toBe('正文')
-    expect(stripAgentNotices('[[notify: 甲]]\n[[notify: 乙]]')).toBe('')
-    for (const text of ['普通正文', '两段\n\n\n之间', '用 `[[notify: 已完成]]` 通知', '```\n[[notify: 已完成]]\n```', '[[send: /tmp/a.png]]']) {
+    expect(stripAgentNotices('完成。\n[[notice: 已完成]]\n尾注')).toBe('完成。\n尾注')
+    expect(stripAgentNotices('[[notice: 甲]]\n\n正文')).toBe('正文')
+    expect(stripAgentNotices('[[notice: 甲]]\n[[notice: 乙]]')).toBe('')
+    for (const text of ['普通正文', '两段\n\n\n之间', '用 `[[notice: 已完成]]` 通知', '```\n[[notice: 已完成]]\n```', '[[send: /tmp/a.png]]']) {
       expect(stripAgentNotices(text)).toBe(text)
     }
   })
 
   test('a long reply full of tags and code spans is scanned in linear time', () => {
-    const text = '`x` [[notify: a\n[[notify: 甲]]\n'.repeat(60_000)
+    const text = '`x` [[notice: a\n[[notice: 甲]]\n'.repeat(60_000)
     const started = performance.now()
     expect(agentNoticeText(text)).toBe('甲')
-    expect(stripAgentNotices(text)).toBe('`x` [[notify: a\n'.repeat(60_000))
+    expect(stripAgentNotices(text)).toBe('`x` [[notice: a\n'.repeat(60_000))
     expect(performance.now() - started).toBeLessThan(1_000)
   })
 })

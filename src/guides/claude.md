@@ -19,7 +19,7 @@
 - Claude 报告对话记录没写进磁盘（`session_writes_lost`）时在群里说明，不能只写日志。
 - Claude 使用 `query()` streaming input。`permissionMode: default` 下普通工具由 `canUseTool` 放行，`AskUserQuestion` 等待回答；保留 `task_*`、`compact_boundary`、resume/fork 和项目配置。`claude-agent-process.ts` 中账号校验失败始终作为报告的错误，之后停止进程再失败也不覆盖；已发出工具 id 的去重集合有界（保留最近 4096 个）；`stop` 释放 SDK 未取走输入占用的原生忙碌状态，不让共享会话租约停在忙碌。已停止的进程（含初始化前就被 `kill`）之后再调用 `initializationPromise()`/`listModels()` 不再初始化：存活与中止检查在取会话租约之前，不会留下无人释放的租约。
 - Claude SDK 子进程显式设置 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`，保留新模型与第三方模型的任务清单事件；不改变项目 `tools` 限制或原生 Task/TodoWrite 选择。Claude Code 2.1.268 起这些模型默认不暴露任务跟踪工具。
-- 任务中途的正文会被服务端改写：Opus 5.5、Sonnet 5.5、Fable 5 起，写在两次工具调用之间、超过一两句的话不按原文返回，换成一小段摘要放在 `thinking` 块里（Claude Code 默认按 `display: updates` 请求，SDK 消息带 `thinking_display`），原文和其中的 `[[notify]]`、`[[send]]` 标签都拿不回来。整轮最后一段和工具参数不会被改写。`claude-user-message.ts` 分两处应对：
+- 任务中途的正文会被服务端改写：Opus 5.5、Sonnet 5.5、Fable 5 起，写在两次工具调用之间、超过一两句的话不按原文返回，换成一小段摘要放在 `thinking` 块里（Claude Code 默认按 `display: updates` 请求，SDK 消息带 `thinking_display`），原文和其中的 `[[notice]]`、`[[send]]` 标签都拿不回来。整轮最后一段和工具参数不会被改写。`claude-user-message.ts` 分两处应对：
   - `ProgressUpdates` 认出这种摘要，按普通正文上卡。第三方模型的消息同样带 `updates`，但 `thinking` 里是完整的思考过程，所以只认 Claude 模型，并且要先见过一个空的思考块（第三方从来没有）；响应中断时服务端给的固定英文不显示。
   - 主会话跑 Claude 模型时（`runsClaudeModel`），多给一个进程内 MCP 工具 `mcp__lodestar__send_to_user`，要用户原样看到的话由它发。`ClaudeAgentProcess` 收到调用就把内容按正文发出（`assistant_text`），调用和回执都不显示，之后的标签处理、通知和写卡与普通正文相同。第三方模型、委派 Agent、只问一句和只做控制查询的进程不带它。Claude Code 自带的 `SendUserMessage` 不能代替：它要 `CLAUDE_CODE_BRIEF=1` 才出现，而且会让所有回复都改走那个工具。
 - Claude 后台汇报和定时唤醒可能没有宿主输入，也不发 `session_state_changed`。这种情况下，`steerUserText` 同时核对 Session 传入的回合来源（`bg_task_resume` 或 `scheduled_wakeup`）和主线程的 `init` 或定时输入信号。`result`、空闲或打断会清除信号。单独的 `init` 不使会话租约变忙，换卡仍等 `command_lifecycle.started`。

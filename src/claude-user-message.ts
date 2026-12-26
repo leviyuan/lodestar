@@ -9,7 +9,7 @@ const TOOL = 'send_to_user'
 export const USER_MESSAGE_TOOL = `mcp__${SERVER}__${TOOL}`
 
 const DESCRIPTION = '把一段话原样显示给用户。后面还要继续调用工具时，用户需要一字不差看到的内容用它发：'
-  + '回答任务中途插进来的提问、具体的数值或代码、带 `[[notify: …]]` 或 `[[send: …]]` 标签的消息。'
+  + '回答任务中途插进来的提问、具体的数值或代码、带 `[[notice: …]]` 或 `[[send: …]]` 标签的消息。'
   + '平常的进度说明和任务结束时的回复照常直接写，不用它；子 Agent 不要用。'
 
 /** 内容在 `ClaudeAgentProcess` 收到工具调用时就写进卡片，这里只回执。 */

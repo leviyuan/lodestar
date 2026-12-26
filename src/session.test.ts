@@ -6558,7 +6558,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       expect(session.currentTurn.trigger).toBe('bg_task_resume')
       expect(session.status).toBe('working')
 
-      proc.emit('assistant_text', { text: '双盲 review 合并终报告\n[[notify: 已完成]]', parentToolUseId: null })
+      proc.emit('assistant_text', { text: '双盲 review 合并终报告\n[[notice: 已完成]]', parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null)
@@ -7039,7 +7039,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
       await session.onUserMessage('下一条', [], 'ou_user', 'om_next')
       expect(session.proc).toBe(proc)
       await waitFor(() => session.currentTurn !== null)
-      proc.emit('assistant_text', { text: '[[notify: 已完成]]', parentToolUseId: null })
+      proc.emit('assistant_text', { text: '[[notice: 已完成]]', parentToolUseId: null })
       emitClaudeResult(proc)
       await waitFor(() => session.currentTurn === null && urgentPushes.length === 1)
       expect(urgentPushes).toHaveLength(1)
@@ -12006,7 +12006,7 @@ describe('Session phone notifications', () => {
       // 后台任务还在跑也照模型的判断推送。
       proc.emit('bg_task_started', { task_id: 'srv', description: '开发服务器', task_type: 'local_bash' })
       proc.emit('bg_task_updated', { task_id: 'srv', patch: { is_backgrounded: true } })
-      say('[[notify: 先别看]]\n全部通过。\n\n[[notify: 测试全部通过]]')
+      say('[[notice: 先别看]]\n全部通过。\n\n[[notice: 测试全部通过]]')
       expect(urgentPushes).toEqual([])
       proc.emit('result', {})
       await settled()
@@ -12016,7 +12016,7 @@ describe('Session phone notifications', () => {
       // 卡片上换成正文后面一条单独的通知框，标签那一行和没用上的标签都不显示，页脚没有铃铛。
       expect(inserted(cardId)).toEqual(['全部通过。', '🔔 测试全部通过'])
       expect(footerOf(cardId)).toMatch(/^✅ ⏱ [^\n🔔]+\n└ 入 [^\n🔔]+$/u)
-      for (const hidden of ['[[notify', '先别看']) expect(written(cardId)).not.toContain(hidden)
+      for (const hidden of ['[[notice', '先别看']) expect(written(cardId)).not.toContain(hidden)
       // 收尾不会把已经写好的通知框再写一遍。
       expect(calls.filter(call => call.path.startsWith(`/cards/${cardId}/elements`)
         && JSON.stringify(call.body).includes('测试全部通过'))).toHaveLength(1)
@@ -12038,7 +12038,7 @@ describe('Session phone notifications', () => {
     const { session, proc, settled, ask } = wiredClaude('probe-unfinished-block')
     try {
       const turn = await ask('收尾')
-      proc.emit('assistant_text', { text: '完成。\n[[notify: 可以验收了]]', parentToolUseId: null })
+      proc.emit('assistant_text', { text: '完成。\n[[notice: 可以验收了]]', parentToolUseId: null })
       proc.emit('result', {})
       await settled()
       expect(urgentPushes).toEqual([[turn.messageId, ['ou_user']]])
@@ -12059,8 +12059,8 @@ describe('Session phone notifications', () => {
         say('结论是 $x$。')
         proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'true' }, parentToolUseId: null })
         proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
-        if (blockStop) say('[[notify: 已完成]]')
-        else proc.emit('assistant_text', { text: '[[notify: 已完成]]\n', parentToolUseId: null })
+        if (blockStop) say('[[notice: 已完成]]')
+        else proc.emit('assistant_text', { text: '[[notice: 已完成]]\n', parentToolUseId: null })
         proc.emit('result', {})
         await settled()
         expect(inserted(turn.cardId)).toEqual(['结论是 $x$。', 'collapsible_panel', '🔔 已完成'])
@@ -12078,7 +12078,7 @@ describe('Session phone notifications', () => {
     const math = spyOn(mathRender, 'renderMathInText')
     try {
       const turn = await ask('核对')
-      say('核对完了。\n[[notify: 费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交，三张附表的合计也要跟着重新算一遍，算完再发给大家]]')
+      say('核对完了。\n[[notice: 费用 $x^2$ 里 *第一项* 偏高，请核对 <总表> 再提交，三张附表的合计也要跟着重新算一遍，算完再发给大家]]')
       proc.emit('result', {})
       await settled()
       // 公式、加粗和尖括号都不生效，照原样显示。
@@ -12105,7 +12105,7 @@ describe('Session phone notifications', () => {
         if (!cardkit.needsPageForFinalElement(oldCard, element)) filler += step
       }
       say('长'.repeat(filler - 100))
-      say('好了。\n[[notify: 已完成]]')
+      say('好了。\n[[notice: 已完成]]')
       proc.emit('result', {})
       await settled()
       await waitUntil(() => pushes.length === 1)
@@ -12129,7 +12129,7 @@ describe('Session phone notifications', () => {
         if (init?.method === 'POST' && String(init.body).includes('🔔')) return Response.json({ code: 300121, msg: 'rejected' })
         return baseFetch(input, init)
       }) as typeof fetch
-      say('改完了。\n[[notify: 已完成]]')
+      say('改完了。\n[[notice: 已完成]]')
       proc.emit('result', {})
       await settled()
       const kept = sentTexts.filter(text => text.includes('对话卡片正文写入失败'))
@@ -12152,7 +12152,7 @@ describe('Session phone notifications', () => {
     const upload = spyOn(feishu, 'uploadAndSend').mockImplementation(async () => { await uploaded; return true })
     try {
       const turn = await ask('把文件发我')
-      say(`这是报告\n[[send: ${file}]]\n[[notify: 报告已发出]]`)
+      say(`这是报告\n[[send: ${file}]]\n[[notice: 报告已发出]]`)
       proc.emit('result', {})
       await waitUntil(() => upload.mock.calls.length === 1)
       await new Promise(resolve => setTimeout(resolve, 20))
@@ -12173,7 +12173,7 @@ describe('Session phone notifications', () => {
     const timers = shortWaits()
     try {
       const turn = await ask('部署')
-      say('先备份了，需要你确认窗口。\n[[notify: 请确认窗口]]')
+      say('先备份了，需要你确认窗口。\n[[notice: 请确认窗口]]')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'sleep 1' }, parentToolUseId: null })
       expect(timers.delays).toEqual([2_000])
       await waitUntil(() => urgentPushes.length === 1)
@@ -12211,7 +12211,7 @@ describe('Session phone notifications', () => {
       await session.onUserMessage('端口是多少？', [], 'ou_colleague', 'om_question')
       await waitUntil(() => inputIds.length === 2)
       for (const inputId of inputIds) proc.emit('user_input_consumed', { inputId })
-      say('端口是 8080。\n[[notify: 端口是 8080]]')
+      say('端口是 8080。\n[[notice: 端口是 8080]]')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'bun test' }, parentToolUseId: null })
       await waitUntil(() => pushes.length === 1)
       // 任务还在继续，回答已经在为这句提问新开的卡上；发起人和提问的人都收到。
@@ -12221,13 +12221,13 @@ describe('Session phone notifications', () => {
       const answered = { messageId: turn.messageId, to: ['ou_user', 'ou_colleague'] }
       expect(pushes).toEqual([{ ...answered, shown: '端口是 8080（probe-mid-answer）' }])
       proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
-      say('重构完成。\n[[notify: 登录模块已重构]]')
+      say('重构完成。\n[[notice: 登录模块已重构]]')
       proc.emit('result', {})
       await settled()
       await waitUntil(() => pushes.length === 2)
       expect(pushes[1]).toEqual({ ...answered, shown: '登录模块已重构（probe-mid-answer）' })
       expect(inserted(turn.cardId)).toEqual(['端口是 8080。', '🔔 端口是 8080', 'collapsible_panel', '重构完成。', '🔔 登录模块已重构'])
-      expect(written(turn.cardId)).not.toContain('[[notify')
+      expect(written(turn.cardId)).not.toContain('[[notice')
       expect(footerOf(turn.cardId)).not.toContain('🔔')
     } finally {
       restore()
@@ -12250,7 +12250,7 @@ describe('Session phone notifications', () => {
       await waitUntil(() => !!inputId)
       send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
       proc.emit('user_input_consumed', { inputId })
-      say('端口是 8080。\n[[notify: 端口是 8080]]')
+      say('端口是 8080。\n[[notice: 端口是 8080]]')
       await waitUntil(() => pushes.length === 1)
       expect(session.currentTurn).toBe(turn)
       expect(turn.cardId).toBe(cardId)
@@ -12272,11 +12272,11 @@ describe('Session phone notifications', () => {
     const { pushes, restore } = recordPushes()
     try {
       const turn = await ask('部署')
-      say('可以回滚。\n[[notify: 可以回滚]]')
-      say('旧版本已备份。\n[[notify: 旧版本已备份]]')
+      say('可以回滚。\n[[notice: 可以回滚]]')
+      say('旧版本已备份。\n[[notice: 旧版本已备份]]')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'true' }, parentToolUseId: null })
       proc.emit('tool_result', { tool_use_id: 'tool-1', content: 'ok', is_error: false, parentToolUseId: null })
-      say('部署完成。\n[[notify: 部署完成]]')
+      say('部署完成。\n[[notice: 部署完成]]')
       proc.emit('result', {})
       await settled()
       await waitUntil(() => pushes.length === 3)
@@ -12286,7 +12286,7 @@ describe('Session phone notifications', () => {
         'collapsible_panel', '部署完成。', '🔔 部署完成'])
       // 中途那条没等到自己的计时，这一轮就结束了：由收尾推送。
       const next = await ask('再部署')
-      say('先说结论。\n[[notify: 先看结论]]')
+      say('先说结论。\n[[notice: 先看结论]]')
       say('没有别的了。')
       proc.emit('result', {})
       await settled()
@@ -12306,7 +12306,7 @@ describe('Session phone notifications', () => {
     const { pushes, restore } = recordPushes(() => delivered)
     try {
       const turn = await ask('巡检')
-      say('磁盘快满了。\n[[notify: 磁盘快满了]]')
+      say('磁盘快满了。\n[[notice: 磁盘快满了]]')
       await waitUntil(() => summaries(turn.cardId).at(-1) === '磁盘快满了（probe-preview）')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'df -h' }, parentToolUseId: null })
       proc.emit('assistant_text', { text: '继续清理日志', parentToolUseId: null })
@@ -12338,10 +12338,10 @@ describe('Session phone notifications', () => {
       const oldCard = turn.cardId
       count.mockReturnValue(50)
       // Claude 的一段文字整段到达，换卡刚开始它就写完了；紧接着又写了一段，再去干活。
-      say('第一条回答。\n[[notify: 第一条]]')
+      say('第一条回答。\n[[notice: 第一条]]')
       count.mockRestore()
       expect(turn.rotating).not.toBeNull()
-      say('第二条回答。\n[[notify: 第二条]]')
+      say('第二条回答。\n[[notice: 第二条]]')
       proc.emit('tool_use', { id: 'tool-1', name: 'Bash', input: { command: 'sleep 600' }, parentToolUseId: null })
       await waitUntil(() => pushes.length === 2)
       expect(session.currentTurn).toBe(turn)
@@ -12352,7 +12352,7 @@ describe('Session phone notifications', () => {
       expect(inserted(turn.cardId)).toEqual(['第一条回答。', '🔔 第一条', '第二条回答。', '🔔 第二条', 'collapsible_panel'])
       expect(written(turn.cardId)).toContain('sleep 600')
       expect(written(oldCard)).not.toContain('回答')
-      expect(written(turn.cardId)).not.toContain('[[notify')
+      expect(written(turn.cardId)).not.toContain('[[notice')
       proc.emit('result', {})
       await settled()
       expect(pushes).toHaveLength(2)
@@ -12373,7 +12373,7 @@ describe('Session phone notifications', () => {
         const turn = await ask('长任务')
         const oldCard = turn.cardId
         count.mockReturnValue(50)
-        say('[[notify: 先看这个]]')
+        say('[[notice: 先看这个]]')
         count.mockRestore()
         expect(turn.rotating).not.toBeNull()
         // 换卡没结束就接着写了一段；或者就此没有别的正文。
@@ -12437,14 +12437,14 @@ describe('Session phone notifications', () => {
       const { cardId, messageId } = turn
       send = spyOn(feishu, 'sendCard').mockResolvedValue(null)
       count.mockReturnValue(50)
-      say('最终结论。\n[[notify: 请看结论]]')
+      say('最终结论。\n[[notice: 请看结论]]')
       count.mockRestore()
       await waitUntil(() => turn.cardRotationFailed)
       proc.emit('result', {})
       await settled()
       expect(turn.cardId).toBe(cardId)
       expect(inserted(cardId)).toEqual(['最终结论。', '🔔 请看结论'])
-      expect(written(cardId)).not.toContain('[[notify')
+      expect(written(cardId)).not.toContain('[[notice')
       await waitUntil(() => pushes.length === 1)
       expect(pushes).toEqual([{ messageId, to: ['ou_user'], shown: '请看结论（probe-rotate-failed）' }])
     } finally {
@@ -12461,7 +12461,7 @@ describe('Session phone notifications', () => {
       const { session, proc, say, settled, ask } = wiredClaude(`probe-tag-${kind}`)
       try {
         const turn = await ask('发布')
-        say('准备好了。\n[[notify: 请选环境]]')
+        say('准备好了。\n[[notice: 请选环境]]')
         if (kind === 'question') {
           const input = { questions: [{ question: '发到哪个环境？', header: '环境', options: [{ label: '预发', description: '' }, { label: '生产', description: '' }] }] }
           proc.emit('tool_use', { id: 'ask-1', name: 'AskUserQuestion', input, parentToolUseId: null })
@@ -12500,7 +12500,7 @@ describe('Session phone notifications', () => {
       await closeWith(session, tagged('intervened'), '⚠️ Claude Code 出错,用户已介入')
       // 打断时还有一段没写完、里面也带标签：同样都作废，写过的话照样留在卡上。
       await closeWith(session, { ...tagged('cut_off'), assistantSegmentCount: 1, currentAssistantSegmentId: 'assistant_0',
-        currentAssistantText: '写到一半。\n[[notify: 半截]]' }, '🛑 打断', {})
+        currentAssistantText: '写到一半。\n[[notice: 半截]]' }, '🛑 打断', {})
       expect(inserted('cut_off')).toEqual(['写到一半。', '🔔 半截'])
       expect(urgentPushes).toEqual([])
       expect(lastUserMessageSenderCalls).toEqual([])
@@ -12555,9 +12555,9 @@ describe('Session phone notifications', () => {
   test('a resume turn that continues without a card pushes its text report only when tagged', async () => {
     const plain = '📄 后台轮输出(未能建卡,纯文本兜底):\n\n编译完成'
     for (const [report, sent, tagged] of [
-      ['编译完成\n[[notify: 可以看了]]', `可以看了（probe-cardless）\n${plain}`, true],
+      ['编译完成\n[[notice: 可以看了]]', `可以看了（probe-cardless）\n${plain}`, true],
       ['编译完成', plain, false],
-      ['[[notify: 可以看了]]', '可以看了（probe-cardless）', true],
+      ['[[notice: 可以看了]]', '可以看了（probe-cardless）', true],
     ] as const) {
       urgentPushes.length = 0
       sentTexts.length = 0
@@ -12982,7 +12982,7 @@ describe('Session phone notifications', () => {
       const resumeMsgId = session.currentTurn.messageId
       expect(session.currentTurn.trigger).toBe('bg_task_resume')
       expect(urgentPushes).toEqual([])
-      proc.emit('assistant_text', { text: '角色已验收完毕。\n[[notify: 角色已验收]]', parentToolUseId: null })
+      proc.emit('assistant_text', { text: '角色已验收完毕。\n[[notice: 角色已验收]]', parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       proc.emit('result', {})
       await waitUntil(() => session.currentTurn === null && session.turnCloseInflight.size === 0)
@@ -13025,7 +13025,7 @@ describe('Session phone notifications', () => {
       expect(session.openingTurn).toBe(true)
       proc.emit('tool_use', { id: 'tu_auto_1', name: 'Bash', input: { command: '# desc: 打包\nls' }, parentToolUseId: null })
       proc.emit('tool_result', { tool_use_id: 'tu_auto_1', content: 'ok', is_error: false, parentToolUseId: null })
-      proc.emit('assistant_text', { text: `打包完成，立即交付：\n[[send: ${bigZip}]]\n[[notify: 安装包已交付]]`, parentToolUseId: null })
+      proc.emit('assistant_text', { text: `打包完成，立即交付：\n[[send: ${bigZip}]]\n[[notice: 安装包已交付]]`, parentToolUseId: null })
       proc.emit('assistant_block_stop', { parentToolUseId: null })
       await waitUntil(() => session.currentTurn !== null)
       const autoCardMsgId = session.currentTurn.messageId
@@ -13991,7 +13991,7 @@ describe('Session with Antigravity CLI', () => {
         { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '检查结果' } },
         { delayMs: 300 }, acpText('检查渲染输出'), { sessionUpdate: 'usage_update', used: 110, size: 1000 },
         { delayMs: 300 }, acpTool('check', 'run_command', check), acpToolDone('check', 'run_command', check, 'ok'),
-        { delayMs: 300 }, acpText('最终报告\n[[notify: 渲染完成]]'),
+        { delayMs: 300 }, acpText('最终报告\n[[notice: 渲染完成]]'),
       ],
     }] } }), { detachGraceMs: 40, backgroundQuietMs: 100, autonomousQuietMs: 800, backgroundTextFlushMs: 50 })
     try {

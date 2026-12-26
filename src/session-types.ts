@@ -33,7 +33,7 @@ export interface TurnState {
   trigger: AgentTurnTrigger
   /** 本卡在会话里的 turn 编号，重绘输入面板标题时用（`📥 收到 (N) #n`）。 */
   turnNo?: number
-  /** 模型用 `[[notify: 文字]]` 请求、还没推出去的手机通知（已经过 `clipNotice`）。 */
+  /** 模型用 `[[notice: 文字]]` 请求、还没推出去的手机通知（已经过 `clipNotice`）。 */
   agentNotice?: string
   /** 已从正文取下、还没写进卡片的通知框。`at` 是它在 `currentAssistantText` 里的位置，写卡时排在这之前的正文后面。 */
   pendingNotices?: Array<{ at: number; text: string }>

@@ -50,7 +50,7 @@ function setup(bootInit = true) {
 const init = { type: 'system', subtype: 'init', session_id: 's1' }
 const result = (text = 'ok') => ({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: 's1', usage: { input_tokens: 10, output_tokens: 2 } })
 /** 带通知标签的收尾回复。 */
-const report = (t: string) => text(`${t}\n\n[[notify: 已完成]]`)
+const report = (t: string) => text(`${t}\n\n[[notice: 已完成]]`)
 const text = (t: string, parent: string | null = null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'text', text: t }] } })
 const toolUse = (id: string, name: string, input: any, parent: string | null = null) => ({ type: 'assistant', parent_tool_use_id: parent, message: { content: [{ type: 'tool_use', id, name, input }] } })
 const toolResult = (id: string, content = 'ok', parent: string | null = null) => ({ type: 'user', parent_tool_use_id: parent, message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } })
@@ -340,7 +340,7 @@ test('a background subagent with its own foreground command keeps one row until 
       sys('task_notification', { task_id: 'bS', tool_use_id: 'tuS', status: 'completed' }),
       toolResult('tuS', 'agent-done', 'tuA'),
       // 子 Agent 内部的正文不上主卡，里面的标签也不是主 Agent 的请求。
-      text('Command completed\n[[notify: 子任务完成]]', 'tuA'),
+      text('Command completed\n[[notice: 子任务完成]]', 'tuA'),
       ...done('a1', 'tuA'),
       level([]),
     ], [report('agent finished'), result()])
