@@ -142,15 +142,24 @@ export function isUsageNetworkFailure(error: unknown): boolean {
   return isUsageTransientError(error) && !isUsageRateLimitError(error) && !isUsageAuthError(error)
 }
 
-/** A region block is a 403 too (Antigravity: `not currently available in your location`, as in agy.ts). */
-const REGION_RESTRICTION = /not (?:currently )?available in your (?:location|country|region)|unsupported (?:location|country|region)/i
+/** A 403 that is no verdict on the login: the exit address is in an unsupported region (Antigravity: `not currently
+ * available in your location`, as in agy.ts; OpenAI: `unsupported_country_region_territory`), or a gateway page came
+ * back instead of the service's own answer (native Codex quotes its `content-type=text/html`). */
+const ACCESS_BLOCKED = /not (?:currently )?available in your (?:location|country|region)|unsupported[ _](?:location|country|region)|country, region, or territory not supported|content-type=text\/html/i
+
+/** Codex's own verdict that a saved login is finished (its refresh token expired, was revoked or already used): only
+ * signing in again helps. "…because you have since logged out or signed in to another account" is not one: the
+ * account is fine and only that running process is out of date. */
+export function isCodexLoginDead(error: unknown): boolean {
+  return /log out and (?:sign|log) in again/i.test(error instanceof Error ? error.message : String(error ?? ''))
+}
 
 /** Authentication loss invalidates both model and quota snapshots, regardless of error shape.
- * A bare 401/403 status does not count when the same failure reports a region block. */
+ * A bare 401/403 status does not count when the same failure shows that the access itself was blocked. */
 export function isUsageAuthError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? '')
-  return /\b(?:401|403)\b/.test(message) && !REGION_RESTRICTION.test(message)
-    || /unauthori[sz]ed|authentication (?:failed|required)|not authenticated|not logged in|未登录|not (?:a )?first[- ]party|subscription (?:expired|missing)|(?:invalid|expired|revoked).*(?:key|token)|(?:key|token).*(?:invalid|expired|revoked)|认证(?:失败|失效|不是)|(?:不是|非).*(?:第一方|订阅)/i.test(message)
+  return /\b(?:401|403)\b/.test(message) && !ACCESS_BLOCKED.test(message) || isCodexLoginDead(message)
+    || /unauthori[sz]ed|authentication (?:failed|required)|not authenticated|not logged in|未登录|登录已失效|not (?:a )?first[- ]party|subscription (?:expired|missing)|(?:invalid|expired|revoked).*(?:key|token)|(?:key|token).*(?:invalid|expired|revoked)|认证(?:失败|失效|不是)|(?:不是|非).*(?:第一方|订阅)/i.test(message)
 }
 
 /** Only a credential hash becomes a cache key; protocol paths on the same service share quota. */

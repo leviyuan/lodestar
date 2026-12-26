@@ -135,6 +135,8 @@ test('Codex model discovery reads every page, retries the same account and expos
     mock.module('./src/usage', () => ({ AppServerOnce: FakeAppServer, requestCodexControlWithRetry }))
     const { codexAccounts } = await import('./src/codex-accounts')
     codexAccounts.revision = id => id
+    let savedLogin = false
+    codexAccounts.hasSavedLogin = id => { assert.equal(id, 'named-account'); return savedLogin }
     const { fetchCodexModels } = await import('./src/token-source-models')
     const originalSetTimeout = globalThis.setTimeout
     globalThis.setTimeout = (fn, delay, ...args) => {
@@ -213,6 +215,11 @@ test('Codex model discovery reads every page, retries the same account and expos
       reset({ signedOut: true })
       await assert.rejects(fetchCodexModels('named-account'), error => error.code === 'CODEX_AUTH_MISSING' && error.accountConfirmed === false)
       assert.equal(count('model/list'), 0); assert.deepEqual(delays, []); assertClosed()
+      // Native Codex also reports no account when a saved login has expired for good.
+      savedLogin = true
+      reset({ signedOut: true })
+      await assert.rejects(fetchCodexModels('named-account'), error => error.code === 'CODEX_LOGIN_EXPIRED' && error.accountConfirmed === false)
+      assertClosed()
 
       // Synchronous spawn/constructor failures and secondary close() errors still preserve accountConfirmed=false.
       reset({ constructorError: new Error('codex executable missing') })

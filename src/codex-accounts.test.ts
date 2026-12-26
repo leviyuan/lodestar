@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, s
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
-import { CodexAccounts, reserveCodexLogin, isCodexLoginPending, bindProcessCodexAccount,
+import { CodexAccounts, codexLoginCommand, codexLoginExpired, reserveCodexLogin, isCodexLoginPending, bindProcessCodexAccount,
   boundCodexAccount, processCodexAccount, liveCodexQuotaReaders, watchCodexQuotaReaders } from './codex-accounts'
 
 const roots: string[] = []
@@ -274,6 +274,59 @@ describe('Codex native and named accounts', () => {
     expect(() => reloaded.select('one', 'missing')).toThrow('不存在')
     expect(reloaded.selected('one')).toBe(a.id)
     for (const name of ['../escape', 'a\\b', 'a\nb', '..']) expect(() => accounts.ensure(name)).toThrow()
+  })
+
+  test('a name that was never added is told apart from an existing one without creating it', () => {
+    const accounts = fixture()
+    const named = accounts.ensure('工作 Pro')
+    expect(accounts.lookup('  工作 PRO ')?.id).toBe(named.id)
+    for (const name of [undefined, '', ' ', 'default', 'Default', '默认']) expect(accounts.lookup(name)?.id).toBe('default')
+    expect(accounts.lookup('没有这个')).toBeUndefined()
+    expect(() => accounts.find('没有这个')).toThrow('Codex 账号不存在：没有这个；先发送 codex-login 没有这个')
+    expect(accounts.list().map(a => a.id)).toEqual(['default', named.id])
+  })
+
+  test('a saved subscription login is recognised even when unreadable; an API key or an empty file is not one', () => {
+    const accounts = fixture()
+    const named = accounts.ensure('work')
+    expect(accounts.hasSavedLogin(named.id)).toBe(false)
+    const file = join(accounts.prepareHome(named.id), 'auth.json')
+    for (const [content, saved] of [
+      ['{"tokens":{"account_id":"acct"}}', true], ['{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"id_token":"x"}}', true],
+      ['{"native":"unknown shape"}', true], ['[]', true], ['null', true], ['{"tokens":', true], ['', true],
+      ['{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}', false], ['{"auth_mode":"apikey","tokens":{"id_token":"old"}}', false],
+      ['{"OPENAI_API_KEY":"sk-test"}', false], ['{"tokens":null}', false], ['{}', false],
+    ] as const) {
+      writeFileSync(file, content)
+      expect([content, accounts.hasSavedLogin(named.id)]).toEqual([content, saved])
+    }
+  })
+
+  test('a login that was saved but not read back retires what belonged to the old one', () => {
+    const accounts = fixture()
+    const named = accounts.ensure('work')
+    accounts.recordLogin(named.id, { email: 'old@example.test', planType: 'pro' })
+    accounts.recordLogin('default', { email: 'old-default@example.test' })
+    const before = [accounts.revision(named.id), accounts.revision('default')]
+    expect(accounts.get(named.id)).toMatchObject({ planType: 'pro', email: 'old@example.test' })
+    accounts.recordLogin(named.id, null)
+    accounts.recordLogin('default', null)
+    expect(accounts.get(named.id).planType).toBeUndefined()
+    expect(accounts.revision(named.id)).not.toBe(before[0])
+    expect(accounts.revision('default')).not.toBe(before[1])
+    for (const id of [named.id, 'default']) expect(accounts.get(id)).not.toHaveProperty('email')
+  })
+
+  test('a dead login names the command for this very account and is worded only once', () => {
+    const work = { id: 'acct-1', name: '工作 Pro' }, device = { id: 'default', name: '默认' }
+    expect(codexLoginCommand(work)).toBe('codex-login 工作 Pro')
+    expect(codexLoginCommand(device)).toBe('codex-login')
+    expect(codexLoginExpired(device)).toBe('登录已失效，发送 codex-login 重新登录')
+    const once = codexLoginExpired(work, 'refresh token was revoked')
+    expect(once).toBe('登录已失效，发送 codex-login 工作 Pro 重新登录（refresh token was revoked）')
+    expect(codexLoginExpired(work, once)).toBe(once)
+    expect(codexLoginExpired(work, 'revoked', '，或发送 rs 换用其他账号'))
+      .toBe('登录已失效，发送 codex-login 工作 Pro 重新登录，或发送 rs 换用其他账号（revoked）')
   })
 
   test('conflicting shared files and corrupt state fail visibly', () => {

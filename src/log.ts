@@ -165,7 +165,7 @@ export function errorLogFields(error: unknown): DiagnosticFields {
   if (!fields.reason) {
     fields.reason = /abort|cancel|取消/.test(text) ? 'cancelled'
       : /timeout|timed out|超时/.test(text) ? 'timeout'
-      : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|未登录|认证/.test(text) ? 'authentication'
+      : /unauthori[sz]ed|authentication|invalid.*(?:key|token)|log out and sign in again|未登录|登录已失效|认证/.test(text) ? 'authentication'
       : /forbidden|permission|eacces|eperm|权限/.test(text) ? 'permission'
       : /rate.?limit|too many requests|限流/.test(text) ? 'rate_limit'
       : /capacity|too large|too long|超限|容量/.test(text) ? 'capacity'

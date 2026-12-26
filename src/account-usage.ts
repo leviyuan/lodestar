@@ -21,7 +21,7 @@ export function tokenSourceUsageAccount(source: TokenSource): { id: string; labe
 }
 
 function codexAccountRow(account: { id: string; name: string }, usage: UsageSnapshot): AccountUsage {
-  return { id: `codex:${account.id}`, label: `Codex·${account.name}`, usage: codexUsageToUnified(usage) }
+  return { id: `codex:${account.id}`, label: `Codex·${account.name}`, usage: codexUsageToUnified(usage, account) }
 }
 
 /** 一个 Codex 订阅账号的额度（只读缓存）：群里 hi 显示本项目进程实际所用的账号。 */

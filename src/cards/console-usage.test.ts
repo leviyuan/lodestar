@@ -128,6 +128,26 @@ describe('clear account quota detail', () => {
       usage: { state: 'ok', kind: 'balance', balance: { remaining: 3, currency: 'CNY' }, windows: [] } } }) as any).elements).toHaveLength(1)
   })
 
+  test('a dead Codex login is named inline, with the command folded; any other missing login stays MISS', () => {
+    const native = 'Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again.'
+    const usage = codexUsageToUnified({ state: 'auth_failed', reason: native }, { id: 'account-id', name: '工作' })
+    expect(usage).toMatchObject({ state: 'no_credentials', loginExpired: true })
+    expect(consoleUnifiedUsageContent(usage)).toBe("<font color='red'>登录已失效</font>")
+    expect(accountUsageError(usage)).toBe(`登录已失效，发送 codex-login 工作 重新登录（${native}）`)
+    expect(accountUsageBlock({ id: 'codex:account-id', label: 'Codex·工作', usage })).toBe("**Codex·工作**　<font color='red'>登录已失效</font>")
+    const panel = consoleUsageElement({ sessionName: 'test', status: 'idle', account: { id: 'codex:default', label: 'Codex·默认',
+      usage: codexUsageToUnified({ state: 'auth_failed' }) } }) as any
+    expect(panel.elements[1].elements[0].content).toBe('登录已失效，发送 codex-login 重新登录')
+    // The footer has room for one word only and stays as it was.
+    expect(unifiedUsageSummary(usage)).toBe('额度 MISS')
+    const signedOut = codexUsageToUnified({ state: 'no_credentials' })
+    expect(signedOut).not.toHaveProperty('loginExpired')
+    expect(consoleUnifiedUsageContent(signedOut)).toBe("<font color='red'>MISS</font>")
+    expect(accountUsageError(signedOut)).toBe('未登录或未配置')
+    expect(consoleUsageContent({ state: 'auth_failed' })).toBe('**📊 Codex 额度**　登录已失效 — 发送 `codex-login` 重新登录')
+    expect(consoleUsageContent({ state: 'no_credentials' })).toBe('**📊 Codex 额度**　未登录 ChatGPT — 发送 `codex-login`')
+  })
+
   test('Spark and reserve remain outside the main quota display', () => {
     const extra = { primary: { usedPercent: 12, windowDurationMins: 10080 } }
     const usage = codexUsageToUnified(snapshotFromReadResponse({

@@ -414,11 +414,12 @@ describe('Codex account process ownership and recovery', () => {
     } finally { clock.mockRestore() }
   })
   test('re-reads of one reset stop after the fourth; authentication, a real rate limit or a malformed answer are never re-read', async () => {
-    for (const [usage, expected] of [
-      [{ state: 'network', reason: 'Codex 额度查询失败（已尝试 3 次）：timeout' }, 5],
-      [{ state: 'auth_failed' }, 1],
-      [{ state: 'rate_limited' }, 1],
-      [{ state: 'network', reason: 'empty rate limit response' }, 1],
+    const unchecked = 'Codex 账号检查失败，无法自动选账号（MISS）'
+    for (const [usage, expected, summary] of [
+      [{ state: 'network', reason: 'Codex 额度查询失败（已尝试 3 次）：timeout' }, 5, unchecked],
+      [{ state: 'auth_failed' }, 1, '没有符合条件的 Codex 账号'], // The check worked: this login is dead.
+      [{ state: 'rate_limited' }, 1, unchecked],
+      [{ state: 'network', reason: 'empty rate limit response' }, 1, unchecked],
     ] as const) {
       const start = 1_900_000_000_000
       let now = start
@@ -438,7 +439,7 @@ describe('Codex account process ownership and recovery', () => {
       try {
         const failure = await h.proc.initializationPromise().then(() => undefined, error => error)
         // Once no re-read is left the task ends with the visible read failure instead of waiting on stale data.
-        expect(String(failure)).toContain('Codex 账号检查失败，无法自动选账号（MISS）；blocked：read failed')
+        expect(String(failure)).toContain(`${summary}；blocked：read failed`)
         const first = reset + 5_000 - start
         expect(reads).toEqual([first, first + 60_000, first + 180_000, first + 420_000, first + 720_000].slice(0, expected))
         expect(h.children).toHaveLength(0)

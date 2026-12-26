@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 
-import { snapshotFromReadResponse, refreshUsageFromConnection, readUsage, readUsageForDisplay, peekUsage, peekSuccessfulUsage, captureCodexUsageCache, invalidateCodexUsage, requestCodexControlWithRetry, codexControlRetryTiming } from './usage'
+import { snapshotFromReadResponse, refreshUsageFromConnection, readUsage, readUsageForDisplay, peekUsage, peekSuccessfulUsage, captureCodexUsageCache, invalidateCodexUsage, requestCodexControlWithRetry, codexControlRetryTiming, codexUsageFromCatalog } from './usage'
 import { rankCodexQuota, unusedCodexWeek } from './codex-quota'
 import * as logModule from './log'
 
@@ -357,6 +357,87 @@ describe('quota transient failures', () => {
     }
     invalidateCodexUsage(account)
   })
+})
+
+test('a cold quota read tells a login that no longer works from a device without one, and says nothing once superseded', () => {
+  const script = `
+    import assert from 'node:assert/strict'
+    import { mock } from 'bun:test'
+    import { EventEmitter } from 'node:events'
+    import { PassThrough } from 'node:stream'
+    import { writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    const replies = {}
+    mock.module('cross-spawn', () => ({ spawn() {
+      const child = new EventEmitter(), stdin = new PassThrough(), stdout = new PassThrough()
+      Object.assign(child, { stdin, stdout, stderr: new PassThrough(), exitCode: null, signalCode: null, kill() {
+        child.exitCode = 0
+        setImmediate(() => child.emit('close', 0, null))
+        return true
+      } })
+      let buffer = ''
+      stdin.on('data', chunk => {
+        buffer += chunk
+        for (let at; (at = buffer.indexOf('\\n')) >= 0; buffer = buffer.slice(at + 1)) {
+          const { id, method } = JSON.parse(buffer.slice(0, at))
+          if (id !== undefined) stdout.write(JSON.stringify({ id, ...(method === 'initialize' ? { result: {} } : replies[method]()) }) + '\\n')
+        }
+      })
+      return child
+    } }))
+    const { codexAccounts } = await import('./src/codex-accounts')
+    const { readUsage, peekUsage, invalidateCodexUsage } = await import('./src/usage')
+    const file = join(codexAccounts.home('default'), 'auth.json')
+    const read = () => { invalidateCodexUsage('default'); return readUsage() }
+    const DEAD = 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.'
+
+    replies['account/read'] = () => ({ result: { account: null } })
+    assert.deepEqual(await read(), { state: 'no_credentials' })
+    // An expired login that can no longer be refreshed reads as "no account" too, but its file is still there.
+    writeFileSync(file, '{"tokens":{"account_id":"acct"}}')
+    assert.deepEqual(await read(), { state: 'auth_failed' })
+    writeFileSync(file, '{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}')
+    assert.deepEqual(await read(), { state: 'no_credentials' })
+    replies['account/read'] = () => ({ result: { account: { type: 'apiKey' } } })
+    assert.deepEqual(await read(), { state: 'no_credentials' })
+
+    replies['account/read'] = () => ({ result: { account: { type: 'chatgpt', planType: 'pro' } } })
+    replies['account/rateLimits/read'] = () => ({ error: { code: -32603, message: DEAD } })
+    assert.deepEqual(await read(), { state: 'auth_failed', reason: DEAD + ' (code -32603)' })
+    assert.deepEqual(peekUsage(), { state: 'auth_failed', reason: DEAD + ' (code -32603)' })
+    // Without a native message the raw object is all there is to show.
+    replies['account/rateLimits/read'] = () => ({ error: { code: -32000, data: 'HTTP 401' } })
+    assert.deepEqual(await read(), { state: 'auth_failed', reason: '{"code":-32000,"data":"HTTP 401"}' })
+    replies['account/rateLimits/read'] = () => ({ error: { code: -32000, message: 'refused', data: { status: 401 } } })
+    assert.deepEqual(await read(), { state: 'auth_failed', reason: 'refused (code -32000, {"status":401})' })
+
+    // Someone signed in while the old login was being read: that answer belongs to nobody any more.
+    for (const reply of [{ error: { code: -32603, message: DEAD } }, { result: { rateLimits: { primary: { usedPercent: 5, windowDurationMins: 300 } } } }]) {
+      replies['account/rateLimits/read'] = () => { invalidateCodexUsage('default'); return reply }
+      assert.deepEqual(await read(), { state: 'network', reason: '额度读取所属连接或账号已变化' })
+      assert.equal(peekUsage(), null)
+    }
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
+
+test('without a cached quota the model catalog tells a dead login from a missing one and from a read still under way', () => {
+  const source = (enabled: boolean, error?: string) => ({ enabled, modelCatalogState: { status: enabled ? 'failed' : 'disabled', error } }) as any
+  const pending = { state: 'network' as const, reason: '额度缓存尚未就绪，后台刷新中' }
+  const dead = '登录已失效，发送 codex-login 工作 重新登录（Please log out and sign in again.）'
+  expect(codexUsageFromCatalog(source(true, dead))).toEqual({ state: 'auth_failed', reason: dead })
+  expect(codexUsageFromCatalog(source(true, 'HTTP 401 unauthorized'))).toEqual({ state: 'auth_failed', reason: 'HTTP 401 unauthorized' })
+  // A failed catalog says nothing about quota unless it is about the login.
+  for (const error of [undefined, 'Codex 模型查询失败（已尝试 3 次）：HTTP 503']) expect(codexUsageFromCatalog(source(true, error))).toEqual(pending)
+  expect(codexUsageFromCatalog(undefined)).toEqual(pending)
+  for (const error of [undefined, 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权']) {
+    expect(codexUsageFromCatalog(source(false, error))).toEqual({ state: 'no_credentials' })
+  }
+  expect(codexUsageFromCatalog(source(false, 'Codex 未安装；发送 codex-login 会自动安装并登录')))
+    .toEqual({ state: 'network', reason: 'Codex 未安装；发送 codex-login 会自动安装并登录' })
 })
 
 describe('usage read snapshot semantics', () => {

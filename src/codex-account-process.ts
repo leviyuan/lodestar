@@ -155,7 +155,9 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
       const detail = decision.candidates.map(c => `${c.account.name}：${c.reason ?? c.state}`).join('；')
       // The failed confirmation itself is no reason to give up while its re-read is still pending.
       if (decision.retryAt === undefined && ![...observedResets.values()].some(pending => pending.retries > 0)) {
-        const missing = decision.candidates.some(c => c.state === 'miss' && !c.duplicateOf)
+        // A missing or dead login is a finding, not a failed check; its reason says what to send.
+        const missing = decision.candidates.some(c => c.state === 'miss' && !c.duplicateOf
+          && c.usage?.state !== 'auth_failed' && c.usage?.state !== 'no_credentials')
         const summary = missing ? 'Codex 账号检查失败，无法自动选账号（MISS）'
           : decision.candidates.length ? '没有符合条件的 Codex 账号' : '没有配置 Codex 账号'
         throw new Error(`${summary}${detail ? `；${detail}` : ''}`)

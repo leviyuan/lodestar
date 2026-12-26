@@ -17,6 +17,16 @@ export interface CodexAccount {
   /** Changes only after explicit login, not when Codex refreshes its tokens. */
   revision?: string
 }
+/** What to send to sign this very account in. */
+export function codexLoginCommand(account: Pick<CodexAccount, 'id' | 'name'>): string {
+  return account.id === DEFAULT_CODEX_ACCOUNT ? 'codex-login' : `codex-login ${account.name}`
+}
+/** The one sentence for a saved login that no longer works; `detail` is the native message, `extra` another way out. */
+export function codexLoginExpired(account: Pick<CodexAccount, 'id' | 'name'>, detail?: string, extra = ''): string {
+  // A catalog error already carries this sentence.
+  return detail?.startsWith('登录已失效') ? detail
+    : `登录已失效，发送 ${codexLoginCommand(account)} 重新登录${extra}${detail ? `（${detail}）` : ''}`
+}
 interface AccountState {
   version: 1
   accounts: CodexAccount[]
@@ -99,10 +109,14 @@ export class CodexAccounts {
     return account
   }
   find(name = ''): CodexAccount {
-    if (!name.trim() || ['default', '默认'].includes(this.nameKey(name))) return this.get(DEFAULT_CODEX_ACCOUNT)
-    const account = this.list().find(a => this.nameKey(a.name) === this.nameKey(name))
+    const account = this.lookup(name)
     if (!account) throw new Error(`Codex 账号不存在：${name}；先发送 codex-login ${name}`)
     return account
+  }
+  /** Like `find`, for a name that may not have been added yet. */
+  lookup(name = ''): CodexAccount | undefined {
+    if (!name.trim() || ['default', '默认'].includes(this.nameKey(name))) return this.get(DEFAULT_CODEX_ACCOUNT)
+    return this.list().find(a => this.nameKey(a.name) === this.nameKey(name))
   }
   ensure(name = ''): CodexAccount {
     if (!name.trim() || ['default', '默认'].includes(this.nameKey(name))) return this.get(DEFAULT_CODEX_ACCOUNT)
@@ -190,8 +204,11 @@ export class CodexAccounts {
     Object.defineProperty(state.selections, sessionName, { value: id, enumerable: true, writable: true, configurable: true })
     writeJsonStateAtomic(this.stateFile, state)
   }
-  recordLogin(id: string, account: { email?: string | null; planType?: string }): void {
-    this.loginEmails.set(id, account.email ?? null)
+  /** `account` is null when the new login was saved but could not be read back yet. Either way the new revision
+   * retires everything cached for the old login. */
+  recordLogin(id: string, account: { email?: string | null; planType?: string } | null): void {
+    if (account) this.loginEmails.set(id, account.email ?? null)
+    else this.loginEmails.delete(id)
     const state = this.read()
     if (id === DEFAULT_CODEX_ACCOUNT) {
       this.defaultLoginRevision = randomUUID()
@@ -199,7 +216,7 @@ export class CodexAccounts {
     }
     const row = state.accounts.find(a => a.id === id)
     if (!row) throw new Error('登录完成时账号记录已不存在')
-    Object.assign(row, { planType: account.planType, revision: randomUUID() })
+    Object.assign(row, { planType: account?.planType, revision: randomUUID() })
     writeJsonStateAtomic(this.stateFile, state)
   }
   home(id = DEFAULT_CODEX_ACCOUNT): string {
@@ -271,6 +288,23 @@ export class CodexAccounts {
   cliArgs(id: string): string[] {
     this.get(id)
     return id === DEFAULT_CODEX_ACCOUNT ? [] : ['-c', 'cli_auth_credentials_store="file"', '-c', 'forced_login_method="chatgpt"']
+  }
+
+  /** True when `auth.json` holds ChatGPT subscription credentials, or can no longer be read (its failure stays visible).
+   * An API key or an empty object is not a subscription login; one kept in an OS keyring leaves no file at all. */
+  hasSavedLogin(id: string): boolean {
+    const file = join(this.home(id), 'auth.json')
+    if (!existsSync(file)) return false
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+      if (parsed.auth_mode === 'apikey') return false
+      if ('tokens' in parsed) return Boolean(parsed.tokens && typeof parsed.tokens === 'object')
+      if ('OPENAI_API_KEY' in parsed) return false
+      return Object.keys(parsed).length > 0
+    } catch {
+      return true
+    }
   }
 
   /** Hash only stable account/workspace identity; never return the token bundle or token-derived secrets. */

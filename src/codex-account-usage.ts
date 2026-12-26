@@ -68,23 +68,15 @@ export async function listedCodexAccounts(): Promise<CodexAccount[]> {
   return accounts.filter(account => account.id !== DEFAULT_CODEX_ACCOUNT)
 }
 
-export async function readAllCodexUsage(current?: { id: string; usage: UsageSnapshot }): Promise<CodexUsageTotal> {
-  const reads = new Map<string, Promise<UsageSnapshot>>()
-  const entries = await Promise.all((await listedCodexAccounts()).map(async account => {
-    let fingerprint: string | null = null
-    try { fingerprint = codexAccounts.fingerprint(account.id) }
+export async function readAllCodexUsage(): Promise<CodexUsageTotal> {
+  return aggregateCodexUsage(await Promise.all((await listedCodexAccounts()).map(async (account): Promise<CodexAccountUsage> => {
+    const usage = await readUsageForDisplay(account.id)
+    // Like the scheduler: only a readable quota says whose it is. A dead login must not hide the same person's
+    // working one under another name as its duplicate.
+    if (usage.state !== 'ok') return { account, usage, fingerprint: null }
+    try { return { account, usage, fingerprint: usage.accountFingerprint ?? codexAccounts.fingerprint(account.id) } }
     catch (error) {
-      return { account, fingerprint, usage: { state: 'network' as const, reason: `账号身份读取失败：${String(error)}` } }
+      return { account, fingerprint: null, usage: { state: 'network', reason: `账号身份读取失败：${String(error)}` } }
     }
-    const key = fingerprint ?? account.id
-    let pending = reads.get(key)
-    if (!pending) {
-      pending = current?.id === account.id ? Promise.resolve(current.usage) : readUsageForDisplay(account.id)
-      reads.set(key, pending)
-    }
-    const usage = await pending
-    if (usage.state === 'ok' && usage.accountFingerprint) fingerprint = usage.accountFingerprint
-    return { account, usage, fingerprint }
-  }))
-  return aggregateCodexUsage(entries)
+  })))
 }

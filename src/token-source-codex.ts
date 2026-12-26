@@ -6,7 +6,7 @@
  * 模块加载时 registerTokenSourceFactory 声明式登记。
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { hasInstalledAgentRuntime } from './agent-updates'
 import { config, type TokenSourceConfig } from './config'
@@ -21,8 +21,9 @@ import {
 import { peekSuccessfulUsage, readUsage, type UsageSnapshot, type UsageWindow } from './usage'
 import { fetchCodexModels } from './token-source-models'
 import type { AgentReasoningEffort } from './agent-process'
-import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
+import { codexAccounts, codexLoginExpired, DEFAULT_CODEX_ACCOUNT, type CodexAccount } from './codex-accounts'
 import { withModelVisibility } from './token-source-visibility'
+import { isUsageAuthError } from './usage-cache'
 
 type Env = Record<string, string | undefined>
 
@@ -32,17 +33,16 @@ function windowToUnified(w: UsageWindow, kind: string, label: string): UsageWind
 
 /** Display only the authoritative main quota, as the footer and account cards do.
  * Model-specific buckets remain in the snapshot for quota scheduling. */
-export function codexUsageToUnified(s: UsageSnapshot): UsageSnapshotUnified {
+export function codexUsageToUnified(s: UsageSnapshot,
+  account: Pick<CodexAccount, 'id' | 'name'> = { id: DEFAULT_CODEX_ACCOUNT, name: '默认' }): UsageSnapshotUnified {
   if (s.state !== 'ok') {
     return {
-      state: s.state === 'auth_failed' ? 'no_credentials'
-        : s.state === 'no_credentials' ? 'no_credentials'
-        : s.state === 'rate_limited' ? 'rate_limited'
-        : 'network',
+      state: s.state === 'auth_failed' ? 'no_credentials' : s.state,
       windows: [],
       resetCredits: null,
       credits: null,
-      ...(s.state === 'network' && s.reason ? { reason: s.reason } : {}),
+      ...(s.state === 'auth_failed' ? { loginExpired: true, reason: codexLoginExpired(account, s.reason) }
+        : s.state === 'network' && s.reason ? { reason: s.reason } : {}),
     }
   }
   const windows: UsageWindowUnified[] = []
@@ -59,23 +59,6 @@ let confirmedDefaultRevision: string | null = null
 
 function hasCodexAuthFile(accountId: string): boolean {
   return existsSync(join(codexAccounts.home(accountId), 'auth.json'))
-}
-
-/** True only when `auth.json` holds ChatGPT subscription credentials (or is unreadable/corrupted so
- * its failure stays visible). An API-key-only or empty `auth.json` is not a ChatGPT subscription. */
-function hasCodexSubscriptionAuthFile(accountId: string): boolean {
-  const file = join(codexAccounts.home(accountId), 'auth.json')
-  if (!existsSync(file)) return false
-  try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true
-    if (parsed.auth_mode === 'apikey') return false
-    if ('tokens' in parsed) return Boolean(parsed.tokens && typeof parsed.tokens === 'object')
-    if ('OPENAI_API_KEY' in parsed) return false
-    return Object.keys(parsed).length > 0
-  } catch {
-    return true
-  }
 }
 
 /** Default auth can live in an OS keyring or managed store. When the Codex runtime is installed
@@ -147,14 +130,17 @@ registerTokenSourceFactory({
               // unconfigured devices never display `Codex·默认　MISS`.
               const noEstablishedDefault = accountId === DEFAULT_CODEX_ACCOUNT
                 && confirmedDefaultRevision !== revision
-                && !hasCodexSubscriptionAuthFile(accountId)
+                && !codexAccounts.hasSavedLogin(accountId)
                 && peekSuccessfulUsage(accountId) === null
               if (noEstablishedDefault && e?.accountConfirmed !== true) {
                 ts.enabled = false
                 logError('codex model catalog probe failed', e)
               }
             }
-            ts.modelCatalogState = { status: ts.enabled ? 'failed' : 'disabled', updatedAt: Date.now(), error: e?.message ?? String(e) }
+            const message: string = e?.message ?? String(e)
+            const expired = e?.code === 'CODEX_LOGIN_EXPIRED' || e?.code !== 'CODEX_AUTH_MISSING' && isUsageAuthError(message)
+            ts.modelCatalogState = { status: ts.enabled ? 'failed' : 'disabled', updatedAt: Date.now(),
+              error: expired ? codexLoginExpired(codexAccounts.get(accountId), message) : message }
           }
         },
         spawnEnv(base: Env): Env {
@@ -169,7 +155,7 @@ registerTokenSourceFactory({
           if (!ts.enabled) {
             return { state: 'not_applicable', windows: [], ...(ts.modelCatalogState?.error ? { reason: ts.modelCatalogState.error } : {}) }
           }
-          return codexUsageToUnified(await readUsage(accountId))
+          return codexUsageToUnified(await readUsage(accountId), codexAccounts.get(accountId))
         },
       }
       return ts

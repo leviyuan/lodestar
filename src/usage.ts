@@ -19,7 +19,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { createHash } from 'node:crypto'
 import { config } from './config'
 import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT, liveCodexQuotaReaders } from './codex-accounts'
-import { getTokenSourceForAccount } from './token-source'
+import { getTokenSourceForAccount, type TokenSource } from './token-source'
 import { UsageReadCache, UsageReadSupersededError, isUsageAuthError, isUsageRateLimitError, type UsageReadOptions } from './usage-cache'
 import { observeCodexAccountEmail } from './codex-account-info'
 import { parseCodexCredits, type CodexCredits } from './codex-credits'
@@ -45,8 +45,10 @@ export interface UsageBucket {
 }
 
 export type UsageSnapshot =
+  /** Nothing is signed in: never logged in, logged out, or an API key Lodestar does not use. */
   | { state: 'no_credentials' }
-  | { state: 'auth_failed' }
+  /** A login is saved but no longer works; only signing in again helps. `reason` keeps the native message. */
+  | { state: 'auth_failed'; reason?: string }
   | { state: 'rate_limited' }
   | { state: 'network'; reason?: string }
   | {
@@ -152,7 +154,7 @@ export function consumeCodexResetCredit(
       } catch (error) {
         usage = { state: 'network', reason: error instanceof Error ? error.message : String(error) }
       }
-      if (usageGenerations.get(accountId) !== generation) usage = { state: 'auth_failed' }
+      if (usageGenerations.get(accountId) !== generation) usage = SUPERSEDED_USAGE
       else cacheUsage(accountId, usage)
       if (usage.state !== 'ok') logDiagnostic('codex reset quota refresh failed', { reason: usage.state })
       result = { outcome: response.outcome, usage }
@@ -286,7 +288,7 @@ export class AppServerOnce extends EventEmitter {
       if (!pending) continue
       this.pending.delete(msg.id)
       clearTimeout(pending.timer)
-      if (msg.error) pending.reject(new Error(JSON.stringify(msg.error)))
+      if (msg.error) pending.reject(new Error(rpcErrorText(msg.error)))
       else pending.resolve(msg.result)
     }
   }
@@ -356,6 +358,13 @@ export class AppServerOnce extends EventEmitter {
   }
 }
 
+/** Control errors reach the user (cards, `md`), so show the native message instead of the raw RPC object. */
+function rpcErrorText(error: any): string {
+  if (typeof error?.message !== 'string' || !error.message.trim()) return JSON.stringify(error)
+  const details = [...(error.code === undefined ? [] : [`code ${error.code}`]), ...(error.data == null ? [] : [JSON.stringify(error.data)])]
+  return error.message + (details.length ? ` (${details.join(', ')})` : '')
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms`)), ms)
@@ -422,8 +431,9 @@ async function fetchUsage(accountId: string): Promise<UsageSnapshot> {
     const accountRes = await withTimeout(app.request('account/read', {}), API_TIMEOUT_MS)
     const account = accountRes?.account
     observeCodexAccountEmail(accountId, account, revision)
-    if (!account) return { state: 'no_credentials' }
-    if (account.type !== 'chatgpt') return { state: 'auth_failed' }
+    // An expired login that can no longer be refreshed reads as "no account", but it is still saved on this device.
+    if (!account) return { state: codexAccounts.hasSavedLogin(accountId) ? 'auth_failed' : 'no_credentials' }
+    if (account.type !== 'chatgpt') return { state: 'no_credentials' }
 
     let readStartedAt: number | undefined
     const limitsRes = await requestCodexQuotaWithRetry(() => {
@@ -433,7 +443,7 @@ async function fetchUsage(accountId: string): Promise<UsageSnapshot> {
     return snapshotFromReadResponse(limitsRes, account.planType, readStartedAt)
   } catch (e: any) {
     logError('codex quota read failed', e)
-    if (isUsageAuthError(e)) return { state: 'auth_failed' }
+    if (isUsageAuthError(e)) return authFailure(e)
     if (isUsageRateLimitError(e)) return { state: 'rate_limited' }
     return { state: 'network', reason: e?.message ?? String(e) }
   } finally {
@@ -471,6 +481,12 @@ export function snapshotFromReadResponse(limitsRes: any, planType?: string | nul
     ...(readStartedAt !== undefined ? { readStartedAt } : {}), fetchedAt: Date.now(),
   }
 }
+
+function authFailure(error: unknown): UsageSnapshot {
+  return { state: 'auth_failed', reason: error instanceof Error ? error.message : String(error) }
+}
+/** The account was signed in to, deleted or reset while this read was on its way: it says nothing about the login. */
+const SUPERSEDED_USAGE: UsageSnapshot = { state: 'network', reason: '额度读取所属连接或账号已变化' }
 
 /** 最近一次可用额度；瞬态失败不覆盖成功快照，认证失效仍返回失败态。 */
 export function peekUsage(accountId = DEFAULT_CODEX_ACCOUNT): UsageSnapshot | null {
@@ -514,13 +530,12 @@ export function readUsage(accountId = DEFAULT_CODEX_ACCOUNT, options: Pick<Usage
       throw error
     }
   }, { force: options.force, isCurrent }).then((snapshot): UsageSnapshot => {
-      if ((usageGenerations.get(accountId) ?? 0) !== generation) return { state: 'auth_failed' }
-      if (!ownsRead()) return { state: 'network', reason: '额度读取所属连接或账号已变化' }
+      if ((usageGenerations.get(accountId) ?? 0) !== generation || !ownsRead()) return SUPERSEDED_USAGE
       cacheUsage(accountId, snapshot)
       return snapshot
     }, (error): UsageSnapshot => {
-      if ((usageGenerations.get(accountId) ?? 0) !== generation) return { state: 'auth_failed' }
-      const snapshot: UsageSnapshot = isUsageAuthError(error) ? { state: 'auth_failed' }
+      if ((usageGenerations.get(accountId) ?? 0) !== generation) return SUPERSEDED_USAGE
+      const snapshot: UsageSnapshot = isUsageAuthError(error) ? authFailure(error)
         : isUsageRateLimitError(error) ? { state: 'rate_limited' }
         : { state: 'network', reason: String(error) }
       if (!(error instanceof UsageReadSupersededError) && ownsRead()) cacheUsage(accountId, snapshot)
@@ -530,14 +545,17 @@ export function readUsage(accountId = DEFAULT_CODEX_ACCOUNT, options: Pick<Usage
 
 /** Query for a user-visible panel while retaining the last successful quota on transient failure. */
 export async function readUsageForDisplay(accountId = DEFAULT_CODEX_ACCOUNT): Promise<UsageSnapshot> {
-  const cached = peekUsage(accountId)
-  if (cached) return cached
-  const source = getTokenSourceForAccount('codex-sub', accountId)
+  return peekUsage(accountId) ?? codexUsageFromCatalog(getTokenSourceForAccount('codex-sub', accountId))
+}
+
+/** What an account without any cached quota shows. The model catalog is read with the same login, and its failure
+ * clears the quota cache, so its error is what tells a dead or missing login from a read that is still pending. */
+export function codexUsageFromCatalog(source: TokenSource | undefined): UsageSnapshot {
+  const error = source?.modelCatalogState?.error
   if (source && !source.enabled) {
-    const error = source.modelCatalogState?.error
-    if (!error || /未登录|not authenticated/i.test(error) || isUsageAuthError(error)) return { state: 'no_credentials' }
-    return { state: 'network', reason: error }
+    return !error || isUsageAuthError(error) ? { state: 'no_credentials' } : { state: 'network', reason: error }
   }
+  if (error && isUsageAuthError(error)) return { state: 'auth_failed', reason: error }
   return { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }
 }
 
@@ -564,7 +582,7 @@ export function refreshUsageFromConnection(
     .catch((e: any) => {
       if (!(e instanceof UsageReadSupersededError) && isCurrent()) {
         if (isUsageAuthError(e)) {
-          caches.set(accountId, { state: 'auth_failed' })
+          caches.set(accountId, authFailure(e))
           successfulCaches.delete(accountId)
         } else if (!successfulCaches.has(accountId)) {
           caches.set(accountId, { state: isUsageRateLimitError(e) ? 'rate_limited' : 'network', reason: String(e) })

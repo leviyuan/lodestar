@@ -2,6 +2,7 @@ import { realpathSync, statSync } from 'node:fs'
 import * as feishu from './feishu'
 import { workspaceName } from './workspace'
 import type { AgentExecutionContext } from './agent-context'
+import { automaticCodexAccountId } from './codex-account-scheduler'
 
 export function resolveAgentProject(name: string, deps: Pick<typeof feishu,
   'sanitizeSessionName' | 'chatIdForSession' | 'resolveProjectDir'> = feishu): AgentExecutionContext {
@@ -13,5 +14,5 @@ export function resolveAgentProject(name: string, deps: Pick<typeof feishu,
   if (!chatId) throw new Error(`项目 ${project} 没有明确的对话 ID（chat_id）绑定`)
   const workDir = realpathSync(deps.resolveProjectDir(project))
   if (!statSync(workDir).isDirectory()) throw new Error(`项目工作目录不是文件夹: ${workDir}`)
-  return { owner: { kind: 'project', name: project, chatId, workDir } }
+  return { owner: { kind: 'project', name: project, chatId, workDir }, codexAccountId: automaticCodexAccountId() }
 }

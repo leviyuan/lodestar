@@ -128,7 +128,8 @@ function resetCardCount(count: unknown): string {
 
 /** 一个账号的额度明细。 */
 export interface AccountUsageDetail {
-  /** 与账号名同一行：单值结果（余额、令牌额度、加载中、无额度查询），或积分、重置卡、凭据等账号级事实；可能为空。失败只写 `MISS`。 */
+  /** 与账号名同一行：单值结果（余额、令牌额度、加载中、无额度查询），或积分、重置卡、凭据等账号级事实；可能为空。
+   * 失败只写 `MISS`；登录失效写「登录已失效」，该发什么命令在错误详情里。 */
   summary: string
   /** 每个额度窗口一行；单值结果时为空。 */
   windows: string[]
@@ -150,11 +151,12 @@ function usageDetail(snapshot: UsageSnapshotUnified | undefined): AccountUsageDe
   if (!snapshot) return single('加载中…')
   if (snapshot.state === 'not_applicable') return single(grey('无额度查询'))
   if (snapshot.state !== 'ok') {
-    const reason = snapshot.state === 'no_credentials' ? '未登录或未配置'
+    const reason = snapshot.loginExpired ? String(snapshot.reason)
+      : snapshot.state === 'no_credentials' ? '未登录或未配置'
       : snapshot.state === 'rate_limited' ? 'API 限频'
       : String(snapshot.reason ?? '查询失败').replace(/^Claude 原生额度接口未返回 rate_limits 数据$/, '原生接口未返回额度')
     // 行内只留 MISS：原因放进默认折叠的错误详情，长错误不挤坏版面。
-    return { summary: "<font color='red'>MISS</font>", windows: [], error: reason.slice(0, 300) }
+    return { summary: `<font color='red'>${snapshot.loginExpired ? '登录已失效' : 'MISS'}</font>`, windows: [], error: reason.slice(0, 300) }
   }
   if (snapshot.kind === 'balance') {
     return single(`余额 ${snapshot.balance ? money(snapshot.balance.remaining, snapshot.balance.currency) : 'MISS'}`)

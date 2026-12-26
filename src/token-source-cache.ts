@@ -1,9 +1,9 @@
 import { BackgroundRefresh } from './background-refresh'
 import type { TokenSourceConfig } from './config'
-import { DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
+import { codexAccounts, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
 import { customModelEfforts, modelList } from './token-source-visibility'
 import { tokenSourceAccounts, tokenSourceAccountRevision, type TokenSource, type TokenSourceModel, type UsageSnapshotUnified } from './token-source'
-import { invalidateCodexUsage, peekUsage } from './usage'
+import { codexUsageFromCatalog, invalidateCodexUsage, peekUsage } from './usage'
 import { codexUsageToUnified } from './token-source-codex'
 import { isUsageAuthError } from './usage-cache'
 
@@ -287,14 +287,8 @@ export function cachedTokenSource(
     ? { state: 'no_credentials', windows: [], reason: '账号认证身份已变化，后台刷新中' }
     : !source.enabled ? { state: 'no_credentials', windows: [], reason: source.modelCatalogState?.error }
     : source.kind === 'codex-subscription'
-      ? codexUsageToUnified(peekUsage(selectedId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }) : usageSnapshot
-  source.readUsage = async () => snapshot() ?? (!source.enabled
-    ? { state: 'no_credentials', windows: [], reason: source.modelCatalogState?.error }
-    : source.kind === 'codex-subscription'
-    ? codexUsageToUnified(peekUsage(selectedId) ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' })
-    : usageSnapshot ?? {
-    state: source.enabled ? 'network' : 'no_credentials', windows: [], reason: '额度缓存尚未就绪，后台刷新中',
-  })
+      ? codexUsageToUnified(peekUsage(selectedId) ?? codexUsageFromCatalog(source), codexAccounts.get(selectedId)) : usageSnapshot
+  source.readUsage = async () => snapshot() ?? { state: 'network', windows: [], reason: '额度缓存尚未就绪，后台刷新中' }
   if (committed.forAccount) {
     source.forAccount = id => {
       if (id === selectedId && currentIdentity()) return source

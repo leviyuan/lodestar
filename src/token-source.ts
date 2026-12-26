@@ -73,6 +73,8 @@ export interface UsageSnapshotUnified {
   tier?: string
   windows: UsageWindowUnified[]
   reason?: string
+  /** A saved login that no longer works; `reason` says how to sign in again. Set together with `no_credentials`. */
+  loginExpired?: true
   fetchedAt?: number
   /** Minimum delay reported by the quota service after a failed read. */
   retryAfterMs?: number

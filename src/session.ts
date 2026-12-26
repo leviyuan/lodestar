@@ -64,7 +64,9 @@ import { agentApiUrl } from './agent-runtime'
 import { createAgentCards } from './agent-cards-runtime'
 import type { AgentCards } from './agent-cards'
 import { getTokenSource, getTokenSourceForAccount, listEnabledTokenSourcesByAgent, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
-import { boundCodexAccount, codexAccountInUse, codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, processCodexAccount } from './codex-accounts'
+import { boundCodexAccount, codexAccountInUse, codexAccounts, codexLoginExpired, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, processCodexAccount } from './codex-accounts'
+import { automaticCodexAccountId, hasOtherCodexAccount, requireUsableCodexAccount } from './codex-account-scheduler'
+import { isCodexLoginDead } from './usage-cache'
 import { CodexAccountProcess } from './codex-account-process'
 import { waitForLiveCodexUsage } from './codex-live-usage'
 import { claudeAccounts, DEFAULT_CLAUDE_ACCOUNT, processClaudeAccount } from './claude-accounts'
@@ -786,6 +788,9 @@ export class Session {
     if (configuredDefault) return configuredDefault.id
     // 没有可用 Claude 来源时仍保留订阅绑定并报错，不走无来源的本机透传路径。
     if (provider === 'claude' && !list.length && getTokenSource('claude-sub')) return 'claude-sub'
+    // 本机默认账号退出登录后来源不算启用，但备注账号照常可用：新群仍走订阅，由自动选号去用它们。
+    if (provider === 'codex' && !list.length && codexAccounts.list().some(({ id }) =>
+      id !== DEFAULT_CODEX_ACCOUNT && getTokenSourceForAccount('codex-sub', id)?.enabled)) return 'codex-sub'
     // 不跨 provider 使用其他默认账号；无来源的 Codex 仍由原生认证处理，Claude 启动会拒绝。
     return list[0]?.id ?? null
   }
@@ -807,10 +812,29 @@ export class Session {
   claudeResumeAccountId: string | undefined
 
   /** 存活 Codex 进程绑定的订阅账号；中转站（API 来源）进程不属于任何订阅账号（与 codex-reset 同按 boundCodexAccount
-   *  判定），不当作默认账号，与没有进程时一样取本群下次启动的选择。 */
+   *  判定），不当作默认账号，与没有进程时一样取本群下次启动的选择。没有指定账号（自动选号）时是默认账号；
+   *  默认账号没登录或登录失效时换成第一个可用的备注账号，否则模型、历史和额度都跟着失效。 */
   codexAccountId(): string {
     const live = this.proc?.isAlive() && this.proc.provider === 'codex' ? boundCodexAccount(this.proc) : null
-    return live ?? this.codexStartAccountOverride ?? codexAccounts.selected(this.sessionName)
+    return live ?? this.codexStartAccountOverride ?? codexAccounts.preferred(this.sessionName) ?? automaticCodexAccountId()
+  }
+
+  /** 自动选号启动前：一个可用账号都没有时当场再查一次，仍没有就写明每个账号差什么。指定了账号的群不检查。 */
+  private async requireAutomaticCodexAccount(): Promise<void> {
+    if (this.selectedProvider !== 'codex' || this.selectedTokenSourceId !== 'codex-sub'
+      || this.codexStartAccountOverride || codexAccounts.preferred(this.sessionName)) return
+    await requireUsableCodexAccount()
+  }
+
+  /** 登录失效的回合要重新登录，重发消息没有用：把办法写在原生错误前面。 */
+  private codexFailureText(proc: AgentProcess, detail: string): string {
+    const accountId = boundCodexAccount(proc)
+    if (!accountId || !isCodexLoginDead(detail)) return detail
+    try {
+      const account = codexAccounts.get(accountId)
+      const switchable = codexAccounts.preferred(this.sessionName) === null && hasOtherCodexAccount(accountId)
+      return `「${account.name}」${codexLoginExpired(account, detail, switchable ? '，或发送 rs 换用其他账号' : '')}`
+    } catch { return detail } // 账号记录读不出来不能挡住这一轮收尾。
   }
 
   tokenSource(id: string | null | undefined): TokenSource | undefined {
@@ -1363,7 +1387,8 @@ export class Session {
       provider: this.selectedProvider,
       workDir: this.workDir,
       tokenSourceId: ts?.id ?? null,
-      ...(this.selectedProvider === 'codex' ? { codexAccountId: codexAccounts.selected(this.sessionName) } : {}),
+      ...(this.selectedProvider === 'codex' ? { codexAccountId: raw?.codexApiProvider
+        ? codexAccounts.selected(this.sessionName) : this.codexAccountId() } : {}),
       ...(codexPool ? { codexAccountPreference: this.codexStartAccountOverride ?? codexAccounts.preferred(this.sessionName) } : {}),
       ...(claudePool ? { claudeAccountPreference: this.claudeStartAccountOverride ?? null,
         ...(launch.kind === 'fresh' ? {} : { claudeExhaustedFallbackAccountId: this.claudeResumeAccountId }),
@@ -2070,7 +2095,8 @@ export class Session {
   /** Release only this chat's idle native writer. Never hold the lifecycle
    * queue while the user is in the browser, or stop another chat's process. */
   async pauseForCodexLogin(accountId: string, proc: AgentProcess | null): Promise<() => Promise<boolean>> {
-    const inUse = '账号正在使用中；其他会话、委派或查询仍在使用该账号。请稍后重试，或用 codex-login 新号 添加独立账号'
+    // Other chats were already ruled out by name (`assertCodexAccountFree`).
+    const inUse = '账号正在被委派任务或后台查询使用，请稍后重试'
     if (!proc) throw new Error(inUse)
     return this.runLifecycle('pause-codex-login', async () => {
       const assertIdle = () => {
@@ -2234,6 +2260,7 @@ export class Session {
       this.pendingConversationLaunch?.kind === 'resume' ? '🔁 恢复上一会话' : `🚀 启动 ${this.backendLabel()}`, null))
     let proc: AgentProcess
     try {
+      await this.requireAutomaticCodexAccount()
       proc = this.spawnAgent()
     } catch (e) {
       const message = `${this.backendLabel()} 启动失败: ${messageOf(e)}`
@@ -2988,6 +3015,7 @@ export class Session {
       report?.(this.withModelAndAccount(`🔁 恢复上一会话 thread=${prevThreadLabel}`, null))
       let proc: AgentProcess
       try {
+        await this.requireAutomaticCodexAccount()
         proc = this.spawnAgent(prevSessionRef ?? undefined, explicitLaunch ?? undefined)
       } catch (e) {
         const finalStatus = `❌ ${this.backendLabel()} 恢复失败: ${messageOf(e)}`
@@ -5167,7 +5195,7 @@ export class Session {
       const isError = snapshot.result.is_error === true
       const subtype = snapshot.result.subtype ?? 'success'
       const failureText = result?.error
-      const failureDetail = typeof failureText === 'string' && failureText.trim() ? failureText.trim() : subtype
+      const failureDetail = this.codexFailureText(p, typeof failureText === 'string' && failureText.trim() ? failureText.trim() : subtype)
 
       let suffix: string | undefined
       let forcePush = false

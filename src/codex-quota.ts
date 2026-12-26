@@ -117,9 +117,16 @@ export function compareCodexQuota(
     || (b.availableNow ?? 0) - (a.availableNow ?? 0) || a.account.id.localeCompare(b.account.id)
 }
 
+/** Why an account has no quota numbers, in words. */
+export function codexUsageFailure(usage: Exclude<UsageSnapshot, { state: 'ok' }>): string {
+  if (usage.state === 'network') return usage.reason ?? '额度读取失败'
+  if (usage.state === 'auth_failed') return `登录已失效${usage.reason ? `（${usage.reason}）` : ''}`
+  return usage.state === 'no_credentials' ? '未登录' : '额度查询被限流'
+}
+
 export function rankCodexQuota(usage: UsageSnapshot, model: string, now = Date.now(), effort?: AgentReasoningEffort): CodexQuotaRank {
   const out: CodexQuotaRank = { state: 'miss', score: null, shares: null, remaining: null, hours: null }
-  if (usage.state !== 'ok') return { ...out, reason: usage.state === 'network' ? usage.reason ?? '额度读取失败' : usage.state }
+  if (usage.state !== 'ok') return { ...out, reason: codexUsageFailure(usage) }
   const shares = codexWeeklyShares(usage.subscriptionType)
   if (shares === null) return { ...out, reason: `未知周额度套餐：${usage.subscriptionType ?? 'MISS'}` }
   out.shares = shares

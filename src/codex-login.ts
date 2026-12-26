@@ -1,6 +1,9 @@
+import { readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { AppServerOnce, invalidateCodexUsage, requestCodexControlWithRetry } from './usage'
 import { codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 import { observeCodexAccountEmail } from './codex-account-info'
+import { isUsageAuthError } from './usage-cache'
 import { hasInstalledAgentRuntime, updateAgentRuntime } from './agent-updates'
 import { log, logError } from './log'
 
@@ -28,11 +31,13 @@ export async function requireDefaultCodexLogin(
     await client.initialize('lodestar-login-check')
     response = await requestCodexControlWithRetry(() => client!.request('account/read', { refreshToken: false }), '默认账号登录检查')
   } catch (error) {
-    failure = new Error(`默认账号登录检查失败：${asError(error).message}`, { cause: error })
+    failure = new Error(isUsageAuthError(error)
+      ? `默认账号登录已失效，请先发送不带备注的 codex-login 重新登录，再添加额外账号。\n${asError(error).message}`
+      : `默认账号登录检查失败：${asError(error).message}`, { cause: error })
   }
   if (!failure) {
     if (response?.account === null || response?.account?.type === 'apiKey') {
-      failure = new Error('默认账号未登录 ChatGPT，请先发送不带备注的 codex-login 完成登录，再添加额外账号。')
+      failure = new Error('默认账号未登录 ChatGPT 或登录已失效，请先发送不带备注的 codex-login 完成登录，再添加额外账号。')
     } else if (response?.account?.type !== 'chatgpt') {
       failure = new Error('默认账号登录检查失败：account/read 返回的账号状态无效')
     }
@@ -49,15 +54,17 @@ export async function requireDefaultCodexLogin(
 }
 
 /** Delete the default account: native Codex signs the device out, wherever it keeps the login (file or OS keyring).
- * An API key is a different kind of login that Lodestar never uses, so it is left alone. */
+ * An API key is a different kind of login that Lodestar never uses, so it is left alone.
+ * Returns false when there was no login to remove. */
 export async function logoutDefaultCodexAccount(
   createClient: (accountId: string) => CodexLoginClient = accountId => new AppServerOnce({ accountId, login: true }),
-): Promise<void> {
+): Promise<boolean> {
   codexAccounts.assertRemovable(DEFAULT_CODEX_ACCOUNT)
   // The login lease keeps a new Codex process from starting on credentials that are being removed.
   const release = reserveCodexLogin(DEFAULT_CODEX_ACCOUNT)
   let client: CodexLoginClient | undefined
   let failure: Error | undefined
+  let signedIn = true
   try {
     client = createClient(DEFAULT_CODEX_ACCOUNT)
     await client.initialize('lodestar-logout')
@@ -65,13 +72,17 @@ export async function logoutDefaultCodexAccount(
     // An expired or revoked login can no longer be read, yet it is exactly the one to remove.
     try { current = await client.request('account/read', { refreshToken: false }) }
     catch (error) { logError('codex default account read before logout failed', error) }
-    if (current?.account === null) throw new Error('默认账号未登录，无需删除')
-    if (current && current.account?.type !== 'chatgpt') {
+    if (current && current.account !== null && current.account?.type !== 'chatgpt') {
       throw new Error('默认账号不是 ChatGPT 订阅登录，未做改动')
     }
-    await client.request('account/logout', undefined, 30_000)
-    const after = await client.request('account/read', { refreshToken: false })
-    if (after?.account !== null) throw new Error('默认账号退出登录后仍显示已登录')
+    // Once its access token has expired too, native Codex reports no account at all while the login is still saved.
+    signedIn = current?.account !== null || codexAccounts.hasSavedLogin(DEFAULT_CODEX_ACCOUNT)
+    if (signedIn) {
+      try { await client.request('account/logout', undefined, 30_000) }
+      catch (error) { if (!removeDamagedLogin()) throw error }
+      const after = await client.request('account/read', { refreshToken: false })
+      if (after?.account !== null) throw new Error('默认账号退出登录后仍显示已登录')
+    }
   } catch (error) { failure = asError(error) }
   if (client) {
     try { await client.close() }
@@ -83,7 +94,22 @@ export async function logoutDefaultCodexAccount(
   if (client?.isAlive()) client.on('closed', release)
   else release()
   if (failure) throw failure
+  return signedIn
 }
+
+/** Native logout has to parse the file it removes, so a damaged one would stay forever. Only a file that is not JSON
+ * qualifies: nothing in it can still be used. A linked file loses the link, not its target. */
+function removeDamagedLogin(): boolean {
+  const file = join(codexAccounts.home(DEFAULT_CODEX_ACCOUNT), 'auth.json')
+  try { JSON.parse(readFileSync(file, 'utf8')); return false }
+  catch (error) { if (!(error instanceof SyntaxError)) return false }
+  rmSync(file)
+  return true
+}
+
+/** Codex saved the new login, but a check right after it failed (usually the network at that moment).
+ * There is nothing to authorize again; the message keeps the native reason. */
+export class CodexLoginSavedError extends Error {}
 
 export interface CodexLoginHandle {
   accountId: string
@@ -100,6 +126,8 @@ interface Attempt {
   loginRequested: boolean
   loginSucceeded: boolean
   authUpdated: boolean
+  /** Codex reported a failure; an auth change right behind it means that only the check after saving failed. */
+  failure?: Error
   finishing: boolean
   done: Promise<CodexLoginAccount>
   resolve: (account: CodexLoginAccount) => void
@@ -120,10 +148,10 @@ export class CodexLogins {
   constructor(
     private createClient: (accountId: string) => CodexLoginClient = accountId => new AppServerOnce({ accountId, login: true }),
     private waitMs = 15 * 60_000,
-    private recordLogin = (id: string, account: CodexLoginAccount) => {
+    private recordLogin = (id: string, account: CodexLoginAccount | null) => {
       codexAccounts.recordLogin(id, account)
       invalidateCodexUsage(id)
-      observeCodexAccountEmail(id, account, codexAccounts.revision(id))
+      if (account) observeCodexAccountEmail(id, account, codexAccounts.revision(id))
     },
     private stateWaitMs = 10_000,
     private runtime = {
@@ -173,7 +201,8 @@ export class CodexLogins {
         // entering the device code. It does not confirm an auth change.
         if (params?.authMode === 'chatgpt' && params.reason !== 'workspaceRoutingReady') {
           attempt.authUpdated = true
-          if (attempt.loginSucceeded) void this.finish(attempt)
+          if (attempt.failure) { attempt.loginSucceeded = true; void this.finish(attempt, attempt.failure) }
+          else if (attempt.loginSucceeded) void this.finish(attempt)
         }
         return
       }
@@ -181,7 +210,11 @@ export class CodexLogins {
       if (!attempt.loginId) { attempt.early.push(params); return }
       if (params?.loginId !== attempt.loginId) return
       if (params?.success !== true) {
-        void this.finish(attempt, new Error(typeof params?.error === 'string' ? params.error : 'Codex 登录未成功'))
+        // Codex saves the login first and looks up its workspace afterwards. When only that lookup fails, it reports a
+        // failed login and announces the auth change in the same breath; a refused code announces nothing.
+        attempt.failure = new Error(typeof params?.error === 'string' ? params.error : 'Codex 登录未成功')
+        if (attempt.timer) clearTimeout(attempt.timer)
+        attempt.timer = setTimeout(() => { void this.finish(attempt, attempt.failure) }, Math.min(this.stateWaitMs, 1_000))
         return
       }
       if (attempt.loginSucceeded) return
@@ -273,6 +306,12 @@ export class CodexLogins {
     // Never permit a second writer while a failed-to-close login process is still alive; its exit frees the account.
     if (attempt.client.isAlive()) attempt.client.on('closed', release)
     else release()
+    if (error && !account && attempt.loginSucceeded) {
+      // Whatever was cached belongs to the login that has just been replaced.
+      try { this.recordLogin(attempt.accountId, null) }
+      catch (cause) { error = new Error(`${error.message}；${asError(cause).message}`) }
+      error = new CodexLoginSavedError(error.message)
+    }
     if (error) attempt.reject(error)
     else if (account) attempt.resolve(account)
     else attempt.reject(new Error('登录结束但账号信息缺失'))

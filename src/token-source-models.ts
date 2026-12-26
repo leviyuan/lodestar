@@ -86,6 +86,10 @@ export async function fetchCodexModels(accountId = 'default'): Promise<TokenSour
     await app.initialize('lodestar-models')
     const account = await requestCodexControlWithRetry(() => app!.request('account/read', { refreshToken: false }), '账号查询')
     observeCodexAccountEmail(accountId, account?.account, revision)
+    // An expired login that can no longer be refreshed also reads as "no account", but it is still saved on this device.
+    if (account?.account === null && codexAccounts.hasSavedLogin(accountId)) {
+      throw Object.assign(new Error('Codex 读不到已保存的登录'), { code: 'CODEX_LOGIN_EXPIRED' })
+    }
     if (account?.account?.type !== 'chatgpt') throw Object.assign(new Error('Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权'), { code: 'CODEX_AUTH_MISSING' })
     accountConfirmed = true
     const out: TokenSourceModel[] = []

@@ -287,6 +287,71 @@ test('devices that never installed or never logged into Codex omit Codex·默认
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })
 
+test('a dead login stays visible as its own account and names the command that repairs it', () => {
+  const script = `
+    import { mock } from 'bun:test'
+    import assert from 'node:assert/strict'
+    import { mkdirSync, writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    const NATIVE = 'Codex 模型查询失败（已尝试 1 次）：Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again. (code -32603)'
+    let failure
+    const models = await import('./src/token-source-models')
+    mock.module('./src/token-source-models', () => ({ ...models, fetchCodexModels: async () => {
+      if (failure) throw failure
+      return [{ model: 'test-model', display: 'Test', efforts: ['high'], defaultEffort: 'high' }]
+    } }))
+    const { config } = await import('./src/config')
+    config.token_sources = { glm: { auth_token: '', base_url: '' }, 'claude-sub': { enabled: false } }
+    const { codexAccounts } = await import('./src/codex-accounts')
+    const registry = await import('./src/token-source')
+    const { buildTokenSourcesFromConfig } = await import('./src/token-source-builtins')
+    const { readUsageForDisplay } = await import('./src/usage')
+    const { readAllAccountUsage } = await import('./src/account-usage')
+    const named = codexAccounts.ensure('工作 Pro')
+    for (const id of ['default', named.id]) {
+      mkdirSync(codexAccounts.home(id), { recursive: true })
+      writeFileSync(join(codexAccounts.home(id), 'auth.json'), '{"tokens":{"account_id":"acct"}}')
+    }
+    buildTokenSourcesFromConfig()
+    const source = id => registry.getTokenSourceForAccount('codex-sub', id)
+    const refresh = () => Promise.allSettled([source('default').refreshModels(), source(named.id).refreshModels()])
+    // Both shapes a finished login has: the native verdict, and an account that reads back empty although it is saved.
+    for (const [error, detail] of [[new Error(NATIVE), NATIVE],
+      [Object.assign(new Error('Codex 读不到已保存的登录'), { code: 'CODEX_LOGIN_EXPIRED' }), 'Codex 读不到已保存的登录']]) {
+      failure = undefined
+      await refresh()
+      assert.equal(source(named.id).modelCatalogState.status, 'ready')
+      failure = error
+      await refresh()
+      for (const [id, command] of [['default', 'codex-login'], [named.id, 'codex-login 工作 Pro']]) {
+        assert.equal(source(id).enabled, true)
+        const reason = '登录已失效，发送 ' + command + ' 重新登录（' + detail + '）'
+        assert.equal(source(id).modelCatalogState.status, 'failed')
+        assert.equal(source(id).modelCatalogState.error, reason)
+        assert.equal(source(id).models.length, 0)
+        assert.deepEqual(await readUsageForDisplay(id), { state: 'auth_failed', reason })
+      }
+      const rows = await readAllAccountUsage()
+      assert.deepEqual(rows.map(row => [row.label, row.usage.state, row.usage.loginExpired, row.usage.reason]), [
+        ['Codex·默认', 'no_credentials', true, '登录已失效，发送 codex-login 重新登录（' + detail + '）'],
+        ['Codex·工作 Pro', 'no_credentials', true, '登录已失效，发送 codex-login 工作 Pro 重新登录（' + detail + '）'],
+      ])
+    }
+    // Any other failure is no verdict on the login.
+    failure = new Error('Codex 模型查询失败（已尝试 3 次）：HTTP 503')
+    codexAccounts.recordLogin(named.id, null)
+    buildTokenSourcesFromConfig()
+    await assert.rejects(source(named.id).refreshModels(), /HTTP 503/)
+    assert.equal(source(named.id).modelCatalogState.error, failure.message)
+    assert.equal((await readUsageForDisplay(named.id)).state, 'network')
+    process.exit(0)
+  `
+  const result = Bun.spawnSync([process.execPath, '--preload', './src/test-preload.ts', '-e', script], {
+    cwd: process.cwd(), stdout: 'pipe', stderr: 'pipe',
+  })
+  expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
+})
+
 test('native relogin retires the previous account catalog and cached email immediately', () => {
   const script = `
     import { mock } from 'bun:test'

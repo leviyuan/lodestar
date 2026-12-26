@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { UsageReadCache, UsageReadSupersededError, usageCredentialKey, usageRetryAfter, isUsageAuthError, isUsageNetworkFailure, isUsageRateLimitError } from './usage-cache'
+import { UsageReadCache, UsageReadSupersededError, usageCredentialKey, usageRetryAfter, isCodexLoginDead, isUsageAuthError, isUsageNetworkFailure, isUsageRateLimitError } from './usage-cache'
 
 describe('shared quota freshness and cooldown', () => {
   test('coalesces concurrent callers, reuses a successful minute and refreshes at its boundary', async () => {
@@ -150,10 +150,42 @@ describe('shared quota freshness and cooldown', () => {
     }
   })
 
-  test('a region 403 is not authentication loss, unless the failure also says so', () => {
+  test('a 403 for the region or from a gateway is not authentication loss, unless the failure also says so', () => {
     expect(isUsageAuthError('HTTP 403 Forbidden')).toBe(true)
     expect(isUsageAuthError('Antigravity is not currently available in your location (403)')).toBe(false)
+    const codex = (status: string, type: string, body: string) =>
+      `failed to fetch codex rate limits: GET https://chatgpt.example/backend-api/wham/usage failed: ${status}; content-type=${type}; body=${body} (code -32603)`
+    expect(isUsageAuthError(codex('403 Forbidden', 'application/json', '{"detail":"Forbidden"}'))).toBe(true)
+    expect(isUsageAuthError(codex('403 Forbidden', 'application/json',
+      '{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported","param":null,"type":"request_forbidden"}}'))).toBe(false)
+    expect(isUsageAuthError('unexpected status 403 Forbidden: Country, region, or territory not supported')).toBe(false)
+    const page = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Enable JavaScript and cookies to continue</body></html>'
+    expect(isUsageAuthError(codex('403 Forbidden', 'text/html; charset=UTF-8', page))).toBe(false)
+    expect(isUsageAuthError(codex('401 Unauthorized', 'text/html; charset=UTF-8', page))).toBe(true)
     expect(isUsageAuthError('unsupported region (403): authentication required')).toBe(true)
+  })
+
+  test('every native verdict that a saved Codex login is finished counts, a process left behind by another sign-in does not', () => {
+    const refresh = 'Your access token could not be refreshed'
+    for (const verdict of [
+      `${refresh} because your refresh token has expired. Please log out and sign in again.`,
+      `${refresh} because your refresh token was already used. Please log out and sign in again.`,
+      `${refresh} because your refresh token was revoked. Please log out and sign in again.`,
+      `${refresh}. Please log out and sign in again.`,
+      'Your authentication session could not be refreshed automatically. Please log out and sign in again.',
+    ]) {
+      expect(isCodexLoginDead(verdict)).toBe(true)
+      expect(isCodexLoginDead(new Error(`${verdict} (code -32603)`))).toBe(true)
+      expect(isUsageAuthError(verdict)).toBe(true)
+      expect(isUsageNetworkFailure(verdict)).toBe(false)
+    }
+    // Someone signed in again elsewhere: the account itself works, only the process that says this is out of date.
+    const superseded = `${refresh} because you have since logged out or signed in to another account. Please sign in again.`
+    expect(isCodexLoginDead(superseded)).toBe(false)
+    expect(isUsageAuthError(superseded)).toBe(false)
+    for (const other of ['HTTP 401 unauthorized', 'Codex 订阅未登录', 'fetch failed', '', undefined]) expect(isCodexLoginDead(other)).toBe(false)
+    // The sentence Lodestar puts in front of them has to survive the same check.
+    expect(isUsageAuthError('登录已失效，发送 codex-login 重新登录')).toBe(true)
   })
 
   test('thrown authentication loss clears successful data before a later transport failure', async () => {

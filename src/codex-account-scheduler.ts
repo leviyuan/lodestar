@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { codexAccounts, isCodexLoginPending, type CodexAccount } from './codex-accounts'
-import { peekSuccessfulUsage, peekUsage, readUsage, type UsageSnapshot, type UsageWindow } from './usage'
+import { codexAccounts, codexLoginCommand, codexLoginExpired, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, type CodexAccount } from './codex-accounts'
+import { peekSuccessfulUsage, readUsage, readUsageForDisplay, type UsageSnapshot, type UsageWindow } from './usage'
 import { codexModelQuota, codexQuotaMeter, codexWeekUsedSince, compareCodexQuota, rankCodexQuota, type CodexQuotaRank } from './codex-quota'
 import { getTokenSourceForAccount, tokenSourceRuntimeModel, type TokenSource } from './token-source'
 import type { AgentReasoningEffort } from './agent-process'
@@ -170,6 +170,9 @@ export class CodexAccountScheduler {
     const candidates = rows.map(({ account, usage, identity, reason }): CodexAccountCandidate => {
       let rank = rankCodexQuota(usage ?? { state: 'network', reason: '尚无额度缓存' }, opts.model, now, opts.effort)
       if (reason) rank = { ...rank, state: 'miss', score: null, reason }
+      // These two are settled by signing in, so name the command for this very account.
+      if (usage?.state === 'auth_failed') rank.reason = codexLoginExpired(account, usage.reason)
+      else if (usage?.state === 'no_credentials') rank.reason = `未登录，发送 ${codexLoginCommand(account)} 登录`
       const duplicateOf = seen.get(identity)
       seen.set(identity, duplicateOf ?? account.name)
       if (duplicateOf) rank = { ...rank, state: 'miss', score: null, reason: `重复账号：${duplicateOf}` }
@@ -270,8 +273,7 @@ export async function checkCodexModelCompatibility(source: TokenSource, model: s
 }
 
 export const codexAccountScheduler = new CodexAccountScheduler({
-  accounts: () => codexAccounts.list(), usage: async id => peekUsage(id)
-    ?? { state: 'network', reason: '额度缓存尚未就绪，后台刷新中' }, cachedUsage: peekSuccessfulUsage,
+  accounts: () => codexAccounts.list(), usage: readUsageForDisplay, cachedUsage: peekSuccessfulUsage,
   refreshUsage: id => readUsage(id, { force: true }),
   identity: id => codexAccounts.fingerprint(id), pendingLogin: isCodexLoginPending,
   now: Date.now, stateFile: CODEX_QUOTA_BLOCKS_FILE,
@@ -281,3 +283,46 @@ export const codexAccountScheduler = new CodexAccountScheduler({
     return checkCodexModelCompatibility(source, model, effort)
   },
 })
+
+const catalogStatus = (source: TokenSource) => source.modelCatalogState?.status ?? 'ready'
+function usableCatalog(id: string): boolean {
+  const source = getTokenSourceForAccount('codex-sub', id)
+  return !!source?.enabled && !!source.defaultModel && catalogStatus(source) === 'ready'
+}
+
+/** Before the scheduler has picked an account, a group on automatic selection takes its model, history and quota from
+ * one account. That is the device's default login; while it is signed out or its login is dead, it is the first named
+ * account that works. Groups pinned to an account never come here. */
+export function automaticCodexAccountId(): string {
+  const source = getTokenSourceForAccount('codex-sub', DEFAULT_CODEX_ACCOUNT)
+  if (source?.enabled && source.defaultModel && !['failed', 'disabled'].includes(catalogStatus(source))) return DEFAULT_CODEX_ACCOUNT
+  return codexAccounts.list().find(({ id }) => id !== DEFAULT_CODEX_ACCOUNT && usableCatalog(id))?.id ?? DEFAULT_CODEX_ACCOUNT
+}
+
+/** Whether automatic selection has somewhere else to go than this account. */
+export function hasOtherCodexAccount(accountId: string): boolean {
+  return codexAccounts.list().some(({ id }) => id !== accountId && usableCatalog(id))
+}
+
+/** An automatic start needs at least one account with a readable catalog. The cached answer can be two hours old, and
+ * the login may have been repaired since, so look once more before refusing; the refusal says what each account needs. */
+export async function requireUsableCodexAccount(waitMs = 10_000): Promise<void> {
+  if (!getTokenSourceForAccount('codex-sub') || usableCatalog(automaticCodexAccountId())) return
+  const accounts = codexAccounts.list()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    Promise.allSettled(accounts.map(({ id }) => getTokenSourceForAccount('codex-sub', id)!.refreshModels())),
+    new Promise(resolve => { timer = setTimeout(resolve, waitMs) }),
+  ])
+  clearTimeout(timer)
+  if (usableCatalog(automaticCodexAccountId())) return
+  const reasons = accounts.map(({ id }) => {
+    const source = getTokenSourceForAccount('codex-sub', id)!
+    return source.modelCatalogState?.error
+      ?? (['idle', 'loading'].includes(catalogStatus(source)) ? '模型目录还在加载，请稍后再试' : '模型目录未提供默认模型')
+  })
+  // Not installed or disabled in the configuration: one reason for every account.
+  const shared = reasons.length > 1 && new Set(reasons).size === 1
+  throw new Error(['没有可用的 Codex 账号',
+    ...(shared ? [reasons[0]!] : accounts.map((account, i) => `${account.name}：${reasons[i]}`))].join('；'))
+}

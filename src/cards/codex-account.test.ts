@@ -190,6 +190,34 @@ describe('compact Codex account cards', () => {
     expect(second).not.toContain('账号 0')
     expect(() => codexAccountCard({ phase: 'accounts', total, page: 3 })).toThrow('页码')
   })
+  test('an account that has to be signed in says so with its command, and leaves out quota, ranking and an unknown email', () => {
+    const rows = [entry(0), entry(1), entry(2), entry(3)]
+    rows[0].usage = { state: 'auth_failed', reason: 'refresh token was <revoked>. Please log out and sign in again.' }
+    rows[1].usage = { state: 'auth_failed' }
+    rows[2].usage = { state: 'no_credentials' }
+    rows[2].account = { id: 'default', name: '默认' }
+    rows[0].account.name = '工作 <at id=all>'
+    rows[1].email = 'known@example.test'
+    rows[0].emailError = rows[2].emailError = '该账号未登录 ChatGPT'
+    const total = aggregateCodexUsage(rows)
+    const candidates = rows.map(row => ({ ...row, identity: row.fingerprint!, ...rankCodexQuota(row.usage, 'model') }))
+    for (const scheduling of [undefined, { candidates, ultra: false }]) {
+      const panel = codexAccountPanel({ phase: 'accounts', total, ...(scheduling ? { scheduling } : {}) }) as any
+      const row = (id: string) => panel.elements.find((e: any) => e.header?.title.content.includes(id))
+      expect(row('工作').header.title.content).toBe('#—·工作 <at id=all>「登录已失效」')
+      expect(row('工作').elements).toHaveLength(2)
+      expect(row('工作').elements[0].content).toMatch(/^🔑 发送 \*\*codex-login 工作 .*\*\* 重新登录$/)
+      expect(row('工作').elements[0].content).not.toContain('<at')
+      expect(row('工作').elements[1]).toMatchObject({ tag: 'collapsible_panel', expanded: false, header: { title: { content: '查询错误' } } })
+      expect(row('工作').elements[1].elements[0].content).toContain('Please log out and sign in again.')
+      expect(row('账号 1').header.title.content).toBe('#—·账号 1「登录已失效」')
+      expect(row('账号 1').elements.map((e: any) => e.content)).toEqual([
+        "<font color='grey'>邮箱：known@example.test</font>", '🔑 发送 **codex-login 账号 1** 重新登录'])
+      expect(row('默认').header.title.content).toBe('#—·默认「未登录」')
+      expect(row('默认').elements.map((e: any) => e.content)).toEqual(['🔑 发送 **codex-login** 登录'])
+      expect(row('账号 3').header.title.content).toContain(' · 重置 0')
+    }
+  })
   test('rejects malformed authorization fields before creating unsafe card links', () => {
     expect(() => codexAccountCard({ ...waiting, verification: { url: 'javascript:alert(1)', code: 'CODE' } })).toThrow()
     expect(() => codexAccountCard({ ...waiting, verification: { url: 'https://auth.openai.com', code: '`<at id=all>' } })).toThrow()

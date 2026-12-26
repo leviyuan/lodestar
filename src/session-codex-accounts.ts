@@ -1,9 +1,10 @@
-import type { Session } from './session'
+import { Session } from './session'
 import { createHash } from 'node:crypto'
 import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
-import { boundCodexAccount, codexAccounts, codexAccountInUse, DEFAULT_CODEX_ACCOUNT } from './codex-accounts'
-import { codexLogins, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
+import { boundCodexAccount, codexAccounts, codexAccountInUse, codexLoginExpired, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending } from './codex-accounts'
+import { CodexLoginSavedError, codexLogins, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
+import { codexUsageFailure } from './codex-quota'
 import { getTokenSource, getTokenSourceForAccount } from './token-source'
 import { buildTokenSourcesFromConfig } from './token-source-builtins'
 import { removeCachedTokenSourceAccount } from './token-source-cache'
@@ -13,7 +14,8 @@ import { codexActivation } from './codex-activation'
 import { CodexAccountCard } from './codex-account-card'
 import { codexAccountCard, type CodexAccountCardView } from './cards/codex-account'
 import { logError } from './log'
-import { consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, readUsageForDisplay, type CodexResetOutcome, type UsageSnapshot } from './usage'
+import { consumeCodexResetCredit, invalidateCodexUsage, peekSuccessfulUsage, type CodexResetOutcome } from './usage'
+import { isCodexLoginDead } from './usage-cache'
 import { tokenSourceUsageAccount } from './account-usage'
 
 const loginReceipts = new Map<string, Promise<void>>()
@@ -57,17 +59,33 @@ async function sendErrorCard(s: Session, error: unknown): Promise<void> {
 /** Account panel rows of one scheduling decision. */
 async function scheduledUsage(candidates: CodexAccountCandidate[]): Promise<CodexUsageTotal> {
   const listed = new Set((await listedCodexAccounts()).map(account => account.id))
-  return aggregateCodexUsage((await Promise.all(candidates.map(async c => {
-    if (!c.usage || !listed.has(c.account.id)) return []
-    let usage: UsageSnapshot = c.usage
-    if (usage.state === 'network' || usage.state === 'rate_limited') usage = peekSuccessfulUsage(c.account.id) ?? usage
-    // The scheduler only knows that no quota is cached; tell a signed-out account from a pending read.
-    if (usage.state === 'network') {
-      const shown = await readUsageForDisplay(c.account.id)
-      if (shown.state === 'no_credentials') usage = shown
-    }
-    return [{ account: c.account, usage, fingerprint: c.identity.startsWith('record:') ? null : c.identity }]
-  }))).flat())
+  return aggregateCodexUsage(candidates.flatMap(({ account, usage, identity }) => {
+    if (!usage || !listed.has(account.id)) return []
+    const failed = usage.state === 'network' || usage.state === 'rate_limited'
+    return [{ account, usage: failed ? peekSuccessfulUsage(account.id) ?? usage : usage,
+      fingerprint: identity.startsWith('record:') ? null : identity }]
+  }))
+}
+
+/** Refuse while someone else holds the account, and say who. Signing in waits only for running Codex processes, and
+ * this chat's own idle one is released by `pauseForCodexLogin`; deleting also waits for this chat and for groups that
+ * will return to the account once its quota is back. */
+async function assertCodexAccountFree(s: Session, accountId: string, deleting: boolean): Promise<void> {
+  // A pending login has its own message.
+  if (isCodexLoginPending(accountId) || !codexAccountInUse(accountId, deleting)) return
+  const groups = [...Session.all].filter(({ proc }) => !!proc?.isAlive() && boundCodexAccount(proc) === accountId
+    && (deleting || !(proc.turnRetry?.reason === 'quota' && proc.turnRetry.phase === 'waiting')))
+  if (!groups.length) throw new Error('账号正在被委派任务或后台查询使用，请稍后重试')
+  const others = groups.filter(group => group !== s)
+  const here = deleting && groups.includes(s)
+  if (!others.length && !here) return
+  const names = [...(here ? ['本群'] : []), ...others.map(group => `「${group.sessionName}」`)]
+  // People from other companies must not learn what else runs here.
+  const hidden = others.length > 0 && await feishu.isExternalChat(s.chatId).catch(() => true)
+  throw new Error('账号正在使用中，' + (hidden
+    ? `请先到${here ? '本群和' : ''}另外 ${others.length} 个群发送 kill 再重试；群名可在机器人单聊的「活跃项目」里查看`
+    : names.length > 1 ? `请先到这 ${names.length} 个群发送 kill 再重试：${names.join('、')}`
+      : here ? '请先在本群发送 kill 再重试' : `请先到群${names[0]}发送 kill 再重试`))
 }
 
 /** A login result and a conversation resume can fail independently. Keep the
@@ -136,25 +154,27 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
   let resume: (() => Promise<boolean>) | undefined
   // Like codex-login, codex-account-delete without a name means the device's default account.
   const name = command === 'login' || command === 'account-delete' ? argument || '默认' : command === 'account' ? argument || undefined : undefined
-  const namedLogin = command === 'login' && !!argument.trim() && !['default', '默认'].includes(argument.normalize('NFC').trim().toLowerCase())
   const card = await CodexAccountCard.open(s.chatId, { phase: command === 'login' ? 'connecting' : 'checking', name,
     ...(command === 'login' ? { flow: 'login' as const } : {}),
-    message: command === 'accounts' ? '正在读取各账号邮箱与额度…' : namedLogin ? '正在检查默认账号登录状态…'
-      : command === 'login' ? '正在获取设备码…' : '正在核对账号…' })
+    message: command === 'accounts' ? '正在读取各账号邮箱与额度…' : command === 'login' ? '正在获取设备码…' : '正在核对账号…' })
   try {
     if (command === 'account-delete') {
       const account = codexAccounts.find(argument)
       if (loginReceipts.has(account.id)) throw new Error('账号登录或结果更新尚未结束；请先完成或取消登录后重试')
+      await assertCodexAccountFree(s, account.id, true)
       const isDefault = account.id === DEFAULT_CODEX_ACCOUNT
-      if (isDefault) await logoutDefaultCodexAccount()
+      const signedOut = !isDefault || await logoutDefaultCodexAccount()
       const { clearedSelections } = isDefault ? codexAccounts.forgetDefaultLogin() : codexAccounts.remove(account.id)
       removeCachedTokenSourceAccount(getTokenSource('codex-sub'), account.id)
       invalidateCodexUsage(account.id)
       // The default account is the source itself: rebuild it so its catalog and quota are read again as signed out.
       if (isDefault) buildTokenSourcesFromConfig()
+      // Without a login there may still have been groups pinned to it, or a cached catalog of a login removed elsewhere.
+      if (!signedOut && !clearedSelections) throw new Error('默认账号未登录，无需删除')
       const cleared = clearedSelections ? `已清除 ${clearedSelections} 个群的指定，下次启动自动选号 · ` : ''
       await card.finish({ phase: 'deleted', name: account.name,
-        message: isDefault ? '已退出本机 Codex 登录，终端里的 codex 也需要重新登录。会话历史、配置和备注账号保留。'
+        message: !signedOut ? '默认账号本来就没有登录。'
+          : isDefault ? '已退出本机 Codex 登录，终端里的 codex 也需要重新登录。会话历史、配置和备注账号保留。'
           : '已删除本地账号记录与独立凭据，共享会话历史保留。',
         hint: cleared + (isDefault ? 'codex-login 重新登录默认账号' : cleared ? 'codex-accounts 查看' : 'codex-accounts 查看剩余账号') })
       return
@@ -175,7 +195,7 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
           if (!source) throw new Error('Codex 订阅来源尚未初始化')
           model = modelLabel()
           if (!model) throw new Error(source.modelCatalogState?.error ?? 'Codex 模型目录未提供可用的默认模型')
-        } catch (error) { catalogError = `${codexAccounts.get(accountId).name}：${error instanceof Error ? error.message : String(error)}` }
+        } catch (error) { catalogError = error instanceof Error ? error.message : String(error) }
       }
       // Account/usage reads do not require a model. An uninitialized default
       // account must not hide a successfully authenticated named account.
@@ -192,8 +212,10 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
           return error ? [[entry.account.id, error]] : []
         })),
         ...(codexAccounts.preferred(s.sessionName) ? { selectedId: codexAccounts.selected(s.sessionName) } : {}), page,
+        // When every account has to be signed in first, its own row already says so.
         ...(decision ? { scheduling: { candidates: decision.candidates, ultra: effort === 'ultra' } }
-          : { message: '⚠️ 调度顺序 MISS：尚未确定 Codex 模型', details: catalogError,
+          : total.entries.every(({ usage }) => usage.state === 'auth_failed' || usage.state === 'no_credentials') ? {}
+          : { message: '⚠️ 调度顺序 MISS：尚未确定 Codex 模型', details: `${codexAccounts.get(accountId).name}：${catalogError}`,
             hint: '可用 hi 备注指定已登录账号，或通过 md 检查模型目录' }) })
       return
     }
@@ -230,21 +252,25 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
     }
     if (command !== 'login') throw new Error('未知 Codex 账号命令')
     if (!userOpenId) throw new Error('无法确认登录发起者')
+    const connecting = (message: string) => card.update({ phase: 'connecting', flow: 'login', name, message })
     let installed = false
     await codexLogins.ensureInstalled(async () => {
       installed = true
-      await card.update({ phase: 'connecting', flow: 'login', name, message: '本机还没有 Codex，正在安装，通常需要一两分钟…' })
+      await connecting('本机还没有 Codex，正在安装，通常需要一两分钟…')
     })
-    if (namedLogin) {
-      if (installed) await card.update({ phase: 'connecting', flow: 'login', name, message: '正在检查默认账号登录状态…' })
+    // Only a new account needs the default one signed in; an existing account can always be signed in again.
+    const adding = !codexAccounts.lookup(argument)
+    if (adding) {
+      await connecting('正在检查默认账号登录状态…')
       await requireDefaultCodexLogin()
     }
-    if (namedLogin || installed) await card.update({ phase: 'connecting', flow: 'login', name, message: '正在获取设备码…' })
+    if (adding || installed) await connecting('正在获取设备码…')
     const account = codexAccounts.ensure(argument)
     if (codexLogins.pending(owner).includes(account.id)) {
       throw new Error(`已有登录任务，请完成授权或发送 codex-login-cancel ${account.id === 'default' ? 'default' : account.name}`)
     }
-    if (loginReceipts.has(account.id)) throw new Error('该账号已有登录任务，请等待登录结束')
+    if (loginReceipts.has(account.id) || isCodexLoginPending(account.id)) throw new Error('该账号已有登录任务，请等待登录结束')
+    await assertCodexAccountFree(s, account.id, false)
     if (codexAccountInUse(account.id)) resume = await s.pauseForCodexLogin(account.id, loginProc)
     const handle = await codexLogins.start(account.id, owner)
     try {
@@ -258,11 +284,18 @@ export async function runCodexAccountCommand(s: Session, command: string, argume
     const receipt = (async () => {
       let view: CodexAccountCardView
       try {
-        const info = await handle.done
+        const info = await handle.done.catch((error: unknown) => {
+          if (error instanceof CodexLoginSavedError) return error
+          throw error
+        })
         buildTokenSourcesFromConfig()
         getTokenSourceForAccount('codex-sub', account.id)
-        view = { phase: 'success', flow: 'login', name: account.name, email: info.email, plan: info.planType,
-          hint: `目录与额度正在后台刷新 · 本群使用：hi ${account.id === 'default' ? 'default' : account.name}` }
+        const hint = `目录与额度正在后台刷新 · 本群使用：hi ${account.id === 'default' ? 'default' : account.name}`
+        if (info instanceof CodexLoginSavedError) {
+          logError('session-codex-accounts: login saved but its check failed', info)
+          view = { phase: 'warning', name: account.name, title: '登录已保存，检查未完成',
+            message: '新的登录已经保存，不用再授权一次。随后的账号检查没有完成，原因见详情。', details: info.message, hint }
+        } else view = { phase: 'success', flow: 'login', name: account.name, email: info.email, plan: info.planType, hint }
       } catch (error) {
         view = errorView(error, account.name)
         if (view.phase !== 'cancelled') logError('session-codex-accounts: login failed', error)
@@ -304,10 +337,13 @@ async function runCodexResetCommand(s: Session, argument: string, messageId?: st
   try {
     const idempotencyKey = createHash('sha256').update(JSON.stringify(['lodestar-codex-reset', s.chatId, messageId])).digest('hex')
     result = await consumeCodexResetCredit(account.id, idempotencyKey)
-  } catch (error) { logError('session-codex-accounts: quota reset failed', error); await card.finish(errorView(error, account.name)); return }
+  } catch (error) {
+    logError('session-codex-accounts: quota reset failed', error)
+    await card.finish(errorView(isCodexLoginDead(error) ? codexLoginExpired(account, (error as Error).message) : error, account.name))
+    return
+  }
   const view = RESET_MESSAGES[result.outcome]
-  const usageError = result.usage.state === 'ok' ? undefined
-    : `额度刷新失败：${result.usage.state === 'network' ? result.usage.reason ?? 'MISS' : result.usage.state}`
+  const usageError = result.usage.state === 'ok' ? undefined : `额度刷新失败：${codexUsageFailure(result.usage)}`
   const details = [usageError, result.cleanupError].filter(Boolean).join('\n')
   // A failed receipt write must not replace a confirmed redemption with a generic failure card.
   await card.finish({ ...view, name: account.name, resetUsage: result.usage,

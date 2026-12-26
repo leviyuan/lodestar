@@ -39,7 +39,8 @@ describe('project Agent client', () => {
     }
     try {
       const main = resolveAgentProject('repo', deps)
-      expect(main).toEqual({ owner: { kind: 'project', name: 'repo', chatId: 'main-chat', workDir: join(dir, 'main') } })
+      expect(main).toEqual({ owner: { kind: 'project', name: 'repo', chatId: 'main-chat', workDir: join(dir, 'main') },
+        codexAccountId: 'default' })
       expect(resolveAgentProject('repo[feature]', deps).owner.workDir).toBe(join(dir, 'wt'))
       expect(resolveAgentProject('alias', deps).owner.workDir).toBe(main.owner.workDir)
       expect(() => resolveAgentProject('unknown', deps)).toThrow('对话 ID（chat_id）绑定')

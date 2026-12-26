@@ -120,6 +120,11 @@ describe('operational log privacy', () => {
     expect(formatLogError('transport failed', error)).toBe('transport failed reason=ECONNRESET status=503 code=99991400')
     expect(formatLogError('request failed', new Error('unauthorized for ou_private-person')))
       .toBe('request failed reason=authentication')
+    expect(formatLogError('request failed', new Error(
+      'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.')))
+      .toBe('request failed reason=authentication')
+    expect(formatLogError('request failed', new Error('登录已失效，发送 codex-login private-owner 重新登录')))
+      .toBe('request failed reason=authentication')
     expect(formatLogError('request failed', { get message() { throw new Error('private-person') } }))
       .toBe('request failed reason=unknown')
     expect(formatLogError('request failed', new AggregateError([

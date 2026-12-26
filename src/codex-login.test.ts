@@ -1,7 +1,10 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
-import { CodexLogins, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
-import { bindProcessCodexAccount, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CodexLogins, CodexLoginSavedError, logoutDefaultCodexAccount, requireDefaultCodexLogin } from './codex-login'
+import { bindProcessCodexAccount, codexAccounts, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 
 class Client extends EventEmitter {
   alive = true
@@ -48,6 +51,7 @@ class Client extends EventEmitter {
   isAlive() { return this.alive }
 }
 const owner = { chatId: 'chat-test', userOpenId: 'user-test' }
+const DEAD = 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.'
 
 describe('first login on a device without Codex', () => {
   function runtime() {
@@ -128,6 +132,12 @@ describe('default account prerequisite for named login', () => {
     }
   })
 
+  test('a default login that no longer works is named as such, with the native reason', async () => {
+    const client = new Client(); client.accountError = new Error(DEAD)
+    const error = await requireDefaultCodexLogin(() => client).then(() => null, error => error as Error)
+    expect(error?.message).toBe(`默认账号登录已失效，请先发送不带备注的 codex-login 重新登录，再添加额外账号。\n${DEAD}`)
+  })
+
   test('a default login in progress is rejected before creating a probe', async () => {
     const release = reserveCodexLogin(DEFAULT_CODEX_ACCOUNT)
     let created = false
@@ -170,7 +180,9 @@ describe('deleting the default account', () => {
   test('signs the device out natively and holds the login lease until its process ends', async () => {
     const client = new Client()
     let pending = false
-    await logoutDefaultCodexAccount(id => { expect(id).toBe(DEFAULT_CODEX_ACCOUNT); pending = isCodexLoginPending(id); return client })
+    expect(await logoutDefaultCodexAccount(id => {
+      expect(id).toBe(DEFAULT_CODEX_ACCOUNT); pending = isCodexLoginPending(id); return client
+    })).toBe(true)
     expect(pending).toBe(true)
     expect(methods(client)).toEqual(['account/read', 'account/logout', 'account/read'])
     expect(client.alive).toBe(false)
@@ -178,18 +190,46 @@ describe('deleting the default account', () => {
   })
 
   test('an expired login that can no longer be read is still removed', async () => {
-    const client = new Client(); client.accountError = new Error('Your access token could not be refreshed. Please log out and sign in again.')
-    await logoutDefaultCodexAccount(() => client)
+    const client = new Client(); client.accountError = new Error(DEAD)
+    expect(await logoutDefaultCodexAccount(() => client)).toBe(true)
     expect(methods(client)).toEqual(['account/read', 'account/logout', 'account/read'])
+    // Once the access token has expired too, native Codex reports no account although the login is still on disk.
+    const saved = spyOn(codexAccounts, 'hasSavedLogin').mockReturnValue(true)
+    try {
+      const unreadable = new Client(); unreadable.account = null
+      expect(await logoutDefaultCodexAccount(() => unreadable)).toBe(true)
+      expect(methods(unreadable)).toEqual(['account/read', 'account/logout', 'account/read'])
+    } finally { saved.mockRestore() }
   })
 
   test('a signed-out default and other login types are left alone', async () => {
-    for (const [account, message] of [[null, '未登录'], [{ type: 'apiKey' }, '不是 ChatGPT 订阅登录']] as const) {
-      const client = new Client(); client.account = account
-      await expect(logoutDefaultCodexAccount(() => client)).rejects.toThrow(message)
+    const signedOut = new Client(); signedOut.account = null
+    expect(await logoutDefaultCodexAccount(() => signedOut)).toBe(false)
+    const apiKey = new Client(); apiKey.account = { type: 'apiKey' }
+    await expect(logoutDefaultCodexAccount(() => apiKey)).rejects.toThrow('不是 ChatGPT 订阅登录')
+    for (const client of [signedOut, apiKey]) {
       expect(methods(client)).toEqual(['account/read'])
       expect(client.alive).toBe(false)
     }
+  })
+
+  test('a damaged login file that native logout cannot parse is removed, a readable one never is', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'codex-damaged-login-'))
+    const file = join(home, 'auth.json')
+    const homes = spyOn(codexAccounts, 'home').mockReturnValue(home)
+    const attempt = () => {
+      const client = new Client(); client.account = null
+      client.logoutError = new Error('failed to deserialize CLI auth from file')
+      return logoutDefaultCodexAccount(() => client)
+    }
+    try {
+      writeFileSync(file, '{"tokens":{"account_id":')
+      expect(await attempt()).toBe(true)
+      expect(existsSync(file)).toBe(false)
+      writeFileSync(file, '{"tokens":{"account_id":"kept"}}')
+      await expect(attempt()).rejects.toThrow('failed to deserialize')
+      expect(existsSync(file)).toBe(true)
+    } finally { homes.mockRestore(); rmSync(home, { recursive: true, force: true }) }
   })
 
   test('an account in use or being signed in is refused before a process starts', async () => {
@@ -282,7 +322,7 @@ describe('Codex device-code login controller', () => {
   test('routing discovery for the previous account cannot complete an overwrite login', async () => {
     const client = new Client()
     const saved: string[] = []
-    const manager = new CodexLogins(() => client, 1000, (_id, account) => saved.push(account.email!))
+    const manager = new CodexLogins(() => client, 1000, (_id, account) => saved.push(account!.email!))
     const handle = await manager.start('default', owner)
     client.emit('notification', 'account/updated', { authMode: 'chatgpt', reason: 'workspaceRoutingReady' })
     client.emit('notification', 'account/login/completed', { loginId: handle.loginId, success: true })
@@ -293,24 +333,54 @@ describe('Codex device-code login controller', () => {
     expect(saved).toEqual(['new@example.test'])
   })
 
-  test('missing updates and inconsistent account reads fail visibly without discarding credentials', async () => {
+  test('a login that was saved but not confirmed says so, retires the old account data and keeps the credentials', async () => {
+    const client = new Client()
+    const saved: any[] = []
+    const manager = new CodexLogins(() => client, 1000, (id, account) => saved.push([id, account]), 5)
+    const outcome = async (done: Promise<unknown>) => await done.then(() => null, error => error as Error)
+    const handle = await manager.start('a', owner)
+    client.emit('notification', 'account/login/completed', { loginId: 'login-1', success: true })
+    const late = await outcome(handle.done)
+    expect(late).toBeInstanceOf(CodexLoginSavedError)
+    expect(late?.message).toContain('认证文件已保留')
+
+    const invalid = new Client(); invalid.account = { type: 'apiKey' }
+    const invalidHandle = await new CodexLogins(() => invalid, 1000, (id, account) => saved.push([id, account])).start('b', owner)
+    invalid.emit('notification', 'account/login/completed', { loginId: 'login-1', success: true })
+    invalid.emit('notification', 'account/updated', { authMode: 'chatgpt', planType: 'plus' })
+    const wrong = await outcome(invalidHandle.done)
+    expect(wrong).toBeInstanceOf(CodexLoginSavedError)
+    expect(wrong?.message).toContain('account/read.type=apiKey')
+
+    // Codex reports a failed login, then announces the auth change it has already written: only its workspace lookup failed.
+    const offline = new Client()
+    const offlineHandle = await new CodexLogins(() => offline, 1000, (id, account) => saved.push([id, account])).start('c', owner)
+    offline.emit('notification', 'account/login/completed', { loginId: 'login-1', success: false, error: 'workspace routing discovery failed' })
+    await new Promise(resolve => setTimeout(resolve, 10)) // The two can arrive in separate reads.
+    offline.emit('notification', 'account/updated', { authMode: 'chatgpt', reason: null })
+    const unchecked = await outcome(offlineHandle.done)
+    expect(unchecked).toBeInstanceOf(CodexLoginSavedError)
+    expect(unchecked?.message).toBe('workspace routing discovery failed')
+
+    expect(saved).toEqual([['a', null], ['b', null], ['c', null]])
+    for (const used of [client, invalid, offline]) {
+      expect(used.alive).toBe(false)
+      expect(used.calls.some(([method]) => method === 'account/logout')).toBe(false)
+    }
+  })
+
+  test('a refused code changes nothing, even after an update that belongs to the previous account', async () => {
     const client = new Client()
     const saved: any[] = []
     const manager = new CodexLogins(() => client, 1000, (_id, account) => saved.push(account), 5)
     const handle = await manager.start('a', owner)
-    client.emit('notification', 'account/login/completed', { loginId: 'login-1', success: true })
-    await expect(handle.done).rejects.toThrow('认证文件已保留')
+    client.emit('notification', 'account/updated', { authMode: 'chatgpt', reason: null })
+    client.emit('notification', 'account/login/completed', { loginId: 'login-1', success: false, error: 'device code refused' })
+    const error = await handle.done.then(() => null, error => error as Error)
+    expect(error?.message).toBe('device code refused')
+    expect(error).not.toBeInstanceOf(CodexLoginSavedError)
     expect(saved).toEqual([])
-    expect(client.alive).toBe(false)
-    expect(client.calls.some(([method]) => method === 'account/logout')).toBe(false)
-
-    const invalid = new Client(); invalid.account = { type: 'apiKey' }
-    const invalidManager = new CodexLogins(() => invalid, 1000, () => { throw new Error('must not register') })
-    const invalidHandle = await invalidManager.start('b', owner)
-    invalid.emit('notification', 'account/login/completed', { loginId: 'login-1', success: true })
-    invalid.emit('notification', 'account/updated', { authMode: 'chatgpt', planType: 'plus' })
-    await expect(invalidHandle.done).rejects.toThrow('account/read.type=apiKey')
-    expect(invalid.alive).toBe(false)
+    expect(manager.pending(owner)).toEqual([])
   })
 
   test('duplicates and foreign cancellation cannot take over a pending login', async () => {
@@ -328,7 +398,7 @@ describe('Codex device-code login controller', () => {
 
   test('failure, timeout and shutdown close the client and keep the actual error', async () => {
     const failed = new Client()
-    const manager = new CodexLogins(() => failed, 1000, () => { throw new Error('must not save failed login') })
+    const manager = new CodexLogins(() => failed, 1000, () => { throw new Error('must not save failed login') }, 5)
     const handle = await manager.start('a', owner)
     failed.emit('notification', 'account/login/completed', { loginId: 'login-1', success: false, error: 'device auth disabled' })
     await expect(handle.done).rejects.toThrow('device auth disabled')
@@ -379,7 +449,7 @@ describe('Codex device-code login controller', () => {
 
   test('failed cleanup remains visible and blocks another credential writer', async () => {
     const client = new Client(); client.closeError = new Error('process still alive')
-    const manager = new CodexLogins(() => client, 1000, () => {})
+    const manager = new CodexLogins(() => client, 1000, () => {}, 5)
     const handle = await manager.start('a', owner)
     client.emit('notification', 'account/login/completed', { loginId: 'login-1', success: false, error: 'denied' })
     await expect(handle.done).rejects.toThrow('process still alive')

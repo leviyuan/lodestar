@@ -208,7 +208,7 @@ export function consoleUsageContent(
     case 'no_credentials':
       return '**📊 Codex 额度**　未登录 ChatGPT — 发送 `codex-login`'
     case 'auth_failed':
-      return '**📊 Codex 额度**　当前不是 ChatGPT 登录 — 发送 `codex-login`'
+      return '**📊 Codex 额度**　登录已失效 — 发送 `codex-login` 重新登录'
     case 'rate_limited':
       return '**📊 Codex 额度**　API 429 限流,稍后重试'
     case 'network':

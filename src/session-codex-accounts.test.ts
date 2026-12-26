@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { clearedResumes, resetFeishuMock, resumeRefs, sentCards, sentRawTexts, sentTexts, turnAnchorsBySession } from './feishu-test-mock'
+import { clearedResumes, externalChatIds, modelSelections, resetFeishuMock, resumeRefs, sentCards, sentRawTexts, sentTexts, setExternalChatError, turnAnchorsBySession } from './feishu-test-mock'
 import { Session } from './session'
 import { bindProcessCodexAccount, codexAccounts, CodexAccounts, isCodexLoginPending, reserveCodexLogin } from './codex-accounts'
 import { codexLogins } from './codex-login'
@@ -14,12 +14,13 @@ import * as accountUsageModule from './codex-account-usage'
 import { peekCodexAccountEmail } from './codex-account-info'
 import { CodexAccountProcess } from './codex-account-process'
 import type { AgentProcess } from './agent-process'
+import { resolveAgentProject } from './agent-project'
 import { CodexAccountCard } from './codex-account-card'
 import type { CodexAccountCardView } from './cards/codex-account'
 import { getTokenSourceForAccount, listTokenSources, refreshAllTokenSourceModels, registerTokenSource, resetTokenSourceRegistry, type TokenSource } from './token-source'
 import { peekUsage, peekSuccessfulUsage, refreshUsageFromConnection } from './usage'
 import * as usageModule from './usage'
-import { codexAccountScheduler } from './codex-account-scheduler'
+import { codexAccountScheduler, requireUsableCodexAccount } from './codex-account-scheduler'
 import { codexAccountCard } from './cards/codex-account'
 import * as logModule from './log'
 import { pendingSourceCommands } from './session-commands'
@@ -102,17 +103,40 @@ function deviceLogin() {
       throw new Error(`unexpected command ${method}`)
     },
   })
-  const manager = new loginModule.CodexLogins(() => client)
+  const manager = new loginModule.CodexLogins(() => client, undefined, undefined, 5)
   spies.push(spyOn(codexLogins, 'start').mockImplementation(manager.start.bind(manager)),
     spyOn(codexLogins, 'cancel').mockImplementation(manager.cancel.bind(manager)),
     spyOn(codexLogins, 'pending').mockImplementation(manager.pending.bind(manager)),
     spyOn(builtins, 'buildTokenSourcesFromConfig').mockReturnValue(1),
     spyOn(loginModule, 'requireDefaultCodexLogin').mockResolvedValue(undefined))
-  return { finish: async (failure?: string) => {
+  /** `saved`: Codex stored the new login and only its own check afterwards failed. */
+  return { finish: async (failure?: string, saved = !failure) => {
     client.emit('notification', 'account/login/completed', { loginId: 'login', success: !failure, error: failure })
-    if (!failure) client.emit('notification', 'account/updated', { authMode: 'chatgpt' })
+    if (saved) client.emit('notification', 'account/updated', { authMode: 'chatgpt' })
     await accountCommands.settleCodexAccountCards()
   } }
+}
+/** Another group whose Codex process is bound to the account; `waiting` = its account is out of quota. */
+function holdAccount(name: string, accountId: string, waiting = false): Proc {
+  const s = new Session(name, `chat-${name}`) as any
+  sessions.push(s)
+  const proc = new Proc() as any; procs.push(proc)
+  bindProcessCodexAccount(proc, accountId, !waiting)
+  if (waiting) proc.turnRetry = { reason: 'quota', phase: 'waiting', message: '等待额度恢复', attempt: 0, delayMs: 60_000 }
+  s.proc = proc
+  return proc
+}
+const DEAD_LOGIN = 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.'
+/** What the model catalog of an account says once its login is finished. */
+function expireCatalog(id: string, name?: string): string {
+  const error = `登录已失效，发送 codex-login${name ? ` ${name}` : ''} 重新登录（${DEAD_LOGIN}）`
+  Object.assign(getTokenSourceForAccount('codex-sub', id)!, { models: [], defaultModel: '',
+    modelCatalogState: { status: 'failed', updatedAt: 1, error } })
+  return error
+}
+function signOutDefault(): void {
+  Object.assign(getTokenSourceForAccount('codex-sub')!, { enabled: false, models: [], defaultModel: '',
+    modelCatalogState: { status: 'disabled', updatedAt: 1, error: 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权' } })
 }
 beforeEach(() => {
   usageModule.invalidateCodexUsage('default')
@@ -133,7 +157,7 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'session-codex-account-'))
   mkdirSync(join(root, 'native'))
   store = new CodexAccounts(join(root, 'native'), join(root, 'accounts'), join(root, 'state.json'))
-  for (const key of ['list', 'get', 'find', 'ensure', 'remove', 'forgetDefaultLogin', 'selected', 'preferred', 'selectAuto', 'select', 'recordLogin', 'home', 'revision'] as const) {
+  for (const key of ['list', 'get', 'find', 'lookup', 'ensure', 'remove', 'forgetDefaultLogin', 'selected', 'preferred', 'selectAuto', 'select', 'recordLogin', 'home', 'revision', 'hasSavedLogin'] as const) {
     spies.push(spyOn(codexAccounts, key).mockImplementation((...args: any[]) => (store[key] as any)(...args)))
   }
   previous = listTokenSources(); resetTokenSourceRegistry()
@@ -288,6 +312,8 @@ describe('bare Codex account commands', () => {
     const native = getTokenSourceForAccount('codex-sub')!
     native.enabled = false; native.models = []; native.defaultModel = ''
     native.modelCatalogState = { status: 'disabled', updatedAt: 1, error: 'Codex 订阅未登录' }
+    const named = getTokenSourceForAccount('codex-sub', account.id)!
+    Object.assign(named, { models: [], defaultModel: '', modelCatalogState: { status: 'loading', updatedAt: 1 } })
     const s = session(); s.selectedProvider = 'claude'; s.selectedTokenSourceId = 'glm'
     const read = spyOn(usageModule, 'peekUsage').mockImplementation(id => id === account.id
       ? { state: 'ok', subscriptionType: 'plus', fiveHour: { percent: 7, resetsAt: null }, weekly: null,
@@ -308,6 +334,49 @@ describe('bare Codex account commands', () => {
     expect(card).toContain(`邮箱：actual-${account.id}@example.test`)
     expect(card).toContain('调度顺序 MISS'); expect(card).not.toContain('可调度 0')
     expect(store.preferred(s.sessionName)).toBeNull(); expect(s.proc).toBeNull()
+
+    // Once its catalog is there, automatic selection runs on the named account's model.
+    Object.assign(named, { defaultModel: 'named-model', modelCatalogState: { status: 'ready', updatedAt: 2 } })
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(choose).toHaveBeenCalledWith({ model: 'named-model', effort: undefined })
+    expect(cardViews.at(-1)).not.toHaveProperty('message')
+    expect(cardViews.at(-1)?.scheduling).toBeDefined()
+  })
+
+  test('account list explains a missing order only when some account could still be used', async () => {
+    store.ensure('工作')
+    const account = store.find('工作')
+    const s = session(); s.selectedModel = null
+    const choose = spyOn(codexAccountScheduler, 'choose'); spies.push(choose)
+    const errors = { default: expireCatalog('default'), [account.id]: expireCatalog(account.id, '工作') }
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(cardViews.at(-1)?.total?.entries.map(({ account, usage }) => [account.id, usage]))
+      .toEqual(Object.entries(errors).map(([id, reason]) => [id, { state: 'auth_failed', reason }]))
+    expect(cardViews.at(-1)).not.toHaveProperty('message')
+    const card = JSON.stringify(codexAccountCard(cardViews.at(-1)!))
+    expect(card).toContain('#—·默认「登录已失效」'); expect(card).toContain('发送 **codex-login** 重新登录')
+    expect(card).toContain('#—·工作「登录已失效」'); expect(card).toContain('发送 **codex-login 工作** 重新登录')
+    expect(card).not.toContain('MISS')
+    // One account whose catalog simply has not loaded: the order is missing for a reason the rows do not show.
+    Object.assign(getTokenSourceForAccount('codex-sub', account.id)!, { modelCatalogState: { status: 'failed', updatedAt: 1, error: 'HTTP 503' } })
+    await runAndSettle(s, 'codex-accounts', 'owner')
+    expect(cardViews.at(-1)?.message).toContain('调度顺序 MISS')
+    expect(cardViews.at(-1)?.details).toBe(`默认：${errors.default}`)
+    expect(choose).not.toHaveBeenCalled()
+  })
+
+  test('a dead login does not hide the same person\'s working login under another name', async () => {
+    signOutDefault()
+    const [old, fresh] = [store.ensure('旧登录'), store.ensure('新登录')]
+    for (const { id } of [old, fresh]) writeFileSync(join(store.prepareHome(id), 'auth.json'), JSON.stringify({ tokens: {
+      account_id: 'workspace', id_token: `h.${Buffer.from('{"sub":"same-person"}').toString('base64url')}.s` } }))
+    const ok = { state: 'ok' as const, fiveHour: null, weekly: { percent: 7, resetsAt: null }, resetCredits: 0, fetchedAt: 1 }
+    let dead: usageModule.UsageSnapshot = { state: 'auth_failed', reason: DEAD_LOGIN }
+    spies.push(spyOn(usageModule, 'peekUsage').mockImplementation(id => id === old.id ? dead : id === fresh.id ? ok : null))
+    const rows = async () => (await accountUsageModule.readAllCodexUsage()).entries.map(e => [e.account.name, e.usage.state, e.duplicateOf])
+    expect(await rows()).toEqual([['旧登录', 'auth_failed', undefined], ['新登录', 'ok', undefined]])
+    dead = ok
+    expect(await rows()).toEqual([['旧登录', 'ok', undefined], ['新登录', 'ok', '旧登录']])
   })
 
   test('account list uses the selected named catalog while the current provider is Claude', async () => {
@@ -1135,7 +1204,7 @@ describe('bare Codex account commands', () => {
       await refreshUsageFromConnection(async () => ({ rateLimits: { primary: { usedPercent: 15, windowDurationMins: 300 } } }), 'default')
       expect(peekSuccessfulUsage('default')).not.toBeNull()
       const revision = store.revision('default')
-      const logout = spyOn(loginModule, 'logoutDefaultCodexAccount').mockResolvedValue(undefined)
+      const logout = spyOn(loginModule, 'logoutDefaultCodexAccount').mockResolvedValue(true)
       const rebuild = spyOn(builtins, 'buildTokenSourcesFromConfig').mockReturnValue(1)
       try {
         expect(await runAndSettle(s, raw, 'owner')).toBe(true)
@@ -1163,6 +1232,22 @@ describe('bare Codex account commands', () => {
     expect(store.preferred('default-group')).toBe('default')
   })
 
+  test('deleting a default account without a login still clears the groups pinned to it', async () => {
+    const s = session()
+    const logout = spyOn(loginModule, 'logoutDefaultCodexAccount').mockResolvedValue(false)
+    const rebuild = spyOn(builtins, 'buildTokenSourcesFromConfig').mockReturnValue(1)
+    spies.push(logout, rebuild)
+    store.select('default-group', 'default')
+    await runAndSettle(s, 'codex-account-delete', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'deleted', name: '默认', message: '默认账号本来就没有登录。',
+      hint: '已清除 1 个群的指定，下次启动自动选号 · codex-login 重新登录默认账号' })
+    expect(store.preferred('default-group')).toBeNull()
+    await runAndSettle(s, 'codex-account-delete', 'owner')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'error', name: '默认', message: '默认账号未登录，无需删除' })
+    // The login may have been removed outside Lodestar: what is cached for it goes either way.
+    expect(rebuild).toHaveBeenCalledTimes(2)
+  })
+
   test('a signed-out default account is no longer listed next to named accounts', async () => {
     const native = listTokenSources()[0]!
     Object.assign(native, { enabled: false, modelCatalogState: { status: 'disabled', updatedAt: 1, error: 'Codex 订阅未登录；发送 codex-login 或 codex-login 备注完成授权' } })
@@ -1188,7 +1273,7 @@ describe('bare Codex account commands', () => {
     // A native child can belong to another group or a delegated task, without being this Session's proc.
     const proc = new Proc(); procs.push(proc); bindProcessCodexAccount(proc, account.id)
     await runAndSettle(s, 'codex-account-delete 受保护', 'owner')
-    expect(cardViews.at(-1)?.message).toBe('账号正在使用中')
+    expect(cardViews.at(-1)?.message).toBe('账号正在被委派任务或后台查询使用，请稍后重试')
     expect(proc.killCalls).toBe(0)
     expect(store.get(account.id)).toEqual(account)
     await proc.kill()
@@ -1197,7 +1282,7 @@ describe('bare Codex account commands', () => {
     const releaseWaitingLogin = reserveCodexLogin(account.id)
     releaseWaitingLogin()
     await runAndSettle(s, 'codex-account-delete 受保护', 'owner')
-    expect(cardViews.at(-1)?.message).toBe('账号正在使用中')
+    expect(cardViews.at(-1)?.message).toBe('账号正在被委派任务或后台查询使用，请稍后重试')
     expect(waiting.killCalls).toBe(0)
     await waiting.kill()
     const release = reserveCodexLogin(account.id)
@@ -1290,31 +1375,34 @@ describe('bare Codex account commands', () => {
     steps.length = 0; cardViews.length = 0
     await runAndSettle(s, 'codex-login 工作', 'owner')
     expect(steps).toEqual(['install', 'check default', `start ${store.find('工作').id}`])
-    expect(cardViews.map(view => view.message)).toEqual(['正在检查默认账号登录状态…', '本机还没有 Codex，正在安装，通常需要一两分钟…',
+    expect(cardViews.map(view => view.message)).toEqual(['正在获取设备码…', '本机还没有 Codex，正在安装，通常需要一两分钟…',
       '正在检查默认账号登录状态…', '正在获取设备码…', 'device-code sentinel'])
     expect(cardViews.slice(0, -1).every(view => view.phase === 'connecting' && view.flow === 'login')).toBe(true)
   })
 
-  test('named login refuses a missing or unconfirmed default before creating records or requesting a code', async () => {
+  test('adding an account refuses a missing or unconfirmed default; an existing one signs in again regardless', async () => {
     const s = session()
     const existing = store.ensure('已存在账号')
     const before = store.list()
     const check = spyOn(loginModule, 'requireDefaultCodexLogin')
-    const start = spyOn(codexLogins, 'start').mockRejectedValue(new Error('must not request a device code'))
+    const start = spyOn(codexLogins, 'start').mockRejectedValue(new Error('device-code sentinel'))
     spies.push(check, start)
-    for (const message of ['默认账号未登录 ChatGPT，请先发送不带备注的 codex-login 完成登录，再添加额外账号。',
+    for (const message of ['默认账号未登录 ChatGPT 或登录已失效，请先发送不带备注的 codex-login 完成登录，再添加额外账号。',
       '默认账号正在登录，请先完成默认账号授权，再添加额外账号。',
       '默认账号登录检查失败：native account read rejected']) {
       check.mockRejectedValue(new Error(message))
-      for (const name of ['新增账号', existing.name]) {
-        await runAndSettle(s, `codex-login ${name}`, 'owner')
-        expect(cardViews.at(-1)).toMatchObject({ phase: 'error', message })
-        expect(store.list()).toEqual(before)
-      }
+      await runAndSettle(s, 'codex-login 新增账号', 'owner')
+      expect(cardViews.at(-1)).toMatchObject({ phase: 'error', message })
+      expect(store.list()).toEqual(before)
     }
     expect(start).not.toHaveBeenCalled()
     expect(cardViews.some(view => view.verification)).toBe(false)
     expect(s.proc).toBeNull()
+    check.mockClear(); cardViews.length = 0
+    await runAndSettle(s, `codex-login ${existing.name}`, 'owner')
+    expect(check).not.toHaveBeenCalled()
+    expect(start.mock.calls.map(([id]) => id)).toEqual([existing.id])
+    expect(cardViews.map(view => view.message)).toEqual(['正在获取设备码…', 'device-code sentinel'])
   })
 
   test('named login creates its record only after default auth is confirmed, even if its catalog is unavailable', async () => {
@@ -1451,6 +1539,25 @@ describe('bare Codex account commands', () => {
     expect(cardViews.at(-1)?.verification).toBeUndefined()
   })
 
+  test('a login that was saved but not confirmed is no failure, and the chat still resumes', async () => {
+    const { s, old, launches } = idleSubscription()
+    const before = store.revision('default')
+    const { finish } = deviceLogin()
+    await runAndSettle(s, 'codex-login', 'owner')
+    await finish('workspace routing discovery failed', true)
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'warning', name: '默认', title: '登录已保存，检查未完成',
+      message: expect.stringContaining('不用再授权一次'), details: 'workspace routing discovery failed',
+      hint: '本群已恢复原会话 · codex-accounts 查看账号' })
+    expect(store.revision('default')).not.toBe(before)
+    expect(launches).toEqual([{ id: 'default', thread: old.sessionId }])
+    // A resume that fails on top of it must not hide that the login is there.
+    await runAndSettle(s, 'codex-login', 'owner')
+    s.spawnAgent = () => { throw new Error('resume denied') }
+    await finish('workspace routing discovery failed', true)
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'warning', title: '登录已保存，检查未完成' })
+    expect(cardViews.at(-1)?.details).toMatch(/^workspace routing discovery failed\n原会话恢复失败：.*resume denied/)
+  })
+
   test('device-code startup failure restores the paused session and preserves the diagnostic', async () => {
     const { s, old, launches } = idleSubscription()
     spies.push(spyOn(codexLogins, 'start').mockRejectedValue(new Error('device unavailable')))
@@ -1511,6 +1618,216 @@ describe('bare Codex account commands', () => {
     expect(cardViews.at(-1)?.phase).toBe('error')
   })
 
+  describe('an account other groups are using', () => {
+    const sentinel = () => {
+      const start = spyOn(codexLogins, 'start').mockRejectedValue(new Error('device-code sentinel')); spies.push(start)
+      return start
+    }
+
+    test('login and deletion say which groups have to let go of it', async () => {
+      const { id } = store.ensure('工作')
+      const start = sentinel()
+      const s = session()
+      holdAccount('报表', id)
+      for (const command of ['codex-login 工作', 'codex-account-delete 工作']) {
+        await runAndSettle(s, command, 'owner')
+        expect(cardViews.at(-1)).toMatchObject({ phase: 'error', message: '账号正在使用中，请先到群「报表」发送 kill 再重试' })
+      }
+      // This chat releases its own idle process for a login, but nothing kills it for a deletion.
+      const own = new Proc(); procs.push(own); bindProcessCodexAccount(own, id); s.proc = own
+      await runAndSettle(s, 'codex-login 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到群「报表」发送 kill 再重试')
+      holdAccount('官网', id)
+      await runAndSettle(s, 'codex-login 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到这 2 个群发送 kill 再重试：「报表」、「官网」')
+      await runAndSettle(s, 'codex-account-delete 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到这 3 个群发送 kill 再重试：本群、「报表」、「官网」')
+      expect(start).not.toHaveBeenCalled()
+      expect(own.killCalls).toBe(0)
+      expect(store.get(id).name).toBe('工作')
+      // Groups on other accounts are no obstacle.
+      for (const proc of procs) if (proc !== own) await proc.kill()
+      holdAccount('别的账号', 'default')
+      await runAndSettle(s, 'codex-account-delete 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先在本群发送 kill 再重试')
+      await own.kill()
+      await runAndSettle(s, 'codex-account-delete 工作', 'owner')
+      expect(cardViews.at(-1)?.phase).toBe('deleted')
+    })
+
+    test('a group waiting for quota has no Codex running: it holds up deletion, not a new login', async () => {
+      const { id } = store.ensure('工作')
+      const start = sentinel()
+      const s = session()
+      const waiting = holdAccount('等额度', id, true)
+      await runAndSettle(s, 'codex-login 工作', 'owner')
+      expect(start.mock.calls.map(([account]) => account)).toEqual([id])
+      await runAndSettle(s, 'codex-account-delete 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到群「等额度」发送 kill 再重试')
+      // While another group really runs it, only that one is named for a login.
+      holdAccount('报表', id)
+      await runAndSettle(s, 'codex-login 工作', 'owner')
+      expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到群「报表」发送 kill 再重试')
+      expect(waiting.killCalls).toBe(0)
+    })
+
+    test('a chat with people from other companies is only told how many groups, also when that cannot be checked', async () => {
+      const { id } = store.ensure('工作')
+      sentinel()
+      const s = session()
+      const own = new Proc(); procs.push(own); bindProcessCodexAccount(own, id); s.proc = own
+      holdAccount('甲方报价', id)
+      for (const setup of [() => { externalChatIds.add(s.chatId) }, () => { externalChatIds.clear(); setExternalChatError(new Error('offline')) }]) {
+        setup(); cardViews.length = 0
+        try {
+          await runAndSettle(s, 'codex-login 工作', 'owner')
+          expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到另外 1 个群发送 kill 再重试')
+          expect(cardViews.at(-1)?.details).toContain('「活跃项目」')
+          await runAndSettle(s, 'codex-account-delete 工作', 'owner')
+          expect(cardViews.at(-1)?.message).toBe('账号正在使用中，请先到本群和另外 1 个群发送 kill 再重试')
+        } finally { setExternalChatError(null) }
+        expect(JSON.stringify(cardViews)).not.toContain('甲方报价')
+      }
+    })
+
+    test('a second login for the same account refers to the one under way', async () => {
+      const { id } = store.ensure('工作')
+      const start = sentinel()
+      const release = reserveCodexLogin(id)
+      try {
+        await runAndSettle(session(), 'codex-login 工作', 'someone-else')
+        expect(cardViews.at(-1)?.message).toBe('该账号已有登录任务，请等待登录结束')
+        expect(start).not.toHaveBeenCalled()
+      } finally { release() }
+    })
+  })
+
+  describe('automatic selection without a working default login', () => {
+    test('model, history and quota come from the first named account that works; a pinned group keeps its account', () => {
+      const [first, second] = [store.ensure('甲'), store.ensure('乙')]
+      const s = session(), pinned = session()
+      store.select(pinned.sessionName, 'default')
+      // Calls bound to a project have no group process to follow; they use the same account.
+      const projectCall = () => resolveAgentProject('项目', { sanitizeSessionName: name => name, chatIdForSession: () => 'chat', resolveProjectDir: () => root }).codexAccountId
+      expect([s.codexAccountId(), projectCall()]).toEqual(['default', 'default'])
+      expireCatalog('default')
+      expect([s.codexAccountId(), projectCall()]).toEqual([first.id, first.id])
+      expect(s.currentTokenSource()).toBe(getTokenSourceForAccount('codex-sub', first.id))
+      expireCatalog(first.id, '甲')
+      expect(s.codexAccountId()).toBe(second.id)
+      expect(pinned.codexAccountId()).toBe('default')
+      signOutDefault()
+      expect(s.codexAccountId()).toBe(second.id)
+      // Nobody works: the default account explains it.
+      expireCatalog(second.id, '乙')
+      expect(s.codexAccountId()).toBe('default')
+      // Still loading is not broken: starting up must not jump to another account.
+      Object.assign(getTokenSourceForAccount('codex-sub', first.id)!, source())
+      Object.assign(getTokenSourceForAccount('codex-sub')!, source(), { modelCatalogState: { status: 'loading', updatedAt: 1 } })
+      expect(s.codexAccountId()).toBe('default')
+    })
+
+    test('a new group uses the subscription while only a named account is signed in', () => {
+      const name = `account-test-new-${sessions.length}`
+      modelSelections.set(name, { provider: 'codex', model: null, effort: null })
+      const open = () => { const s = new Session(name, 'chat-new') as any; sessions.push(s); return s.selectedTokenSourceId }
+      expect(open()).toBe('codex-sub')
+      signOutDefault()
+      expect(open()).toBeNull()
+      const { id } = store.ensure('工作')
+      expect(open()).toBe('codex-sub')
+      Object.assign(getTokenSourceForAccount('codex-sub', id)!, { enabled: false })
+      expect(open()).toBeNull()
+    })
+
+    test('a start without any usable account asks once more, then says what each account needs', async () => {
+      const { id } = store.ensure('工作')
+      const s = session()
+      Object.defineProperty(s, 'workDir', { value: root })
+      const spawned: string[] = []
+      s.spawnAgent = () => {
+        spawned.push(s.codexAccountId())
+        const proc = new Proc(); procs.push(proc); bindProcessCodexAccount(proc, s.codexAccountId())
+        return proc
+      }
+      const reasons = [expireCatalog('default'), expireCatalog(id, '工作')]
+      const checked: string[] = []
+      for (const account of ['default', id]) {
+        getTokenSourceForAccount('codex-sub', account)!.refreshModels = async () => { checked.push(account); throw new Error('still dead') }
+      }
+      expect(await s.start()).toBe(false)
+      expect(checked).toEqual(['default', id])
+      expect(spawned).toEqual([])
+      expect(sentTexts.at(-1)).toContain(`没有可用的 Codex 账号；默认：${reasons[0]}；工作：${reasons[1]}`)
+      // Signed in again outside Lodestar meanwhile: the cached verdict is up to two hours old.
+      getTokenSourceForAccount('codex-sub', id)!.refreshModels = async () => { Object.assign(getTokenSourceForAccount('codex-sub', id)!, source()) }
+      expect(await s.start({ announce: false })).toBe(true)
+      expect(spawned).toEqual([id])
+      await s.stop('cleanup', { announce: false })
+      // A healthy account needs no question at all, and a group with its own account is never held up by others.
+      checked.length = 0
+      expect(await s.start({ announce: false })).toBe(true)
+      await s.stop('cleanup', { announce: false })
+      expireCatalog(id, '工作')
+      store.select(s.sessionName, id)
+      expect(await s.start({ announce: false })).toBe(true)
+      expect(checked).toEqual([])
+      expect(spawned).toEqual([id, id, id])
+      await s.stop('cleanup', { announce: false })
+    })
+
+    test('the refusal names a shared reason once and does not wait for a catalog that hangs', async () => {
+      const { id } = store.ensure('工作')
+      const both = ['default', id].map(account => getTokenSourceForAccount('codex-sub', account)!)
+      for (const each of both) Object.assign(each, { enabled: false, defaultModel: '',
+        modelCatalogState: { status: 'disabled', updatedAt: 1, error: 'Codex 未安装；发送 codex-login 会自动安装并登录' } })
+      await expect(requireUsableCodexAccount()).rejects.toThrow(/^没有可用的 Codex 账号；Codex 未安装；发送 codex-login 会自动安装并登录$/)
+      for (const each of both) Object.assign(each, { enabled: true, modelCatalogState: { status: 'loading' }, refreshModels: () => new Promise(() => {}) })
+      both[1]!.modelCatalogState = { status: 'ready', updatedAt: 1 }
+      await expect(requireUsableCodexAccount(5)).rejects.toThrow('默认：模型目录还在加载，请稍后再试；工作：模型目录未提供默认模型')
+    })
+  })
+
+  test('a turn that dies on its login names the command, and offers rs only where another account can take over', async () => {
+    const { id } = store.ensure('工作')
+    const s = session()
+    const proc = new Proc() as any; procs.push(proc)
+    bindProcessCodexAccount(proc, 'default'); s.proc = proc; s.wireProc(proc)
+    const fail = async (error: string) => {
+      sentTexts.length = sentRawTexts.length = 0
+      proc.lastResult = { subtype: 'error_during_execution', is_error: true }
+      proc.emit('result', { subtype: 'error_during_execution', is_error: true, error })
+      await new Promise(resolve => setTimeout(resolve, 5))
+      return [...sentTexts, ...sentRawTexts].join('\n')
+    }
+    expect(await fail(DEAD_LOGIN)).toContain(`「默认」登录已失效，发送 codex-login 重新登录，或发送 rs 换用其他账号（${DEAD_LOGIN}）`)
+    // Pinned here, or nobody else works: rs would come back to the same account.
+    store.select(s.sessionName, 'default')
+    expect(await fail(DEAD_LOGIN)).toContain(`「默认」登录已失效，发送 codex-login 重新登录（${DEAD_LOGIN}）`)
+    store.selectAuto(s.sessionName); expireCatalog(id, '工作')
+    expect(await fail(DEAD_LOGIN)).toContain(`「默认」登录已失效，发送 codex-login 重新登录（${DEAD_LOGIN}）`)
+    bindProcessCodexAccount(proc, id)
+    expect(await fail(DEAD_LOGIN)).toContain('「工作」登录已失效，发送 codex-login 工作 重新登录')
+    // Any other failure, and this one on a relay, is passed on as it is.
+    expect(await fail('stream disconnected')).not.toContain('登录已失效')
+    const relay = new Proc() as any; procs.push(relay)
+    expect(s.codexFailureText(relay, DEAD_LOGIN)).toBe(DEAD_LOGIN)
+  })
+
+  test('a reset card for a dead login names the command, also when only the quota read after it fails', async () => {
+    store.ensure('工作')
+    const s = session()
+    const consume = spyOn(usageModule, 'consumeCodexResetCredit').mockRejectedValue(new Error(`Codex 重置卡请求失败（已尝试 1 次）：${DEAD_LOGIN} (code -32603)`))
+    spies.push(consume)
+    await runAndSettle(s, 'codex-reset 工作', 'owner', 'dead')
+    expect(cardViews.at(-1)?.phase).toBe('error')
+    expect(cardViews.at(-1)?.message).toStartWith('登录已失效，发送 codex-login 工作 重新登录（')
+    expect(cardViews.at(-1)?.details).toContain(DEAD_LOGIN)
+    consume.mockResolvedValue({ outcome: 'reset', usage: { state: 'auth_failed', reason: DEAD_LOGIN } })
+    await runAndSettle(s, 'codex-reset 工作', 'owner', 'dead-after')
+    expect(cardViews.at(-1)).toMatchObject({ phase: 'warning', title: '额度已重置', details: `额度刷新失败：登录已失效（${DEAD_LOGIN}）` })
+  })
+
   test('login cannot overwrite credentials used by another live process, including delegated processes', async () => {
     const s = session()
     const proc = new Proc(); procs.push(proc)
@@ -1518,7 +1835,7 @@ describe('bare Codex account commands', () => {
     const start = spyOn(codexLogins, 'start'); spies.push(start)
     await runAndSettle(s, 'codex-login', 'owner')
     expect(start).not.toHaveBeenCalled()
-    expect(cardViews.at(-1)?.message).toBe('账号正在使用中')
+    expect(cardViews.at(-1)?.message).toBe('账号正在被委派任务或后台查询使用，请稍后重试')
     expect(await runAndSettle(s, 'codex-login 带备注\n继续解释', 'owner')).toBe(false)
   })
 })
