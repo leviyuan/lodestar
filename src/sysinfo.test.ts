@@ -288,7 +288,8 @@ describe('macOS host snapshot', () => {
     expect(await readDiskFor('/definitely/not/a/real/path')).toBeNull()
     // A working directory that does not exist yet still reports its nearest existing ancestor's disk.
     const missing = join(tmpdir(), `lodestar-missing-${process.pid}`, 'nested')
-    expect(await readWorkDirDisk(missing)).toEqual([(await readDiskFor(resolve(tmpdir())))!])
+    // Free space moves between two readings of a live disk; the size does not.
+    expect((await readWorkDirDisk(missing)).map(found => found.totalBytes)).toEqual([(await readDiskFor(resolve(tmpdir())))!.totalBytes])
 
     const host = (disks: Array<{ totalBytes: number; availBytes: number; usedBytes: number; percent: number }>) =>
       consoleHostContent({ cpu: null, mem: null, disks, services: [], servicesError: null }).split('\n')

@@ -28,7 +28,7 @@
 
 ## 常见坑
 
-- 打标签前先推送 `main` 并等 `CI` 工作流通过。它在 Linux 上跑全量测试、在 Windows 上跑更新流程用例，本机（macOS）全绿不代表这两处通过：Linux 会立刻复用刚删除目录的 inode，Windows 的文件时间与改名语义也不同。标签指向的提交若在 CI 才暴露问题，就得再发一个版本。
+- 打标签前先推送 `main` 并等 `CI` 工作流通过。它在 Linux 上跑全量测试、在 Windows 上跑更新流程、主机信息等用例，本机（macOS）全绿不代表这两处通过：Linux 会立刻复用刚删除目录的 inode，Windows 的文件时间与改名语义也不同。标签指向的提交若在 CI 才暴露问题，就得再发一个版本。
 - `Production dependency audit` 或发布工作流的 `npm audit` 报出新公告时，先升级 `overrides` 中对应的安全依赖，运行 `bun scripts/sync-security-deps.ts` 并用 Bun 同步 `bun.lock`，`bun audit --production` 无告警后再发布；新公告与本次改动无关也会拦住发布。
 - 自动安装的 Agent 运行目录由 `scripts/check-installed-package.ts` 按 `scripts/agent-audit.ts` 审计。公告的包在上游还没有可用修复版本、无法用 `overrides` / `agentRuntimeOverrides` 修掉时，只有经用户同意，才能在 `AGENT_AUDIT_EXCEPTIONS` 按 Agent、公告编号和包名临时豁免并写明原因与到期日。“可用修复”按运行目录里依赖该包的各个包所声明的版本范围判定：任一声明范围内的最高版本已不在公告的受影响范围（npm 把同一公告拆成多个受影响区间时逐段判定，任一段已有修复即拦截），或过了到期日，豁免自动失效、重新拦截，届时用 `agentRuntimeOverrides` 覆盖到修复版本并删除豁免；修复只出现在依赖方声明范围之外的新大版本（如重写后接口不兼容、覆盖过去会把依赖方弄坏）时豁免继续有效。找不到依赖方声明时退回按 npm latest 判定。豁免期间验收日志打印 `⚠️ … 暂时豁免`，发版说明须写明；Lodestar 自身依赖的审计没有豁免。
 

@@ -10,14 +10,17 @@
  *
  * 所有数据源都是本机文件 / 系统调用,没有网络往返:
  *   os.loadavg()          —— Linux / macOS 的 1m / 5m / 15m
+ *   os.cpus()             —— Windows 没有平均负载，取半秒内全部核心的占用
  *   /proc/meminfo          —— Linux Total / Available
  *   vm_stat + os.totalmem —— macOS 应用、wired、压缩内存
+ *   os.totalmem / freemem —— Windows 总量与可用内存（与任务管理器一致）
  *   statfs(path)           —— 工作目录所在磁盘的容量
  *   /proc/uptime           —— monotonic seconds since boot (uptime 推算)
  *   systemctl --user show  —— cc-* / codex-* 服务的状态与启动时间
  *   launchctl list + ps    —— macOS 当前用户服务状态与进程运行时长
  *   launchctl list <label> + stat —— macOS 已停任务的上次活跃（launchd 不给时间戳，
  *                             只能取它配置的 stdout/stderr 日志最后写入时间）
+ *   Schedule.Service (COM) —— Windows 任务计划程序里 cc-* / codex-* 任务的状态、上次运行时间和结果
  *
  * 失败可见: 任何一段读不到就把对应字段标 null,卡片层按 null 渲染
  * `MISS`,绝不假数据 (no_fallbacks)。
@@ -26,10 +29,11 @@
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { access, stat, statfs } from 'node:fs/promises'
-import { cpus, loadavg, totalmem } from 'node:os'
+import { cpus, freemem, loadavg, totalmem } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { logError } from './log'
+import { POWERSHELL_TIMEOUT_MS, powershellArgs, powershellFailure } from './powershell'
 
 const execFileAsync = promisify(execFile)
 
@@ -66,17 +70,16 @@ function readFsWithTimeout<T>(key: string, read: () => Promise<T>): Promise<T> {
   })]).finally(() => clearTimeout(timer))
 }
 
-export interface CpuInfo {
-  cores: number
-  load1: number
-  load5: number
-  load15: number
-}
+export type CpuInfo =
+  /** Linux / macOS：系统给的 1m / 5m / 15m 平均负载。 */
+  | { cores: number; load1: number; load5: number; load15: number }
+  /** Windows 没有平均负载：采样期间全部核心的占用，0–100。 */
+  | { cores: number; percent: number }
 
 export interface MemInfo {
-  /** Bytes — Linux MemTotal / macOS os.totalmem() */
+  /** Bytes — Linux MemTotal / macOS、Windows os.totalmem() */
   totalBytes: number
-  /** Bytes — Linux MemAvailable;macOS 总量减应用、wired 和压缩内存。 */
+  /** Bytes — Linux MemAvailable;macOS 总量减应用、wired 和压缩内存;Windows os.freemem()。 */
   availBytes: number
   usedBytes: number
   /** 0–100 */
@@ -92,7 +95,7 @@ export interface DiskInfo {
 }
 
 export interface ServiceInfo {
-  /** systemd 不带 .service 后缀;launchd 使用完整 label。 */
+  /** systemd 不带 .service 后缀;launchd 使用完整 label;Windows 是任务名，不带文件夹。 */
   name: string
   /** systemd ActiveState: active | inactive | failed | activating | deactivating */
   active: string
@@ -108,7 +111,7 @@ export interface ServiceInfo {
   stateAgoSec: number | null
   /** false 仅表示系统明确报告从未启动;null/缺失表示未知。 */
   hasStarted?: boolean | null
-  /** launchctl 的上一退出状态;负数表示终止信号。 */
+  /** 上一次的退出状态。launchctl 用负数表示终止信号;Windows 是无符号 32 位的退出码或系统错误。 */
   lastExitStatus?: number
   /** 已读取状态但无法读取运行时长时保留服务及具体错误（原文；卡片行内只写 MISS，原因折叠展示一次）。 */
   error?: string
@@ -186,13 +189,14 @@ export function parseMacMemory(raw: string, totalBytes: number): MemInfo {
   return { totalBytes, availBytes: totalBytes - usedBytes, usedBytes, percent: Math.round(usedBytes / totalBytes * 100) }
 }
 
-type HostCommand = (file: string, args: string[]) => Promise<string>
+type HostCommand = (file: string, args: string[], timeoutMs?: number) => Promise<string>
 
-const runHostCommand: HostCommand = async (file, args) => {
+const runHostCommand: HostCommand = async (file, args, timeoutMs = 2000) => {
   const { stdout } = await execFileAsync(file, args, {
-    timeout: 2000,
+    timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    windowsHide: true,
   })
   return stdout
 }
@@ -363,6 +367,114 @@ async function readLaunchdDetail(command: HostCommand, label: string): Promise<L
   }
 }
 
+/** Windows 的 CPU 采样时长：计数约 16 毫秒才走一格，太短读数会跳。 */
+const CPU_SAMPLE_MS = 500
+
+/** 全部核心累计的忙、闲毫秒数。Windows 的 irq 已经算在 sys 里，不能再加一次。 */
+function cpuTimes(): { cores: number; busy: number; idle: number } {
+  const all = cpus()
+  return all.reduce((sum, { times }) => ({
+    cores: all.length, busy: sum.busy + times.user + times.sys, idle: sum.idle + times.idle,
+  }), { cores: all.length, busy: 0, idle: 0 })
+}
+
+/** Windows 的 `os.loadavg()` 恒为 0，不能当成空闲显示；改取采样前后两次累计时间之差。 */
+export async function readWindowsCpu(times = cpuTimes, sampleMs = CPU_SAMPLE_MS): Promise<CpuInfo | null> {
+  try {
+    const before = times()
+    await new Promise(resolve => setTimeout(resolve, sampleMs))
+    const after = times()
+    const busy = after.busy - before.busy
+    const idle = after.idle - before.idle
+    if (!after.cores || !(busy >= 0) || !(idle >= 0) || !(busy + idle > 0)) throw new Error('CPU 核数或累计时间无效')
+    return { cores: after.cores, percent: Math.round(busy / (busy + idle) * 100) }
+  } catch (e) {
+    logError('sysinfo: read Windows CPU failed', e)
+    return null
+  }
+}
+
+/** Windows 的可用内存即任务管理器里的「可用」，含随时可以收回的缓存。 */
+export function readWindowsMemory(totalBytes = totalmem(), availBytes = freemem()): MemInfo | null {
+  if (!(totalBytes > 0) || !(availBytes >= 0) || availBytes > totalBytes) {
+    logError('sysinfo: read Windows memory failed', new Error('内存总量或可用量无效'))
+    return null
+  }
+  const usedBytes = totalBytes - availBytes
+  return { totalBytes, availBytes, usedBytes, percent: Math.round(usedBytes / totalBytes * 100) }
+}
+
+/** 查任务计划程序里 cc-* / codex-* 的任务，含子文件夹；微软自己的文件夹不看。
+ * 走 COM 接口：状态、结果和时间是数值，与系统语言无关（`schtasks` 的列名、状态和日期跟着语言变）。
+ * 当前用户无权查看的文件夹里不会有他自己的任务，跳过；其他错误只把原因写到 stderr。
+ * 任务名就是文件名，不会含引号和反斜杠，可以直接拼成 JSON。 */
+const WINDOWS_TASKS_QUERY = `
+try {
+  $service = [Activator]::CreateInstance([Type]::GetTypeFromProgID('Schedule.Service'))
+  $service.Connect()
+  $folders = @($service.GetFolder('\\'))
+  $tasks = @()
+  for ($i = 0; $i -lt $folders.Count; $i++) {
+    try {
+      foreach ($child in $folders[$i].GetFolders(0)) { if ($child.Path -ne '\\Microsoft') { $folders += $child } }
+      foreach ($task in $folders[$i].GetTasks(1)) {
+        if ($task.Name -cmatch '^(${SERVICE_PREFIXES.join('|')})') {
+          $startedAt = ([DateTimeOffset]$task.LastRunTime).ToUnixTimeMilliseconds()
+          $tasks += '{"name":"' + $task.Name + '","state":' + [int]$task.State + ',"result":' + [int]$task.LastTaskResult + ',"startedAt":' + $startedAt + '}'
+        }
+      }
+    } catch [UnauthorizedAccessException] {}
+  }
+  [Console]::Out.Write('[' + ($tasks -join ',') + ']')
+} catch {
+  [Console]::Error.Write($_.Exception.Message)
+  exit 1
+}
+`
+
+/** 任务计划程序的 TASK_STATE。 */
+const TASK_DISABLED = 1
+const TASK_QUEUED = 2
+const TASK_RUNNING = 4
+/** 上次结果里 0x41300–0x413FF 是任务计划程序自己的状态码（正在运行、被手动结束等），不是程序的退出码。 */
+const TASK_NEVER_RUN = 0x41303
+const isSchedulerStatus = (result: number): boolean => result >= 0x41300 && result <= 0x413ff
+
+/** 解析 `WINDOWS_TASKS_QUERY` 的 JSON。任务计划程序只记最近一次启动的时间，不记何时结束：
+ * 运行中的任务以它为「已运行」，其余只作「上次活跃」。用户停用的任务不算挂掉。 */
+export function parseWindowsTasks(raw: string, now = Date.now()): ServiceInfo[] {
+  const rows: unknown = JSON.parse(raw)
+  if (!Array.isArray(rows)) throw new Error('任务计划查询结果无效')
+  const services: ServiceInfo[] = []
+  for (const row of rows) {
+    const { name, state, result, startedAt } = (row ?? {}) as Record<string, unknown>
+    if (typeof name !== 'string' || typeof state !== 'number' || typeof result !== 'number' || typeof startedAt !== 'number'
+      || ![state, result, startedAt].every(Number.isSafeInteger)) throw new Error('任务计划查询结果无效')
+    const hasStarted = result !== TASK_NEVER_RUN
+    const startedAgoSec = hasStarted ? Math.max(0, (now - startedAt) / 1000) : null
+    const failed = result !== 0 && !isSchedulerStatus(result) && state !== TASK_DISABLED
+    services.push({
+      name, hasStarted, lastActiveAgoSec: startedAgoSec,
+      stateAgoSec: state === TASK_RUNNING ? startedAgoSec : null,
+      active: state === TASK_RUNNING ? 'active' : state === TASK_QUEUED ? 'activating' : failed ? 'failed' : 'inactive',
+      sub: state === TASK_RUNNING ? 'running' : state === TASK_QUEUED ? 'queued' : state === TASK_DISABLED ? 'disabled' : 'ready',
+      ...(isSchedulerStatus(result) ? {} : { lastExitStatus: result >>> 0 }),
+    })
+  }
+  return services.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+export async function readWindowsServices(command: HostCommand = runHostCommand): Promise<{ services: ServiceInfo[]; error: string | null }> {
+  try {
+    const raw = await command('powershell.exe', powershellArgs(WINDOWS_TASKS_QUERY), POWERSHELL_TIMEOUT_MS)
+    return { services: parseWindowsTasks(raw), error: null }
+  } catch (e) {
+    const message = powershellFailure(e)
+    logError('sysinfo: Windows scheduled task query failed', { message, code: (e as { code?: unknown }).code })
+    return { services: [], error: `任务计划查询失败: ${message}` }
+  }
+}
+
 /** statfs 拿到的 blocks/bavail 都按 f_frsize 计算 bytes —— 注意
  * `usedBytes` 用 total - avail (不是 total - free),跟 `df` 的 Use% 列
  * 一致 (排除 root 保留块)。读取超时同样按 MISS。 */
@@ -517,9 +629,14 @@ async function readServices(): Promise<{ services: ServiceInfo[]; error: string 
 
 /** 工作目录缺省取 daemon 的当前目录；调用方（单聊面板）传入项目工作目录的根，按它所在磁盘显示容量。 */
 export async function readSysInfo(workDir: string = process.cwd()): Promise<SysInfo> {
+  if (process.platform === 'win32') {
+    // 先采完 CPU 再启动 PowerShell：它启动时会占满一个核，不能算进这台机器的占用里。
+    const cpu = await readWindowsCpu()
+    const [disks, { services, error }] = await Promise.all([readWorkDirDisk(workDir), readWindowsServices()])
+    return { cpu, mem: readWindowsMemory(), disks, services, servicesError: error }
+  }
   if (process.platform !== 'linux' && process.platform !== 'darwin') {
-    const platform = process.platform === 'win32' ? 'Windows' : process.platform
-    return { cpu: null, mem: null, disks: [], services: [], servicesError: `${platform}: sysinfo 暂未支持` }
+    return { cpu: null, mem: null, disks: [], services: [], servicesError: `${process.platform}: sysinfo 暂未支持` }
   }
   const cpu = readCpu()
   const [disks, mem, { services, error }] = await Promise.all([

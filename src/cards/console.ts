@@ -254,8 +254,12 @@ export function failedServiceCount(sysinfo?: SysInfo): number {
   return sysinfo && !sysinfo.servicesError ? sysinfo.services.filter(service => service.active === 'failed').length : 0
 }
 
-/** 原生 1m/5m/15m 三个平均负载配核数才能判断轻重，不做百分比折算；核数或数值无效时 MISS。 */
+/** 原生 1m/5m/15m 三个平均负载配核数才能判断轻重，不做百分比折算；Windows 没有平均负载，写 CPU 占用。
+ * 核数或数值无效时 MISS。 */
 function loadLine(cpu: CpuInfo): string {
+  if ('percent' in cpu) {
+    return cpu.cores > 0 && Number.isFinite(cpu.percent) ? `**CPU**　${Math.round(cpu.percent)}% (${cpu.cores}核)` : '**CPU**　MISS'
+  }
   const { cores, load1, load5, load15 } = cpu
   if (!(cores > 0) || ![load1, load5, load15].every(n => Number.isFinite(n))) return '**负载**　MISS'
   return `**负载**　${load1.toFixed(2)} / ${load5.toFixed(2)} / ${load15.toFixed(2)} (${cores}核)`
@@ -298,7 +302,7 @@ function diskLine(disks: SysInfo['disks']): string {
   return `**硬盘**　占用 ${Math.round(disk.percent)}% · 剩余 ${fmtBytes(disk.availBytes)}`
 }
 
-/** 主机区正文：负载、内存、硬盘各一行。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
+/** 主机区正文：负载（Windows 为 CPU 占用）、内存、硬盘各一行。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
 export function consoleHostContent(sysinfo?: SysInfo): string {
   if (!sysinfo) {
     return [
@@ -326,6 +330,12 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
   }
 
   return lines.join('\n')
+}
+
+/** 上一次的退出状态。Windows 的系统错误是 32 位值，按惯例写十六进制（`0xC0000005`）。 */
+function exitStatusText(status: number): string {
+  if (status < 0) return `终止信号 ${-status}`
+  return `退出码 ${status > 0xffff ? `0x${status.toString(16).toUpperCase().padStart(8, '0')}` : status}`
 }
 
 /** 服务列表，一个服务一行。 */
@@ -357,7 +367,7 @@ export function consoleServicesContent(services: SysInfo['services']): string {
     // 只有什么都不写时才退回英文状态；运行时长读不到时写明 MISS。
     if (!parts.length && !s.error) parts.push(s.active)
     if (s.active !== 'active' && s.lastExitStatus !== undefined) {
-      parts.push(s.lastExitStatus < 0 ? `终止信号 ${-s.lastExitStatus}` : `退出码 ${s.lastExitStatus}`)
+      parts.push(exitStatusText(s.lastExitStatus))
     }
     // 行内只留 MISS：原因可能多行、含尖括号，转义后收进默认折叠的「主机读取失败」。
     if (s.error) parts.push('运行时长 MISS')
