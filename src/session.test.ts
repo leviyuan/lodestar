@@ -281,6 +281,30 @@ function turnState(cardId = 'card_session_turn'): any {
   }
 }
 
+/** Real Drive batches for this session's turns: each upload hangs until the test releases it, a cancelled one rejects. */
+function holdDriveUploads(session: any) {
+  const receipts: FileDeliverySnapshot[] = []
+  const releases: Array<() => void> = []
+  session.createFileDeliveryForTurn = () => new FileDeliveryBatch({
+    chatId: 'chat_id', managerOpenId: 'ou_user', projectName: 'drive', createdAt: Date.now(),
+  }, {
+    resolveFolder: async () => ({ token: 'folder', url: 'https://example.feishu.cn/drive/folder/folder' }),
+    uploadFile: async (path, _folder, onUploaded, signal) => {
+      await new Promise<void>((resolve, reject) => {
+        releases.push(resolve)
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+      const file = { token: basename(path), name: basename(path), bytes: 1, url: 'https://example.feishu.cn/file/drive' }
+      onUploaded(file)
+      return file
+    },
+    sendCard: async snapshot => { receipts.push(structuredClone(snapshot)); return `om_receipt_${receipts.length}` },
+    persist: () => {},
+    reportError: async message => { throw new Error(message) },
+  })
+  return { releases, receipts, cards: () => receipts.map(receipt => receipt.files.map(file => `${file.name} ${file.status}`)) }
+}
+
 async function waitUntil(condition: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!condition()) {
@@ -932,6 +956,10 @@ describe('Session automatic file delivery', () => {
       expect(existsSync(merged)).toBe(false)
       expect(session.fileDeliveries.size).toBe(0)
       expect(session.proc).toBeFalsy()
+      // The merge is over: a later stop does not claim to have ended it.
+      await session.runCommand('stop')
+      expect(sentTexts.join('\n')).not.toContain('已停止合并分卷')
+      expect(JSON.stringify(sentCards.at(-1))).toContain('当前没有正在执行的 turn')
     } finally {
       get.mockRestore(); grant.mockRestore(); download.mockRestore(); upload.mockRestore()
       rmSync(receipt, { force: true })
@@ -939,7 +967,7 @@ describe('Session automatic file delivery', () => {
     }
   })
 
-  test('a volume merge does not block the chat and can be stopped during download', async () => {
+  test('a volume merge does not block the chat; stop ends it during download and leaves other files alone', async () => {
     const runtime = await import('./file-delivery-runtime')
     const session = new Session('merge-stop', 'merge-chat') as any
     const merge = spyOn(runtime, 'mergeDeliveryVolumes').mockImplementation(async (_context, _message, _index, signal) => {
@@ -951,10 +979,16 @@ describe('Session automatic file delivery', () => {
       await session.runCommand('合并分卷 2', 'user', 'duplicate', undefined, 'original-card')
       expect(merge).toHaveBeenCalledTimes(1)
       expect(merge.mock.calls[0]?.slice(1, 3)).toEqual(['original-card', 2])
+      const image = session.registerFileOperation()
       await session.runCommand('stop')
       await work
       expect(merge.mock.calls[0]?.[3].aborted).toBe(true)
-      expect(session.fileDeliveries.size).toBe(0)
+      expect(image.signal.aborted).toBe(false)
+      expect(session.fileDeliveries.size).toBe(1)
+      expect(sentTexts.filter(text => text.startsWith('🛑'))).toEqual(['🛑 已停止合并分卷，原分卷保留'])
+      // Something was stopped, so the user is not told that nothing was running.
+      expect(sentCards).toEqual([])
+      image.release()
     } finally { merge.mockRestore(); session.dispose() }
   })
 
@@ -1032,9 +1066,11 @@ describe('Session automatic file delivery', () => {
     } finally { upload.mockRestore() }
   })
 
-  test.each(['during the turn', 'after the turn was captured'] as const)('stop cancels chat attachments %s: kept uploads stay, the rest is reported once', async mode => {
-    const session = new Session('attachment-stop', 'chat_id') as any
-    const turn = turnState(`card_attachment_stop_${mode === 'during the turn' ? 'live' : 'captured'}`)
+  test.each(['during the turn', 'after the turn was captured'] as const)('kill cancels chat attachments %s: kept uploads stay, the rest is reported once', async mode => {
+    const session = new Session('attachment-kill', 'chat_id') as any
+    session.proc = new FakeAgentProc('claude', 'attachment-kill-talk')
+    session.wireProc(session.proc)
+    const turn = turnState(`card_attachment_kill_${mode === 'during the turn' ? 'live' : 'captured'}`)
     session.currentTurn = turn
     cardkit.recordCardCreated(turn.cardId, 1)
     const signals: AbortSignal[] = []
@@ -1051,13 +1087,13 @@ describe('Session automatic file delivery', () => {
         void session.closeTurnCard()
         expect(session.currentTurn).toBeNull()
       }
-      await session.runCommand('stop', 'ou_user')
+      await session.runCommand('kill', 'ou_user')
       await session.waitForTurnCloses()
       expect(signals).toHaveLength(2)
       expect(signals.every(signal => signal.aborted)).toBe(true)
-      expect(signals[1]!.reason.message).toBe('用户停止了任务')
+      expect(signals[1]!.reason.message).toBe('已终止')
       expect(turn.outboundSentPaths).toEqual(new Set([sent]))
-      // One notice for the stop, naming what did not go out; no second generic line.
+      // One notice for the kill, naming what did not go out.
       expect(sentTexts.filter(text => text.startsWith('🛑'))).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：slow.zip）'])
       expect(cardkit.isDisposed(turn.cardId)).toBe(true)
       expect(session.fileDeliveries.size).toBe(0)
@@ -1087,7 +1123,7 @@ describe('Session automatic file delivery', () => {
     } finally { upload.mockRestore() }
   })
 
-  describe('the backend exits while files are still uploading', () => {
+  describe('the turn ends early, by a crash or a stop, while files are still uploading', () => {
     /** A Claude session with an open turn. Chat uploads hang until the test settles them; a cancelled one rejects like the real `uploadAndSend`. */
     function running(cardId: string) {
       const session = new Session('crash-upload', 'chat_id') as any
@@ -1118,13 +1154,21 @@ describe('Session automatic file delivery', () => {
         from.alive = false
         from.emit('exit', { code: 1, signal: null, expected: false })
       }
+      /** End the turn early; the crash cleanup and the stop command are both done when it returns. */
+      const end = async (how: 'crash' | 'stop') => {
+        if (how === 'stop') return expect(await settlesSoon(session.runCommand('stop', 'ou_user'))).toBe(true)
+        crash()
+        await waitUntil(() => crashNotices().length === 1)
+      }
       const release = async () => {
         for (const item of uploads) item.settle(true)
         await waitUntil(() => session.fileDeliveries.size === 0)
         upload.mockRestore()
       }
-      return { session, turn, uploads, crash, release, started }
+      return { session, turn, uploads, crash, end, release, started }
     }
+    const endings: Array<'crash' | 'stop'> = ['crash', 'stop']
+    const terminal = { crash: '异常退出', stop: '🛑 打断' }
     const crashNotices = () => sentTexts.filter(text => text.includes('异常退出'))
     const cancelNotices = () => sentTexts.filter(text => text.startsWith('🛑'))
     const footerOf = (cardId: string) => calls.filter(call => call.path === `/cards/${cardId}/elements/footer`).map(call => String(call.body?.element)).at(-1) ?? ''
@@ -1160,50 +1204,130 @@ describe('Session automatic file delivery', () => {
       } finally { await release() }
     })
 
-    test.each(['before', 'after'] as const)('stop %s the next message cancels the upload and names it once', async when => {
-      const { session, uploads, crash, release } = running(`card_crash_stop_${when}`)
+    test('stop closes the card at once and lets the file finish; the next message does not wait for it', async () => {
+      const { session, turn, uploads, end, release } = running('card_stop_upload')
+      try {
+        session.sendOutboundPath(localFile('sent.pdf', 1024), 'send marker')
+        session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
+        uploads[0]!.settle(true)
+        await Promise.resolve()
+        await end('stop')
+        expect(footerOf(turn.cardId)).toContain('🛑 打断')
+        expect(footerOf(turn.cardId)).toContain('📎 1')
+        expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+
+        expect(await settlesSoon(session.onUserMessage('继续', [], 'ou_user', 'om_next'))).toBe(true)
+        expect(session.proc.sentTexts).toEqual(['继续'])
+        expect(uploads[1]!.signal.aborted).toBe(false)
+        expect(session.fileDeliveries.size).toBe(1)
+        uploads[1]!.settle(true)
+        await waitUntil(() => session.fileDeliveries.size === 0)
+        expect(uploads.map(item => item.name)).toEqual(['sent.pdf', 'slow.zip'])
+        expect(cancelNotices()).toEqual([])
+      } finally { await release() }
+    })
+
+    test('stop when only the files are left says they go on and how to cancel them', async () => {
+      const { session, turn, uploads, end, release } = running('card_stop_closing')
       try {
         session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
+        const closed = session.closeTurnCard()
+        session.status = 'idle'
+        await end('stop')
+        expect(JSON.stringify(sentCards)).toContain('当前没有正在执行的 turn，没传完的文件会继续传，发 kill 可取消')
+        expect(uploads[0]!.signal.aborted).toBe(false)
+        uploads[0]!.settle(true)
+        await closed
+        expect(footerOf(turn.cardId)).toContain('✅')
+        expect(footerOf(turn.cardId)).toContain('📎 1')
+      } finally { await release() }
+    })
+
+    test('stop that only drops a queued message does not wait for the files of the turn before it', async () => {
+      const { session, uploads, end, release } = running('card_stop_queued')
+      try {
+        session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
+        void session.closeTurnCard()
+        session.pendingMidTurnMsgs = [{ text: '排队的消息', wireText: '排队的消息', userOpenId: 'ou_user', msgId: 'om_queued' }]
+        await end('stop')
+        expect(addedReactions).toContainEqual(['om_queued', 'CrossMark'])
+        expect(uploads[0]!.signal.aborted).toBe(false)
+      } finally { await release() }
+    })
+
+    test('stop during a quota wait ends the process and waits for neither turn\'s files', async () => {
+      const { session, turn, uploads, end, release } = running('card_stop_quota_old')
+      try {
+        session.sendOutboundPath(localFile('old.zip', 1024), 'send marker')
+        void session.closeTurnCard()
+        const waiting = turnState('card_stop_quota')
+        session.currentTurn = waiting
+        cardkit.recordCardCreated(waiting.cardId, 1)
+        session.sendOutboundPath(localFile('new.zip', 1024), 'send marker')
+        const proc = session.proc
+        proc.turnRetry = { reason: 'quota', phase: 'waiting', attempt: 0, delayMs: 60_000, message: '暂无可用账号 · 自动等待恢复' }
+        await end('stop')
+        expect(proc.killCalls).toBe(1)
+        expect(footerOf(waiting.cardId)).toContain('🛑 已取消额度恢复')
+        expect(cardkit.isDisposed(turn.cardId)).toBe(false)
+        expect(uploads.map(item => item.signal.aborted)).toEqual([false, false])
+        for (const item of uploads) item.settle(true)
+        await waitUntil(() => session.fileDeliveries.size === 0 && cardkit.isDisposed(turn.cardId))
+        expect(footerOf(turn.cardId)).toContain('📎 1')
+        expect(cancelNotices()).toEqual([])
+      } finally { await release() }
+    })
+
+    test.each([
+      ['crash', 'before'], ['crash', 'after'], ['stop', 'before'], ['stop', 'after'],
+    ] as const)('kill after a %s, %s the next message, cancels the upload and names it once', async (how, when) => {
+      const { session, uploads, end, release } = running(`card_kill_after_${how}_${when}`)
+      try {
+        session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
+        await end(how)
         if (when === 'after') expect(await settlesSoon(session.onUserMessage('继续', [], 'ou_user', 'om_next'))).toBe(true)
-        expect(await settlesSoon(session.runCommand('stop', 'ou_user'))).toBe(true)
+        expect(await settlesSoon(session.runCommand('kill', 'ou_user'))).toBe(true)
         expect(uploads[0]!.signal.aborted).toBe(true)
-        await waitUntil(() => session.fileDeliveries.size === 0)
+        expect(session.fileDeliveries.size).toBe(0)
         expect(cancelNotices()).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：slow.zip）'])
       } finally { await release() }
     })
 
-    test('stop names the files of the crashed turn and of the turn after it', async () => {
-      const { session, uploads, crash, release } = running('card_crash_both')
+    test.each(endings)('kill names the files of the turn before the %s and of the turn after it', async how => {
+      const { session, uploads, end, release } = running(`card_kill_both_${how}`)
       try {
         session.sendOutboundPath(localFile('first.zip', 1024), 'send marker')
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
+        await end(how)
         expect(await settlesSoon(session.onUserMessage('继续', [], 'ou_user', 'om_next'))).toBe(true)
         session.sendOutboundPath(localFile('second.zip', 1024), 'send marker')
-        expect(await settlesSoon(session.runCommand('stop', 'ou_user'))).toBe(true)
-        await waitUntil(() => session.fileDeliveries.size === 0)
+        expect(await settlesSoon(session.runCommand('kill', 'ou_user'))).toBe(true)
+        expect(session.fileDeliveries.size).toBe(0)
         expect(uploads.every(item => item.signal.aborted)).toBe(true)
         expect(cancelNotices().map(text => text.match(/未发出：(.*)）/)?.[1]).sort()).toEqual(['first.zip', 'second.zip'])
       } finally { await release() }
     })
 
-    test('a daemon shutdown after the crash still says which file was cancelled before it returns', async () => {
-      const { session, uploads, crash, release } = running('card_crash_shutdown')
+    test.each(endings)('a daemon shutdown after the %s still says which file was cancelled before it returns', async how => {
+      const { session, uploads, end, release } = running(`card_shutdown_after_${how}`)
       try {
         session.sendOutboundPath(localFile('slow.zip', 1024), 'send marker')
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
-        await session.stop('daemon SIGTERM', { announce: false })
+        await end(how)
+        // The daemon exits as soon as this returns, so a notice still on its way would be lost.
+        const told: string[] = []
+        const send = spyOn(feishu, 'sendText').mockImplementation(async (_chatId: string, text: string) => {
+          await new Promise(resolve => setTimeout(resolve, 20))
+          told.push(text)
+          return 'om_notice'
+        })
+        try { await session.stop('daemon SIGTERM', { announce: false }) } finally { send.mockRestore() }
         expect(uploads[0]!.signal.aborted).toBe(true)
-        expect(cancelNotices()).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：slow.zip）'])
+        expect(told).toEqual(['🛑 已取消未完成的文件上传，已上传文件保留（未发出：slow.zip）'])
         expect(session.fileDeliveries.size).toBe(0)
       } finally { await release() }
     })
 
-    test('a Drive upload goes on and publishes its delivery card afterwards', async () => {
-      const { session, turn, crash, release } = running('card_crash_drive')
+    test.each(endings)('%s: a Drive upload goes on and publishes its delivery card afterwards', async how => {
+      const { session, turn, end, release } = running(`card_${how}_drive`)
       const large = localFile('video.mp4')
       let published!: (paths: string[]) => void
       let finishes = 0
@@ -1214,8 +1338,7 @@ describe('Session automatic file delivery', () => {
       })
       try {
         session.sendOutboundPath(large, 'send marker')
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
+        await end(how)
         expect(cardkit.isDisposed(turn.cardId)).toBe(true)
         expect(session.fileDeliveries.size).toBe(1)
         expect([finishes, cancelled]).toEqual([1, false])
@@ -1225,15 +1348,34 @@ describe('Session automatic file delivery', () => {
       } finally { published?.([large]); await release() }
     })
 
-    test('a generated image that finishes after the card closed arrives as one separate message', async () => {
-      const { session, turn, crash, release } = running('card_crash_image')
+    test.each(endings)('%s: Drive files whose card went out before count on the closing card', async how => {
+      const { session, turn, end, release } = running(`card_${how}_drive_sent`)
+      const { releases, receipts, cards } = holdDriveUploads(session)
+      try {
+        session.sendOutboundPath(localFile('sent.mp4'), 'send marker')
+        await waitUntil(() => releases.length === 1)
+        releases[0]!()
+        await waitUntil(() => receipts.length === 1)
+        session.sendOutboundPath(localFile('slow.zip'), 'send marker')
+        await waitUntil(() => releases.length === 2)
+        await end(how)
+        expect(footerOf(turn.cardId)).toContain(terminal[how])
+        expect(footerOf(turn.cardId)).toContain('📎 1')
+        if (how === 'crash') expect(crashNotices()[0]).toContain('还没传完的文件会继续传')
+        releases[1]!()
+        await waitUntil(() => session.fileDeliveries.size === 0)
+        expect(cards()).toEqual([['sent.mp4 ready'], ['slow.zip ready']])
+      } finally { for (const settle of releases) settle(); await release() }
+    })
+
+    test.each(endings)('%s: a generated image that finishes after the card closed arrives as one separate message', async how => {
+      const { session, turn, end, release } = running(`card_${how}_image`)
       let uploaded!: (key: string) => void
       setImageUploadHandler(() => new Promise(resolve => { uploaded = resolve }))
       try {
         sessionTools.addTool(session, 'img', 'ImageGeneration', { revisedPrompt: 'picture' })
         sessionTools.completeTool(session, 'img', '/tmp/generated.png', false)
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
+        await end(how)
         expect(cardkit.isDisposed(turn.cardId)).toBe(true)
         expect(sentImages).toEqual([])
         uploaded('img_late')
@@ -1243,21 +1385,21 @@ describe('Session automatic file delivery', () => {
       } finally { uploaded?.('img_late'); await release() }
     })
 
-    test('a crash while a card change waits for an image on the old card closes both cards at once', async () => {
-      const { session, turn, crash, release } = running('card_crash_rotation')
+    test.each(endings)('a %s while a card change waits for an image on the old card closes both cards at once', async how => {
+      const oldCard = `card_${how}_rotation`
+      const { session, turn, end, release } = running(oldCard)
       let uploaded!: (key: string) => void
       setImageUploadHandler(() => new Promise(resolve => { uploaded = resolve }))
       try {
         sessionTools.addTool(session, 'img', 'ImageGeneration', { revisedPrompt: 'picture' })
         sessionTools.completeTool(session, 'img', '/tmp/generated.png', false)
-        await cardkit.flush('card_crash_rotation')
+        await cardkit.flush(oldCard)
         session.startMidTurnRotate(turn)
-        await waitUntil(() => turn.cardId !== 'card_crash_rotation')
-        crash()
-        await waitUntil(() => crashNotices().length === 1)
-        expect(cardkit.isDisposed('card_crash_rotation')).toBe(true)
+        await waitUntil(() => turn.cardId !== oldCard)
+        await end(how)
+        expect(cardkit.isDisposed(oldCard)).toBe(true)
         expect(cardkit.isDisposed(turn.cardId)).toBe(true)
-        expect(footerOf(turn.cardId)).toContain('异常退出')
+        expect(footerOf(turn.cardId)).toContain(terminal[how])
         uploaded('img_late')
         await waitUntil(() => session.fileDeliveries.size === 0)
         expect(sentImages).toEqual([['chat_id', 'img_late']])
@@ -1314,7 +1456,7 @@ describe('Session automatic file delivery', () => {
     const requests: any[] = []
     const create = spyOn(runtime, 'createFileDelivery').mockImplementation((request: any) => {
       requests.push(request)
-      return { add: () => {}, finish: async () => [], cancel: () => false }
+      return { add: () => {}, finish: async () => [], cancel: () => false, sent: [], closed: false }
     })
     try {
       const session = new Session('restored-project', 'chat_id') as any
@@ -1353,7 +1495,7 @@ describe('Session automatic file delivery', () => {
     const report = localFile('report.pdf', 1024)
     session.sendOutboundPath(report, 'send marker')
     expect(sentLocalFiles).toEqual([['chat', report]])
-    expect(turn.fileDelivery).toBeUndefined()
+    expect(turn.driveDeliveries).toBeUndefined()
     expect(sentTexts).toHaveLength(0)
   })
 
@@ -1489,7 +1631,7 @@ describe('Session automatic file delivery', () => {
     session.sendOutboundPath(join(fileDir, 'missing.zip'), 'send marker')
     session.sendOutboundPath(fileDir, 'send marker')
     expect(sentLocalFiles).toEqual([])
-    expect(session.currentTurn.fileDelivery).toBeUndefined()
+    expect(session.currentTurn.driveDeliveries).toBeUndefined()
     expect(sentTexts).toHaveLength(2)
     expect(sentTexts.every(text => text.includes('文件交付失败'))).toBe(true)
   })
@@ -1510,7 +1652,7 @@ describe('Session automatic file delivery', () => {
       session.sendOutboundPath(log, 'send marker')
       expect(sentLocalFiles).toEqual([['chat', log]])
       expect(sentTexts).toEqual(Array(2).fill('❌ 不交付 Lodestar 配置文件（含飞书与中转站密钥）'))
-      expect(session.currentTurn.fileDelivery).toBeUndefined()
+      expect(session.currentTurn.driveDeliveries).toBeUndefined()
     } finally { rmSync(log, { force: true }) }
   })
 
@@ -1562,6 +1704,36 @@ describe('Session automatic file delivery', () => {
     }
     expect(sentCards).toHaveLength(0)
     expect(sentTexts).toHaveLength(0)
+  })
+
+  test('a delivery card goes out while the turn is still running, and a later file gets a card of its own', async () => {
+    const session = new Session('drive-mid-turn', 'chat_id') as any
+    const turn = turnState('card_drive_mid_turn')
+    session.currentTurn = turn
+    cardkit.recordCardCreated(turn.cardId, 1)
+    const { releases, receipts, cards } = holdDriveUploads(session)
+    const [video, archive, report] = ['video.mp4', 'archive.zip', 'report.pdf'].map(name => localFile(name))
+    session.sendOutboundPath(video, 'send marker')
+    await waitUntil(() => releases.length === 1)
+    session.sendOutboundPath(archive, 'send marker')
+    releases[0]!()
+    await waitUntil(() => releases.length === 2)
+    // The second file was already waiting when the first one finished.
+    expect(cards()).toEqual([])
+    releases[1]!()
+    await waitUntil(() => receipts.length === 1)
+    expect(cards()).toEqual([['video.mp4 ready', 'archive.zip ready']])
+    expect(session.currentTurn).toBe(turn)
+
+    session.sendOutboundPath(report, 'send marker')
+    await waitUntil(() => releases.length === 3)
+    const closed = session.closeTurnCard()
+    releases[2]!()
+    await closed
+    expect(cards()).toEqual([['video.mp4 ready', 'archive.zip ready'], ['report.pdf ready']])
+    expect(receipts[0]!.id).not.toBe(receipts[1]!.id)
+    expect(turn.outboundSentPaths).toEqual(new Set([video, archive, report]))
+    expect(session.fileDeliveries.size).toBe(0)
   })
 
   test('keeps one delivery across rotations, deduplicates markers, and waits for final publication', async () => {
@@ -1675,7 +1847,7 @@ describe('Session automatic file delivery', () => {
     }
   })
 
-  test.each(['hard', 'soft'])('%s stop cancels file delivery after the agent finished and its turn was captured', async mode => {
+  test.each([['kill', '已终止'], ['shutdown', 'daemon SIGTERM']])('%s cancels file delivery after the agent finished and its turn was captured', async (how, reason) => {
     const session = new Session('closing-files', 'chat_id') as any
     const turn = turnState('card_closing_files')
     session.currentTurn = turn
@@ -1694,10 +1866,10 @@ describe('Session automatic file delivery', () => {
     const close = session.closeTurnCard()
     await waitUntil(() => finishStarted)
     expect(session.currentTurn).toBeNull()
-    if (mode === 'hard') await session.stop('取消尚未完成的交付', { announce: false })
-    else await session.runCommand('stop', 'ou_user')
+    if (how === 'kill') await session.runCommand('kill', 'ou_user')
+    else await session.stop(reason, { announce: false })
     await close
-    expect(cancelled).toBe(mode === 'hard' ? '取消尚未完成的交付' : '用户停止了任务')
+    expect(cancelled).toBe(reason)
     expect(cardkit.isDisposed(turn.cardId)).toBe(true)
     expect(session.fileDeliveries.size).toBe(0)
   })
@@ -1817,9 +1989,9 @@ describe('generated image delivery', () => {
     } finally { session.stopFooterStatus(turn); await cardkit.dispose(turn.cardId); session.dispose() }
   })
 
-  test('stop cancels a generated image even while its original turn is closing, with no fallback send', async () => {
-    const session = new Session('image-stop', 'chat_id') as any
-    const turn = turnState('card_image_stop')
+  test('kill cancels a generated image even while its original turn is closing, with no fallback send', async () => {
+    const session = new Session('image-kill', 'chat_id') as any
+    const turn = turnState('card_image_kill')
     session.currentTurn = turn
     session.footerUsageSuffix = async () => ''
     cardkit.recordCardCreated(turn.cardId, 1)
@@ -1834,7 +2006,7 @@ describe('generated image delivery', () => {
       const closing = session.closeTurnCard()
       expect(session.currentTurn).toBeNull()
       expect(signal?.aborted).toBe(false)
-      expect(await session.runCommand('stop', 'ou_user')).toBe(true)
+      expect(await session.runCommand('kill', 'ou_user')).toBe(true)
       await closing
       expect(signal?.aborted).toBe(true)
       expect(session.fileDeliveries.size).toBe(0)
@@ -10706,6 +10878,12 @@ describe('Session lifecycle reliability', () => {
     const turn = turnState('card_gone_chat')
     session.currentTurn = turn
     cardkit.recordCardCreated(turn.cardId, 1)
+    const { releases, receipts } = holdDriveUploads(session)
+    const upload = session.createFileDeliveryForTurn()
+    turn.driveDeliveries = [upload]
+    session.fileDeliveries.add(upload)
+    upload.add('/tmp/video.mp4')
+    await waitUntil(() => releases.length === 1)
     // A dissolved group: anything that waited on Feishu output here would never finish.
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ method: String(init?.method ?? 'GET'), path: new URL(String(input)).pathname, body: null })
@@ -10726,6 +10904,9 @@ describe('Session lifecycle reliability', () => {
       expect(session.proc).toBeNull()
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+      expect(upload.snapshot.files[0].status).toBe('failed')
+      expect(receipts).toEqual([])
+      expect(session.fileDeliveries.size).toBe(0)
     } finally { session.dispose() }
   })
 

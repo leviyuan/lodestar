@@ -65,14 +65,17 @@ export interface FileDeliveryRequest extends FileDeliveryContext {
   lookupManagerOpenId?: () => Promise<string>
 }
 
-export interface FileDeliveryHandle {
+export interface ChatAttachmentHandle {
   add(path: string): void
   cancel(reason: string): boolean
-  /** Drain uploads and publish exactly one independent card. Returns delivered local paths. */
+  /** 目前已经发到群里的路径：`stop` 或进程退出的那一轮不等其余文件，先按这些计数。 */
+  readonly sent: readonly string[]
+  /** 等在途的文件都有结果，返回发到群里的本地路径。 */
   finish(): Promise<string[]>
 }
 
-export interface ChatAttachmentHandle extends FileDeliveryHandle {
-  /** 目前已经发到群里的路径：进程退出的那一轮不等其余文件，先按这些计数。 */
-  readonly sent: readonly string[]
+/** 一张云空间交付卡：传完就自己发，`finish` 等它发完；取消的由 `finish` 发。 */
+export interface FileDeliveryHandle extends ChatAttachmentHandle {
+  /** 交付卡已经开始发，后面的文件要另开一批。 */
+  readonly closed: boolean
 }

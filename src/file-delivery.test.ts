@@ -34,6 +34,8 @@ function fixture(overrides: Partial<FileDeliveryDeps> = {}, request: FileDeliver
   return { batch: new FileDeliveryBatch(request, deps), saved, cards, grants, uploads, errors, folderCount: () => folders }
 }
 
+const until = async (done: () => boolean) => { while (!done()) await Bun.sleep(1) }
+
 describe('cloud file delivery receipts', () => {
   test('separate requests for the same path publish both files even while the first is queued', async () => {
     const f = fixture()
@@ -47,7 +49,7 @@ describe('cloud file delivery receipts', () => {
     expect(f.folderCount()).toBe(1)
   })
 
-  test('one turn publishes one independent card and grants management only to its initiator', async () => {
+  test('files requested together share one independent card and grant management only to the initiator', async () => {
     const f = fixture()
     f.batch.add('/tmp/report.pdf')
     f.batch.add('/tmp/video.mp4')
@@ -65,7 +67,7 @@ describe('cloud file delivery receipts', () => {
     expect(() => f.batch.add('/tmp/late.txt')).toThrow('已结束')
   })
 
-  test('waits for admitted uploads before publishing, including a file enqueued during another upload', async () => {
+  test('the card goes out by itself once nothing is uploading, and waits for a file requested during another upload', async () => {
     let release!: () => void
     let started!: () => void
     const entered = new Promise<void>(resolve => { started = resolve })
@@ -78,11 +80,49 @@ describe('cloud file delivery receipts', () => {
     f.batch.add('/tmp/first.pdf')
     await entered
     f.batch.add('/tmp/second.txt')
-    const finish = f.batch.finish()
-    expect(f.cards).toHaveLength(0)
+    expect(f.batch.closed).toBe(false)
     release()
-    expect(await finish).toEqual(['/tmp/first.pdf', '/tmp/second.txt'])
+    // Nobody calls finish(): the turn is still running.
+    await until(() => f.batch.sent.length > 0)
+    expect(f.cards.map(card => card.files.map(file => `${file.name} ${file.status}`))).toEqual([['first.pdf ready', 'second.txt ready']])
+    // Later files belong to the next card; the turn close only collects this result.
+    expect(f.batch.closed).toBe(true)
+    expect(() => f.batch.add('/tmp/third.txt')).toThrow('已结束')
+    expect(await f.batch.finish()).toEqual(['/tmp/first.pdf', '/tmp/second.txt'])
     expect(f.cards).toHaveLength(1)
+  })
+
+  test('a cancelled batch leaves its card to the turn close, which a group that is gone never runs', async () => {
+    let uploading!: () => void
+    const entered = new Promise<void>(resolve => { uploading = resolve })
+    const f = fixture({ uploadFile: (_path, _folder, _save, signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      uploading()
+    }) })
+    f.batch.add('/tmp/video.mp4')
+    await entered
+    expect(f.batch.cancel('群已解散')).toBe(true)
+    await until(() => f.batch.snapshot.files[0].status === 'failed')
+    await Bun.sleep(5)
+    expect(f.cards).toEqual([])
+    expect(await f.batch.finish()).toEqual([])
+    expect(f.cards).toHaveLength(1)
+  })
+
+  test('when neither the card nor the notice gets out, only the turn close sees the error', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown) => { unhandled.push(error) }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const f = fixture({ sendCard: async () => null, reportError: async message => { throw new Error(message) } })
+      f.batch.add('/tmp/report.pdf')
+      await until(() => f.saved.at(-1)?.error !== undefined)
+      await Bun.sleep(5)
+      // An unhandled rejection shuts the daemon down.
+      expect(unhandled).toEqual([])
+      expect(f.batch.sent).toEqual([])
+      expect(await f.batch.finish().catch(error => error.message)).toContain('交付卡发送失败')
+    } finally { process.off('unhandledRejection', onUnhandled) }
   })
 
   test('shows a failed file while delivering independent successful files, retaining an already uploaded token', async () => {
@@ -148,6 +188,8 @@ describe('cloud file delivery receipts', () => {
   test('refuses remote writes when its receipt cannot be persisted', async () => {
     const f = fixture({ persist: () => { throw new Error('disk full') } })
     expect(() => f.batch.add('/tmp/report.pdf')).toThrow('保存文件交付记录失败')
+    // The next file starts over with a receipt of its own.
+    expect(f.batch.closed).toBe(true)
     expect(await f.batch.finish()).toEqual([])
     expect(f.folderCount()).toBe(0)
     expect(f.cards[0].files[0].status).toBe('failed')

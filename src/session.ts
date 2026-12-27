@@ -567,8 +567,8 @@ export class Session {
   private turnCloseInflight = new Set<Promise<void>>()
   private fileDeliveries = new Set<Pick<FileDeliveryHandle, 'cancel'>>()
   private volumeMerge?: Promise<void>
-  /** 取消了未完成的文件上传、还没在群里说过：同一次取消只说一次（`announceFileCancellation`）。 */
-  private fileCancellationNoticeOwed = false
+  /** 正在合并分卷时才有。`stop` 只取消它，Agent 交付的文件照常传完。 */
+  cancelVolumeMerge?: (reason: string) => boolean
   private fileCancellationNotice: Promise<unknown> = Promise.resolve()
   private turnCounter = 0
   /** One-shot: user invoked `stop` during the current turn. Set right
@@ -2516,7 +2516,7 @@ export class Session {
 
   async stop(reason = '已终止', opts: LifecycleProgressOpts = {}): Promise<void> {
     this.modelPanelRefreshEpoch++
-    this.cancelFileDeliveries(reason)
+    if (!opts.keepFiles) this.cancelFileDeliveries(reason)
     await this.runLifecycle('stop', () => this.stopUnlocked(reason, opts))
   }
 
@@ -2531,7 +2531,7 @@ export class Session {
       },
     }
     this.fileDeliveries.add(handle)
-    return { signal: controller.signal, release: () => this.fileDeliveries.delete(handle) }
+    return { signal: controller.signal, cancel: handle.cancel, release: () => this.fileDeliveries.delete(handle) }
   }
 
   /** Keep the chat actor free to accept stop while the host streams a large download. */
@@ -2540,7 +2540,8 @@ export class Session {
       void feishu.sendText(this.chatId, '本群正在合并分卷，请等合并完成或发 stop 取消。')
       return
     }
-    const { signal, release } = this.registerFileOperation()
+    const { signal, cancel, release } = this.registerFileOperation()
+    this.cancelVolumeMerge = cancel
     this.volumeMerge = mergeDeliveryVolumes({
       chatId: this.chatId, projectName: this.sessionName, managerOpenId, createdAt: Date.now(),
     }, messageId, choice, signal).catch(async error => {
@@ -2550,29 +2551,27 @@ export class Session {
     }).catch(error => logError('file delivery: volume merge notice failed', error)).finally(() => {
       release()
       this.volumeMerge = undefined
+      this.cancelVolumeMerge = undefined
     })
   }
 
-  cancelFileDeliveries(reason: string): boolean {
-    let cancelled = false
-    for (const delivery of this.fileDeliveries) cancelled = delivery.cancel(reason) || cancelled
-    if (cancelled) this.fileCancellationNoticeOwed = true
-    return cancelled
+  /** `kill`、重启、停机和群解散才取消还没传完的文件；`stop` 只打断任务，文件照常传完。 */
+  private cancelFileDeliveries(reason: string): void {
+    for (const delivery of this.fileDeliveries) delivery.cancel(reason)
   }
 
-  /** 停止、重启或群解散取消了未完成的文件上传后，在群里说一次「已取消…已上传文件保留」：聊天附件收尾时附上没发出的文件名，
-   * `stop` 在没有进行中 turn 时兜底；同一次取消只说一次（云空间文件另由交付卡列出），但不同轮次的文件一起被取消时，
-   * 后一批的文件名还没说过，照样报出来。 */
-  async announceFileCancellation(unsent: string[] = []): Promise<void> {
-    if (!this.fileCancellationNoticeOwed && !unsent.length) return
-    this.fileCancellationNoticeOwed = false
-    this.fileCancellationNotice = feishu.sendText(this.chatId, `🛑 已取消未完成的文件上传，已上传文件保留${unsent.length ? `（未发出：${unsent.join('、')}）` : ''}`)
+  /** 没有正在执行的 turn 时：还有文件没传完。 */
+  hasUnfinishedFiles(): boolean { return this.fileDeliveries.size > 0 }
+
+  /** 取消了未完成的文件上传后，在群里说哪些没发出；云空间文件另由交付卡列出。 */
+  private async announceFileCancellation(unsent: string[]): Promise<void> {
+    this.fileCancellationNotice = feishu.sendText(this.chatId, `🛑 已取消未完成的文件上传，已上传文件保留（未发出：${unsent.join('、')}）`)
     await this.fileCancellationNotice
   }
 
   private async stopUnlocked(reason = '已终止', opts: LifecycleProgressOpts = {}): Promise<void> {
     this.pausedCodexLogin = null
-    this.cancelFileDeliveries(reason)
+    if (!opts.keepFiles) this.cancelFileDeliveries(reason)
     // 群已解散或机器人已退群：卡片收尾与文字提示发不出去，失败还要等满一分钟恢复窗口，只做本地清理。
     const chatGone = opts.chatGone === true
     const merging = chatGone ? undefined : this.volumeMerge
@@ -2588,8 +2587,8 @@ export class Session {
     try { await this.cancelAgentRuns(reason) }
     catch (error) { cancellationError = error }
     if (!proc) {
-      // 进程退出后还在后台传的文件刚被取消，等它们说完哪些没发出：停机时这里一返回 daemon 就退出。
-      if (!chatGone) {
+      // 还在后台传的文件刚被取消，等它们说完哪些没发出：停机时这里一返回 daemon 就退出。
+      if (!chatGone && !opts.keepFiles) {
         await this.waitForTurnCloses().then(() => this.fileCancellationNotice)
           .catch(e => logError('session: stop file cancellation notice failed', e))
       }
@@ -2615,14 +2614,16 @@ export class Session {
     // race (bug observed 2026-05-15: `kill` immediately followed by
     // `systemctl restart` revived the killed session on boot).
     this.invalidateTurnOpen()
+    let currentClose: Promise<void> | undefined
     if (this.currentTurn && chatGone) this.dropTurnCardLocally()
     else if (this.currentTurn) {
-      void this.closeTurnCard(`🛑 ${reason}`).catch(e => {
+      currentClose = this.closeTurnCard(`🛑 ${reason}`, { filesInBackground: opts.keepFiles }).catch(e => {
         logError('session: stop current main-card close failed', e)
       })
     }
-    // 群已不存在时也不等在途的卡片收尾：它们写不进去，自行结束。
-    const turnClose = chatGone ? Promise.resolve() : this.waitForTurnCloses()
+    // 群已不存在时也不等在途的卡片收尾：它们写不进去，自行结束。文件照常传完时只等这一轮的卡，更早的可能还在等上传。
+    // 停机时这里一返回 daemon 就退出，所以也等取消的文件说完哪些没发出。
+    const turnClose = chatGone || opts.keepFiles ? currentClose : this.waitForTurnCloses().then(() => this.fileCancellationNotice)
       .catch(e => logError('session: stop main-card close failed', e))
     this.beginProcStop(proc)
     this.status = 'stopped'
@@ -3734,11 +3735,12 @@ export class Session {
   /** stop 打断已经开卡的这一轮：卡片以「🛑 打断」收尾，后端停下这一轮。后端还欠这一轮的 result 时才置
    * `userInterrupted`（那条 result 按打断丢弃，不重画已收尾的卡片）；result 已经到了的——卡片还在收尾，或事件
    * 暂存在追加消息的换卡里、随打断作废——不会再有第二条，置上会把下一轮的 result 吞掉，下一张卡永远收不了尾。
-   * 先摘下卡片再打断：后端可能当场给出 result，那时 `currentTurn` 只会是打断之后新开的一轮。 */
+   * 先摘下卡片再打断：后端可能当场给出 result，那时 `currentTurn` 只会是打断之后新开的一轮。
+   * 没有卡片要收就不等：更早的卡可能还在等上传。 */
   interruptTurn(): Promise<void> {
     const finished = this.status === 'idle' || !!this.steeringBoundary?.resultReceived
     this.userInterrupted = !finished
-    const closing = this.closeTurnCard('🛑 打断')
+    const closing = this.currentTurn ? this.closeTurnCard('🛑 打断', { filesInBackground: true }) : Promise.resolve()
     this.interrupt()
     if (finished) this.status = 'idle'
     return closing
@@ -3858,7 +3860,7 @@ export class Session {
         // 防御：群里的 stop 经同群队列排在这条消息之后，冷启动期间到不了这里；直接调用 Session 时
         // 卡片还没落地就被 stop，则卡片以「🛑 打断」收尾、这条消息不再送入，进程照常启动留给下一条
         // 消息。卡片已经收尾，启动失败改发文字说明。
-        await this.closeTurnCard('🛑 打断', { unsubmitted: true })
+        await this.closeTurnCard('🛑 打断', { unsubmitted: true, filesInBackground: true })
         let lastStatus = ''
         const started = await boot(status => { lastStatus = status })
         if (!started) await feishu.sendText(this.chatId, lastStatus.startsWith('❌') ? lastStatus : '❌ 启动失败')
@@ -4089,7 +4091,7 @@ export class Session {
         if (openOwner.userStopped) {
           // 防御：群里的 stop 经同群队列排在这条消息之后，到不了这里；直接调用 Session 时卡片还没
           // 落地就被 stop，则这条消息不再送入，卡片以「🛑 打断」收尾。
-          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
+          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true, filesInBackground: true })
           if (resumedProc) throw new Error('用户已停止，未发送自动续接请求')
           return
         }
@@ -4585,7 +4587,7 @@ export class Session {
         if (openOwner.userStopped) {
           openOwner.bufferedEvents = undefined
           // 卡片还没落地时用户已 stop：后端这一轮已中断（result 按打断丢弃），卡片落地就以「🛑 打断」收尾。
-          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
+          if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true, filesInBackground: true })
           return
         }
         if (!opened || this.currentTurn !== opened) {
@@ -4823,7 +4825,7 @@ export class Session {
           if (openOwner.userStopped) {
             // 卡片还没落地时用户已 stop：后端这一轮已中断（result 按打断丢弃），等待表情已由 stop
             // 撤掉，卡片落地就以「🛑 打断」收尾。
-            if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
+            if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true, filesInBackground: true })
             return
           }
           if (!opened || this.currentTurn !== opened) {
@@ -5443,7 +5445,7 @@ export class Session {
           const crashText = [
             `⚠️ ${backend} 异常退出 (${exitDetail})${exitReason}。`,
             undelivered ? `有 ${undelivered} 条消息还没送给 Agent，请重发。` : '',
-            this.fileDeliveries.size ? '还没传完的文件会继续传，发 stop 可取消。' : '',
+            this.hasUnfinishedFiles() ? '还没传完的文件会继续传。' : '',
             continues ? '直接发消息会接着原来的对话继续，要重新开始请发 hi。' : '发消息会开始新对话。',
           ].join('')
           const crashMsgId = await feishu.sendText(this.chatId,
@@ -5853,7 +5855,7 @@ export class Session {
       const opened = await this.openTurnCard(openOwner, userOpenId, 'user_message')
       if (openOwner.userStopped) {
         // 卡片还没落地时用户已 stop：这批消息不再送入（等待表情已由 stop 撤掉），卡片以「🛑 打断」收尾。
-        if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true })
+        if (opened && this.currentTurn === opened) await this.closeTurnCard('🛑 打断', { unsubmitted: true, filesInBackground: true })
         this.status = 'idle'
         return
       }
@@ -7344,7 +7346,7 @@ export class Session {
       if (stats.size <= feishu.MAX_UPLOAD_BYTES) {
         // 📎 counts delivered files, as for Drive files and generated images: only an
         // attachment that reached the chat; uploadAndSend reports its own failures.
-        // The turn close waits for these uploads; stop/kill/restart/disband cancel them.
+        // The turn close waits for these uploads; stop lets them finish, kill/restart/disband cancel them.
         if (!turn) {
           void feishu.uploadAndSend(this.chatId, p)
           return
@@ -7357,11 +7359,13 @@ export class Session {
         return
       }
       if (!turn) throw new Error('当前没有可关联的交付轮次')
-      if (!turn.fileDelivery) {
-        turn.fileDelivery = this.createFileDeliveryForTurn(turn)
-        this.fileDeliveries.add(turn.fileDelivery)
+      let delivery = turn.driveDeliveries?.at(-1)
+      if (!delivery || delivery.closed) {
+        delivery = this.createFileDeliveryForTurn(turn)
+        ;(turn.driveDeliveries ??= []).push(delivery)
+        this.fileDeliveries.add(delivery)
       }
-      turn.fileDelivery.add(p)
+      delivery.add(p)
     } catch (error) {
       logError('session: file delivery rejected', error)
       void feishu.sendText(this.chatId, `❌ 文件交付失败：${messageOf(error)}`)
@@ -7377,7 +7381,7 @@ export class Session {
       managerOpenId: turn.userOpenId || this.lastUserOpenId,
       lookupManagerOpenId: () => this.lastMessageSender(),
       projectName: this.sessionName,
-      createdAt: turn.startedAt,
+      createdAt: Date.now(),
     })
   }
 
@@ -7574,7 +7578,7 @@ export class Session {
     sessionTools.finishTurnTaskList(this, turn.provider)
     this.stopFooterStatus(turn)
     if (turn.agentNoticeTimer) clearTimeout(turn.agentNoticeTimer)
-    if (turn.fileDelivery) this.fileDeliveries.delete(turn.fileDelivery)
+    for (const delivery of turn.driveDeliveries ?? []) this.fileDeliveries.delete(delivery)
     void cardkit.dispose(turn.cardId).catch(error => logError('session: gone chat card dispose failed', error))
   }
 
@@ -7593,7 +7597,7 @@ export class Session {
     if (this.steeringBoundary?.turn === turn) this.steeringBoundary.start()
     // A terminal label (including a queued-input handoff or Agent error) only
     // describes the conversation card. Admitted uploads keep their turn owner
-    // and finish below; stop/restart cancel them through the session registry.
+    // and finish below; kill/restart cancel them through the session registry.
     if (!suffix && turn.cardRotationFailed) this.maybeMidTurnRotate()
     sessionAsk.dropOpenRequests(this)
     this.currentTurn = null
@@ -7630,7 +7634,7 @@ export class Session {
     if (opts.filesInBackground) {
       turn.filesInBackground = true
       turn.releaseImageWait?.()
-      // 登记进来，停止、重启和停机取消后仍会等它说完哪些没发出。
+      // 登记进来，kill、重启和停机取消后仍会等它说完哪些没发出。
       this.trackTurnClose(this.finishTurnFiles(turn))
     }
     const close = this.finishTurnCardClose(snapshot, suffix, opts)
@@ -7662,14 +7666,14 @@ export class Session {
         this.fileDeliveries.delete(turn.chatAttachments)
       }
     }
-    if (turn.fileDelivery) {
+    for (const delivery of turn.driveDeliveries ?? []) {
       try {
-        for (const path of await turn.fileDelivery.finish()) turn.outboundSentPaths.add(path)
+        for (const path of await delivery.finish()) turn.outboundSentPaths.add(path)
       } catch (error) {
         logError('session: file delivery close failed', error)
         await feishu.sendTextRaw(this.chatId, `❌ 文件交付收尾失败：${messageOf(error)}`)
       } finally {
-        this.fileDeliveries.delete(turn.fileDelivery)
+        this.fileDeliveries.delete(delivery)
       }
     }
   }
@@ -7702,7 +7706,9 @@ export class Session {
       await turn.rotating
     }
     if (turn.filesInBackground) {
-      for (const path of turn.chatAttachments?.sent ?? []) turn.outboundSentPaths.add(path)
+      for (const delivery of [turn.chatAttachments, ...turn.driveDeliveries ?? []]) {
+        for (const path of delivery?.sent ?? []) turn.outboundSentPaths.add(path)
+      }
     } else await this.finishTurnFiles(turn)
     this.stopFooterStatus(turn)
     const elapsed = (Date.now() - turn.startedAt) / 1000

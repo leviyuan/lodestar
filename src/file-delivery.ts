@@ -12,8 +12,10 @@ export interface FileDeliveryDeps {
   reportError(message: string): Promise<void>
 }
 
+/** 一张云空间交付卡、一份回执。手上的文件都有结果就发卡，不等这一轮结束；之后再来的文件由 Session 另开一批。 */
 export class FileDeliveryBatch implements FileDeliveryHandle {
   readonly snapshot: FileDeliverySnapshot
+  sent: readonly string[] = []
   private queue: Promise<void> = Promise.resolve()
   private readonly managerOpenId: string
   private readonly lookupManagerOpenId?: () => Promise<string>
@@ -32,6 +34,8 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
     this.snapshot = { ...receiptContext, version: 1, id: randomUUID(), folderAccessReady: false, files: [] }
   }
 
+  get closed(): boolean { return this.finishPromise !== undefined }
+
   add(path: string): void {
     if (this.finishPromise) throw new Error('本次文件交付已结束')
     this.abort.signal.throwIfAborted()
@@ -41,6 +45,7 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
     try { this.save() } catch (error) {
       entry.status = 'failed'
       entry.error = error instanceof Error ? error.message : String(error)
+      this.publishWhenSettled()
       throw error
     }
     this.queue = this.queue.then(async () => {
@@ -86,6 +91,7 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
           catch (noticeError) { this.snapshot.error = `错误提示发送失败：${String(noticeError)}` }
         }
       }
+      this.publishWhenSettled()
     })
   }
 
@@ -95,10 +101,19 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
   }
 
   cancel(reason: string): boolean {
-    if (this.abort.signal.aborted || !this.snapshot.files.some(file => file.status === 'pending')) return false
+    if (this.abort.signal.aborted || !this.uploading()) return false
     this.snapshot.error = `未完成的文件上传已取消：${reason}`
     this.abort.abort(new DOMException(reason, 'AbortError'))
     return true
+  }
+
+  private uploading(): boolean { return this.snapshot.files.some(file => file.status === 'pending') }
+
+  /** 取消的批次留给收尾发卡：群已解散时不收尾，也就不往里发。 */
+  private publishWhenSettled(): void {
+    if (this.abort.signal.aborted || this.uploading()) return
+    // 失败由收尾时的 finish() 报告；这里不接住就成了未处理的拒绝，daemon 会因此退出。
+    this.finish().catch(() => {})
   }
 
   private save(): void {
@@ -145,7 +160,7 @@ export class FileDeliveryBatch implements FileDeliveryHandle {
     }
     this.snapshot.messageId = messageId
     try { this.save() } catch (error) { await this.deps.reportError(`❌ 交付卡已发送，但${String(error)}`) }
-    return this.snapshot.files.filter(file => file.status === 'ready').map(file => file.path)
+    return this.sent = this.snapshot.files.filter(file => file.status === 'ready').map(file => file.path)
   }
 }
 
@@ -159,7 +174,7 @@ export interface ChatAttachmentDeps {
 
 /**
  * 一轮里不超过 30 MB 的聊天附件，与云空间交付一样归本轮管理：各文件各自上传（大的在 `uploadAndSend` 里排队），收尾（`finish`）等在途的上传与发送落定，
- * 只返回实际发到群里的路径（footer 的 📎 只计这些）；停止、重启和群解散经会话交付集合 `cancel`，取消信号一路传进上传、
+ * 只返回实际发到群里的路径（footer 的 📎 只计这些）；`kill`、重启和群解散经会话交付集合 `cancel`，取消信号一路传进上传、
  * 重试等待与发送环节，已发出的不撤回。上传自身的超时与重试窗口照旧，收尾不另设上限。
  */
 export class ChatAttachmentBatch implements ChatAttachmentHandle {

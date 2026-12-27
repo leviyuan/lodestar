@@ -27,7 +27,7 @@
 ## 停止与打断
 
 - `stop` 落在开卡窗口同样生效：不经同群消息队列开卡的入口——init 开的排队批次与 SDK 恢复轮、⏰ 唤醒/DSH「继续执行」、上一轮收尾后为排队消息开卡（`drainMidTurnAndOpen`）——卡片还没落地（`openTurnCard` 在途、`currentTurn` 为空）时，`stopOpeningTurn` 只给开卡 owner 记 `userStopped`，不回「当前没有正在执行的 turn」；开卡方落地后以「🛑 打断」收尾、不再提交输入，后端已经开始的轮次同时中断并按打断丢弃其 result，这一轮的 result 已到达时视为没有可停的。冷启动与空闲直开的消息在同群 `chatActor` 里串行处理（`handleMessage` 等 `onUserMessage` 结束），冷启动期间群里发的 stop 一定排在消息送入之后、按正常打断处理；这两个入口里的同类检查（冷启动仍把进程启动完、启动返回后发现本轮已收尾就不提交输入并清掉 `userInterrupted`）只是直接调用 Session 时的防御。这两个入口（及 `drainMidTurnAndOpen`）在卡片落地后 `sendClaimedUserText` 抛错时，卡片以「❌ … 接收消息失败」收尾并另发原因，不留等不到 result 的 `currentTurn`。恢复轮/⏰ 轮开卡失败后无卡续写（`bgResumeCardless`）时后端这一轮仍在跑，同样算正在执行的 turn：新消息排队、等它的 result 再开卡，`cm` 拒绝，`stop`（`stopCardlessTurn`）打断它并另发文字说明，孤儿缓冲随打断作废。
-- `stop` 先取消文件交付与额度等待，再同时打断主任务和取消委派任务，不等委派退出才打断；委派没能确认停止时另发一句提示。`kill`、`restart` 要换掉进程，仍先等委派任务退出。
+- `stop` 不取消 Agent 已经交付的文件：这一轮的卡马上收尾，没传完的在后台传完，见 `feishu.md`。它先取消正在进行的合并分卷和额度等待，再同时打断主任务和取消委派任务，不等委派退出才打断；委派没能确认停止时另发一句提示。`kill`、`restart` 要换掉进程，仍先等委派任务退出。
 - 打断已经开卡的一轮统一走 `Session.interruptTurn()`：先收卡、再打断（后端可能当场给出 result）。后端还欠这一轮 result 时才置 `userInterrupted`；result 已经到了的（卡片还在收尾，或暂存在追加消息的换卡里）不置，否则它会吞掉下一轮的 result，之后的卡片都收不了尾。
 - 提问与权限审批只属于发出它的那一轮：`closeTurnCard` 摘下 `currentTurn` 之前经 `sessionAsk.dropOpenRequests` 收掉还没回答的（卡片写「本轮已结束」），之后的群消息不再被当成回答。
 

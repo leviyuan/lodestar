@@ -436,7 +436,7 @@ function deliverGeneratedImage(s: Session, turn: TurnState, meta: TurnState['too
       }
     }
     signal.throwIfAborted()
-    // 进程退出的那一轮卡片已经收尾，图片单独发。
+    // `stop` 或进程退出的那一轮卡片已经收尾，图片单独发。
     if (imageKey && !turn.filesInBackground) {
       let landed = false
       try {

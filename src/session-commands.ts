@@ -76,8 +76,8 @@ async function restartWithStatus(
   }
 }
 
-/** `stop`：打断正在执行的这一轮，并撤掉排在它后面的消息；进程保留。 */
-async function stopCurrentTurn(s: Session, cancelledFiles: boolean): Promise<void> {
+/** `stop`：打断正在执行的这一轮，并撤掉排在它后面的消息；进程保留，已经交付的文件照常传完。 */
+async function stopCurrentTurn(s: Session, mergeStopped: boolean): Promise<void> {
   // Soft barge-out: interrupt the current turn (if any) AND drop
   // the pending-message count so a stack of type-ahead doesn't
   // refire after the interrupt. Subprocess stays alive. Note: the
@@ -97,17 +97,13 @@ async function stopCurrentTurn(s: Session, cancelledFiles: boolean): Promise<voi
   const stoppedCardless = !stoppedOpening && s.stopCardlessTurn()
   const sdkQueued = s.pendingUserMessageCount > 0
   if (!stoppedOpening && !stoppedCardless && !s.currentTurn && !sdkQueued && s.pendingMidTurnMsgs.length === 0) {
-    if (cancelledFiles) {
-      await s.closeTurnCard('🛑 已取消未完成的文件上传')
-      // 聊天附件收尾时已经说过（附没发出的文件名）就不再重复；只有云空间文件时由这里说。
-      await s.announceFileCancellation()
-      return
-    }
-    const statusCard = await s.openStatusCard('stop', '⚪ 当前没有正在执行的 turn', 'grey')
+    if (mergeStopped) return
+    const files = s.hasUnfinishedFiles() ? '，没传完的文件会继续传，发 kill 可取消' : ''
+    const statusCard = await s.openStatusCard('stop', `⚪ 当前没有正在执行的 turn${files}`, 'grey')
     if (statusCard) {
-      await s.closeStatusCard(statusCard, '⚪ 无正在执行的 turn')
+      await s.closeStatusCard(statusCard, `⚪ 无正在执行的 turn${files}`)
     } else {
-      await feishu.sendText(s.chatId, '⚪ 当前没有正在执行的 turn')
+      await feishu.sendText(s.chatId, `⚪ 当前没有正在执行的 turn${files}`)
     }
     return
   }
@@ -352,11 +348,12 @@ export async function runCommand(
       await s.showConsole()
       return true
     case 'stop': {
-      const cancelledFiles = s.cancelFileDeliveries('用户停止了任务')
+      const mergeStopped = s.cancelVolumeMerge?.('用户停止了合并') ?? false
+      if (mergeStopped) void feishu.sendText(s.chatId, '🛑 已停止合并分卷，原分卷保留')
       if (s.proc?.turnRetry?.reason === 'quota') {
         const card = await s.openStatusCard('stop', '🛑 停止额度等待')
         try {
-          await s.stop('已取消额度恢复', { announce: !card, onStatus: value => s.setStatusCard(card, value) })
+          await s.stop('已取消额度恢复', { announce: !card, keepFiles: true, onStatus: value => s.setStatusCard(card, value) })
           await s.closeStatusCard(card, '🛑 已取消额度恢复')
         } catch (error) {
           await s.closeStatusCard(card, `❌ ${messageOf(error)}`)
@@ -369,7 +366,7 @@ export async function runCommand(
       }
       // 先打断主任务，不等委派任务：它们要逐个确认进程退出，可能好几秒，也可能失败，都不能让主任务接着跑。
       const [stopped, delegated] = await Promise.allSettled([
-        stopCurrentTurn(s, cancelledFiles),
+        stopCurrentTurn(s, mergeStopped),
         s.cancelAgentRuns('stop command'),
       ])
       if (delegated.status === 'rejected') {

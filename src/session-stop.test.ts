@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { addedReactions, resetFeishuMock, sentCards, sentRawTexts, sentTexts } from './feishu-test-mock'
 
@@ -294,6 +297,49 @@ describe('stop when the turn has already ended', () => {
     proc.finish('interrupted')
     expect(session.userInterrupted).toBe(false)
     expect(sentRawTexts.join('\n')).not.toContain('interrupted')
+  })
+})
+
+describe('stop with a file still uploading', () => {
+  test('a timed wake-up that delivered a file before its card landed: the file goes on, the chat is free at once', async () => {
+    const { session, proc, native, begin, say } = wiredClaude()
+    const dir = mkdtempSync(join(tmpdir(), 'lodestar-stop-file-'))
+    const file = join(dir, 'report.pdf')
+    writeFileSync(file, 'report')
+    let signal: AbortSignal | undefined
+    let finish: (sent: boolean) => void = () => {}
+    const upload = spyOn(feishu, 'uploadAndSend').mockImplementation((_chatId: string, _path: string, abort?: AbortSignal) => {
+      signal = abort
+      return new Promise<boolean>(resolve => { finish = resolve })
+    })
+    const card = holdNextCard()
+    try {
+      native({ type: 'command_lifecycle', command_uuid: 'wake-1', state: 'started', wakeup_source: 'schedule_wakeup' })
+      begin()
+      say(`报告好了。\n[[send: ${file}]]`)
+      await until(card.held)
+      // This backend takes a moment to answer the interrupt, so the text still reaches the card.
+      proc.query.interrupt = async () => ({ still_queued: [] })
+      await session.runCommand('stop', 'ou_user', 'om_stop')
+      card.release()
+      await until(() => signal !== undefined)
+      // The upload may take half an hour: neither the stopped card nor the next message waits for it.
+      await until(() => !session.openingTurn && session.currentTurn === null)
+      await until(() => writes.some(write => write.includes('🛑 打断')))
+      native({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} })
+      await session.onUserMessage('改用新的需求', [], 'ou_user', 'om_2')
+      expect(proc.input.size).toBe(1)
+      expect(signal!.aborted).toBe(false)
+      expect(session.fileDeliveries.size).toBe(1)
+      finish(true)
+      await until(() => session.fileDeliveries.size === 0)
+      expect(sentTexts.filter(text => text.includes('已取消'))).toEqual([])
+    } finally {
+      finish(true)
+      upload.mockRestore()
+      card.restore()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
