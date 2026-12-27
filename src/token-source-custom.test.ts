@@ -83,6 +83,7 @@ api_key="test-key"
       assert.ok(config.token_sources[id].custom_models.includes(custom), id)
       assert.ok(entry.efforts.length > 0, id + ' 补录后必须能选择 effort')
       assert.ok(entry.efforts.includes(entry.defaultEffort), id)
+      assert.ok(!entry.efforts.includes('persistent'), id + ' 补录的模型不能选持续模式')
       assert.equal(entry.unavailableReason, undefined, id)
       assert.ok(source.resolveSpawnModel(custom), id + ' 补录后必须能解析启动模型')
       await assert.rejects(editTokenSourceModels(id, custom, 'remove'))

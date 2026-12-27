@@ -169,6 +169,13 @@ test('Codex model discovery reads every page, retries the same account and expos
       assert.deepEqual(calls.filter(call => call.method === 'model/list').map(call => call.params.cursor), [null, 'second', 'third'])
       assert.equal(count('account/read'), 1); assertClosed()
 
+      reset({ response: { data: [{ ...model, id: 'gpt-6.3-astra', displayName: 'GPT-6.3-Astra', defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: ['low', 'ultra', 'persistent', 'unheard-of'].map(reasoningEffort => ({ reasoningEffort })) }], nextCursor: null } })
+      assert.deepEqual(await fetchCodexModels('named-account'), [
+        { model: 'gpt-6.3-astra', display: 'GPT-6.3-Astra', efforts: ['low', 'ultra', 'persistent'], defaultEffort: 'low' },
+      ])
+      assertClosed()
+
       for (const nextCursor of [undefined, 42, {}, []]) {
         reset({ pages: {
           first: { data: [model], nextCursor: 'second' },

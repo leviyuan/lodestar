@@ -9,6 +9,9 @@
 - Codex 的 `Selected model is at capacity` 按用户要求持续退避重试（5s 起、60s 封顶），保留当前任务和模型，直到成功或用户停止。响应流断开、建连失败、原生重试耗尽（`responseStreamDisconnected`、`httpConnectionFailed`、`responseStreamConnectionFailed`、`responseTooManyFailedAttempts`，HTTP 状态缺省/null 或 408/500/502/503/504）、`serverOverloaded` 和明确的请求/路由查询超时，每个任务共用最多 10 次自动重试，间隔 5s/10s/20s/40s，之后每次 60s，预算不因错误类型交替或穿插容量错误而重置；耗尽保留原始错误。`other`/无类型只匹配已确认的原生断流、建连、超时及临时 HTTP 错误文案，远程压缩前缀沿用同一分类；`workspace routing discovery failed` 必须在同一回合先有原生重试事件明确报告路由查询超时，不能借用其他回合或子线程的原因。等待状态按满载/连接中断/压缩连接中断/服务暂时异常显示。仅在 `turn/completed` 确认失败或 `turn/start` 明确拒绝后重试，已接受的输入通过原 thread 续跑，不重放原任务；控制请求超时等结果未知、明确鉴权/额度/参数错误、活动回合不可追加、未知类型及无临时故障依据的内部错误仍正常结算。
 - 终态错误与同回合通知文案完全相同时保留其遗漏的错误类型和详情，永久诊断优先于重试分类；不同错误不合并。手动 `cm` 没有未完成用户任务可续跑，失败直接报告，不得启动旧任务；活动任务与退避等待期间拒绝手动压缩。
 - Codex 上游换模型：原生 `model/rerouted`（只认主线程，每个原生回合至多一次）转成 `model_rerouted` 事件，经 `CodexAccountProcess` 转发。Session 把本轮 `TurnState.model` 改为实际回答的模型，另发提醒卡（`cards/model-reroute.ts`，发送失败改发文字）；同一进程、同一账号、同一对模型只提醒一次，之后看页脚。`lastModel` 不改：会话设置没有变，账号额度也按它记账。原生按名字逐字比较上游回报的模型：只差日期后缀的快照名（中转站常见）不算换模型；API 来源换了模型时原生仍写 `highRiskCyberActivity`，不能说成账号被标记。委派运行只在进度里写一条。
+- 持续模式（档位 `persistent`，常量 `PERSISTENT_EFFORT`）和 `ultra` 是同一设置的两档。一轮里可以多次交出 `final_answer`，中间用原生 `clock.sleep` 休眠（app-server 的 `sleep` item，`durationMs` 最长 12 小时，不耗 token），`turn/steer` 立即叫醒，`turn/completed` 只在最后来一次；请求里发的是 `reasoning.effort: "disabled"` 加一段原生说明，换回别的档位时原生会告诉模型这段说明作废（实测 0.180.0）。
+  - 只给主会话，且只认订阅目录：中转站（站点声明了也不给）、补录模型和委派身份目录都滤掉它，委派的默认档位是它时记为 `null`。自动选号按普通档位处理，不套用 Ultra 的门槛。
+  - 主线程 `sleep` 的开始与结束转成 `sleep_started` / `sleep_ended`（经 `CodexAccountProcess` 转发），Session 记在 `TurnState.sleeping`；醒来之前页脚一直是 `cards.sleepStatus`（写几点继续），补写正文和换卡都不能盖掉它，否则看着像卡住。子 Agent 线程的休眠不显示。
 
 ## 账号
 

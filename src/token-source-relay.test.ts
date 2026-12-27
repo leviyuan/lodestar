@@ -40,6 +40,22 @@ describe('generic relay token sources', () => {
     expect(dsh.spawnEnv({ OPENAI_API_KEY: 'old' }, 'model-a').OPENAI_API_KEY).toBeUndefined()
   })
 
+  test('a Codex view never offers persistent mode, not even when the site declares it', async () => {
+    globalThis.fetch = (async () => Response.json({ data: [
+      { id: 'declared', reasoning: { supported_efforts: ['high', 'ultra', 'persistent'], default_effort: 'persistent' } },
+      { id: 'silent' },
+    ] })) as unknown as typeof fetch
+    const source = buildRelayTokenSource('site-persistent', {
+      api_key: 'relay-key', base_url: `https://${crypto.randomUUID()}.test/v1`, protocol: 'openai', custom_models: 'added-by-hand',
+    }, 'codex')
+    await source.refreshModels()
+    expect(source.models.map(({ model, efforts, defaultEffort }) => [model, efforts, defaultEffort])).toEqual([
+      ['declared', ['high', 'ultra'], 'high'],
+      ['silent', ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'medium'],
+      ['added-by-hand', ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'medium'],
+    ])
+  })
+
   test('a DSH view shows the native names and efforts and starts DSH again only when the site lists another model', async () => {
     const starts: string[] = []
     const query = async (opts: { env: Record<string, string | undefined> }) => {

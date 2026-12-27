@@ -33,7 +33,7 @@ import {
 } from './codex-compaction'
 import { usageFromTokenUsagePayload } from './codex-usage'
 import { shellCommandDescription } from './cards/shell-command'
-import type { AgentReasoningEffort, AgentTurnRetry } from './agent-process'
+import { PERSISTENT_EFFORT, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
 import { diagnosticIdLabel } from './session-util'
 import {
   validateConversationLaunch,
@@ -201,12 +201,12 @@ export function codexAppServerSpawnOptions(
 
 // gpt-5.6 起服务端新增 max(单 agent 最深推理)与 ultra(多 agent 并行编排,默认 4 agent);
 // per-model 实际支持集以 model/list 下发为准,这里只做全集枚举。
-export type CodexReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
+export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', PERSISTENT_EFFORT] as const
+export type CodexReasoningEffort = typeof CODEX_REASONING_EFFORTS[number]
 export interface CodexReasoningEffortOption {
   reasoningEffort: CodexReasoningEffort
   description: string
 }
-export const CODEX_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
 export const CODEX_EFFORT: CodexReasoningEffort = 'xhigh'
 
 export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
@@ -984,11 +984,15 @@ export class CodexProcess extends EventEmitter {
       this.inputConsumptionOpen = false
       this.emit('input_batch_end', { itemId: item.id })
     }
+    if (item.type === 'sleep') {
+      this.emit('sleep_started', { id: item.id, durationMs: item.durationMs > 0 ? Number(item.durationMs) : null })
+      return
+    }
     // 多 agent 编排 item 不走通用 tool_use 映射,先喂给 collab 状态机。
     if (this.feedCollabItem(item, 'started')) return
     const mapped = mapStartedItem(item, this.opts.workDir)
     if (!mapped) {
-      if (!['reasoning', 'agentMessage', 'sleep'].includes(item.type)) logUnhandledAppServerEvent('ITEM_STARTED_UNMAPPED')
+      if (!['reasoning', 'agentMessage'].includes(item.type)) logUnhandledAppServerEvent('ITEM_STARTED_UNMAPPED')
       return
     }
     this.emit('tool_use', { id: item.id, name: mapped.name, input: mapped.input })
@@ -1033,10 +1037,14 @@ export class CodexProcess extends EventEmitter {
       this.emit('assistant_block_stop', { index: item.id, parentToolUseId: null })
       return
     }
+    if (item.type === 'sleep') {
+      this.emit('sleep_ended', { id: item.id })
+      return
+    }
     if (this.feedCollabItem(item, 'completed')) return
     const mapped = mapCompletedItem(item, this.opts.workDir, this.sessionId ?? undefined)
     if (!mapped) {
-      if (!['reasoning', 'sleep'].includes(item.type)) logUnhandledAppServerEvent('ITEM_COMPLETED_UNMAPPED')
+      if (item.type !== 'reasoning') logUnhandledAppServerEvent('ITEM_COMPLETED_UNMAPPED')
       return
     }
     this.emit('tool_result', {

@@ -1,5 +1,5 @@
 import type { RelayConfig } from './config'
-import { CLAUDE_REASONING_EFFORTS, type AgentReasoningEffort } from './agent-process'
+import { CLAUDE_REASONING_EFFORTS, PERSISTENT_EFFORT, type AgentReasoningEffort } from './agent-process'
 import { CODEX_REASONING_EFFORTS } from './codex-process'
 import { isDshReasoningEffort } from './agent-process'
 import { fetchRelayModels, relayApiRoot, type RelayModelRecord, type RelayProtocol } from './relay-api'
@@ -44,7 +44,7 @@ function list(raw: string | undefined): string[] {
 
 function effortSet(agent: RelayAgent): AgentReasoningEffort[] {
   if (agent === 'claude') return [...CLAUDE_REASONING_EFFORTS]
-  if (agent === 'codex') return [...CODEX_REASONING_EFFORTS]
+  if (agent === 'codex') return CODEX_REASONING_EFFORTS.filter(effort => effort !== PERSISTENT_EFFORT)
   return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as AgentReasoningEffort[]
 }
 

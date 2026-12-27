@@ -14,6 +14,7 @@ import { homedir } from 'node:os'
 import { logError } from './log'
 import type { ClaudeSpawnOpts } from './claude-agent-process'
 import { observeCodexAccountEmail } from './codex-account-info'
+import { isCodexReasoningEffort } from './codex-process'
 import { codexAccounts } from './codex-accounts'
 
 const TIMEOUT_MS = 10_000
@@ -23,13 +24,6 @@ function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
     const t = setTimeout(() => reject(new Error(`timeout ${ms}ms`)), ms)
     p.then(v => { clearTimeout(t); resolve(v) }, e => { clearTimeout(t); reject(e) })
   })
-}
-
-const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-function codexEffort(e: unknown): AgentReasoningEffort | null {
-  return typeof e === 'string' && (CODEX_EFFORTS as string[]).includes(e)
-    ? e as AgentReasoningEffort
-    : null
 }
 
 export const CLAUDE_EFFORTS: AgentReasoningEffort[] = ['max', 'xhigh', 'high', 'medium', 'low']
@@ -103,10 +97,10 @@ export async function fetchCodexModels(accountId = 'default'): Promise<TokenSour
       for (const m of res.data) {
         if (!m || m.hidden || !m.id) continue
         const efforts = (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
-          .map((e: any) => codexEffort(e?.reasoningEffort))
-          .filter((e: AgentReasoningEffort | null): e is AgentReasoningEffort => e !== null)
+          .map((e: any) => e?.reasoningEffort)
+          .filter(isCodexReasoningEffort)
         if (!efforts.length) continue
-        const defaultEffort = codexEffort(m.defaultReasoningEffort) ?? efforts[0]
+        const defaultEffort = isCodexReasoningEffort(m.defaultReasoningEffort) ? m.defaultReasoningEffort : efforts[0]
         out.push({
           model: String(m.id),
           display: typeof m.displayName === 'string' && m.displayName ? String(m.displayName) : String(m.id),

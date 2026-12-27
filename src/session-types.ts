@@ -170,6 +170,8 @@ export interface TurnState {
   footerStatusHandle: ReturnType<typeof setInterval> | null
   footerStatusStartedAt: number
   footerStatusLabel: string | null
+  /** Codex 主 Agent 正在休眠；醒来之前页脚一直显示 `status`。 */
+  sleeping?: { id: string; status: string }
   /** Coalesce clock ticks across phase changes while a write is pending. */
   footerStatusWriteCardId?: string
   /** Latest phase/clock snapshot to render when the current write finishes. */

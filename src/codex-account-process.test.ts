@@ -75,6 +75,16 @@ describe('Codex account process ownership and recovery', () => {
     expect(seen).toEqual([notice])
   })
 
+  test('resting and waking reach the host through the account wrapper', async () => {
+    const h = harness()
+    await h.proc.initializationPromise()
+    const seen: unknown[] = []
+    for (const name of ['sleep_started', 'sleep_ended']) h.proc.on(name, event => seen.push([name, event]))
+    h.children[0]!.emit('sleep_started', { id: 'rest', durationMs: 60_000 })
+    h.children[0]!.emit('sleep_ended', { id: 'rest' })
+    expect(seen).toEqual([['sleep_started', { id: 'rest', durationMs: 60_000 }], ['sleep_ended', { id: 'rest' }]])
+  })
+
   test('an idle wrapper can only release its own native child for login', async () => {
     const h = harness()
     expect(h.proc.canReleaseForLogin('a')).toBe(false)

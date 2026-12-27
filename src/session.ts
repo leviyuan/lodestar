@@ -4983,6 +4983,16 @@ export class Session {
     on('thinking_progress', () => {
       if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
     })
+    on('sleep_started', ({ id, durationMs }) => {
+      if (!this.currentTurn) return
+      this.currentTurn.sleeping = { id, status: cards.sleepStatus(durationMs) }
+      this.startThinkingFooter(this.currentTurn)
+    })
+    on('sleep_ended', ({ id }) => {
+      if (this.currentTurn?.sleeping?.id !== id) return
+      this.currentTurn.sleeping = undefined
+      this.startThinkingFooter(this.currentTurn)
+    })
     on('token_usage', ({ totalUsage }: TokenUsageUpdated) => {
       this.persistResumableSessionId()
       if (totalUsage) {
@@ -7383,6 +7393,8 @@ export class Session {
   private startFooterStatus(turn: TurnState, status: string): void {
     // 续卡失败时暂停定时刷新；后续真实内容触发重试，成功后恢复。
     if (turn.cardRotationFailed) return
+    // 休眠期间补写正文、换卡都会重设页脚，仍要显示休眠，否则看着像卡住了。
+    if (turn.sleeping) status = turn.sleeping.status
     const retry = turn.provider === 'codex' ? this.proc?.turnRetry : null
     if (retry) {
       const reason = retry.reason === 'stream_disconnected' ? '连接中断'

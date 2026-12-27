@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { AgentProvider, AgentReasoningEffort } from './agent-process'
+import { PERSISTENT_EFFORT, type AgentProvider, type AgentReasoningEffort } from './agent-process'
 import { listTokenSources, type TokenSource, type TokenSourceModel } from './token-source'
 
 export type AgentIdentityStatus =
@@ -130,6 +130,8 @@ function collectSource(
 function materializeIdentity(source: TokenSource, model: TokenSourceModel, catalogState: string): AgentIdentity {
   let status: AgentIdentityStatus = 'ready'
   let reason: string | undefined
+  // 持续模式不会很快交回结果，委派的调用方却在等它结束。
+  const efforts = model.efforts.filter(effort => effort !== PERSISTENT_EFFORT)
   if (!source.enabled) {
     status = 'source_disabled'
     reason = '所属 Token Source 未启用'
@@ -139,7 +141,7 @@ function materializeIdentity(source: TokenSource, model: TokenSourceModel, catal
   } else if (catalogState === 'failed') {
     status = 'catalog_failed'
     reason = source.modelCatalogState?.error ?? '模型目录刷新失败'
-  } else if (model.unavailableReason || !model.efforts.length) {
+  } else if (model.unavailableReason || !efforts.length) {
     status = 'model_unavailable'
     reason = model.unavailableReason ?? 'effort MISS：上游未声明该后端支持的推理档位'
   }
@@ -151,8 +153,8 @@ function materializeIdentity(source: TokenSource, model: TokenSourceModel, catal
     provider: source.agent,
     model: model.model,
     modelDisplay: model.display,
-    defaultEffort: model.defaultEffort,
-    supportedEfforts: [...model.efforts],
+    defaultEffort: model.defaultEffort === PERSISTENT_EFFORT ? null : model.defaultEffort,
+    supportedEfforts: efforts,
     sourceDefault: comparableModel(source.defaultModel) === comparableModel(model.model),
     status,
     ...(reason ? { reason } : {}),

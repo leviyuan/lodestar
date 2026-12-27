@@ -126,6 +126,24 @@ test('Codex consumption can precede its RPC receipt and remains in native event 
   expect(h.events).toEqual([['user_input_consumed', { inputId: 'before-ack' }]])
 })
 
+test('the main thread reports resting and waking; a resting sub-agent thread reports nothing', () => {
+  const { proc, events } = makeCodexProtocolHarness()
+  proc.sessionId = 'thread'; proc.currentTurnId = 'turn'
+  const notify = (method: string, threadId: string, id: string, durationMs?: unknown) =>
+    proc.handleNotification(method, { threadId, turnId: `${threadId}-turn`, item: { type: 'sleep', id, durationMs } })
+  notify('item/started', 'child', 'child-rest', 5_000)
+  notify('item/completed', 'child', 'child-rest', 5_000)
+  expect(events).toEqual([])
+  notify('item/started', 'thread', 'rest', 1_500_000)
+  notify('item/completed', 'thread', 'rest', 1_500_000)
+  for (const unclear of [undefined, null, 0, 'soon']) notify('item/started', 'thread', 'unclear', unclear)
+  expect(events).toEqual([
+    ['sleep_started', { id: 'rest', durationMs: 1_500_000 }],
+    ['sleep_ended', { id: 'rest' }],
+    ...Array.from({ length: 4 }, (): [string, any] => ['sleep_started', { id: 'unclear', durationMs: null }]),
+  ])
+})
+
 test('idle steering submits nothing; rejection and unknown receipts never start another turn', async () => {
   for (const outcome of ['rejected', 'malformed', 'late-success']) {
     const { proc, calls, events } = makeCodexProtocolHarness({}, () => {

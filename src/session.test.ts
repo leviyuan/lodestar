@@ -2121,6 +2121,52 @@ describe('Session assistant rendering', () => {
     })
   }
 
+  test('a resting turn keeps showing when it goes on, through later status changes and a new card, until that rest ends', async () => {
+    const session = new Session('resting', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'resting-thread') as any
+    const turn = turnState('card_resting')
+    session.proc = proc
+    session.wireProc(proc)
+    cardkit.recordCardCreated(turn.cardId, 50)
+    const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue('om_resting')
+    const footers = (cardId: string): string => JSON.stringify(calls.filter(call => call.method === 'PUT' && call.path.startsWith(`/cards/${cardId}/`)))
+    try {
+      // 还没有卡片时没有页脚可写。
+      proc.emit('sleep_started', { id: 'early', durationMs: 60_000 })
+      proc.emit('sleep_ended', { id: 'early' })
+      session.currentTurn = turn
+      session.startThinkingFooter(turn)
+      expect(turn.footerStatusLabel).toBe('Thinking...')
+
+      proc.emit('sleep_started', { id: 'rest', durationMs: 25 * 60_000 })
+      const resting = turn.footerStatusLabel
+      expect(resting).toMatch(/^💤 休眠中 · (\d\d-\d\d )?\d\d:\d\d 继续$/)
+      session.startWorkingFooter(turn)
+      session.startWritingFooter(turn)
+      expect(turn.footerStatusLabel).toBe(resting)
+      await waitUntil(() => footers('card_resting').includes(resting))
+
+      session.maybeMidTurnRotate()
+      await turn.rotating
+      expect(turn.cardId).not.toBe('card_resting')
+      expect(turn.footerStatusLabel).toBe(resting)
+      await waitUntil(() => footers(turn.cardId).includes(resting))
+
+      proc.emit('sleep_ended', { id: 'another' })
+      expect(turn.footerStatusLabel).toBe(resting)
+      proc.emit('sleep_ended', { id: 'rest' })
+      expect(turn.footerStatusLabel).toBe('Thinking...')
+      session.startWorkingFooter(turn)
+      expect(turn.footerStatusLabel).toBe('Working...')
+    } finally {
+      if (turn.rotating) await turn.rotating
+      sendSpy.mockRestore()
+      session.stopFooterStatus(turn)
+      await cardkit.dispose('card_resting')
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
   test('buffers assistant deltas and inserts one completed markdown element without content streaming', async () => {
     // 本测断言 bucket 档位文案；显式钉死模式，隔离本机配置差异。
     const cfg = config as any
@@ -4184,6 +4230,35 @@ describe('Session provider switching', () => {
       expect((await session.onModelPage('stale', 'openrouter', 0)).ok).toBe(false)
       expect((await session.onProviderSelect('openrouter', 'stale')).ok).toBe(false)
     } finally {
+      resetTokenSourceRegistry()
+      for (const item of previous) registerTokenSource(item)
+    }
+  })
+
+  test('md explains persistent mode next to the level and starts Codex with it', async () => {
+    const previous = listTokenSources()
+    const source = {
+      id: 'persistent-source', kind: 'test', agent: 'codex' as const, display: 'Codex', enabled: true,
+      models: [{ model: 'gpt-6.3-astra', display: 'GPT-6.3 Astra', efforts: ['xhigh' as const, 'ultra' as const, 'persistent' as const],
+        defaultEffort: 'xhigh' as const }],
+      defaultModel: 'gpt-6.3-astra', modelCatalogState: { status: 'ready' as const, updatedAt: Date.now() },
+      refreshModels: async () => {}, spawnEnv: (env: Record<string, string | undefined>) => env,
+      resolveSpawnModel: (model: string) => model,
+      readUsage: async () => ({ state: 'not_applicable' as const, windows: [] }),
+    }
+    registerTokenSource(source)
+    const session = new Session('persistent-panel', 'chat_id') as any
+    try {
+      session.modelPanels.set('persistent-panel', { models: [] })
+      expect((await session.onProviderSelect(source.id, 'persistent-panel')).ok).toBe(true)
+      const levels = await session.onModelSelect('gpt-6.3-astra', 'persistent-panel', '', { provider: 'codex' })
+      expect(JSON.stringify(levels.card).match(/持续模式/g)).toHaveLength(1)
+      expect(JSON.stringify(levels.card)).toContain('要停发 stop')
+      expect((await session.onModelEffortSelect('gpt-6.3-astra', 'persistent', 'persistent-panel', '', 'codex')).ok).toBe(true)
+      expect(session.selectedEffort).toBe('persistent')
+      expect(session.effortForSpawn()).toBe('persistent')
+    } finally {
+      session.dispose()
       resetTokenSourceRegistry()
       for (const item of previous) registerTokenSource(item)
     }

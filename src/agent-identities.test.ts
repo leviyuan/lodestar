@@ -34,6 +34,19 @@ describe('Agent identity catalog', () => {
     expect(catalog.sourceFailures[0].status).toBe('disabled')
   })
 
+  test('never offers persistent mode to a delegated Agent, neither as an effort nor as the default', () => {
+    const catalog = buildAgentIdentityCatalog([source({ models: [
+      { model: 'listed', display: 'Listed', efforts: ['high', 'ultra', 'persistent'], defaultEffort: 'high' },
+      { model: 'default', display: 'Default', efforts: ['high', 'persistent'], defaultEffort: 'persistent' },
+      { model: 'only', display: 'Only', efforts: ['persistent'], defaultEffort: 'persistent' },
+    ] })])
+    expect(catalog.identities.map(({ supportedEfforts, defaultEffort, status }) => [supportedEfforts, defaultEffort, status])).toEqual([
+      [['high', 'ultra'], 'high', 'ready'],
+      [['high'], null, 'ready'],
+      [[], null, 'model_unavailable'],
+    ])
+  })
+
   test('keeps missing effort visible and uncallable without a fabricated default', () => {
     const catalog = buildAgentIdentityCatalog([source({
       models: [{ model: 'missing-effort', display: 'Missing effort', efforts: [], defaultEffort: null }],

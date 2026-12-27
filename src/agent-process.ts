@@ -41,6 +41,9 @@ export function isAgyReasoningEffort(value: unknown): value is AgyReasoningEffor
   return value === 'default' || typeof value === 'string' && (AGY_REASONING_EFFORTS as readonly string[]).includes(value)
 }
 export type AgentReasoningEffort = CodexReasoningEffort | ClaudeReasoningEffort | DshReasoningEffort | AgyReasoningEffort
+/** Codex 的持续模式：交出结果后这一轮不结束，继续检查和改进，没事做时休眠。和 ultra 是同一个设置的两档，只能选一个。
+ * 只有主会话能选，而且要订阅目录为该模型列出它：中转站不认它发出的参数，补录的模型无从确认，委派的调用方在等结果。 */
+export const PERSISTENT_EFFORT = 'persistent'
 
 /** Claude 原生安全分类器拦截（stop_reason "refusal"）。`fallback`：原生已把这一轮
  * 改由 `fallbackModel` 重答；`scope: 'session'` 时整个原生会话从此停在降级模型，
@@ -239,6 +242,9 @@ export type AgentProcessEventMap = {
    * this boundary share one card, even when delivered in separate RPC frames. */
   input_batch_end: { itemId: string }
   thinking_progress: { estimatedTokens: number }
+  /** Codex only：主 Agent 用原生休眠工具等一段时间（`durationMs` 读不到时为 null）。到点或收到新消息就醒，随后是 `sleep_ended`。 */
+  sleep_started: { id: string; durationMs: number | null }
+  sleep_ended: { id: string }
   /** Claude only：安全分类器拦截了一次回复（见 ModelRefusalNotice）。 */
   model_refusal: ModelRefusalNotice
   /** Claude only：磁盘写满或配额用完，有对话记录没存下来，续接后会缺这一段。原生在退出前才报告。 */
