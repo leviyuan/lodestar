@@ -5,6 +5,7 @@ import { readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, resolve, win32 } from 'node:path'
 import { promisify } from 'node:util'
+import { POWERSHELL_TIMEOUT_MS, powershellArgs, powershellFailure } from './powershell'
 
 const execFileAsync = promisify(execFile)
 
@@ -48,6 +49,9 @@ function linuxCommandLine(pid: number): string | null {
   }
 }
 
+/** launchd 启动的进程没有语言设置，此时 ps、lsof 会把中文路径转义成 `M-f…` 这样的写法。 */
+const darwinQuery = () => ({ encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'en_US.UTF-8' } }) as const
+
 function commandLine(pid: number): { command: string; argv0?: string } | null {
   if (!processExists(pid)) return null
   try {
@@ -58,14 +62,13 @@ function commandLine(pid: number): { command: string; argv0?: string } | null {
       if (linux === null) return null
       command = linux
     } else if (process.platform === 'darwin') {
-      command = execFileSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8', timeout: 2000 })
+      command = execFileSync('ps', ['-p', String(pid), '-o', 'args='], darwinQuery())
       // `args` 用空格拼接 argv；`comm` 是完整的 argv[0]，运行时路径含空格（fnm 装在
       // `~/Library/Application Support`，setup/update 用 execPath 启动 daemon）时靠它切出运行时。
-      argv0 = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], { encoding: 'utf8', timeout: 2000 }).trim()
+      argv0 = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], darwinQuery()).trim()
     } else if (process.platform === 'win32') {
-      command = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference='Stop'; (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop).CommandLine`],
-      { encoding: 'utf8', timeout: 5000 })
+      command = execFileSync('powershell', powershellArgs(`[Console]::Out.Write(([wmi]"Win32_Process.Handle='${pid}'").CommandLine)`),
+        { encoding: 'utf8', timeout: POWERSHELL_TIMEOUT_MS, windowsHide: true })
     } else {
       throw new Error(`不支持查询 ${process.platform} 平台的进程入口`)
     }
@@ -74,7 +77,8 @@ function commandLine(pid: number): { command: string; argv0?: string } | null {
   } catch (error) {
     // 查询期间正常退出可视为不存在；权限、工具缺失、超时等必须阻止继续操作。
     if (!processExists(pid)) return null
-    throw new Error(`无法读取 PID ${pid} 的命令行: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+    const reason = process.platform === 'win32' ? powershellFailure(error) : error instanceof Error ? error.message : String(error)
+    throw new Error(`无法读取 PID ${pid} 的命令行: ${reason}`, { cause: error })
   }
 }
 
@@ -126,7 +130,7 @@ function entryOffset(args: string[]): number | null {
 function processCwd(pid: number): string {
   if (process.platform === 'linux') return readlinkSync(`/proc/${pid}/cwd`)
   if (process.platform === 'darwin') {
-    const output = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', timeout: 2000 })
+    const output = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], darwinQuery())
     const cwd = output.split('\n').find(line => line.startsWith('n'))?.slice(1)
     if (cwd) return cwd
   }
@@ -199,10 +203,10 @@ export async function processStartId(pid: number): Promise<string | null> {
       return `darwin:${Date.UTC(year!, month, day!, hours!, minutes!, seconds!)}`
     }
     if (process.platform === 'win32') {
-      const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-        `$ErrorActionPreference='Stop'; [DateTimeOffset]::new((Get-Process -Id ${pid}).StartTime).ToUnixTimeMilliseconds()`],
+      const { stdout } = await execFileAsync('powershell', powershellArgs(
+        `[Console]::Out.Write([DateTimeOffset]::new([Diagnostics.Process]::GetProcessById(${pid}).StartTime).ToUnixTimeMilliseconds())`),
       // PowerShell 启动慢只拖慢这个等待者，不阻塞事件循环。
-      { encoding: 'utf8', timeout: 10_000, windowsHide: true })
+      { encoding: 'utf8', timeout: POWERSHELL_TIMEOUT_MS, windowsHide: true })
       const started = stdout.trim()
       return /^\d+$/.test(started) ? `win32:${started}` : null
     }

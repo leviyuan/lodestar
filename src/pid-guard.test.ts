@@ -1,4 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 function runScript(script: string): void {
   const result = Bun.spawnSync([process.execPath, '-e', script], {
@@ -176,9 +179,10 @@ test('macOS and Windows command queries surface failures and preserve entry boun
     assert.equal(isOurDaemon(12345, marker), false)
     command = ''
     assert.throws(() => isOurDaemon(12345, marker), /命令行为空/)
-    commandError = new Error('CIM access denied')
-    assert.throws(() => isOurDaemon(12345, marker), /CIM access denied/)
-    assert.ok(executions.find(([bin, args]) => bin === 'powershell' && args.at(-1).includes('-ErrorAction Stop')))
+    commandError = Object.assign(new Error('Command failed: powershell -Command <script>'), { status: 1, stderr: 'WMI access denied\\r\\nAt line:4 char:1\\r\\n' })
+    assert.throws(() => isOurDaemon(12345, marker), error => error.message === '无法读取 PID 12345 的命令行: WMI access denied')
+    commandError = Object.assign(new Error('spawnSync powershell ETIMEDOUT'), { code: 'ETIMEDOUT' })
+    assert.throws(() => isOurDaemon(12345, marker), /超时，10 秒内没有响应/)
   `)
 })
 
@@ -262,6 +266,29 @@ test.skipIf(process.platform !== 'darwin')('a real macOS daemon whose runtime pa
     } finally { child.kill(); rmSync(dir, { recursive: true, force: true }) }
   `)
 })
+
+test('a daemon below a directory with a Chinese name is recognized by its real command line', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lodestar-守护进程-'))
+  const entry = join(directory, 'daemon.js')
+  writeFileSync(entry, "console.log('up'); setTimeout(() => {}, 30000)")
+  const child = Bun.spawn([process.execPath, entry], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' })
+  try {
+    await child.stdout.getReader().read()
+    // launchd starts the daemon without any locale; macOS then escapes what is not ASCII.
+    const { LANG, LC_ALL, LC_CTYPE, ...env } = process.env
+    const lookup = Bun.spawnSync([process.execPath, '-e', `
+      const { isOurDaemon } = await import('./src/pid-guard')
+      const [pid, entry, other] = ${JSON.stringify([child.pid, entry, join(directory, 'other.js')])}
+      console.log(isOurDaemon(pid, entry), isOurDaemon(pid, other))
+    `], { cwd: process.cwd(), env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' })
+    expect(lookup.stdout.toString().trim() + lookup.stderr.toString()).toBe('true false')
+  } finally {
+    child.kill()
+    await child.exited
+    rmSync(directory, { recursive: true, force: true })
+  }
+  // Two PowerShell starts on Windows.
+}, 30_000)
 
 test('a live process keeps one start identity while the wall clock steps; none without the process', async () => {
   const { processStartId, sameProcessStart } = await import('./pid-guard')

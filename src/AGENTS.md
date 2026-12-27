@@ -9,6 +9,7 @@
 - 修改 `AgentProcess` 时检查 Codex、Claude、Session 消费方和卡片。单端能力用明确分支或 capability 表达。
 - 保留 Claude 的原生 resume/fork、提问、project profile、MCP/Skill、主动压缩和 SDK 后台任务；保留 Codex 的权限、提问、plan/goal、compaction、usage 和 collab 事件。共享接口须表达后端差异。
 - 状态文件在、却读不出来（没有权限、内容损坏、格式不符）时按空白继续，但必须先调用 `keepUnreadableState` 登记：下一次 `writeJsonStateAtomic` 会先把原件改名为 `<文件>.unreadable-<时间>` 再写，改名失败就不写，由调用方报告保存失败。影响用户的文件给出内容名，由收到的下一条群消息带出一次说明；只影响内部缓存的只留底。新增的状态文件同样处理，只有“文件不存在”才算空。
+- Windows 上调用 PowerShell 一律用 `powershell.ts` 的 `powershellArgs`，带 `windowsHide: true`，失败原因用 `powershellFailure`。输出固定为 UTF-8：中文系统默认的 936 代码页会让中文路径对不上。脚本里只能用 .NET 类型和内置命令：`New-Object`、`Get-Process`、`Get-CimInstance`、`ConvertTo-Json`、`Write-Host` 等都要先逐个分析已安装的模块才找得到，分析缓存缺失或失效（新账号、装过模块、改过时区）时每次都从头来，模块多的机器实测约 20 秒，会超过所有时限。模块查找已经关掉，误用会当场报错；确实需要 `Add-Type` 时先加 `IMPORT_UTILITY_MODULE`。
 - `config.ts` 的 import-time 错误（配置项错误为 `config-error.ts` 的 `ConfigError`）、`paths.ts` 的跨平台路径和 `feishu.ts` 的持久 map 是公共契约。测试隔离真实配置，使用子进程或统一 mock。
 
 ## 验证

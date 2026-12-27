@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Address4, Address6 } from 'ip-address'
+import { IMPORT_UTILITY_MODULE, powershellArgs } from './powershell'
 
 export interface ProxySettings {
   http?: string
@@ -185,9 +186,7 @@ async function command(file: string, args: string[], timeout = 5_000): Promise<s
 
 // WinHTTP returns the active per-user configuration, including PAC/WPAD flags.
 // Raw registry values can retain a disabled proxy and do not reliably expose those flags.
-const WINDOWS_PROXY_QUERY = String.raw`
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+const WINDOWS_PROXY_QUERY = IMPORT_UTILITY_MODULE + String.raw`
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -229,7 +228,7 @@ export async function readSystemProxySettings(): Promise<ProxySettings> {
   if (process.platform === 'win32') {
     // Read the current user's settings; never import/change machine or browser configuration.
     // Allow for PowerShell startup and Add-Type compilation on cold Windows hosts.
-    return parseWindowsProxy(JSON.parse(await command('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROXY_QUERY], 15_000)))
+    return parseWindowsProxy(JSON.parse(await command('powershell.exe', powershellArgs(WINDOWS_PROXY_QUERY), 15_000)))
   }
   if (process.platform === 'darwin') return parseMacProxy(await command('/usr/sbin/scutil', ['--proxy']))
   if (process.platform === 'linux') {

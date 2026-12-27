@@ -36,7 +36,7 @@ export async function startDaemon(): Promise<number> {
   }
 
   // PID guard 上提到 daemon 导入之前：已有 daemon 时连飞书 Client 都不构造。
-  // isOurDaemon 核对实际入口（Linux /proc、macOS ps、Windows CIM），查询失败
+  // isOurDaemon 核对实际入口（Linux /proc、macOS ps、Windows WMI），查询失败
   // 显式报错，不能把无法确认身份当成允许启动。
   const guard = checkPidGuard(PID_FILE)
   if (guard.state === 'exit') {
