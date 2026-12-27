@@ -74,8 +74,10 @@ class CardCreationError extends Error {
   constructor(failure: unknown) {
     super(`agent card creation failed: ${formatFeishuError(failure)}`)
     const { code, message } = feishuErrorDetails(failure)
-    this.capacity = code === 230025 || code === 200860 || code === 300305
-      || (code === 230099 && /ErrCode:\s*(?:200860|300305)\b/i.test(message))
+    const numericCode = typeof code === 'number'
+      ? code
+      : (typeof code === 'string' && /^-?\d+$/.test(code) ? Number(code) : undefined)
+    this.capacity = numericCode === 230025 || isCardCapacityFailure(numericCode, { message })
   }
 }
 
@@ -302,6 +304,10 @@ export class AgentCards {
   }
 
   private attach(group: CardGroup, row: TaskRow): void {
+    const detached = this.detached.get(row.chatId)
+    if (detached?.delete(row.key) && detached.size === 0) {
+      this.detached.delete(row.chatId)
+    }
     group.rows.set(row.key, row)
     this.byTask.set(row.key, group)
     if (row.terminal) group.settled.add(row.key)

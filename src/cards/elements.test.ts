@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  FEISHU_CARD_MAX_TABLES,
+  countTablesInCardElement,
   sanitizeMarkdownForCardKit,
   downgradeExternalImagesForCardKit,
   neutralizeMarkdownImagesInCard,
@@ -196,6 +198,103 @@ describe('neutralizeMarkdownImagesInCard', () => {
       '<at id=ou_owner></at> 请在群里发送一条文字消息作为回复。',
       sanitized,
     ])
+  })
+})
+
+describe('FEISHU_CARD_MAX_TABLES 5-table budget guard', () => {
+  const mdTable = (n: number) => `| Col ${n} | Val ${n} |\n| --- | --- |\n| a${n} | b${n} |`
+
+  test('keeps up to 5 tables across nested containers untouched', () => {
+    const card = {
+      body: {
+        elements: [
+          { tag: 'markdown', content: `${mdTable(1)}\n\n${mdTable(2)}` },
+          {
+            tag: 'collapsible_panel',
+            elements: [{ tag: 'markdown', content: `${mdTable(3)}\n\n${mdTable(4)}` }],
+          },
+          {
+            tag: 'column_set',
+            columns: [{ tag: 'column', elements: [{ tag: 'markdown', content: mdTable(5) }] }],
+          },
+        ],
+      },
+    }
+    expect(FEISHU_CARD_MAX_TABLES).toBe(5)
+    expect(countTablesInCardElement(card)).toBe(5)
+    const out = neutralizeMarkdownImagesInCard(card)
+    expect(out).toEqual(card)
+    expect(countTablesInCardElement(out)).toBe(5)
+  })
+
+  test('fences 6th and later tables into text code blocks and is idempotent', () => {
+    const card = {
+      body: {
+        elements: [
+          { tag: 'markdown', content: `${mdTable(1)}\n\n${mdTable(2)}\n\n${mdTable(3)}` },
+          {
+            tag: 'collapsible_panel',
+            elements: [{ tag: 'markdown', content: `${mdTable(4)}\n\n${mdTable(5)}\n\n${mdTable(6)}` }],
+          },
+          { tag: 'markdown', content: mdTable(7) },
+        ],
+      },
+    }
+    const out = neutralizeMarkdownImagesInCard(card) as any
+    expect(countTablesInCardElement(out)).toBe(5)
+    expect(out.body.elements[0].content).not.toContain('```text')
+    const panelMd = out.body.elements[1].elements[0].content as string
+    expect(panelMd).toContain(mdTable(4))
+    expect(panelMd).toContain(mdTable(5))
+    expect(panelMd).toContain('```text\n' + mdTable(6) + '\n```')
+    expect(out.body.elements[2].content).toBe('```text\n' + mdTable(7) + '\n```')
+    expect(neutralizeMarkdownImagesInCard(out)).toEqual(out)
+  })
+
+  test('skips fenced code blocks and Setext headings, while counting 1-col tables and inline-code cells', () => {
+    const fencedTable = '```\n' + mdTable(9) + '\n```'
+    const tildeTable = '~~~md\n' + mdTable(10) + '\n~~~'
+    const setext = 'Title | Pipe\n---'
+    const oneCol = '| Col |\n| --- |\n| 1 |'
+    const inlinePipe = '| Expr | Ok |\n| --- | --- |\n| `a | b` | yes |'
+    const card = {
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: [fencedTable, tildeTable, setext, mdTable(1), mdTable(2), mdTable(3), oneCol, inlinePipe, mdTable(6)].join('\n\n'),
+          },
+        ],
+      },
+    }
+    expect(countTablesInCardElement(card)).toBe(6)
+    const out = neutralizeMarkdownImagesInCard(card) as any
+    const content = out.body.elements[0].content as string
+    expect(countTablesInCardElement(out)).toBe(5)
+    expect(content).toContain(fencedTable)
+    expect(content).toContain(tildeTable)
+    expect(content).toContain(setext)
+    expect(content).toContain(oneCol)
+    expect(content).toContain(inlinePipe)
+    expect(content).toContain('```text\n' + mdTable(6) + '\n```')
+  })
+
+  test('unescapes sanitized prose entities once and neutralizes <at inside fenced overflow tables', () => {
+    const overflowTable = '| Key | Note |\n| --- | --- |\n| x &lt; y &amp; z &gt; 0 | &amp;lt;lit&amp;gt; `a &lt; b` <at id=all> |'
+    const card = {
+      body: {
+        elements: [
+          { tag: 'markdown', content: [1, 2, 3, 4, 5].map(mdTable).join('\n\n') },
+          { tag: 'markdown', content: overflowTable },
+        ],
+      },
+    }
+    const out = neutralizeMarkdownImagesInCard(card) as any
+    const fenced = out.body.elements[1].content as string
+    expect(fenced).toBe(
+      '```text\n| Key | Note |\n| --- | --- |\n| x < y & z > 0 | &lt;lit&gt; `a &lt; b` <\u200bat id=all> |\n```',
+    )
+    expect(neutralizeMarkdownImagesInCard(out)).toEqual(out)
   })
 })
 

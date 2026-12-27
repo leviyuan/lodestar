@@ -4,10 +4,8 @@ function regexEscape(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/** Markdown fenced-code and inline-code ranges, preserving variable fence lengths. Callers
- * escape only the text outside these ranges, so a range must never cover what renders as
- * prose; both rules follow CommonMark. */
-export function findMarkdownCodeRanges(text: string): TextRange[] {
+/** Markdown fenced-code ranges, preserving variable fence lengths. */
+export function findMarkdownFenceRanges(text: string): TextRange[] {
   const fenced: TextRange[] = []
   // A backtick fence's info string holds no backtick: "```js``` text" is inline code, not a
   // fence that would leave the rest of the text unescaped (as in closeOpenMarkdownFence).
@@ -28,6 +26,14 @@ export function findMarkdownCodeRanges(text: string): TextRange[] {
     fenced.push({ start: match.index, end })
     cursor = end
   }
+  return fenced
+}
+
+/** Markdown fenced-code and inline-code ranges, preserving variable fence lengths. Callers
+ * escape only the text outside these ranges, so a range must never cover what renders as
+ * prose; both rules follow CommonMark. */
+export function findMarkdownCodeRanges(text: string): TextRange[] {
+  const fenced = findMarkdownFenceRanges(text)
 
   const ranges = [...fenced]
   const gaps: TextRange[] = []
@@ -54,7 +60,7 @@ export function findMarkdownCodeRanges(text: string): TextRange[] {
  * run of exactly its length ("`a``" holds none, "``a`b``" one), a run with no partner is
  * literal text, and a backslash keeps the backtick after it from opening a span (inside a span
  * it is literal, so it does not stop one closing). */
-function inlineCodeSpans(line: string): TextRange[] {
+export function inlineCodeSpans(line: string): TextRange[] {
   const runs = Array.from(line.matchAll(/`+/g), match => ({ start: match.index!, end: match.index! + match[0].length }))
   // Runs of each length in order; openers only move forward, so each list is passed once.
   const byLength = new Map<number, { runs: number[]; next: number }>()
