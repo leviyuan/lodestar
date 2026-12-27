@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
-import { chmod, copyFile, mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdtemp, mkdir, readFile, readdir, rm, rmdir, utimes, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1023,6 +1023,30 @@ test('an outdated reclaim of an abandoned directory cannot remove or share a loc
   expect(holders).toHaveLength(1)
 })
 
+test('a lock directory that disappears while it is looked at counts as gone, never as access denied', async () => {
+  const root = await scratch()
+  const lockPath = join(root, 'update.lock')
+  const until = Date.now() + 1_000
+  let looks = 0
+  const failures = new Set<string>()
+  // On Windows this loop used to get EPERM (scandir) every few dozen looks, and the updater gave up.
+  const look = async (): Promise<void> => {
+    while (Date.now() < until) {
+      await updateLockForTest.observe(lockPath).catch((error: NodeJS.ErrnoException) => failures.add(`${error.code} ${error.syscall}`))
+      looks++
+    }
+  }
+  const removeAndRecreate = async (): Promise<void> => {
+    while (Date.now() < until) {
+      await mkdir(lockPath)
+      await rmdir(lockPath)
+    }
+  }
+  await Promise.all([look(), look(), look(), removeAndRecreate()])
+  expect(looks).toBeGreaterThan(20)
+  expect([...failures].filter(failure => !failure.startsWith('ENOENT '))).toEqual([])
+})
+
 test.each(['dead updater', 'abandoned directory'] as const)('concurrent updaters on a lock of a %s take turns and all finish', async left => {
   const root = await scratch()
   const lockPath = join(root, 'codex/update.lock')
@@ -1036,18 +1060,24 @@ test.each(['dead updater', 'abandoned directory'] as const)('concurrent updaters
   }
   let inside = 0
   let most = 0
+  // From its first query to the report of its result an updater must be alone. Its return says
+  // less: the lock is free before the directory moved aside is deleted, which Windows may hold up
+  // for a few hundred milliseconds while the next updater is already at work.
   const run = () => {
-    let entered = false
-    return updateAgentRuntime('codex', { root, install, runningCommands: async () => [], metadata: async name => {
-      if (!entered) {
-        entered = true
-        most = Math.max(most, ++inside)
-      }
-      await Bun.sleep(20)
-      return { name, version: '1.0.0' }
-    } }).then(() => true, () => false).finally(() => { if (entered) inside-- })
+    let working = false
+    return updateAgentRuntime('codex', { root, install, runningCommands: async () => [],
+      metadata: async name => {
+        if (!working) {
+          working = true
+          most = Math.max(most, ++inside)
+        }
+        await Bun.sleep(20)
+        return { name, version: '1.0.0' }
+      },
+      report: () => { if (working) { working = false; inside-- } },
+    }).then(() => 'done', error => `failed: ${error}`)
   }
-  expect(await Promise.all([run(), run(), run(), run()])).toEqual([true, true, true, true])
+  expect(await Promise.all([run(), run(), run(), run()])).toEqual(['done', 'done', 'done', 'done'])
   expect(most).toBe(1)
   expect((await readdir(join(root, 'codex'))).filter(name => name === 'update.lock' || name.startsWith('.stale-lock-'))).toEqual([])
 })

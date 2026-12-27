@@ -525,26 +525,31 @@ interface ObservedLock {
   mtimeMs: number
 }
 
+/** Windows answers EPERM, not ENOENT, for a directory another updater is removing or moving
+ * aside at that very moment, so the whole look is repeated like any other busy file operation;
+ * access that stays denied is still reported. */
 async function observeLock(path: string): Promise<ObservedLock> {
-  const { mtimeMs } = await stat(path)
-  const entries = await readdir(path)
-  const read = async (name: string): Promise<string | undefined> => {
-    try { return await readFile(join(path, name), 'utf8') }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      return undefined
+  return await retryAgentFileOperation(async () => {
+    const { mtimeMs } = await stat(path)
+    const entries = await readdir(path)
+    const read = async (name: string): Promise<string | undefined> => {
+      try { return await readFile(join(path, name), 'utf8') }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        return undefined
+      }
     }
-  }
-  const holder = entries.find(name => LOCK_HOLDER.test(name))
-  if (holder) {
-    const [, pid, token] = LOCK_HOLDER.exec(holder)!
-    const start = (await read(`start-${token}`))?.trim() || undefined
-    return { entries, holder, pid: Number(pid), legacy: false, start, mtimeMs }
-  }
-  const recorded = entries.includes('pid') ? await read('pid') : undefined
-  const pid = recorded === undefined ? undefined : Number(recorded)
-  if (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) throw new Error(`Invalid runtime update lock: ${path}`)
-  return { entries, holder: undefined, pid, legacy: pid !== undefined && entries.includes('owner'), start: undefined, mtimeMs }
+    const holder = entries.find(name => LOCK_HOLDER.test(name))
+    if (holder) {
+      const [, pid, token] = LOCK_HOLDER.exec(holder)!
+      const start = (await read(`start-${token}`))?.trim() || undefined
+      return { entries, holder, pid: Number(pid), legacy: false, start, mtimeMs }
+    }
+    const recorded = entries.includes('pid') ? await read('pid') : undefined
+    const pid = recorded === undefined ? undefined : Number(recorded)
+    if (pid !== undefined && (!Number.isSafeInteger(pid) || pid <= 0)) throw new Error(`Invalid runtime update lock: ${path}`)
+    return { entries, holder: undefined, pid, legacy: pid !== undefined && entries.includes('owner'), start: undefined, mtimeMs }
+  })
 }
 
 /** What a waiter learned about one holder: a definite answer, or when to ask again after a
@@ -580,7 +585,7 @@ async function lockHolderGone(observed: ObservedLock, checks: Map<string, Holder
  * 30-second rule handles), so only that narrow moment remains open to it. */
 async function createLock(directory: string, path: string, mine: string, files: Record<string, string>): Promise<'held' | 'exists'> {
   try {
-    await stat(path)
+    await retryAgentFileOperation(() => stat(path))
     return 'exists'
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -663,7 +668,7 @@ async function lock(directory: string, signal?: AbortSignal): Promise<() => Prom
   // rename frees the path at once; a removal cut short leaves only an inert directory.
   const release = async (): Promise<void> => {
     try {
-      await stat(join(path, mine))
+      await retryAgentFileOperation(() => stat(join(path, mine)))
       const aside = join(directory, `${STALE_LOCK_PREFIX}${Date.now()}-${randomUUID()}`)
       try { await retryAgentFileOperation(() => rename(path, aside)) }
       catch (error) {
