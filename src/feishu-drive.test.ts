@@ -185,6 +185,28 @@ describe('Feishu Drive delivery transport', () => {
   const listing = (files: Array<{ token: string; name: string; type: string; url?: string }>) => Response.json({ code: 0, data: { files } })
   const unused: FeishuDriveDeps['fetch'] = async () => { throw new Error('unused') }
 
+  test('checks the folder listing even when Explorer would still return metadata for a trashed folder', async () => {
+    let trashed = true
+    const client = new FeishuDriveClient({ ...deps(unused), fetch: async (url, init) => {
+      const { pathname, searchParams } = new URL(url)
+      if (pathname === '/open-apis/drive/v1/files') {
+        expect(init.method).toBe('GET')
+        expect(Object.fromEntries(searchParams)).toEqual({ folder_token: folder.token, page_size: '1' })
+        return trashed ? Response.json({ code: '1061007', msg: 'file has been delete.' }, { status: 404 }) : listing([])
+      }
+      expect(pathname).toBe('/open-apis/drive/explorer/v2/folder/folder/meta')
+      return Response.json({ code: 0, data: { token: folder.token, name: '项目群' } })
+    } })
+    await expect(client.getFolder(folder)).rejects.toMatchObject({ status: 404, code: 1061007 })
+    trashed = false
+    expect(await client.getFolder(folder)).toEqual({ ...folder, name: '项目群' })
+  })
+
+  test('a malformed listing is not proof of a deleted folder', async () => {
+    const client = new FeishuDriveClient({ ...deps(unused), fetch: async () => Response.json({ code: 0, data: {} }) })
+    await expect(client.getFolder(folder)).rejects.toThrow('群文件夹清单 MISS')
+  })
+
   test('a lost upload_all response is reconciled from the folder listing instead of uploading a duplicate', async () => {
     const path = file(Buffer.from('PDF contents'), 'report.pdf')
     let uploads = 0

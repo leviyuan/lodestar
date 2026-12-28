@@ -308,6 +308,15 @@ export class FeishuDriveClient {
   }
 
   async getFolder(folder: DeliveryFolder, signal?: AbortSignal): Promise<GroupDeliveryFolder> {
+    // Explorer can still return the old name and token for a folder in the trash.
+    // Listing one entry checks the folder itself, including when it is empty.
+    const params = new URLSearchParams({ folder_token: requiredString(folder.token, '群文件夹'), page_size: '1' })
+    const page = await this.request('检查群文件夹状态', `/drive/v1/files?${params}`, { signal })
+    if (!Array.isArray(page?.files)) throw new Error('群文件夹清单 MISS')
+    return this.readFolderMetadata(folder, signal)
+  }
+
+  private async readFolderMetadata(folder: DeliveryFolder, signal?: AbortSignal): Promise<GroupDeliveryFolder> {
     const result = await this.request('读取群文件夹', `/drive/explorer/v2/folder/${encodeURIComponent(folder.token)}/meta`, { signal })
     const token = requiredString(result?.token, '群文件夹')
     if (token !== folder.token) throw new Error('群文件夹返回了不同的标识')
@@ -325,7 +334,7 @@ export class FeishuDriveClient {
       }
       throw error
     }
-    const updated = await this.getFolder(folder, signal)
+    const updated = await this.readFolderMetadata(folder, signal)
     if (updated.name !== name) throw new Error('群文件夹名称更新未生效')
     return updated
   }

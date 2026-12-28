@@ -2,6 +2,8 @@
 export interface DeliveryFolder {
   token: string
   url: string
+  /** Only on the receipt of the delivery that replaced a missing folder, never on the saved binding. */
+  recreated?: true
 }
 
 export interface GroupDeliveryFolder extends DeliveryFolder {

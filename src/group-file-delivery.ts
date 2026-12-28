@@ -1,4 +1,5 @@
 import type { DeliveryFolder, FileDeliveryContext, GroupDeliveryFolder } from './file-delivery-types'
+import { FeishuRequestError } from './feishu-retry'
 
 interface GroupFolderBinding {
   folder: GroupDeliveryFolder
@@ -34,7 +35,7 @@ export class GroupFileDelivery {
     return folder ? structuredClone(folder) : undefined
   }
 
-  /** The first oversized file of a project creates its main group's folder. */
+  /** Only a new delivery can create or replace the main group's folder. */
   resolveFolder(context: FileDeliveryContext, signal: AbortSignal): Promise<GroupDeliveryFolder> {
     let owner: string
     try { owner = this.ownerChatId(context) } catch (error) { return Promise.reject(error) }
@@ -48,7 +49,7 @@ export class GroupFileDelivery {
       if (owner !== chatId) throw new Error('临时群不单独绑定云空间文件夹')
       const current = this.load().groups[owner]
       if (current?.folder && current.folder.token !== existing.token) throw new Error('本群已经绑定其他文件夹')
-      const folder = await this.deps.getFolder(existing)
+      const folder = await this.readFolder(existing)
       this.commitFolder(owner, folder)
       return this.prepare({ chatId, managerOpenId, projectName }, owner, false)
     })
@@ -58,6 +59,12 @@ export class GroupFileDelivery {
     const owner = this.deps.mainChatId(context)
     if (typeof owner !== 'string' || !owner.trim()) throw new Error('无法找到主群，不能创建交付文件夹')
     return owner
+  }
+
+  private async readFolder(folder: DeliveryFolder, signal?: AbortSignal): Promise<GroupDeliveryFolder> {
+    const remote = await this.deps.getFolder(folder, signal)
+    if (remote.token !== folder.token) throw new Error('云空间返回的文件夹与本群绑定不一致')
+    return remote
   }
 
   private async prepare(
@@ -71,23 +78,33 @@ export class GroupFileDelivery {
     if (!chatId.trim() || !managerOpenId.trim()) throw new Error('无法确认交付群或管理权限接收人')
     const name = await this.deps.getChatName(owner, signal)
     if (!name.trim()) throw new Error('群名称 MISS')
-    let folder = this.load().groups[owner]?.folder
+    const bound = this.load().groups[owner]?.folder
+    let folder: GroupDeliveryFolder | undefined
+    if (bound) {
+      try {
+        folder = await this.readFolder(bound, signal)
+      } catch (error) {
+        if (!create || !isMissingFolder(error)) throw error
+      }
+    }
+    const recreated = !!bound && !folder
     if (!folder) {
       if (!create) throw new Error('本群尚未绑定云空间文件夹')
-      folder = { ...await this.deps.createFolder(name, signal), name }
+      signal?.throwIfAborted()
+      const created = { ...await this.deps.createFolder(name, signal), name }
       // Save the remote identity before granting access; a retry must reuse this exact folder.
-      this.commitFolder(owner, folder)
+      this.commitFolder(owner, created)
+      // A failed check on a newly created folder must never start another creation.
+      folder = await this.readFolder(created, signal)
     }
-    const remote = await this.deps.getFolder(folder, signal)
-    if (remote.token !== folder.token) throw new Error('云空间返回的文件夹与本群绑定不一致')
-    folder = remote.name === name ? remote : await this.deps.renameFolder(remote, name, signal)
+    if (folder.name !== name) folder = await this.deps.renameFolder(folder, name, signal)
     if (folder.name !== name) throw new Error('文件夹名称尚未与群名同步')
     this.commitFolder(owner, folder)
     // The main group keeps access to its project folder; a temporary group that
     // delivered here can view it too, without owning a folder of its own.
     await this.deps.grantFolderAccess(folder, owner, managerOpenId, signal)
     if (chatId !== owner) await this.deps.grantFolderAccess(folder, chatId, managerOpenId, signal)
-    return folder
+    return recreated ? { ...folder, recreated: true } : folder
   }
 
   private exclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
@@ -139,6 +156,13 @@ export class GroupFileDelivery {
     this.deps.write(next)
     this.state = next
   }
+}
+
+/** A bare HTTP 404 (e.g. from a gateway) is not evidence that the folder is gone. */
+function isMissingFolder(error: unknown): boolean {
+  return error instanceof FeishuRequestError
+    && (error.status === 404 || error.status === 200 || error.status === 400)
+    && (String(error.code) === '1061007' || String(error.code) === '1061003')
 }
 
 function record(value: unknown): value is Record<string, any> {

@@ -38,6 +38,18 @@ describe('independent file cards', () => {
     expect(JSON.stringify(card)).toContain('1 个未完成')
   })
 
+  test('explains a replacement only on the receipt that opens the new folder', () => {
+    const state = snapshot()
+    expect(JSON.stringify(fileDeliveryCard(state))).not.toContain('已自动重建')
+    state.folder = { token: 'new', url: 'https://example.feishu.cn/drive/folder/new', recreated: true }
+    const card = JSON.stringify(fileDeliveryCard(state))
+    expect(card).toContain('已自动重建')
+    expect(card).toContain('旧文件不会自动恢复')
+    expect(card).toContain(state.folder.url)
+    state.folderAccessReady = false
+    expect(JSON.stringify(fileDeliveryCard(state))).not.toContain('已自动重建')
+  })
+
   test('treats Markdown and HTML in filenames as literal text and rejects unsafe URLs', () => {
     const state = snapshot()
     state.files[0].name = '![](img_attacker) <at id=all> & [x](https://evil.test)'

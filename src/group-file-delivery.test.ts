@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { GroupFileDelivery, type GroupFileDeliveryDeps } from './group-file-delivery'
+import { FeishuRequestError } from './feishu-retry'
 import { FileDeliveryBatch } from './file-delivery'
 import type { FileDeliverySnapshot, GroupDeliveryFolder } from './file-delivery-types'
 
@@ -29,7 +30,7 @@ function fixture() {
     },
     getFolder: async folder => {
       const item = remote.get(folder.token)
-      if (!item) throw new Error('folder not found')
+      if (!item) throw new FeishuRequestError('file has been delete.', 404, 1061007)
       return { ...item }
     },
     renameFolder: async (folder, name) => {
@@ -212,13 +213,92 @@ describe('automatic file delivery per-group folders', () => {
     expect(f.registry.get('chat-a')?.name).toBe('新的群名称')
   })
 
-  test('does not replace a missing bound folder with an empty directory', async () => {
+  test('a deleted folder is replaced once under the main chat lock, with fresh grants and a durable binding', async () => {
     const f = fixture()
-    const folder = await f.registry.resolveFolder(context, signal())
-    f.remote.delete(folder.token)
-    await expect(f.registry.resolveFolder(context, signal())).rejects.toThrow('folder not found')
+    f.mains.set('chat-temp', 'chat-a')
+    const original = await f.registry.resolveFolder(context, signal())
+    const other = await f.registry.resolveFolder({ ...context, chatId: 'chat-b' }, signal())
+    f.remote.delete(original.token)
+    f.names.set('chat-a', '新群名')
+    f.grants.length = 0
+    const [replaced, reused] = await Promise.all([
+      f.registry.resolveFolder({ ...context, chatId: 'chat-temp', managerOpenId: 'other' }, signal()),
+      f.registry.resolveFolder(context, signal()),
+    ])
+    expect(f.created).toEqual(['项目群', '项目群', '新群名'])
+    expect(replaced).toEqual({ ...reused, recreated: true })
+    expect(reused.token).not.toBe(original.token)
+    expect(reused.url).not.toBe(original.url)
+    expect(reused.recreated).toBeUndefined()
+    expect(f.grants).toEqual([
+      { token: reused.token, chatId: 'chat-a', managerOpenId: 'other' },
+      { token: reused.token, chatId: 'chat-temp', managerOpenId: 'other' },
+      { token: reused.token, chatId: 'chat-a', managerOpenId: 'user' },
+    ])
+    expect(f.stored().groups).toEqual({ 'chat-a': { folder: reused }, 'chat-b': { folder: other } })
+    f.remote.set(original.token, original)
+    expect(await f.restart().resolveFolder(context, signal())).toEqual(reused)
+    expect(f.created).toHaveLength(3)
+  })
+
+  test('a missing folder is replaced before granting access and reused if the grant fails', async () => {
+    const f = fixture()
+    f.setStored(JSON.stringify({ version: 3, groups: { 'chat-a': { folder: oldFolder } } }))
+    const read = f.deps.getFolder
+    f.deps.getFolder = async folder => {
+      if (folder.token === oldFolder.token) throw new FeishuRequestError('not found', 404, '1061003')
+      return read(folder)
+    }
+    f.deny(true)
+    await expect(f.registry.resolveFolder(context, signal())).rejects.toThrow('permission denied')
+    const replacement = f.stored().groups['chat-a'].folder
+    expect(replacement.token).not.toBe(oldFolder.token)
+    f.deny(false)
+    expect(await f.restart().resolveFolder(context, signal())).toEqual(replacement)
     expect(f.created).toHaveLength(1)
-    expect(f.registry.get('chat-a')).toEqual(folder)
+  })
+
+  test('keeps the original binding on permission, network, gateway, and unclassified lookup errors', async () => {
+    const f = fixture()
+    f.setStored(JSON.stringify({ version: 3, groups: { 'chat-a': { folder: oldFolder } } }))
+    for (const failure of [
+      new FeishuRequestError('forbidden', 403, 1061004), new FeishuRequestError('gateway', 404),
+      new FeishuRequestError('service unavailable', 503, 1061003),
+      new Error('folder not found'), new TypeError('network disconnected'),
+    ]) {
+      f.deps.getFolder = async () => { throw failure }
+      await expect(f.registry.resolveFolder(context, signal())).rejects.toThrow(failure.message)
+    }
+    expect(f.registry.get('chat-a')).toEqual(oldFolder)
+    expect(f.created).toEqual([])
+    expect(f.grants).toEqual([])
+  })
+
+  test('never recreates on explicit adoption, cancellation, or a failed check of the replacement', async () => {
+    const f = fixture()
+    await expect(f.registry.bindExisting('chat-a', 'user', oldFolder)).rejects.toThrow('file has been delete')
+    f.setStored(JSON.stringify({ version: 3, groups: { 'chat-a': { folder: oldFolder } } }))
+    const registry = f.restart()
+    const controller = new AbortController()
+    f.deps.getFolder = async () => {
+      controller.abort(new Error('cancelled'))
+      throw new FeishuRequestError('deleted', 404, 1061007)
+    }
+    await expect(registry.resolveFolder(context, controller.signal)).rejects.toThrow('cancelled')
+    expect(f.created).toEqual([])
+    await expect(registry.resolveFolder(context, signal())).rejects.toThrow('deleted')
+    expect(f.created).toHaveLength(1)
+    expect(f.grants).toEqual([])
+  })
+
+  test('a failed replacement write preserves the old binding and does not share the new folder', async () => {
+    const f = fixture()
+    f.setStored(JSON.stringify({ version: 3, groups: { 'chat-a': { folder: oldFolder } } }))
+    f.deps.write = () => { throw new Error('disk full') }
+    await expect(f.registry.resolveFolder(context, signal())).rejects.toThrow('disk full')
+    expect(f.registry.get('chat-a')).toEqual(oldFolder)
+    expect(f.stored().groups['chat-a'].folder).toEqual(oldFolder)
+    expect(f.grants).toEqual([])
   })
 
   test('retains a failed setup’s folder binding and retries access without creating duplicates', async () => {

@@ -118,7 +118,9 @@ export function fileDeliveryCard(snapshot: FileDeliverySnapshot): object {
       ...(snapshot.error ? [{ tag: 'markdown', content: `<font color='red'>${diagnosticPreview(snapshot.error, 2000, escapeText)}</font>` }] : []),
       ...(folderUrl ? [
         { tag: 'button', text: { tag: 'plain_text', content: '管理群文件' }, type: 'primary_filled', width: 'fill', behaviors: [{ type: 'open_url', default_url: folderUrl }] },
-        { tag: 'markdown', content: '<font color=\'grey\'>卡片仅列本次交付的云空间文件；管理入口查看本群全部云空间交付文件，可重命名、移动或删除。</font>', text_size: 'notation' },
+        { tag: 'markdown', content: snapshot.folder?.recreated
+          ? '原群文件夹已删除或不存在，已自动重建。旧文件不会自动恢复。'
+          : '<font color=\'grey\'>卡片仅列本次交付的云空间文件。可在群文件夹中查看、重命名、移动或删除文件。</font>', text_size: 'notation' },
       ] : []),
     ] },
   }
