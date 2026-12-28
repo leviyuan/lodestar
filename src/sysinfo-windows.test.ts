@@ -159,6 +159,9 @@ test('Windows dispatch reads its own sources and samples the CPU before PowerShe
 
 test.skipIf(process.platform !== 'win32')('this Windows machine answers every part of the host section', async () => {
   const info = await readSysInfo()
+  // Development happens on other systems: CI's log is where to see what the panel says on a real one.
+  // Printed first, because `toMatchObject` puts the matcher into the object it checks (Bun 1.3.11).
+  console.log(consoleHostContent(info))
   expect(info.servicesError).toBeNull()
   expect(info.cpu).toMatchObject({ cores: cpus().length, percent: expect.any(Number) })
   expect(info.mem!.totalBytes).toBe(totalmem())
@@ -166,8 +169,6 @@ test.skipIf(process.platform !== 'win32')('this Windows machine answers every pa
   expect(info.disks[0]!.totalBytes).toBeGreaterThan(0)
   expect(info.processes.errors).toEqual([])
   expect(info.processes.mem).toHaveLength(3)
-  // Development happens on other systems: CI's log is where to see what the panel says on a real one.
-  console.log(consoleHostContent(info))
 }, 30_000)
 
 // Creates a real scheduled task, so only on a throwaway CI machine.

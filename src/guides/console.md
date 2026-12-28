@@ -20,11 +20,11 @@
   - macOS：CPU 取 `ps` 的 `%CPU`（最近几秒，100% 为一个核）。`top` 要隔整整一秒采两次才有 CPU（`-s 0` 的间隔只有约 20 毫秒，读数乱跳，`top` 自己排第一），不值得每次多等，所以 CPU 榜里没有内核 `kernel_task`（`ps` 不列它）。内存取 `top -l 1` 的 `MEM`，即「活动监视器」的「内存」；`ps` 的 rss 不含已压缩的部分，2026-12-27 实测虚拟机进程少报一半（1.5G 对 3.0G），排名也不对。`top` 把程序名截到 16 个字符，用 `ps` 的全名补上；先跑 `ps` 再跑 `top`，`top` 就不会上 CPU 榜。
   - `ps` 在 `C` 语言环境里把中文程序名写成 `M-d` 这样的转义，所以主机信息的命令统一用 `en_US.UTF-8`。
   - Linux：隔 500 毫秒读两次 `/proc/<pid>/stat`（100% 为一个核）；`ps` 的 `%CPU` 是进程启动以来的平均值，看不出现在是谁在占用。内存按 `stat` 的页数排名，入榜的再从 `status` 取 `VmRSS`，不用管一页多大。Node 24 起主线程叫 `MainThread`，进程名跟着变，改用 `exe` 的文件名；别的用户的进程读不到 `exe`，照原样写。
-  - Windows：同一次 PowerShell 里隔 500 毫秒查两次 `Win32_Process`，CPU 按全部核心折算（同任务管理器），内存为工作集；.NET 的 `Process` 读不到系统进程的 CPU 时间。0 号空闲进程和 daemon 自己启动的 PowerShell 不算。查询由系统的 WMI 服务执行，用掉的 CPU 记在 `WmiPrvSE.exe` 名下，机器空闲时它可能因此上榜；它也可能真的占用高，所以不排除。
+  - Windows：同一次 PowerShell 里隔 500 毫秒查两次 `Win32_Process`，CPU 按全部核心折算（同任务管理器），内存为工作集；.NET 的 `Process` 读不到系统进程的 CPU 时间。0 号空闲进程和 daemon 自己启动的 PowerShell 不算。查询由系统的 WMI 服务执行，用掉的 CPU 记在 `WmiPrvSE.exe` 名下，2026-12-28 在 GitHub 的 4 核 Windows 机器上约一个时钟刻度（0.7%），机器空闲时它可能因此上榜；它也可能真的占用高，所以不排除。
   - 读不到时写 `占用最多的进程　MISS`，原因与服务列表的一样收进 `⚠️ 主机读取失败` 面板；macOS 的两张榜各跑一条命令，一张失败不影响另一张。采样时没有进程在用 CPU 写 `各进程都空闲`，不算失败。
 - Windows 的主机信息（2026-12-27 在 Windows Server 2022、2025 上实测，Node 与 Bun 都可用；之前一律「暂未支持」，整个主机区是 MISS）：
   - CPU：`os.loadavg()` 恒为 0，不能当成空闲显示。取 `os.cpus()` 间隔 500 毫秒的两次累计时间之差，写成占用百分比；`irq` 已含在 `sys` 里，不另加。采样完才启动 PowerShell，它启动时会占满一个核。
   - 内存用 `os.totalmem()` / `os.freemem()`（即任务管理器的「可用」），磁盘与另两端同一套 `statfs`。
   - 服务是任务计划程序里的任务，含子文件夹，不看 `\Microsoft`。用 PowerShell（约定见 `src/AGENTS.md`）的 `Schedule.Service` COM 接口查询，约 0.2 秒；`schtasks` 的列名、状态和日期跟着系统语言变，不能解析。当前用户无权查看的文件夹跳过，其他错误整段报「任务计划查询失败」，只写原因、不带查询脚本。超过 10 秒按失败处理，给整张面板 20 秒的期限留出余量。
   - 任务计划程序只记上次启动时间，不记结束时间：运行中的写「已运行」，其余写「上次活跃」。上次结果里 `0x41300`–`0x413FF` 是它自己的状态码（`0x41303` 从未运行、`0x41306` 被手动结束等），不当退出码；其余非零算挂掉，用户停用的任务除外。大于 `0xFFFF` 的退出码写十六进制。
-  - 真机用例在 `sysinfo-windows.test.ts` 和 `top-processes.test.ts`，由 CI 的 Windows 任务运行。
+  - 真机用例在 `sysinfo-windows.test.ts` 和 `top-processes.test.ts`，由 CI 的 Windows 任务运行；前者把主机区打印在 CI 日志里，没有 Windows 机器时去那里看实际显示。
