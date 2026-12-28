@@ -7,6 +7,11 @@ import type { AccountUsage } from '../account-usage'
 const sysinfo: SysInfo = {
   cpu: { cores: 8, load1: 0.42, load5: 0.37, load15: 0.29 },
   mem: { totalBytes: 16 * 1024 ** 3, availBytes: 6 * 1024 ** 3, usedBytes: 10 * 1024 ** 3, percent: 63 },
+  processes: {
+    cpu: [{ pid: 101, name: 'node', value: 142.4 }, { pid: 102, name: 'Google Chrome Helper', value: 9.96 }, { pid: 103, name: 'bun', value: 0.44 }],
+    mem: [{ pid: 104, name: 'java', value: 3 * 1024 ** 3 }, { pid: 101, name: 'node', value: 437 * 1024 ** 2 }, { pid: 105, name: '企业微信', value: 95 * 1024 ** 2 }],
+    errors: [],
+  },
   // 工作目录所在磁盘：80% 已用，剩 15G。
   disks: [{ totalBytes: 75 * 1024 ** 3, availBytes: 15 * 1024 ** 3, usedBytes: 60 * 1024 ** 3, percent: 80 }],
   services: [{ name: 'codex-probe-runner', active: 'active', sub: 'running', lastActiveAgoSec: 120, stateAgoSec: 120 }],
@@ -112,6 +117,37 @@ describe('1:1 read-only panel card', () => {
     expect(JSON.stringify(card)).not.toContain('当前')
     // The refresh is the panel's only button; nothing on it acts on a project.
     expect(interactions(card)).toEqual({ buttons: [expect.objectContaining({ text: { tag: 'plain_text', content: '刷新' } })], callbacks: [P2P_REFRESH_ACTION] })
+  })
+
+  test('the host lists the busiest processes under the load and the memory they add up to', () => {
+    const host = (processes: SysInfo['processes']) => section(p2pConsoleCard({ peers: [], accountUsages: [], sysinfo: { ...sysinfo, processes } }), 'console_host')
+    expect(host(sysinfo.processes).elements[0].content.split('\n')).toEqual([
+      '**负载**　0.42 / 0.37 / 0.29 (8核)',
+      '　· `node` 142%',
+      '　· `Google Chrome Helper` 10%',
+      '　· `bun` 0.4%',
+      '**内存**　63% (10G/16G)',
+      '　· `java` 3.0G',
+      '　· `node` 437M',
+      '　· `企业微信` 95M',
+      '**硬盘**　占用 80% · 剩余 15G',
+    ])
+
+    // One list that could not be read says so in its place; the other keeps its rows, and the reason is folded.
+    const partial = host({ cpu: null, mem: [{ pid: 7, name: 'a`b</font>*c*', value: 1024 ** 3 }], errors: ['ps <MISS>'] })
+    expect(partial.elements[0].content.split('\n').slice(1, 4)).toEqual([
+      '　· 占用最多的进程　MISS',
+      '**内存**　63% (10G/16G)',
+      // Any program can pick its own name: it stays literal and ends no tag or code span early.
+      '　· `a`&#96;`b</font>*c*` 1.0G',
+    ])
+    expect(partial.elements.at(-1)).toMatchObject({ tag: 'collapsible_panel', expanded: false,
+      header: { title: { content: '⚠️ 主机读取失败' } }, elements: [{ content: '进程占用：ps &#60;MISS&#62;' }] })
+
+    // Nothing used any CPU while it was measured: an empty list is not a failed one.
+    const idle = host({ ...sysinfo.processes, cpu: [] })
+    expect(idle.elements[0].content.split('\n').slice(0, 3)).toEqual(['**负载**　0.42 / 0.37 / 0.29 (8核)', '　· 各进程都空闲', '**内存**　63% (10G/16G)'])
+    expect(JSON.stringify(idle)).not.toContain('读取失败')
   })
 
   test('every variant of the panel ends with the same refresh, and nothing else is clickable', () => {

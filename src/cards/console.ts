@@ -6,6 +6,7 @@ import { agentProviderLabel } from '../agent-process'
  */
 
 import { SERVICE_LABEL, type CpuInfo, type SysInfo } from '../sysinfo'
+import type { ProcessUsage } from '../top-processes'
 import type { UsageSnapshot } from '../usage'
 import type { UsageSnapshotUnified, TokenSourceModelCatalogState } from '../token-source'
 import type { AgentProvider } from '../agent-process'
@@ -282,12 +283,13 @@ export function errorDetailsElement(title: string, lines: string[]): object {
   return foldedElement(`⚠️ ${title}`, lines.join('\n\n'))
 }
 
-/** 主机区要折叠的错误：服务列表整体读不到、服务运行时长读不到时把原因（转义后）收起来；
+/** 主机区要折叠的错误：进程占用、服务列表整体、服务运行时长读不到时把原因（转义后）收起来；
  * 一次 ps 失败会落在每个运行中的服务上，同一原因只写一次。 */
 function hostErrorDetails(sysinfo?: SysInfo): string[] {
   if (!sysinfo) return []
   const uptimeErrors = [...new Set(sysinfo.services.flatMap(service => service.error ? [service.error] : []))]
   return [
+    ...sysinfo.processes.errors.map(reason => `进程占用：${escapeInlineMarkdown(reason)}`),
     ...(sysinfo.servicesError ? [`服务列表：${escapeInlineMarkdown(sysinfo.servicesError)}`] : []),
     ...uptimeErrors.map(reason => `运行时长：${escapeInlineMarkdown(reason)}`),
   ]
@@ -302,7 +304,19 @@ function diskLine(disks: SysInfo['disks']): string {
   return `**硬盘**　占用 ${Math.round(disk.percent)}% · 剩余 ${fmtBytes(disk.availBytes)}`
 }
 
-/** 主机区正文：负载（Windows 为 CPU 占用）、内存、硬盘各一行。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
+/** 占 CPU 或内存最多的几个进程，各占一行，接在负载、内存那一行下面。程序名来自本机任意进程，放进行内代码按字面量显示。 */
+function processLines(processes: ProcessUsage[] | null, usage: (value: number) => string): string[] {
+  if (!processes) return ['　· 占用最多的进程　MISS']
+  if (!processes.length) return ['　· 各进程都空闲']
+  return processes.map(({ name, value }) => `　· ${inlineCode(name)} ${usage(value)}`)
+}
+
+/** 不到 10% 时留一位小数：Windows 按全部核心折算，占满一个核也只有几个百分点。 */
+function fmtCpu(percent: number): string {
+  return `${percent < 9.95 ? percent.toFixed(1) : Math.round(percent)}%`
+}
+
+/** 主机区正文：负载（Windows 为 CPU 占用）、内存、硬盘各一行，前两行下面接占用最多的进程。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
 export function consoleHostContent(sysinfo?: SysInfo): string {
   if (!sysinfo) {
     return [
@@ -313,13 +327,17 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
     ].join('\n')
   }
 
-  const lines: string[] = [sysinfo.cpu ? loadLine(sysinfo.cpu) : '**负载**　MISS']
+  const lines: string[] = [
+    sysinfo.cpu ? loadLine(sysinfo.cpu) : '**负载**　MISS',
+    ...processLines(sysinfo.processes.cpu, fmtCpu),
+  ]
 
   if (sysinfo.mem) {
     lines.push(`**内存**　${sysinfo.mem.percent}% (${fmtBytes(sysinfo.mem.usedBytes)}/${fmtBytes(sysinfo.mem.totalBytes)})`)
   } else {
     lines.push('**内存**　MISS')
   }
+  lines.push(...processLines(sysinfo.processes.mem, fmtBytes))
   lines.push(diskLine(sysinfo.disks))
 
   if (sysinfo.servicesError) {
@@ -418,7 +436,7 @@ export function consoleProjectElement(
   }
 }
 
-/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、硬盘在正文里，服务列表另收进默认折叠的面板。 */
+/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、占用最多的进程、硬盘在正文里，服务列表另收进默认折叠的面板。 */
 export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.consoleHost): object {
   return {
     tag: 'collapsible_panel',

@@ -1,6 +1,6 @@
 /**
  * Lightweight host snapshot for the `hi` console panel —— CPU 负载、
- * 内存、工作目录所在磁盘、以及当前用户下的 cc-* / codex-* 服务。
+ * 内存、占用最多的几个进程、工作目录所在磁盘、以及当前用户下的 cc-* / codex-* 服务。
  *
  * 服务前缀约定:AI 助手拉起的常驻进程通常走
  *   systemd-run --user --unit=cc-<project>-<purpose> -- <cmd>
@@ -14,6 +14,7 @@
  *   /proc/meminfo          —— Linux Total / Available
  *   vm_stat + os.totalmem —— macOS 应用、wired、压缩内存
  *   os.totalmem / freemem —— Windows 总量与可用内存（与任务管理器一致）
+ *   top-processes.ts       —— 占 CPU、内存最多的几个进程
  *   statfs(path)           —— 工作目录所在磁盘的容量
  *   /proc/uptime           —— monotonic seconds since boot (uptime 推算)
  *   systemctl --user show  —— cc-* / codex-* 服务的状态与启动时间
@@ -34,6 +35,7 @@ import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { logError } from './log'
 import { POWERSHELL_TIMEOUT_MS, powershellArgs, powershellFailure } from './powershell'
+import { CPU_SAMPLE_MS, readLinuxProcesses, readMacProcesses, readWindowsProcesses, type TopProcesses } from './top-processes'
 
 const execFileAsync = promisify(execFile)
 
@@ -120,6 +122,7 @@ export interface ServiceInfo {
 export interface SysInfo {
   cpu: CpuInfo | null
   mem: MemInfo | null
+  processes: TopProcesses
   disks: DiskInfo[]
   services: ServiceInfo[]
   /** 查询失败时返回具体错误;只有成功且无匹配服务才为空数组 + null。 */
@@ -189,13 +192,14 @@ export function parseMacMemory(raw: string, totalBytes: number): MemInfo {
   return { totalBytes, availBytes: totalBytes - usedBytes, usedBytes, percent: Math.round(usedBytes / totalBytes * 100) }
 }
 
-type HostCommand = (file: string, args: string[], timeoutMs?: number) => Promise<string>
+export type HostCommand = (file: string, args: string[], timeoutMs?: number) => Promise<string>
 
-const runHostCommand: HostCommand = async (file, args, timeoutMs = 2000) => {
+export const runHostCommand: HostCommand = async (file, args, timeoutMs = 2000) => {
   const { stdout } = await execFileAsync(file, args, {
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+    // 固定英文格式。不能用 C：`ps` 会把中文程序名写成 `M-d` 这样的转义。
+    env: { ...process.env, LC_ALL: 'en_US.UTF-8', LANG: 'en_US.UTF-8' },
     windowsHide: true,
   })
   return stdout
@@ -366,9 +370,6 @@ async function readLaunchdDetail(command: HostCommand, label: string): Promise<L
     return null
   }
 }
-
-/** Windows 的 CPU 采样时长：计数约 16 毫秒才走一格，太短读数会跳。 */
-const CPU_SAMPLE_MS = 500
 
 /** 全部核心累计的忙、闲毫秒数。Windows 的 irq 已经算在 sys 里，不能再加一次。 */
 function cpuTimes(): { cores: number; busy: number; idle: number } {
@@ -632,17 +633,23 @@ export async function readSysInfo(workDir: string = process.cwd()): Promise<SysI
   if (process.platform === 'win32') {
     // 先采完 CPU 再启动 PowerShell：它启动时会占满一个核，不能算进这台机器的占用里。
     const cpu = await readWindowsCpu()
-    const [disks, { services, error }] = await Promise.all([readWorkDirDisk(workDir), readWindowsServices()])
-    return { cpu, mem: readWindowsMemory(), disks, services, servicesError: error }
+    const [disks, processes, { services, error }] = await Promise.all([
+      readWorkDirDisk(workDir), readWindowsProcesses(runHostCommand), readWindowsServices(),
+    ])
+    return { cpu, mem: readWindowsMemory(), processes, disks, services, servicesError: error }
   }
   if (process.platform !== 'linux' && process.platform !== 'darwin') {
-    return { cpu: null, mem: null, disks: [], services: [], servicesError: `${process.platform}: sysinfo 暂未支持` }
+    return {
+      cpu: null, mem: null, processes: { cpu: null, mem: null, errors: [] }, disks: [], services: [],
+      servicesError: `${process.platform}: sysinfo 暂未支持`,
+    }
   }
   const cpu = readCpu()
-  const [disks, mem, { services, error }] = await Promise.all([
+  const [disks, mem, processes, { services, error }] = await Promise.all([
     readWorkDirDisk(workDir),
     process.platform === 'darwin' ? readMacMemory() : readMem(),
+    process.platform === 'darwin' ? readMacProcesses(runHostCommand) : readLinuxProcesses(),
     process.platform === 'darwin' ? readMacServices() : readServices(),
   ])
-  return { cpu, mem, disks, services, servicesError: error }
+  return { cpu, mem, processes, disks, services, servicesError: error }
 }

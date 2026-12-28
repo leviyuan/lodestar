@@ -30,6 +30,9 @@ const launchList = `PID\tStatus\tLabel
 -\t0\tcom.example.other
 `
 
+/** Read, with nothing to list: for the tests about services and disks. */
+const processes = { cpu: [], mem: [], errors: [] }
+
 describe('macOS host snapshot', () => {
   test('uses real page size, excludes reclaimable cache and counts compressed physical pages once', () => {
     const mem = parseMacMemory(vmStat, 16 * 1024 ** 3)
@@ -140,12 +143,12 @@ describe('macOS host snapshot', () => {
       // Shape of a real execFile rejection: the command line plus stderr, over several lines.
       throw new Error(`Command failed: ${file} ${args.join(' ')}\nps: illegal option -- <x>\nusage: ps [-AaCcEefhjlMmrSTvwXx]`)
     })
-    const snapshot = { cpu: null, mem: null, disks: [], services: result.services, servicesError: null }
+    const snapshot = { cpu: null, mem: null, processes: { cpu: null, mem: null, errors: [] }, disks: [], services: result.services, servicesError: null }
     const host = consoleHostElement(snapshot) as any
     // Load, memory and disk stay in the body; the services fold away under their count, the reasons below them.
     const [body, services, errors] = host.elements
     expect(host.elements).toHaveLength(3)
-    expect(body.content).toBe('**负载**　MISS\n**内存**　MISS\n**硬盘**　MISS')
+    expect(body.content).toBe('**负载**　MISS\n　· 占用最多的进程　MISS\n**内存**　MISS\n　· 占用最多的进程　MISS\n**硬盘**　MISS')
     expect(services.expanded).toBe(false)
     expect(services.header.title.content).toBe('服务 cc-* / codex-* (4)')
     const content: string = services.elements[0].content
@@ -173,7 +176,7 @@ describe('macOS host snapshot', () => {
     const { services, error } = await readMacServices(async file => file === '/bin/launchctl' ? launchList : '123 02:03')
     const snapshot = {
       cpu: { cores: 8, load1: 1.5, load5: 2, load15: 2.5 },
-      mem: parseMacMemory(vmStat, 16 * 1024 ** 3), disks: [], services, servicesError: error,
+      mem: parseMacMemory(vmStat, 16 * 1024 ** 3), processes, disks: [], services, servicesError: error,
     }
     const body = consoleHostContent(snapshot)
     // The raw 1m/5m/15m averages stay as the system reports them, with the core count for scale.
@@ -292,11 +295,11 @@ describe('macOS host snapshot', () => {
     expect((await readWorkDirDisk(missing)).map(found => found.totalBytes)).toEqual([(await readDiskFor(resolve(tmpdir())))!.totalBytes])
 
     const host = (disks: Array<{ totalBytes: number; availBytes: number; usedBytes: number; percent: number }>) =>
-      consoleHostContent({ cpu: null, mem: null, disks, services: [], servicesError: null }).split('\n')
-    expect(host([{ totalBytes: 100 * 1024 ** 3, availBytes: 15 * 1024 ** 3, usedBytes: 85 * 1024 ** 3, percent: 85 }])[2])
+      consoleHostContent({ cpu: null, mem: null, processes, disks, services: [], servicesError: null }).split('\n').find(line => line.startsWith('**硬盘**'))
+    expect(host([{ totalBytes: 100 * 1024 ** 3, availBytes: 15 * 1024 ** 3, usedBytes: 85 * 1024 ** 3, percent: 85 }]))
       .toBe('**硬盘**　占用 85% · 剩余 15G')
-    expect(host([])[2]).toBe('**硬盘**　MISS')
-    expect(host([{ totalBytes: 100, availBytes: -1, usedBytes: 101, percent: Number.NaN }])[2]).toBe('**硬盘**　MISS')
+    expect(host([])).toBe('**硬盘**　MISS')
+    expect(host([{ totalBytes: 100, availBytes: -1, usedBytes: 101, percent: Number.NaN }])).toBe('**硬盘**　MISS')
     expect(consoleHostContent(undefined)).toContain('**硬盘**　MISS')
     expect((consoleHostElement(undefined) as any).elements[0].text_size).toBe('notation')
   })
@@ -396,9 +399,12 @@ test('macOS dispatch uses native OS metrics and launchctl, without Linux command
     execFile[Symbol.for('nodejs.util.promisify.custom')] = async (file, args, options) => {
       calls.push([file, args])
       assert.equal(options.timeout, 2000)
-      assert.equal(options.env.LC_ALL, 'C')
+      // In the C locale ps escapes every program name that is not ASCII.
+      assert.equal(options.env.LC_ALL, 'en_US.UTF-8')
       if (file === '/usr/bin/vm_stat') return { stdout: ${JSON.stringify(vmStat)}, stderr: '' }
       if (file === '/bin/launchctl') return { stdout: 'PID Status Label\\n- 0 cc-scheduled\\n', stderr: '' }
+      if (file === '/bin/ps') return { stdout: '  7  12.5 企业微信\\n', stderr: '' }
+      if (file === '/usr/bin/top') return { stdout: 'PID MEM COMMAND\\n7 437M 企业微信\\n', stderr: '' }
       throw new Error('Unexpected command: ' + file)
     }
     mock.module('node:child_process', () => ({ ...cp, execFile }))
@@ -408,11 +414,12 @@ test('macOS dispatch uses native OS metrics and launchctl, without Linux command
     assert.equal(info.cpu.load1, 1.5)
     assert.equal(info.mem.usedBytes, 6389760000)
     assert.equal(info.services[0].name, 'cc-scheduled')
+    assert.deepEqual(info.processes, { cpu: [{ pid: 7, name: '企业微信', value: 12.5 }], mem: [{ pid: 7, name: '企业微信', value: 437 * 1024 ** 2 }], errors: [] })
     assert.equal(info.servicesError, null)
     assert.ok(!files.some(file => file.startsWith('/proc/')))
-    // 一次 list 拿全部状态，再一次 list <label> 取已停任务的日志路径；内存用 vm_stat。
+    // 一次 list 拿全部状态，再一次 list <label> 取已停任务的日志路径；内存用 vm_stat，占用最多的进程用 ps 和 top。
     assert.deepEqual(calls.filter(call => call[0] === '/bin/launchctl').map(call => call[1]), [['list'], ['list', 'cc-scheduled']])
-    assert.equal(calls.length, 3)
+    assert.equal(calls.length, 5)
   `], { cwd: process.cwd(), env: { ...process.env, NODE_ENV: 'test' }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })

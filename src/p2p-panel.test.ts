@@ -33,6 +33,7 @@ const SOMEONE_ELSE = `ou_${'9f8e7d6c'.repeat(4)}`
 const sysinfo: SysInfo = {
   cpu: { cores: 4, load1: 1.5, load5: 1, load15: 0.5 },
   mem: { totalBytes: 8 * 1024 ** 3, availBytes: 4 * 1024 ** 3, usedBytes: 4 * 1024 ** 3, percent: 50 },
+  processes: { cpu: [], mem: [], errors: [] },
   disks: [],
   services: [],
   servicesError: null,
@@ -461,7 +462,8 @@ describe('1:1 reply', () => {
     })
     await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
 
-    expect(h.calls).toEqual(['runningSessions', 'listChatOwners', 'boundChatIdForSession', 'readAllAccountUsage', 'readSysInfo', 'sendCard'])
+    // Reading the host takes a moment, so it runs beside the lookups instead of after them.
+    expect(h.calls).toEqual(['readSysInfo', 'runningSessions', 'listChatOwners', 'boundChatIdForSession', 'readAllAccountUsage', 'sendCard'])
     // The session objects are only read: no start, stop, command or binding call reaches them.
     expect(unexpected).toEqual([])
   })
@@ -501,7 +503,7 @@ describe('1:1 reply', () => {
           .toEqual(['**负载**　MISS', '**内存**　MISS', '**硬盘**　MISS', '**服务** cc-* / codex-*　MISS'])
 
         // Once the stalled request answers, the abandoned build issues nothing more:
-        // no further owner or membership lookup, no quota or host read, no second message.
+        // no further owner or membership lookup, no quota read, no second message.
         const issuedAtReply = [...h.calls]
         release()
         await new Promise(resolve => setTimeout(resolve, 20))
@@ -640,7 +642,7 @@ describe('1:1 refresh', () => {
     expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
 
     expect(h.calls).toEqual([
-      'runningSessions', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'readSysInfo', 'updateCard',
+      'readSysInfo', 'runningSessions', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'updateCard',
     ])
     // Visibility follows whoever clicked, exactly as for a message.
     expect(h.memberChecks).toEqual([['oc_foo', REQUESTER], ['oc_bar', REQUESTER]])

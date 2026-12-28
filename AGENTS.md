@@ -23,7 +23,7 @@ Codex、Claude Code 订阅、reclaude、GLM、DeepSeek、OpenRouter、通用中�
 | 命令入口、配置读取、启动与停机、断线重连 | `cli.ts`、`daemon.ts`、`daemon-entry.ts`、`config.ts`、`ws-retire.ts` | [daemon.md](src/guides/daemon.md) |
 | 传给 Agent 的环境变量、附件目录、给 Agent 看的错误与诊断 | `agent-env.ts`、`attachments.ts`、`agent-visible-text.ts` | [privacy.md](src/guides/privacy.md) |
 | 会话生命周期、群命令、群名与临时群、停止与续接、执行中追加、手机通知 | `session.ts`、`session-*.ts`、`workspace.ts`、`chat-binding.ts`、`auto-btw.ts` | [session.md](src/guides/session.md) |
-| 群里 `hi`、单聊面板、主机信息 | `p2p-panel.ts`、`sysinfo.ts` | [console.md](src/guides/console.md) |
+| 群里 `hi`、单聊面板、主机信息 | `p2p-panel.ts`、`sysinfo.ts`、`top-processes.ts` | [console.md](src/guides/console.md) |
 | 写卡、换卡、收尾、公式、页脚 | `cardkit.ts`、`math-render.ts`、`markdown-code.ts` | [cards.md](src/guides/cards.md)；模板与展示文本见 [src/cards/AGENTS.md](src/cards/AGENTS.md) |
 | Claude Code 进程、订阅账号与选号、后台任务 | `claude-*.ts`、`session-activity.ts` | [claude.md](src/guides/claude.md) |
 | Codex 进程、账号、选号与换号、额度 | `codex-*.ts` | [codex.md](src/guides/codex.md)；刷新节奏见 [token-sources.md](src/guides/token-sources.md) |

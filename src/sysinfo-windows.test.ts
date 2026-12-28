@@ -6,6 +6,7 @@ import { consoleHostContent, consoleHostElement, consoleServicesContent, failedS
 
 const now = Date.UTC(2026, 11, 27, 12)
 const ago = (minutes: number) => now - minutes * 60_000
+const processes = { cpu: [], mem: [], errors: [] }
 /** What Windows Server 2022 and 2025 answered for one task in each state; only the times are ours. */
 const tasks = [
   { name: 'codex-running', state: 4, result: 267009, startedAt: ago(5) },
@@ -36,7 +37,7 @@ describe('Windows host snapshot', () => {
       '🟢 `codex-running` · 已运行 5m',
     ])
     // A task the user switched off does not count as broken, whatever its last run returned.
-    expect(failedServiceCount({ cpu: null, mem: null, disks: [], services, servicesError: null })).toBe(3)
+    expect(failedServiceCount({ cpu: null, mem: null, processes, disks: [], services, servicesError: null })).toBe(3)
     expect(parseWindowsTasks('[]')).toEqual([])
     // The scheduler keeps whole seconds; a task started this very second is not in the future.
     expect(parseWindowsTasks(JSON.stringify([{ ...tasks[0], startedAt: now + 400 }]), now)[0]!.stateAgoSec).toBe(0)
@@ -96,14 +97,16 @@ describe('Windows host snapshot', () => {
 
   test('the host section shows CPU usage where Windows has no load average', () => {
     const mem = readWindowsMemory(16 * 1024 ** 3, 4 * 1024 ** 3)
-    const host = (cpu: { cores: number; percent: number }) => consoleHostContent({ cpu, mem, services: [], servicesError: null,
+    const busy = { cpu: [{ pid: 5000, name: 'chrome.exe', value: 6.25 }], mem: [{ pid: 4312, name: 'vmmemWSL', value: 4 * 1024 ** 3 }], errors: [] }
+    const host = (cpu: { cores: number; percent: number }) => consoleHostContent({ cpu, mem, processes: busy, services: [], servicesError: null,
       disks: [{ totalBytes: 500 * 1024 ** 3, availBytes: 100 * 1024 ** 3, usedBytes: 400 * 1024 ** 3, percent: 80 }] })
     expect(host({ cores: 16, percent: 12 })).toBe(
-      '**CPU**　12% (16核)\n**内存**　75% (12G/16G)\n**硬盘**　占用 80% · 剩余 100G\n**服务** cc-* / codex-*　_无_')
+      '**CPU**　12% (16核)\n　· `chrome.exe` 6.3%\n**内存**　75% (12G/16G)\n　· `vmmemWSL` 4.0G\n'
+      + '**硬盘**　占用 80% · 剩余 100G\n**服务** cc-* / codex-*　_无_')
     expect(host({ cores: 0, percent: 12 })).toContain('**CPU**　MISS')
     expect(host({ cores: 16, percent: Number.NaN })).toContain('**CPU**　MISS')
     // The reason of a failed query folds away under the section like on the other systems.
-    const failed = consoleHostElement({ cpu: { cores: 16, percent: 12 }, mem, disks: [], services: [], servicesError: '任务计划查询失败: <denied>' }) as any
+    const failed = consoleHostElement({ cpu: { cores: 16, percent: 12 }, mem, processes, disks: [], services: [], servicesError: '任务计划查询失败: <denied>' }) as any
     expect(failed.elements[1].elements[0].content).toBe('服务列表：任务计划查询失败: &#60;denied&#62;')
   })
 })
@@ -122,18 +125,19 @@ test('Windows dispatch reads its own sources and samples the CPU before PowerShe
     } }))
     const steps = []
     const core = (user, sys, idle) => ({ model: '', speed: 0, times: { user, nice: 0, sys, idle, irq: 500 } })
-    const samples = [[core(100, 100, 800), core(100, 100, 800)], [core(200, 200, 1000), core(100, 100, 1200)]]
+    const samples = [[core(100, 100, 800), core(100, 100, 800)], [core(200, 200, 1000), core(100, 100, 1200)], [core(0, 0, 0), core(0, 0, 0)]]
     mock.module('node:os', () => ({ ...os, totalmem: () => 16 * 1024 ** 3, freemem: () => 4 * 1024 ** 3,
       loadavg: () => { throw new Error('Windows has no load average') }, cpus: () => { steps.push('cpu'); return samples.shift() } }))
     const execFile = () => { throw new Error('Expected promisified execFile') }
     execFile[Symbol.for('nodejs.util.promisify.custom')] = async (file, args, options) => {
       steps.push(file)
       assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command'])
-      assert.match(args[3], /Schedule\\.Service/)
-      assert.match(args[3], /\\^\\(cc-\\|codex-\\)/)
       assert.equal(args.length, 4)
       assert.equal(options.windowsHide, true)
       assert.equal(options.timeout, 10_000)
+      if (args[3].includes('Win32_Process')) return { stdout: JSON.stringify([0, 500].map(at => ({ at, rows: [[8, 1, 'a.exe', at / 5, 4096]] }))), stderr: '' }
+      assert.match(args[3], /Schedule\\.Service/)
+      assert.match(args[3], /\\^\\(cc-\\|codex-\\)/)
       return { stdout: '[{"name":"cc-daily","state":3,"result":0,"startedAt":' + (Date.now() - 60_000) + '}]\\r\\n', stderr: '' }
     }
     mock.module('node:child_process', () => ({ ...cp, execFile }))
@@ -146,7 +150,9 @@ test('Windows dispatch reads its own sources and samples the CPU before PowerShe
     assert.equal(info.disks.length, 1)
     assert.equal(info.servicesError, null)
     assert.equal(info.services[0].name, 'cc-daily')
-    assert.deepEqual(steps, ['cpu', 'cpu', 'powershell.exe'])
+    // 100 of 500 ms on two cores; the third look at the cores only counts them.
+    assert.deepEqual(info.processes, { cpu: [{ pid: 8, name: 'a.exe', value: 10 }], mem: [{ pid: 8, name: 'a.exe', value: 4096 }], errors: [] })
+    assert.deepEqual(steps, ['cpu', 'cpu', 'cpu', 'powershell.exe', 'powershell.exe'])
   `], { cwd: process.cwd(), env: { ...process.env, NODE_ENV: 'test' }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })
@@ -158,6 +164,10 @@ test.skipIf(process.platform !== 'win32')('this Windows machine answers every pa
   expect(info.mem!.totalBytes).toBe(totalmem())
   expect(info.mem!.percent).toBeGreaterThan(0)
   expect(info.disks[0]!.totalBytes).toBeGreaterThan(0)
+  expect(info.processes.errors).toEqual([])
+  expect(info.processes.mem).toHaveLength(3)
+  // Development happens on other systems: CI's log is where to see what the panel says on a real one.
+  console.log(consoleHostContent(info))
 }, 30_000)
 
 // Creates a real scheduled task, so only on a throwaway CI machine.

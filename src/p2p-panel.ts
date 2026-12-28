@@ -315,12 +315,14 @@ export async function buildP2pPanelCard(
   deadline: PanelDeadline = openDeadline(deps),
   chatId?: string,
 ): Promise<object> {
+  // 主机信息要采样半秒左右，又与读者看得到哪些项目无关：和项目查询同时开始，面板不用为它多等。
+  const host = readHost(deps)
   const { sessions, failed } = await visibleSessions(deps.runningSessions(), requesterOpenId, deps, deadline)
   checkDeadline(deadline)
   const [workloads, accountUsages, sysinfo] = await Promise.all([
     Promise.all(sessions.map(session => session.workload())),
     readAccountUsage(deps),
-    readHost(deps),
+    host,
   ])
   checkDeadline(deadline)
   return p2pConsoleCard({
