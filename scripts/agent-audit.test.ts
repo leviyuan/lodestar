@@ -2,12 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_AUDIT_EXCEPTIONS, auditAgentRuntime, type AgentAuditDeps } from './agent-audit'
+import { AGENT_AUDIT_EXCEPTIONS, auditAgentRuntime, type AgentAuditDeps, type AgentAuditException } from './agent-audit'
 
-const PICOMATCH = {
-  source: 1109876, name: 'picomatch', dependency: 'picomatch',
-  title: 'picomatch vulnerable to ReDoS through single-branch repeated extglobs',
-  url: 'https://github.com/advisories/GHSA-fc5q-39xc-vjpf', severity: 'high', cwe: ['CWE-1333'], range: '<=4.0.7',
+const TAR_EXCEPTION: AgentAuditException = {
+  agent: 'dsh', advisory: 'GHSA-mhqm-9wj8-w7r4', package: 'tar', reason: 'tar 8 is a rewrite the dependent cannot load',
+}
+const TAR = {
+  source: 1200001, name: 'tar', dependency: 'tar', title: 'node-tar symlink escape',
+  url: `https://github.com/advisories/${TAR_EXCEPTION.advisory}`, severity: 'high', range: '<8.0.0',
 }
 const OTHER = {
   source: 1100001, name: 'undici', dependency: 'undici', title: 'undici leaks headers',
@@ -15,16 +17,17 @@ const OTHER = {
 }
 
 /** npm 10 `npm audit --json` 报告的形状：根因公告是对象，受牵连的包只列名字。 */
-function report(...advisories: object[]): string {
+function report(...advisories: Array<typeof TAR>): string {
   const vulnerabilities: Record<string, unknown> = {}
-  for (const advisory of advisories as Array<typeof PICOMATCH>) {
+  for (const advisory of advisories) {
     vulnerabilities[advisory.name] = { name: advisory.name, severity: advisory.severity, isDirect: false,
-      via: [advisory], effects: ['@deepseek-ai/dsh-hmr'], range: '*', nodes: [`node_modules/${advisory.name}`],
+      via: advisories.filter(item => item.name === advisory.name), effects: ['@deepseek-ai/dsh-upstream-skills'],
+      range: '*', nodes: [`node_modules/${advisory.name}`],
       fixAvailable: { name: '@deepseek-ai/dsh', version: undefined, isSemVerMajor: true } }
   }
   if (advisories.length) {
-    vulnerabilities['@deepseek-ai/dsh-hmr'] = { name: '@deepseek-ai/dsh-hmr', severity: 'high', isDirect: false,
-      via: advisories.map(advisory => (advisory as typeof PICOMATCH).name), effects: [], range: '*', nodes: [] }
+    vulnerabilities['@deepseek-ai/dsh-upstream-skills'] = { name: '@deepseek-ai/dsh-upstream-skills', severity: 'high', isDirect: false,
+      via: advisories.map(advisory => advisory.name), effects: [], range: '*', nodes: [] }
   }
   const total = Object.keys(vulnerabilities).length
   return JSON.stringify({ auditReportVersion: 2, vulnerabilities,
@@ -35,8 +38,8 @@ function deps(output: string, overrides: AgentAuditDeps = {}): AgentAuditDeps & 
   const latestCalls: string[] = []
   return {
     runAudit: () => output,
-    latestVersion: name => { latestCalls.push(name); return '4.0.7' },
-    today: () => '2026-11-18',
+    latestVersion: name => { latestCalls.push(name); return '7.5.24' },
+    exceptions: [TAR_EXCEPTION],
     latestCalls,
     ...overrides,
   }
@@ -54,75 +57,90 @@ describe('Agent runtime audit exceptions', () => {
     expect(d.latestCalls).toEqual([])
   })
 
-  test('the listed advisory passes only while the latest release is still affected, with a visible warning', () => {
-    const d = deps(report(PICOMATCH))
+  test('each audit checks upstream again and stops exempting an advisory as soon as a fix is available', () => {
+    const d = deps(report(TAR), { dependentRanges: () => [] })
     const exempted = auditAgentRuntime('dsh', '/runtime', d)
-    expect(exempted).toHaveLength(1)
-    expect(exempted[0]).toStartWith('⚠️ dsh: 暂时豁免 GHSA-fc5q-39xc-vjpf（picomatch high，受影响范围 <=4.0.7，latest 4.0.7 仍受影响，2026-12-31 到期）')
-    expect(d.latestCalls).toEqual(['picomatch'])
-    // The expiry day itself is still covered.
-    expect(auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH), { today: () => '2026-12-31' }))).toHaveLength(1)
-  })
-
-  test('a published fix ends the exception and says how to fix the runtime', () => {
-    const message = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH), { latestVersion: () => '4.0.8' })))
-    expect(message).toContain('picomatch@4.0.8 已不在受影响范围 <=4.0.7')
+    expect(exempted).toEqual(['⚠️ dsh: 暂时豁免 GHSA-mhqm-9wj8-w7r4（tar high，受影响范围 <8.0.0，latest 7.5.24 仍受影响）：tar 8 is a rewrite the dependent cannot load'])
+    expect(auditAgentRuntime('dsh', '/runtime', d)).toEqual(exempted)
+    expect(d.latestCalls).toEqual(['tar', 'tar'])
+    d.latestVersion = () => '8.0.0'
+    const message = failure(() => auditAgentRuntime('dsh', '/runtime', d))
+    expect(message).toContain('tar@8.0.0 已不在受影响范围 <8.0.0')
     expect(message).toContain('agentRuntimeOverrides.dsh')
   })
 
-  test('an expired exception, an unknown latest version or another agent blocks the release', () => {
-    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH), { today: () => '2027-01-01' }))))
-      .toContain('豁免已于 2026-12-31 到期')
-    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH), {
+  test('only the current agent’s unused exceptions are flagged for review, without granting an exemption', () => {
+    const unused: AgentAuditException[] = []
+    const d = deps(report(), {
+      exceptions: [TAR_EXCEPTION, { ...TAR_EXCEPTION, agent: 'claude' }],
+      reportUnused: items => unused.push(...items),
+    })
+    expect(auditAgentRuntime('dsh', '/runtime', d)).toEqual([])
+    expect(unused).toEqual([TAR_EXCEPTION])
+    expect(d.latestCalls).toEqual([])
+    d.runAudit = () => report(TAR)
+    expect(auditAgentRuntime('dsh', '/runtime', d)).toHaveLength(1)
+    expect(unused).toEqual([TAR_EXCEPTION])
+  })
+
+  test('an unknown latest version, another agent or another package blocks the release', () => {
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
       latestVersion: () => { throw new Error('registry ETIMEDOUT') },
     })))).toContain('无法确认上游是否已有修复版本：registry ETIMEDOUT')
-    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH), { latestVersion: () => 'not-a-version' }))))
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), { latestVersion: () => 'not-a-version' }))))
       .toContain('版本号无法识别')
-    expect(failure(() => auditAgentRuntime('codex', '/runtime', deps(report(PICOMATCH)))))
+    expect(failure(() => auditAgentRuntime('codex', '/runtime', deps(report(TAR)))))
       .toContain('codex 运行目录 npm audit 未通过')
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report({ ...OTHER, url: TAR.url })))))
+      .toContain('undici <8.12.3 moderate GHSA-mhqm-9wj8-w7r4')
   })
 
   test('any other advisory still blocks, even next to an exempted one', () => {
-    const message = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(PICOMATCH, OTHER))))
+    const message = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR, OTHER))))
     expect(message).toBe('dsh 运行目录 npm audit 未通过：\nundici <8.12.3 moderate GHSA-aaaa-bbbb-cccc undici leaks headers')
+    const unlisted = { ...TAR, url: OTHER.url, source: OTHER.source }
+    expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR, unlisted)))))
+      .toContain('tar <8.0.0 high GHSA-aaaa-bbbb-cccc')
   })
 
   test('each affected range of the same advisory is judged on its own', () => {
-    // npm 把同一公告的不同受影响区间报成多条 via：2.x 已有修复时不能因 4.x 段仍受影响而放行。
-    const fixedLine = { ...PICOMATCH, source: 1109875, range: '<2.3.2' }
-    const openLine = { ...PICOMATCH, source: 1109876, range: '>=3.0.0 <=4.0.7' }
-    const output = JSON.stringify({ auditReportVersion: 2, vulnerabilities: {
-      picomatch: { name: 'picomatch', severity: 'high', via: [fixedLine, openLine], effects: [], range: '*', nodes: [] },
-    }, metadata: { vulnerabilities: { total: 1 } } })
-    const message = failure(() => auditAgentRuntime('dsh', '/runtime', deps(output)))
-    expect(message).toBe('dsh 运行目录 npm audit 未通过：\npicomatch <2.3.2 high GHSA-fc5q-39xc-vjpf '
-      + 'picomatch vulnerable to ReDoS through single-branch repeated extglobs'
-      + '（picomatch@4.0.7 已不在受影响范围 <2.3.2：请在 agentRuntimeOverrides.dsh 覆盖到修复版本并删除豁免）')
-    // Exact duplicates of one entry are still merged and exempted once.
-    const twice = JSON.stringify({ auditReportVersion: 2, vulnerabilities: {
-      picomatch: { name: 'picomatch', severity: 'high', via: [openLine, openLine], effects: [], range: '*', nodes: [] },
-    }, metadata: { vulnerabilities: { total: 1 } } })
-    expect(auditAgentRuntime('dsh', '/runtime', deps(twice))).toHaveLength(1)
+    const fixedLine = { ...TAR, source: 1200002, range: '<7.0.0' }
+    const openLine = { ...TAR, range: '>=7.5.0 <8.0.0' }
+    const message = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(fixedLine, openLine))))
+    expect(message).toBe('dsh 运行目录 npm audit 未通过：\ntar <7.0.0 high GHSA-mhqm-9wj8-w7r4 node-tar symlink escape'
+      + '（tar@7.5.24 已不在受影响范围 <7.0.0：请在 agentRuntimeOverrides.dsh 覆盖到修复版本并删除豁免）')
+    expect(auditAgentRuntime('dsh', '/runtime', deps(report(openLine, openLine)))).toHaveLength(1)
+  })
+
+  test('advisories share a registry lookup only within one audit and are checked separately', () => {
+    const other = { ...TAR, source: OTHER.source, url: OTHER.url, range: '<7.5.25' }
+    const versions = ['7.5.24', '7.5.25']
+    const d = deps(report(TAR, other), {
+      exceptions: [TAR_EXCEPTION, { ...TAR_EXCEPTION, advisory: 'GHSA-aaaa-bbbb-cccc' }],
+      dependentRanges: () => ['^7.5.22'],
+      maxSatisfying: () => versions.shift()!,
+    })
+    expect(auditAgentRuntime('dsh', '/runtime', d)).toHaveLength(2)
+    expect(versions).toEqual(['7.5.25'])
+    const message = failure(() => auditAgentRuntime('dsh', '/runtime', d))
+    expect(message).toContain('GHSA-aaaa-bbbb-cccc')
+    expect(message).toContain('tar@7.5.25 不在受影响范围 <7.5.25')
+    expect(message).not.toContain(TAR_EXCEPTION.advisory)
   })
 
   test('a fix only in a new major that the dependents exclude keeps the exception, judged by their declared ranges', () => {
-    const TAR = { ...PICOMATCH, source: 1200001, name: 'tar', dependency: 'tar', range: '<8.0.0',
-      title: 'node-tar symlink escape', url: 'https://github.com/advisories/GHSA-mhqm-9wj8-w7r4' }
-    const exceptions = [{ agent: 'dsh' as const, advisory: 'GHSA-mhqm-9wj8-w7r4', package: 'tar', expires: '2027-01-15', reason: 'tar 8 is a rewrite the dependent cannot load' }]
     const asked: string[] = []
     const d = deps(report(TAR), {
-      exceptions,
       dependentRanges: (_directory, name) => name === 'tar' ? ['^7.5.22'] : [],
       maxSatisfying: (name, range) => { asked.push(`${name}@${range}`); return '7.5.24' },
       latestVersion: () => { throw new Error('npm latest must not decide when dependents declare a range') },
     })
     const exempted = auditAgentRuntime('dsh', '/runtime', d)
-    expect(exempted).toEqual(['⚠️ dsh: 暂时豁免 GHSA-mhqm-9wj8-w7r4（tar high，受影响范围 <8.0.0，依赖方声明 ^7.5.22 内最高 7.5.24 仍受影响，2027-01-15 到期）：tar 8 is a rewrite the dependent cannot load'])
+    expect(exempted).toEqual(['⚠️ dsh: 暂时豁免 GHSA-mhqm-9wj8-w7r4（tar high，受影响范围 <8.0.0，依赖方声明 ^7.5.22 内最高 7.5.24 仍受影响）：tar 8 is a rewrite the dependent cannot load'])
     expect(asked).toEqual(['tar@^7.5.22'])
 
     // As soon as any declared range admits a fixed release, the exception ends.
     const fixed = failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
-      exceptions,
       dependentRanges: () => ['^7.5.22', '>=7 <9'],
       maxSatisfying: (_name, range) => range === '^7.5.22' ? '7.5.24' : '8.1.8',
     })))
@@ -131,13 +149,13 @@ describe('Agent runtime audit exceptions', () => {
 
     // Registry or manifest failures fail closed.
     expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
-      exceptions, dependentRanges: () => ['^7.5.22'], maxSatisfying: () => { throw new Error('registry ETIMEDOUT') },
+      dependentRanges: () => ['^7.5.22'], maxSatisfying: () => { throw new Error('registry ETIMEDOUT') },
     })))).toContain('无法确认声明范围内是否已有修复版本 ^7.5.22：registry ETIMEDOUT')
     expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
-      exceptions, dependentRanges: () => ['^7.5.22'], maxSatisfying: () => 'weird',
+      dependentRanges: () => ['^7.5.22'], maxSatisfying: () => 'weird',
     })))).toContain('版本号无法识别')
     expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(report(TAR), {
-      exceptions, dependentRanges: () => { throw new Error('EACCES') },
+      dependentRanges: () => { throw new Error('EACCES') },
     })))).toContain('无法读取依赖方声明：EACCES')
   })
 
@@ -153,9 +171,7 @@ describe('Agent runtime audit exceptions', () => {
       write('node_modules/other', { name: 'other', dependencies: { tar: '^7.5.22', yaml: '^2' } })
       write('node_modules/tar', { name: 'tar', version: '7.5.24' })
       const asked: string[] = []
-      const TAR = { ...PICOMATCH, name: 'tar', range: '<8.0.0', url: 'https://github.com/advisories/GHSA-mhqm-9wj8-w7r4' }
       auditAgentRuntime('dsh', root, deps(report(TAR), {
-        exceptions: [{ agent: 'dsh', advisory: 'GHSA-mhqm-9wj8-w7r4', package: 'tar', expires: '2027-01-15', reason: 'reading declared ranges' }],
         maxSatisfying: (_name, range) => { asked.push(range); return '7.5.24' },
       }))
       expect(asked.sort()).toEqual(['^7.5.22', '~7.4.0'])
@@ -168,18 +184,20 @@ describe('Agent runtime audit exceptions', () => {
     expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(JSON.stringify({ error: { code: 'ENOAUDIT', summary: 'no audit' } })))))
       .toContain('npm audit 没有给出可识别的报告')
     expect(failure(() => auditAgentRuntime('dsh', '/runtime', deps(JSON.stringify({ auditReportVersion: 2,
-      vulnerabilities: { picomatch: { name: 'picomatch', via: ['dependency-only'] } },
+      vulnerabilities: { tar: { name: 'tar', via: ['dependency-only'] } },
       metadata: { vulnerabilities: { total: 1 } } })))))
       .toContain('没有公告明细')
   })
 
-  test('every exception names one agent, one GHSA advisory, one package, a reason and a valid date', () => {
+  test('every exception names one agent, one GHSA advisory, one package and a reason', () => {
+    const seen = new Set<string>()
     for (const exception of AGENT_AUDIT_EXCEPTIONS) {
       expect(['codex', 'claude', 'dsh']).toContain(exception.agent)
       expect(exception.advisory).toMatch(/^GHSA(?:-[0-9a-z]{4}){3}$/)
       expect(exception.package).toMatch(/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/)
-      expect(exception.expires).toMatch(/^\d{4}-\d{2}-\d{2}$/)
-      expect(new Date(`${exception.expires}T00:00:00Z`).toISOString().slice(0, 10)).toBe(exception.expires)
+      const key = `${exception.agent}/${exception.package}/${exception.advisory}`
+      expect(seen.has(key)).toBe(false)
+      seen.add(key)
       expect(exception.reason.length).toBeGreaterThan(10)
     }
   })

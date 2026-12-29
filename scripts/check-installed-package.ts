@@ -80,7 +80,13 @@ try {
   })
   assert.deepEqual(runtimes.map(runtime => runtime.agent).sort(), ['claude', 'codex', 'dsh'], '验收探针没有报告全部 Agent 运行目录')
   for (const runtime of runtimes) {
-    for (const warning of auditAgentRuntime(runtime.agent, runtime.auditDirectory)) console.log(warning)
+    const warnings = auditAgentRuntime(runtime.agent, runtime.auditDirectory, {
+      reportUnused: items => {
+        const names = items.map(item => `${item.package} ${item.advisory}`).join('、')
+        console.log(`ℹ️ ${runtime.agent} 本次审计未命中以下豁免，请核对并删除不再需要的条目：${names}`)
+      },
+    })
+    for (const warning of warnings) console.log(warning)
     console.log(JSON.stringify({ agent: runtime.agent, audit: 'passed' }))
   }
   console.log(JSON.stringify({ installedVersion: installed.version, latestAgentRuntimes: 'passed', cliSymlink: 'passed' }))
