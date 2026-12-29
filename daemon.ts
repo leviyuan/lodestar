@@ -105,6 +105,7 @@ import {
   type P2pPanelDeps,
 } from './src/p2p-panel'
 import { readAllAccountUsage } from './src/account-usage'
+import { readProcessDetails } from './src/process-details'
 import { readSysInfo } from './src/sysinfo'
 
 // ── PID guard ───────────────────────────────────────────────────────────
@@ -494,6 +495,7 @@ const p2pPanelDeps: P2pPanelDeps = {
   readAllAccountUsage,
   // 主机区的硬盘按项目工作目录所在的磁盘显示（[runtime].projects_root），不是固定的 / 或 $HOME。
   readSysInfo: () => readSysInfo(config.runtime.projects_root),
+  readProcessDetails,
   sendCard: feishu.sendCard,
   sendTextRaw: feishu.sendTextRaw,
   // 刷新按钮原地更新面板：飞书明确拒绝时立即失败，马上改发新面板，不等一分钟的输出宽限期。

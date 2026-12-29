@@ -103,6 +103,7 @@ describe('macOS host snapshot', () => {
     expect(result.services.find(s => s.name === 'codex-running')).toMatchObject({ stateAgoSec: 86_401 })
     expect(result.services.find(s => s.name === 'cc-scheduled')).toMatchObject({ stateAgoSec: null, hasStarted: null })
     expect(result.services[0]).not.toHaveProperty('pid')
+    expect(result.byPid).toEqual(new Map([[123, 'cc-running'], [789, 'codex-running']]))
   })
 
   test('unavailable launchctl is an error; a successful empty listing does not run ps', async () => {
@@ -402,7 +403,8 @@ test('macOS dispatch uses native OS metrics and launchctl, without Linux command
       // In the C locale ps escapes every program name that is not ASCII.
       assert.equal(options.env.LC_ALL, 'en_US.UTF-8')
       if (file === '/usr/bin/vm_stat') return { stdout: ${JSON.stringify(vmStat)}, stderr: '' }
-      if (file === '/bin/launchctl') return { stdout: 'PID Status Label\\n- 0 cc-scheduled\\n', stderr: '' }
+      if (file === '/bin/launchctl') return { stdout: 'PID Status Label\\n- 0 cc-scheduled\\n7 0 codex-active\\n', stderr: '' }
+      if (file === '/bin/ps' && args[0] === '-p') return { stdout: '7 01:10\\n', stderr: '' }
       if (file === '/bin/ps') return { stdout: '  7  12.5 企业微信\\n', stderr: '' }
       if (file === '/usr/bin/top') return { stdout: 'PID MEM COMMAND\\n7 437M 企业微信\\n', stderr: '' }
       throw new Error('Unexpected command: ' + file)
@@ -414,12 +416,16 @@ test('macOS dispatch uses native OS metrics and launchctl, without Linux command
     assert.equal(info.cpu.load1, 1.5)
     assert.equal(info.mem.usedBytes, 6389760000)
     assert.equal(info.services[0].name, 'cc-scheduled')
-    assert.deepEqual(info.processes, { cpu: [{ pid: 7, name: '企业微信', value: 12.5 }], mem: [{ pid: 7, name: '企业微信', value: 437 * 1024 ** 2 }], errors: [] })
+    assert.deepEqual(info.processes, {
+      cpu: [{ pid: 7, name: '企业微信', value: 12.5, detail: 'codex-active' }],
+      mem: [{ pid: 7, name: '企业微信', value: 437 * 1024 ** 2, detail: 'codex-active' }],
+      errors: [],
+    })
     assert.equal(info.servicesError, null)
     assert.ok(!files.some(file => file.startsWith('/proc/')))
     // 一次 list 拿全部状态，再一次 list <label> 取已停任务的日志路径；内存用 vm_stat，占用最多的进程用 ps 和 top。
     assert.deepEqual(calls.filter(call => call[0] === '/bin/launchctl').map(call => call[1]), [['list'], ['list', 'cc-scheduled']])
-    assert.equal(calls.length, 5)
+    assert.equal(calls.length, 6)
   `], { cwd: process.cwd(), env: { ...process.env, NODE_ENV: 'test' }, stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
   expect(result.exitCode, result.stdout.toString() + result.stderr.toString()).toBe(0)
 })

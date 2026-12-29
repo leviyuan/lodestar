@@ -10,6 +10,7 @@ import {
 import type { AccountUsage } from './account-usage'
 import type { ChatOwner } from './feishu'
 import { FeishuRequestError } from './feishu-retry'
+import { readProcessDetails } from './process-details'
 import { mainSessionName, sanitizeSessionName } from './session-name'
 import type { SysInfo } from './sysinfo'
 
@@ -42,11 +43,12 @@ const usage: AccountUsage[] = [
   { id: 'glm', label: 'GLM Coding Plan', usage: { state: 'ok', kind: 'balance', balance: { remaining: 3, currency: 'CNY' }, windows: [] } },
 ]
 
-/** A running session that records every property the panel touches beyond the four it may read. */
+/** A running session that records every property the panel touches beyond those it may read. */
 function fakeSession(name: string, chatId: string, account?: string, unexpected: string[] = []): P2pPanelSession {
   const target: Record<string, unknown> = {
     sessionName: name,
     chatId,
+    workDir: '/projects/' + name.split('*')[0],
     peerSnapshot: () => ({
       name, status: 'idle' as const, uptimeMs: 120_000,
       ...(account ? { codexAccountName: account } : {}),
@@ -110,6 +112,7 @@ function harness(opts: {
     boundChatIdForSession: name => { calls.push('boundChatIdForSession'); return opts.bindings?.[name] ?? null },
     readAllAccountUsage: async () => { calls.push('readAllAccountUsage'); return usage },
     readSysInfo: async () => { calls.push('readSysInfo'); return sysinfo },
+    readProcessDetails: async processes => processes,
     sendCard: opts.sendCard ?? (async (_chatId, card) => { calls.push('sendCard'); cards.push(card); return 'om_card' }),
     sendTextRaw: async (_chatId, text) => { calls.push(`sendTextRaw:${text}`); return 'om_text' },
     updateCard: async (messageId, card) => {
@@ -257,6 +260,44 @@ describe('1:1 visibility rule', () => {
 })
 
 describe('1:1 panel builder', () => {
+  test('process detail follows the reader on every build, even for a shared host snapshot', async () => {
+    const h = harness({
+      sessions: [fakeSession('web*tmp', 'oc_web'), fakeSession('game[wt]', 'oc_game'), fakeSession('hidden', 'oc_hidden')],
+      members: { oc_web: [REQUESTER], oc_game: [SOMEONE_ELSE] },
+      memberErrors: { oc_hidden: new Error('denied') },
+    })
+    const host = { ...sysinfo, processes: {
+      cpu: [{ pid: 41235, name: 'node', value: 91 }, { pid: 41236, name: 'python', value: 30 }],
+      mem: [{ pid: 41237, name: 'Godot', value: 2 * 1024 ** 3 }], errors: [],
+    } }
+    h.deps.readSysInfo = async () => host
+    h.deps.readProcessDetails = (processes, projects) => readProcessDetails(processes, projects, {
+      platform: 'darwin',
+      command: async file => file === '/bin/ps' ? [
+        '41235 01:00 node /projects/web/server.js --key SECRET',
+        '41236 02:00 python /projects/hidden/internal.py',
+        '41237 10:00 Godot --path /projects/game[wt] -e',
+      ].join('\n') : '',
+    })
+    const web = JSON.stringify(await buildP2pPanelCard(REQUESTER, h.deps))
+    expect(web).toContain('`node` 91% · `web · server.js`')
+    expect(web).toContain('`Godot` 2.0G · `编辑器`')
+    expect(web).not.toContain('game')
+    await refreshP2pPanel('oc_p2p', 'om_old', SOMEONE_ELSE, h.deps)
+    const game = JSON.stringify(h.updates[0][1])
+    expect(game).toContain('`Godot` 2.0G · `game[wt] · 编辑器`')
+    expect(game).toContain('`node` 91% · 已运行 1m')
+    expect(game).not.toMatch(/server\.js|web/)
+    for (const card of [web, game]) {
+      expect(card).toContain(P2P_LOOKUP_FAILED_NOTE)
+      expect(card).not.toMatch(/4123[567]|\/projects|hidden|internal\.py|SECRET|--key|--path/)
+    }
+    h.deps.readProcessDetails = async () => { throw new Error('SECRET') }
+    const failed = JSON.stringify(await buildP2pPanelCard(REQUESTER, h.deps))
+    expect(failed).toContain('`node` 91%')
+    expect(failed).not.toMatch(/SECRET|server\.js/)
+  })
+
   test('an owner sees the anchored project and its associated groups, with accounts, models, host and quota', async () => {
     const sessions = [
       fakeSession('foo', 'oc_foo', '工作订阅'),
@@ -883,6 +924,7 @@ describe('1:1 panel with the Feishu helpers', () => {
       boundChatIdForSession: feishu.boundChatIdForSession,
       readAllAccountUsage: async () => usage,
       readSysInfo: async () => sysinfo,
+      readProcessDetails: async processes => processes,
       sendCard: feishu.sendCard,
       sendTextRaw: feishu.sendTextRaw,
       updateCard: feishu.updateCardFailFast,
@@ -1008,6 +1050,7 @@ describe('daemon routing for 1:1 chats', () => {
       readAllAccountUsage: 'readAllAccountUsage',
       // 硬盘按项目工作目录所在的磁盘（[runtime].projects_root）显示，不是固定的 / 或 $HOME。
       readSysInfo: '() => readSysInfo(config.runtime.projects_root)',
+      readProcessDetails: 'readProcessDetails',
       sendCard: 'feishu.sendCard',
       sendTextRaw: 'feishu.sendTextRaw',
       // 刷新用快速失败的更新：飞书明确拒绝时马上改发新面板，不等一分钟的输出宽限期。

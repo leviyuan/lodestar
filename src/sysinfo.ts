@@ -216,6 +216,13 @@ export async function readMacMemory(command: HostCommand = runHostCommand): Prom
 
 interface LaunchdService extends ServiceInfo { pid: number | null }
 
+interface ServiceList {
+  services: ServiceInfo[]
+  error: string | null
+  /** 只用本次采样里原本就会出现在服务列表中的名字。 */
+  byPid?: Map<number, string>
+}
+
 /** launchctl list 的三列协议: PID / 上次退出状态（负值为信号）/ Label。
  * 只看当前用户 bootstrap domain，不枚举系统服务，不读取 plist 中的环境变量。 */
 export function parseLaunchctlList(raw: string): LaunchdService[] {
@@ -274,7 +281,7 @@ type MtimeReader = (path: string) => Promise<number | null> | number | null
 export async function readMacServices(
   command: HostCommand = runHostCommand,
   mtimeMs: MtimeReader = statMtimeMs,
-): Promise<{ services: ServiceInfo[]; error: string | null }> {
+): Promise<ServiceList> {
   let jobs: LaunchdService[]
   try {
     jobs = parseLaunchctlList(await command('/bin/launchctl', ['list']))
@@ -318,7 +325,10 @@ export async function readMacServices(
       job.hasStarted = true
     }))
   }
-  return { services: jobs.map(({ pid: _pid, ...service }) => service), error: null }
+  return {
+    services: jobs.map(({ pid: _pid, ...service }) => service), error: null,
+    byPid: new Map(running.map(job => [job.pid!, job.name])),
+  }
 }
 
 /** launchd 为任务配置的 stdout/stderr 日志路径。launchd 自己不提供时间戳，
@@ -559,7 +569,7 @@ function isManagedServiceUnit(unit: string): boolean {
 /** 列 `${SERVICE_LABEL}` 服务并解析:第 1 步用 list-units 拿名字,
  * 第 2 步用单次 show -p 拿状态 + ActiveEnterTimestampMonotonic。两步
  * 都是本地调用,加起来 < 100ms。 */
-async function readServices(): Promise<{ services: ServiceInfo[]; error: string | null }> {
+async function readServices(): Promise<ServiceList> {
   // list-units 输出每行: "<unit> <load> <active> <sub> <description>"。
   // --all 把 inactive 也列出来 (用户停过的服务也值得在面板看到)。
   // 加 --plain --no-legend 关掉表格修饰和 footer,方便机器解析。
@@ -591,6 +601,7 @@ async function readServices(): Promise<{ services: ServiceInfo[]; error: string 
   const showOut = await runSystemctl([
     'show', ...names,
     '-p', 'Id',
+    '-p', 'MainPID',
     '-p', 'ActiveState',
     '-p', 'SubState',
     '-p', 'ActiveEnterTimestampMonotonic',
@@ -601,6 +612,7 @@ async function readServices(): Promise<{ services: ServiceInfo[]; error: string 
   const monotonicNowSec = readMonotonicSec()
   const blocks = showOut.split(/\n\s*\n/)
   const services: ServiceInfo[] = []
+  const byPid = new Map<number, string>()
   const ageFrom = (microStr: string | undefined): number | null => {
     const micro = parseInt(microStr ?? '0', 10)
     if (micro <= 0 || monotonicNowSec === null) return null
@@ -615,8 +627,11 @@ async function readServices(): Promise<{ services: ServiceInfo[]; error: string 
     }
     const id = props.Id ?? ''
     if (!isManagedServiceUnit(id)) continue
+    const name = id.replace(/\.service$/, '')
+    const pid = Number(props.MainPID)
+    if (props.ActiveState === 'active' && Number.isSafeInteger(pid) && pid > 0) byPid.set(pid, name)
     services.push({
-      name: id.replace(/\.service$/, ''),
+      name,
       active: props.ActiveState ?? 'unknown',
       sub: props.SubState ?? '',
       lastActiveAgoSec: ageFrom(props.ActiveEnterTimestampMonotonic),
@@ -625,7 +640,7 @@ async function readServices(): Promise<{ services: ServiceInfo[]; error: string 
     })
   }
   services.sort((a, b) => a.name.localeCompare(b.name))
-  return { services, error: null }
+  return { services, error: null, byPid }
 }
 
 /** 工作目录缺省取 daemon 的当前目录；调用方（单聊面板）传入项目工作目录的根，按它所在磁盘显示容量。 */
@@ -645,11 +660,16 @@ export async function readSysInfo(workDir: string = process.cwd()): Promise<SysI
     }
   }
   const cpu = readCpu()
-  const [disks, mem, processes, { services, error }] = await Promise.all([
+  const [disks, mem, processes, { services, error, byPid }] = await Promise.all([
     readWorkDirDisk(workDir),
     process.platform === 'darwin' ? readMacMemory() : readMem(),
     process.platform === 'darwin' ? readMacProcesses(runHostCommand) : readLinuxProcesses(),
     process.platform === 'darwin' ? readMacServices() : readServices(),
   ])
+  // 服务名已经对读者可见。主进程命中时可直接标注，不再读取它的启动参数。
+  for (const row of [...processes.cpu ?? [], ...processes.mem ?? []]) {
+    const service = byPid?.get(row.pid)
+    if (service && service !== row.name) row.detail = service
+  }
   return { cpu, mem, processes, disks, services, servicesError: error }
 }

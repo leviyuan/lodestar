@@ -308,7 +308,10 @@ function diskLine(disks: SysInfo['disks']): string {
 function processLines(processes: ProcessUsage[] | null, usage: (value: number) => string): string[] {
   if (!processes) return ['　· 占用最多的进程　MISS']
   if (!processes.length) return ['　· 各进程都空闲']
-  return processes.map(({ name, value }) => `　· ${inlineCode(name)} ${usage(value)}`)
+  return processes.map(({ name, value, detail, uptimeMs }) => {
+    const hint = detail ? inlineCode(detail) : uptimeMs != null ? `已运行 ${fmtUptime(uptimeMs)}` : ''
+    return `　· ${inlineCode(name)} ${usage(value)}${hint ? ` · ${hint}` : ''}`
+  })
 }
 
 /** 不到 10% 时留一位小数：Windows 按全部核心折算，占满一个核也只有几个百分点。 */

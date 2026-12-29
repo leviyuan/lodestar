@@ -9,7 +9,7 @@
  *   Windows —— Win32_Process 采样半秒的 CPU（占全部核心的百分比，同任务管理器）和工作集。
  *              .NET 的 Process 读不到系统进程的 CPU 时间，除非以管理员身份运行。
  *
- * 只取程序名，不取路径和命令行参数：参数里可能有密钥，路径可能是看面板的人无权看到的项目。
+ * 排名时只取程序名。入榜后的用途识别见 process-details.ts，不把路径和命令行带到卡片。
  */
 
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs'
@@ -29,6 +29,10 @@ export interface ProcessUsage {
   name: string
   /** CPU 为百分比，内存为字节。 */
   value: number
+  /** 已核对可见范围的简短说明。两张榜里同一进程共用，不能放原始命令行或路径。 */
+  detail?: string
+  /** 没有更具体的说明时，用运行时长区分同名进程。 */
+  uptimeMs?: number
 }
 
 export interface TopProcesses {

@@ -11,7 +11,7 @@
  * 或是它的 `名*` 临时群、`名[` wt 群及其临时群。群主与成员关系只在本次请求里用于比较，不缓存、不记录，
  * 日志只有固定事件名；查询失败或超时都隐藏受影响的会话，并在卡片上说明。
  * 面板不按读者所属企业区分：上面的可见规则对每个发起人（含外部联系人）都一样，各自只列看得到的项目；
- * 列出项目的账号与模型、主机和全部账号额度对谁都一样显示。
+ * 主机统计和全部账号额度对谁都一样显示。进程归属及入口文件名只标注读者可见的运行中项目。
  *
  * 依赖全部注入且只读（daemon 负责接线），模块本身只引用类型和纯函数，没有建会话、写状态或启动进程的途径。
  */
@@ -23,13 +23,16 @@ import type { SessionWorkload } from './cards/task-kind'
 import type { ChatOwner } from './feishu'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds } from './feishu-errors'
 import { logDiagnostic, logError } from './log'
-import { sanitizeSessionName } from './session-name'
+import type { ProcessWorkspace } from './process-details'
+import { sanitizeSessionName, stripTempSuffix } from './session-name'
 import type { SysInfo } from './sysinfo'
+import type { TopProcesses } from './top-processes'
 
 /** 单聊面板读取的运行中会话字段；`Session` 满足这个结构。 */
 export interface P2pPanelSession {
   readonly sessionName: string
   readonly chatId: string
+  readonly workDir: string
   peerSnapshot(): Omit<ConsolePeer, 'workload'>
   workload(): Promise<SessionWorkload>
 }
@@ -46,6 +49,7 @@ export interface P2pPanelDeps {
   boundChatIdForSession(sessionName: string): string | null
   readAllAccountUsage(): Promise<AccountUsage[]>
   readSysInfo(): Promise<SysInfo>
+  readProcessDetails(processes: TopProcesses, workspaces: readonly ProcessWorkspace[]): Promise<TopProcesses>
   sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
   sendTextRaw(chatId: string, text: string): Promise<string | null>
   /** 刷新时原地更新被点的那张面板（`message.patch`）；飞书明确拒绝时须立即抛出，调用方马上改发新面板。 */
@@ -302,12 +306,30 @@ async function readHost(deps: P2pPanelDeps): Promise<SysInfo | undefined> {
   }
 }
 
+/** 基础采样可以提前开始，进程归属等可见性确定后再查。补充信息失败不影响已读到的排名。 */
+async function describeHost(
+  info: SysInfo | undefined, running: readonly P2pPanelSession[], visible: readonly P2pPanelSession[], deps: P2pPanelDeps,
+): Promise<SysInfo | undefined> {
+  if (!info || (!info.processes.cpu?.length && !info.processes.mem?.length)) return info
+  try {
+    const allowed = new Set(visible)
+    const workspaces = running.map(session => ({
+      dir: session.workDir,
+      name: allowed.has(session) ? stripTempSuffix(session.sessionName) : null,
+    }))
+    return { ...info, processes: await deps.readProcessDetails(info.processes, workspaces) }
+  } catch (error) {
+    logError('p2p-panel: process details read failed', error)
+    return info
+  }
+}
+
 /** 不会中止的期限，只给飞书查询一个截止时间；`replyP2pPanel` 用自己的期限。 */
 function openDeadline(deps: P2pPanelDeps): PanelDeadline {
   return { at: Date.now() + (deps.deadlineMs ?? P2P_PANEL_DEADLINE_MS), signal: new AbortController().signal }
 }
 
-/** 单聊面板卡片：只列发起人看得到的项目，账号名、当前模型、主机与全部账号额度不按读者区分。
+/** 单聊面板卡片：只列发起人看得到的项目，进程的项目与脚本说明也遵循同一范围。
  * `chatId` 是面板要发往的单聊，刷新按钮绑定它。期限到了在下一个检查点抛出，不再发起读取。 */
 export async function buildP2pPanelCard(
   requesterOpenId: string,
@@ -317,12 +339,16 @@ export async function buildP2pPanelCard(
 ): Promise<object> {
   // 主机信息要采样半秒左右，又与读者看得到哪些项目无关：和项目查询同时开始，面板不用为它多等。
   const host = readHost(deps)
-  const { sessions, failed } = await visibleSessions(deps.runningSessions(), requesterOpenId, deps, deadline)
+  const running = deps.runningSessions()
+  const { sessions, failed } = await visibleSessions(running, requesterOpenId, deps, deadline)
   checkDeadline(deadline)
   const [workloads, accountUsages, sysinfo] = await Promise.all([
     Promise.all(sessions.map(session => session.workload())),
     readAccountUsage(deps),
-    host,
+    host.then(info => {
+      checkDeadline(deadline)
+      return describeHost(info, running, sessions, deps)
+    }),
   ])
   checkDeadline(deadline)
   return p2pConsoleCard({
