@@ -33,7 +33,7 @@ import {
 } from './codex-compaction'
 import { usageFromTokenUsagePayload } from './codex-usage'
 import { shellCommandDescription } from './cards/shell-command'
-import { PERSISTENT_EFFORT, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
+import { PERSISTENT_EFFORT, SESSION_INIT_TIMEOUT_MS, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
 import { diagnosticIdLabel } from './session-util'
 import {
   validateConversationLaunch,
@@ -63,7 +63,6 @@ const CODEX_REQUEST_TIMEOUT_MS = 30_000
 const BACKGROUND_TERMINAL_LIST_TIMEOUT_MS = 3_000
 const BACKGROUND_TERMINAL_PAGE_SIZE = 100
 const BACKGROUND_TERMINAL_MAX_PAGES = 10
-const CODEX_MATERIALIZATION_VERIFY_TIMEOUT_MS = 10 * 60_000
 const CODEX_TURN_RETRY_BASE_MS = 5_000
 const CODEX_TURN_RETRY_MAX_MS = 60_000
 const CODEX_TRANSIENT_RETRY_LIMIT = 10
@@ -1665,17 +1664,17 @@ export class CodexProcess extends EventEmitter {
 
   /** Initialize this app-server transport exactly once, then complete the
    * JSON-RPC handshake before any catalog or thread request is sent. */
-  private async ensureInitialized(): Promise<void> {
+  private async ensureInitialized(timeoutMs = CODEX_REQUEST_TIMEOUT_MS): Promise<void> {
     if (this.startupPromise) await this.startupPromise
     if (!this.initializePromise) {
-      this.initializePromise = this.request('initialize', this.initializeParams()).then(async () => {
+      this.initializePromise = this.request('initialize', this.initializeParams(), timeoutMs).then(async () => {
         if (!this.write({ method: 'initialized' })) {
           throw new Error('codex app-server initialized notification write failed')
         }
         // Before any thread or catalog request can reach the relay: its provider must be
         // exactly Lodestar's definition, not merged with a same-named local one.
         const provider = this.opts.apiProvider
-        if (provider) assertCodexProviderIsolated(await this.request('config/read', { includeLayers: true, cwd: this.opts.workDir }), provider)
+        if (provider) assertCodexProviderIsolated(await this.request('config/read', { includeLayers: true, cwd: this.opts.workDir }, timeoutMs), provider)
       })
     }
     await this.initializePromise
@@ -1683,7 +1682,7 @@ export class CodexProcess extends EventEmitter {
 
   private async initializeAndStartThread(): Promise<void> {
     const launch = this.conversationLaunch()
-    await this.ensureInitialized()
+    await this.ensureInitialized(SESSION_INIT_TIMEOUT_MS)
 
     const params = this.threadParams()
     let method: 'thread/start' | 'thread/resume' | 'thread/fork'
@@ -1695,7 +1694,7 @@ export class CodexProcess extends EventEmitter {
         ...params,
         excludeTurns: true,
         persistExtendedHistory: false,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     } else if (launch.kind === 'fork') {
       method = 'thread/fork'
       res = await this.request(method, {
@@ -1703,14 +1702,14 @@ export class CodexProcess extends EventEmitter {
         ...(launch.through ? { lastTurnId: launch.through.id } : {}),
         ...params,
         excludeTurns: true,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     } else {
       method = 'thread/start'
       res = await this.request(method, {
         ...params,
         experimentalRawEvents: false,
         persistExtendedHistory: false,
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
     }
     const thread = res?.thread
     if (typeof thread?.id !== 'string' || !thread.id) {
@@ -1802,7 +1801,7 @@ export class CodexProcess extends EventEmitter {
     const res = await this.request('thread/read', {
       threadId: sessionId,
       includeTurns: true,
-    }, CODEX_MATERIALIZATION_VERIFY_TIMEOUT_MS)
+    }, SESSION_INIT_TIMEOUT_MS)
     const thread = res?.thread
     if (
       thread?.id !== sessionId

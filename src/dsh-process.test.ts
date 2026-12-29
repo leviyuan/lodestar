@@ -509,7 +509,12 @@ describe('DSH native runtime through Lodestar bridge', () => {
     await proc.kill()
     expect(proc.isAlive()).toBe(false)
     const resumed = f.processFor({ kind: 'resume', source: { provider: 'dsh', sessionId, cwd: f.dir } })
-    await resumed.initializationPromise()
+    const requests = spyOn((resumed as any).runtime, 'request')
+    try {
+      await resumed.initializationPromise()
+      expect(requests).toHaveBeenCalledWith('initialize', {}, 600_000)
+      expect(requests).toHaveBeenCalledWith('session/open', expect.any(Object), 600_000)
+    } finally { requests.mockRestore() }
     result = nextResult(resumed)
     resumed.sendUserText('after process restart')
     expect(await result).toMatchObject({ is_error: false })

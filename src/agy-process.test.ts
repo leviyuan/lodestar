@@ -1,4 +1,4 @@
-import { afterAll, afterEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -156,12 +156,17 @@ describe('AgyProcess launch and handshake', () => {
 
   test('resume opens the saved session with session/resume (instructions appended again) and publishes it at once', async () => {
     const fake = fakeCase({ prompts: [{}] })
-    const { proc, events } = start(fake, { developerInstructions: '约定',
+    const { proc, events } = start(fake, { developerInstructions: '约定', timing: undefined,
       launch: { kind: 'resume', source: { provider: 'agy', sessionId: 'conv-saved', cwd: fake.dir } } })
     expect(proc.resumedSessionId).toBe('conv-saved')
     expect(proc.launchKind).toBe('resume')
-    proc.sendInitialize()
-    await proc.initializationPromise()
+    const requests = spyOn(AgyAcpConnection.prototype, 'request')
+    try {
+      proc.sendInitialize()
+      await proc.initializationPromise()
+      expect(requests).toHaveBeenCalledWith('initialize', expect.any(Object), 600_000)
+      expect(requests).toHaveBeenCalledWith('session/resume', expect.any(Object), 600_000)
+    } finally { requests.mockRestore() }
     const log = fake.log()
     expect(requestsOf(log, 'session/new')).toEqual([])
     expect(requestsOf(log, 'session/resume')[0].params).toEqual({ sessionId: 'conv-saved', cwd: fake.dir, mcpServers: [],

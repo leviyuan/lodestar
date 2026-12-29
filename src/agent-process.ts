@@ -22,6 +22,8 @@ import type {
 } from './claude-agent-process'
 
 export const AGENT_PROVIDERS = ['codex', 'claude', 'dsh', 'agy'] as const
+/** 主会话从发起初始化到就绪的总时限。打开历史的原生请求也要给足时间，避免提前打断长会话。 */
+export const SESSION_INIT_TIMEOUT_MS = 10 * 60_000
 export type AgentProvider = typeof AGENT_PROVIDERS[number]
 export type AgentTurnTrigger = 'user_message' | 'bg_task_resume' | 'scheduled_wakeup'
 export function isAgentProvider(value: unknown): value is AgentProvider {

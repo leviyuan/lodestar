@@ -17,6 +17,7 @@
 
 - Claude 原生安全分类器拦截（SDK `model_refusal_fallback` / `model_refusal_no_fallback`）必须在群里另发独立提醒卡，写明原模型、降级模型与类别，不能当未知事件丢弃；会话级降级后 footer 显示实际在答的模型，`md` 重选原模型必须真正切回。
 - Claude 报告对话记录没写进磁盘（`session_writes_lost`）时在群里说明，不能只写日志。
+- Claude 订阅的 `query.accountInfo()` 等待 SDK 初始化响应，长会话还要加载历史。主会话使用统一的 10 分钟时限，250 毫秒的早期错误观察期结束不能跳过账号校验，也不等首条输入才有的 stream init。初始化失败时用 Claude 默认的 `kill()` 等待时间，SDK 自身关闭就可能等 2 秒。
 - Claude 使用 `query()` streaming input。`permissionMode: default` 下普通工具由 `canUseTool` 放行，`AskUserQuestion` 等待回答；保留 `task_*`、`compact_boundary`、resume/fork 和项目配置。`claude-agent-process.ts` 中账号校验失败始终作为报告的错误，之后停止进程再失败也不覆盖；已发出工具 id 的去重集合有界（保留最近 4096 个）；`stop` 释放 SDK 未取走输入占用的原生忙碌状态，不让共享会话租约停在忙碌。已停止的进程（含初始化前就被 `kill`）之后再调用 `initializationPromise()`/`listModels()` 不再初始化：存活与中止检查在取会话租约之前，不会留下无人释放的租约。
 - Claude SDK 子进程显式设置 `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`，保留新模型与第三方模型的任务清单事件；不改变项目 `tools` 限制或原生 Task/TodoWrite 选择。Claude Code 2.1.268 起这些模型默认不暴露任务跟踪工具。
 - 任务中途的正文会被服务端改写：Opus 5.5、Sonnet 5.5、Fable 5 起，写在两次工具调用之间、超过一两句的话不按原文返回，换成一小段摘要放在 `thinking` 块里（Claude Code 默认按 `display: updates` 请求，SDK 消息带 `thinking_display`），原文和其中的 `[[notice]]`、`[[send]]` 标签都拿不回来。整轮最后一段和工具参数不会被改写。`claude-user-message.ts` 分两处应对：

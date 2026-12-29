@@ -213,8 +213,8 @@ export class DshRuntime extends EventEmitter {
 
   get pid(): number | undefined { return this.child.pid }
   isAlive(): boolean { return !this.exited }
-  initialize(): Promise<void> {
-    return this.initTask ??= this.request('initialize', {}, 30_000).then(result => {
+  initialize(timeoutMs?: number): Promise<void> {
+    return this.initTask ??= this.request('initialize', {}, timeoutMs).then(result => {
       if (result.protocolVersion !== DSH_PROTOCOL_VERSION || typeof result.runtimeVersion !== 'string' || !result.runtimeVersion) {
         throw new Error(`DSH handshake version mismatch: ${JSON.stringify(result)}`)
       }

@@ -1385,6 +1385,24 @@ describe('codex app-server conversation protocol', () => {
     expect(proc.isConversationResumable()).toBe(false)
   })
 
+  test.each(['fresh', 'resume', 'fork'] as const)('Codex %s allows ten minutes for session RPCs', async kind => {
+    const source = { provider: 'codex', sessionId: 'saved-thread', cwd: '/repo' }
+    const { proc } = makeCodexProtocolHarness({ launch: kind === 'fresh' ? { kind } : { kind, source } }, (method, params) => {
+      if (method === 'initialize') return {}
+      const id = kind === 'resume' ? source.sessionId : 'new-thread'
+      if (method === 'thread/read') return { thread: { id: params.threadId, cwd: '/repo', turns: [] } }
+      return { thread: { id, cwd: '/repo' } }
+    })
+    delete proc.verifyConversationMaterialized
+    const requests = spyOn(proc, 'request')
+    try {
+      await proc.initializeAndStartThread()
+      expect(requests).toHaveBeenCalledWith('initialize', expect.any(Object), 600_000)
+      expect(requests).toHaveBeenCalledWith(kind === 'fresh' ? 'thread/start' : `thread/${kind}`, expect.any(Object), 600_000)
+      if (kind !== 'fresh') expect(requests).toHaveBeenCalledWith('thread/read', expect.any(Object), 600_000)
+    } finally { requests.mockRestore() }
+  })
+
   test('maps explicit resume to thread/resume', async () => {
     const { proc, calls } = makeCodexProtocolHarness({
       launch: { kind: 'resume', source: { provider: 'codex', sessionId: 'explicit-thread', cwd: '/repo' } },

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { join, isAbsolute, extname, basename } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, DshReasoningEffort } from './agent-process'
-import { isDshReasoningEffort, NothingToCompactError } from './agent-process'
+import { isDshReasoningEffort, NothingToCompactError, SESSION_INIT_TIMEOUT_MS } from './agent-process'
 import type { CodexResultMeta, CodexUsage } from './codex-process'
 import type { BgTaskUpdatedEvent } from './claude-agent-process'
 import type { ConversationLaunch } from './conversation'
@@ -138,7 +138,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
   sendInitialize(): void { void this.initializationPromise().catch(error => this.fail(error)) }
   initializationPromise(): Promise<void> {
     return this.ready ??= (async () => {
-      await this.runtime.initialize()
+      await this.runtime.initialize(SESSION_INIT_TIMEOUT_MS)
       const result = await this.runtime.request('session/open', {
         cwd: this.opts.workDir, model: this.opts.model, effort: this.opts.effort,
         launch: this.opts.launch ?? { kind: 'fresh' },
@@ -147,7 +147,7 @@ export class DshProcess extends EventEmitter implements AgentProcess {
         ...(this.opts.textOnly ? { allowedTools: [] } : this.opts.profile?.tools ? { allowedTools: this.opts.profile.tools.split(',').map(t => {
           const name = t.trim(); return Object.keys(toolAliases).find(key => toolAliases[key] === name) ?? name
         }) } : {}),
-      })
+      }, SESSION_INIT_TIMEOUT_MS)
       if (typeof result.sessionId !== 'string' || !Array.isArray(result.models)) throw new Error('invalid DSH session/open response')
       this.sessionId = result.sessionId
       this.models = result.models

@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { extname, isAbsolute, join } from 'node:path'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgyReasoningEffort } from './agent-process'
-import { AnswerNotRepresentableError, isAgyReasoningEffort, NothingToCompactError } from './agent-process'
+import { AnswerNotRepresentableError, isAgyReasoningEffort, NothingToCompactError, SESSION_INIT_TIMEOUT_MS } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
 import { AGY_SAFE_ARG, AGY_WAKE_GRACE_MS, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
 import { AgyAcpClosedError, AgyAcpConnection, AgyAcpRpcError, AgyAcpTimeoutError, type AcpId } from './agy-acp'
@@ -57,7 +57,7 @@ const TIMING = {
   /** 启动就失败时，若调用方没有停止进程，补发 exit 的等待。 */
   deferredExitMs: 2_000,
   /** 握手中每个请求（initialize、session/new|resume、set_model）的时限。 */
-  handshakeTimeoutMs: 120_000,
+  handshakeTimeoutMs: SESSION_INIT_TIMEOUT_MS,
   /** 空闲时切换模型（session/set_model）的时限。 */
   controlTimeoutMs: 30_000,
   /**
