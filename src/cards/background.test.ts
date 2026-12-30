@@ -534,10 +534,10 @@ describe('主卡末尾的后台任务', () => {
   function counts(background: number[], children: number[]): string {
     const group = (values: number[]) => ['blue', 'green', 'red']
       .map((color, i) => `<font color='${color}'>${values[i]}</font>`).join(' ')
-    return `⏳ ${group(background)}　🤖 ${group(children)}`
+    return `⏳ 后台线程 ${group(background)}　🤖 子代理 ${group(children)}`
   }
 
-  test('折叠栏每类三个固定数字，无文字和换行，状态、用时和模型档位置于任务名下方', () => {
+  test('折叠栏只标两类名称和各自的三个数字，状态、用时和模型档位置于任务名下方', () => {
     const child = mk({
       id: '01a01228-ebc1-7593-95b3-3175513ed9a4', status: 'running', title: '审查\n登录',
       model: 'claude-opus-5-5', effort: 'high', description: '最新进展', summary: '详细信息', prompt: '任务输入',
@@ -687,13 +687,17 @@ describe('主卡末尾的后台任务', () => {
     expect(rows[0].detailId).toBe('0')
   })
 
-  test('已转走的数量不计入已结束的状态，旧卡仍能看见失败和终止', () => {
+  test('旧卡在各类蓝色数字前标明转交，绿色和红色计数及原有详情不变', () => {
     const stopped = { task: mk({ id: 'k', status: 'killed' }), detailId: 'k' }
     const failed = { task: mk({ id: 'f', status: 'failed' }), detailId: 'f' }
     expect(backgroundTasksPanel([stopped], 0).header.title.content).toBe(counts([0, 0, 0], [0, 0, 1]))
-    expect(backgroundTasksPanel([stopped, failed], 0, { background: 1, subagents: 2 }).header.title.content).toBe(
-      counts([0, 0, 0], [0, 0, 2]) + '　↪ ⏳1　🤖2',
-    )
+    const done = { task: mk({ id: 'd', type: 'shell', status: 'completed' }), detailId: 'd' }
+    const original = [stopped, failed, done]
+    const panel = backgroundTasksPanel(original, 0, { background: 1, subagents: 2 })
+    expect(panel.header.title.content).toBe(counts([1, 1, 0], [2, 0, 2]).replaceAll("<font color='blue'>", "↪<font color='blue'>"))
+    expect(panel.elements).toEqual(backgroundTasksPanel(original, 0).elements)
+    const one = backgroundTasksPanel(original, 0, { background: 4, subagents: 0 })
+    expect(one.header.title.content).toBe(counts([4, 1, 0], [0, 0, 2]).replace("<font color='blue'>4", "↪<font color='blue'>4"))
   })
 
   test('未知的 SDK 状态仍有详情入口，不计为正在执行或完成', () => {

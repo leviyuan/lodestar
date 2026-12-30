@@ -745,6 +745,12 @@ function panelState(task: BgTaskEntry): PanelState {
   return Object.hasOwn(PANEL_STATES, task.status) ? task.status : 'unknown'
 }
 
+/** Only blue rows travel to another card. An interrupted Codex child
+ * remains resumable, but stays on its old card until it actually resumes. */
+export function carriesToNextCard(task: BgTaskEntry): boolean {
+  return PANEL_STATES[panelState(task)].counter === 'running'
+}
+
 function stateTag(state: PanelState): string {
   const { row, counter } = PANEL_STATES[state]
   return `<text_tag color='${COUNTER_COLOR[counter]}'>${row}</text_tag>`
@@ -827,9 +833,16 @@ export function backgroundTaskPage(
   for (const item of items) byState[panelState(item.task)].push(item)
   const counts = taskCounts(items)
   const title = (['background', 'subagent'] as const).map(kind => {
-    const values = COUNTERS.map(state => `<font color='${COUNTER_COLOR[state]}'>${counts[kind][state]}</font>`)
-    return `${agentCardTaskKindLabel(kind)} ${values.join(' ')}`
-  }).join('　') + (transferred ? `　${transferLabel(transferred)}` : '')
+    // A mixed handoff marks the existing blue count, leaving the green
+    // and red counts in place without repeating the category labels.
+    const moved = kind === 'background' ? transferred?.background : transferred?.subagents
+    const values = COUNTERS.map(state => {
+      const carried = state === 'running' ? moved : 0
+      return `${carried ? '↪' : ''}<font color='${COUNTER_COLOR[state]}'>${carried || counts[kind][state]}</font>`
+    })
+    const label = kind === 'background' ? '后台线程' : '子代理'
+    return `${agentCardTaskKindLabel(kind)} ${label} ${values.join(' ')}`
+  }).join('　')
   const { workload, taskStatus } = previewFields(counts)
   const preview = [sessionWorkloadLabel(workload), taskStatus].filter(Boolean).join(' ') || `✓${items.length}`
   const ordered = PANEL_ORDER.flatMap(state => byState[state])

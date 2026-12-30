@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import * as cards from './cards'
-import { backgroundSummaryFields, backgroundTaskPage, type TransferredTasks } from './cards/background'
+import { backgroundSummaryFields, backgroundTaskPage, carriesToNextCard, type TransferredTasks } from './cards/background'
 import * as cardkit from './cardkit'
 import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
@@ -99,9 +99,9 @@ export class SessionBackground {
       // the very same run. Only a real restart should get another button.
       if (row && (!cards.isBgTerminal(row.task) || cards.isBgTerminal(task) || task.waiting)) {
         const old = row.task
-        if (task.waiting && cards.isBgTerminal(old) && !cards.isBgTerminal(task)) {
-          // A new turn may have skipped the completed row and trimmed its button
-          // before Claude corrected it. With no open turn, open() inherits it.
+        if (!carriesToNextCard(old) && carriesToNextCard(task)) {
+          // A late waiting correction or an interrupted child resuming can
+          // restore a row skipped at the swap. Reuse its original button.
           this.history.set(row.detailId, row)
           if (turn && this.page?.cardId === turn.cardId && !this.page.rows.includes(row)) this.page.rows.push(row)
         }
@@ -136,13 +136,12 @@ export class SessionBackground {
     return changed
   }
 
-  /** A new main turn inherits running work and items from its opening
-   * window. A continuation also carries the current turn's finished rows. */
-  open(turn: TurnState, continuation = false): void {
+  /** All page changes inherit only work still running at the swap.
+   * Tasks first seen in the opening window belong to this new page. */
+  open(turn: TurnState): void {
     const previous = this.page
     const pending = new Set(this.pending)
-    const rows = continuation && previous ? previous.rows.slice()
-      : [...this.latest.values()].filter(row => !pending.has(row) && !cards.isBgTerminal(row.task))
+    const rows = [...this.latest.values()].filter(row => !pending.has(row) && carriesToNextCard(row.task))
     rows.push(...this.pending)
     this.pending = []
     this.page = { cardId: turn.cardId, rows, closed: false, retained: false }
@@ -153,7 +152,7 @@ export class SessionBackground {
       const finished: Row[] = []
       const moved = { background: 0, subagents: 0 }
       for (const row of previous.rows) {
-        if (cards.isBgTerminal(row.task)) finished.push(row)
+        if (!carriesToNextCard(row.task)) finished.push({ ...row })
         else if (row.task.type === 'subagent') moved.subagents++
         else moved.background++
       }

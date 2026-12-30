@@ -6513,7 +6513,7 @@ export class Session {
         else this.startThinkingFooter(turn)
         // 后台面板始终在计时页脚之后，普通工具和正文仍插在页脚之前。
         if (this.currentTurn === turn || !this.currentTurn && turn.turnNo === this.turnCounter) {
-          this.backgroundPanel.open(turn, true)
+          this.backgroundPanel.open(turn)
           if (this.backgroundTasks.length) this.paintBackground(turn)
         }
         // 先在新卡重建实时任务总览区(紧贴 footer)。必须在 assistant/tool 重建

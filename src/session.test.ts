@@ -8380,7 +8380,9 @@ describe('Session background tasks after the main card footer', () => {
     })
     const order = ['blue', 'green', 'red']
     expect(colors).toEqual([...order, ...order])
-    expect(text).toBe(`⏳ ${background.join(' ')}　🤖 ${subagents.join(' ')}${moved ? `　↪ ⏳${moved[0]}　🤖${moved[1]}` : ''}`)
+    const group = ([running, completed, abnormal]: TaskCounts, count?: number) =>
+      `${count ? '↪' + count : running} ${completed} ${abnormal}`
+    expect(text).toBe(`⏳ 后台线程 ${group(background, moved?.[0])}　🤖 子代理 ${group(subagents, moved?.[1])}`)
   }
 
   test('the summary is inserted once after the clock, while tools, plans and replies stay above it', async () => {
@@ -9204,6 +9206,93 @@ describe('Session background tasks after the main card footer', () => {
       expect(JSON.parse(seal.body.settings)).toEqual({ config: { streaming_mode: false } })
     }
     expect(panelWrites(next.cardId)).toHaveLength(0)
+    await session.closeTurnCard()
+  })
+
+  test.each(['new turn', 'capacity', 'steering'] as const)('%s carries only running tasks and leaves past results on their original card', async kind => {
+    const { session, proc, launch, finish, open } = setup('bg_only_live')
+    launch('done')
+    finish('done', '原卡结果')
+    launch('failed', 'local_agent')
+    proc.emit('bg_task_settled', { task_id: 'failed', status: 'failed', summary: '原卡错误' })
+    launch('cancelled')
+    proc.emit('bg_task_settled', { task_id: 'cancelled', status: 'stopped' })
+    launch('interrupted', 'local_agent')
+    proc.emit('bg_task_updated', { task_id: 'interrupted', patch: { status: 'paused' } })
+    launch('wait', 'local_agent')
+    proc.emit('bg_task_updated', { task_id: 'wait', patch: { waiting: true } })
+    launch('active')
+    await session.backgroundSync
+    const first = latest('bg_only_live')
+    const button = (panel: any, name: string) => detailId(panel, panel.elements.findIndex((el: any) =>
+      el.columns?.[0].elements[0].text.content.endsWith('任务 ' + name)))
+    const turn = session.currentTurn
+    if (kind === 'new turn') {
+      await session.closeTurnCard()
+      await open()
+    } else {
+      session.startMidTurnRotate(turn, kind === 'steering' ? { userInputs: ['继续核对'] } : {})
+      await turn.rotating
+    }
+    await session.backgroundSync
+    const next = session.currentTurn
+    const old = latest('bg_only_live')
+    expectTaskCounts(old, [0, 1, 1], [0, 0, 2], [1, 1])
+    const current = latest(next.cardId)
+    expectTaskCounts(current, [1, 0, 0], [1, 0, 0])
+    expect(current.elements).toHaveLength(2)
+    for (const name of ['active', 'wait']) expect(button(current, name)).toBe(button(first, name))
+    for (const name of ['done', 'failed', 'cancelled', 'interrupted']) {
+      expect(button(old, name)).toBe(button(first, name))
+      expect(JSON.stringify(current)).not.toContain('任务 ' + name)
+    }
+    await session.showBackgroundTaskDetail(button(old, 'done'))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('原卡结果')
+    await session.showBackgroundTaskDetail(button(old, 'failed'))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('原卡错误')
+    proc.emit('bg_task_updated', { task_id: 'interrupted', patch: { status: 'running' } })
+    await session.backgroundSync
+    expectTaskCounts(latest(next.cardId), [1, 0, 0], [2, 0, 0])
+    expect(button(latest(next.cardId), 'interrupted')).toBe(button(first, 'interrupted'))
+    for (const id of ['active', 'wait', 'interrupted']) finish(id)
+    await session.closeTurnCard()
+  })
+
+  test('a command that finishes during continuation creation stays on the original card', async () => {
+    const { session, launch, finish } = setup('bg_finishing_during_swap')
+    const turn = session.currentTurn
+    launch('fast')
+    await session.backgroundSync
+    const id = detailId(latest(turn.cardId))
+    session.startMidTurnRotate(turn, { onCardSent: () => finish('fast', '换卡时完成') })
+    await turn.rotating
+    expect(panelWrites(turn.cardId)).toHaveLength(0)
+    expectTaskCounts(latest('bg_finishing_during_swap'), [0, 1, 0], [0, 0, 0])
+    await session.showBackgroundTaskDetail(id)
+    expect(JSON.stringify(sentCards.at(-1))).toContain('换卡时完成')
+    await session.closeTurnCard()
+  })
+
+  test('successive continuations omit the panel after its last row finishes, even with late metadata', async () => {
+    const { session, proc, launch, finish } = setup('bg_no_replay')
+    launch('old', 'local_agent')
+    finish('old')
+    await session.backgroundSync
+    const turn = session.currentTurn
+    session.startMidTurnRotate(turn)
+    await turn.rotating
+    const second = turn.cardId
+    proc.emit('bg_task_updated', { task_id: 'old', patch: { effort: 'high' } })
+    await session.backgroundSync
+    expect(panelWrites(second)).toHaveLength(0)
+    session.startMidTurnRotate(turn, { userInputs: ['再看一项'] })
+    await turn.rotating
+    expect(turn.cardId).not.toBe(second)
+    expect(panelWrites(turn.cardId)).toHaveLength(0)
+    launch('new')
+    await session.backgroundSync
+    expectTaskCounts(latest(turn.cardId), [1, 0, 0], [0, 0, 0])
+    finish('new')
     await session.closeTurnCard()
   })
 
