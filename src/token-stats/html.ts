@@ -1,0 +1,73 @@
+import { createHash } from 'node:crypto'
+import { localDayKey } from '../log'
+import { AGENT_PROVIDERS } from '../agent-process'
+import { chartBundle } from './chart-bundle' with { type: 'macro' }
+import { chartView, initialFilters, providers, type ChartData } from './chart-model'
+import { costParts, reportPeriod, type TokenReport } from './report'
+import { renderPage, escapeText } from './chart-view'
+import { reportStyle } from './html-style'
+
+const script = chartBundle()
+const scriptHash = createHash('sha256').update(script).digest('base64')
+
+/** 缓存命中、短写、长写按各自原价计算。历史归档继续保存原始分量，展示层只给出一项缓存。 */
+export function chartData(report: TokenReport): ChartData {
+  const history = [...report.earlier ?? [], ...report.rows]
+  const last = report.days.at(-1)!
+  const first = history.reduce((min, row) => row.day < min ? row.day : min, last)
+  const span = 1 + Math.round((Date.parse(last) - Date.parse(first)) / 86_400_000)
+  const periods = [{ id: 'recent', label: '近 30 天', days: report.days }]
+  function extend(length: number, id: string, label: string) {
+    periods.push({ id, label, days: reportPeriod(report.asOf, length).days })
+  }
+  if (span > 90) extend(90, 'quarter', '近 90 天')
+  if (span > 365) extend(365, 'year', '近一年')
+  if (span > 30) extend(span, 'history', '全部历史')
+  const rows = history.map(row => {
+    const { day, provider, model, input, read, write, output, reasoning, requests, price } = row
+    const c = costParts(row)
+    return { day, provider, model, tokens: { input, output, cache: read + write },
+      costs: c ? { input: c.input, output: c.output, cache: c.read + c.write } : null,
+      price, hits: read, requests, reasoning }
+  })
+  const issues: string[] = []
+  if (report.catalog?.failed) issues.push(report.catalog.fetched
+    ? `OpenRouter 更新失败 · 缓存 ${localDayKey(new Date(report.catalog.fetched))}` : 'OpenRouter 单价 MISS')
+  if (report.catalog?.saveFailed) issues.push('单价缓存写入失败')
+  if (report.archive?.saveFailed) issues.push('归档写入失败')
+  if (report.archive?.unreadable) issues.push('历史归档不完整')
+  const missing = AGENT_PROVIDERS.filter(key => {
+    const source = report.sources[key]
+    return !source.found || source.failed > 0 || source.skipped > 0
+  })
+  for (const key of missing) {
+    if (rows.some(r => r.provider === key)) issues.push(`${providers[key]} 历史不完整`)
+  }
+  return { periods, rows, missing, issues }
+}
+
+/** 以不可执行数据嵌入已汇总的快照，标签字符不能提前闭合 template 或改变 DOM。 */
+function embed(data: ChartData): string {
+  return JSON.stringify(data).replace(/[<>&\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+}
+
+export function renderTokenReport(report: TokenReport): string {
+  const data = chartData(report)
+  const time = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: report.zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(report.asOf)
+  const snapshot = chartView(data, initialFilters())
+  // JS 被禁用时仍然能看近 30 天的图表与明细；可执行代码固定，数据不参与 CSP 哈希。
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-${scriptHash}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Token 消耗 · ${escapeText(report.days.at(-1)!)} · Lodestar</title>
+<style>${reportStyle}</style>
+<noscript><style>.toolbar,.periods,.check,.toggle input{display:none}.toggle,.slice{pointer-events:none}.toggle{display:flex;flex-wrap:wrap}header{margin-bottom:16px}</style></noscript>
+</head><body>
+<main id="report">${renderPage(data, snapshot, time + ' · ' + report.zone)}</main>
+<template id="snapshot">${embed(data)}</template>
+<script>${script}</script>
+</body></html>`
+}

@@ -836,6 +836,35 @@ test('oversized file/video attachments switch on 234037 to <=32 MB Range chunks 
   `)
 })
 
+test('HTML stats are delivered as one file from memory and a rejected message fails the job', async () => {
+  await runIsolated(`
+    const content = '<!doctype html><title>Token 月报</title>'
+    let uploads = 0, sends = 0
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/tenant_access_token/')) {
+        return Response.json({ code: 0, tenant_access_token: 'test-token' })
+      }
+      assert.ok(String(url).endsWith('/im/v1/files'))
+      assert.equal(init.body.get('file_type'), 'stream')
+      assert.equal(init.body.get('file_name'), 'report.html')
+      assert.equal(init.body.get('file').name, 'report.html')
+      assert.equal(await init.body.get('file').text(), content)
+      uploads++
+      return Response.json({ code: 0, data: { file_key: 'html-key' } })
+    }
+    feishu.client.im.message.create = async args => {
+      assert.equal(args.data.receive_id, 'chat')
+      assert.equal(args.data.msg_type, 'file')
+      assert.equal(JSON.parse(args.data.content).file_key, 'html-key')
+      return ++sends === 1 ? { code: 0, data: { message_id: 'delivered' } } : { code: 230001, msg: 'file rejected' }
+    }
+    await feishu.sendHtmlFile('chat', 'report.html', content)
+    assert.deepEqual([uploads, sends], [1, 1])
+    await assert.rejects(feishu.sendHtmlFile('chat', 'report.html', content), /file rejected/)
+    assert.deepEqual([uploads, sends], [2, 2])
+  `)
+})
+
 test('uploads retry token failures and rebuild multipart bodies; message retries reuse the uploaded key', async () => {
   await runIsolated(`
     const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')

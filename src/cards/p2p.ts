@@ -4,7 +4,7 @@
  * 活跃项目按主项目归并：项目自己的会话多行（账号与当前模型同一行），名下的临时群、WT 群会话各占一行；
  * 账号额度每个账号一块、每个窗口一行。模板不判断可见性，只渲染调用方给的行，
  * 进程说明由调用方按本次读者可见的项目过滤。正文用辅助字号、间距收紧，整张卡更紧凑。
- * 唯一的按钮是结尾的「刷新」：只重读这张面板（`p2p_panel_refresh`），不碰任何项目；结果只用飞书 toast 提示，不写在卡上。
+ * 结尾的「统计」另发本机用量报告，「刷新」只重读这张面板。两者都不操作任何项目。
  */
 import type { AccountUsage } from '../account-usage'
 import { mainSessionName } from '../session-name'
@@ -16,9 +16,10 @@ import { sessionWorkloadLabel } from './task-kind'
 
 /** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
 export const P2P_CONSOLE_HINT = '单聊只能查看；在项目群里发 hi / btw 使用。'
-/** 结尾刷新按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。
- * 面板发出时另带 `chat_id`（发出面板的单聊），daemon 只在这个单聊里执行刷新。 */
+/** 结尾两个按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。
+ * 面板发出时另带 `chat_id`（发出面板的单聊），daemon 只在这个单聊里执行。 */
 export const P2P_REFRESH_ACTION = { kind: 'p2p_panel_refresh' } as const
+export const P2P_STATS_ACTION = { kind: 'p2p_token_stats' } as const
 
 /** 一个 markdown 元素最多放这么多块（同 bl），避免项目或账号很多时单元素内容超限；卡片组件数也远低于 200。 */
 const PROJECTS_PER_MARKDOWN = 20
@@ -31,7 +32,7 @@ export interface P2pConsoleOpts {
   accountUsages?: AccountUsage[]
   /** 部分项目读取失败等提示，不含 ID。 */
   notice?: string
-  /** 面板要发往的单聊：刷新按钮绑定它，转发到别处的卡不能刷新。 */
+  /** 两个按钮都绑定发出面板的单聊。 */
   chatId?: string
 }
 
@@ -168,26 +169,26 @@ function textTag(content: string, color: string): object {
   return { tag: 'text_tag', text: { tag: 'plain_text', content }, color }
 }
 
-/** 卡片结尾一行：左边是单聊说明，右边是刷新按钮，两边垂直居中，不另占一行。
- * 点了按点击人重读整张面板：原卡能更新就原地更新，不能就发一张新的（`p2p-panel.ts` 的 `refreshP2pPanel`）；
- * 结果用飞书 toast 提示，卡上不写。 */
+/** 单聊说明、统计、刷新在同一行。操作结果留给独立进度卡或刷新 toast。 */
 function footerElement(chatId?: string): object {
+  const button = (content: string, action: { kind: string }) => ({
+    tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+    elements: [{
+      tag: 'button', text: { tag: 'plain_text', content }, type: 'default', width: 'fill',
+      behaviors: [{ type: 'callback', value: { ...action, ...(chatId ? { chat_id: chatId } : {}) } }],
+    }],
+  })
   return {
     tag: 'column_set',
     columns: [
-      { tag: 'column', width: 'weighted', weight: 3, vertical_align: 'center', elements: [md(P2P_CONSOLE_HINT)] },
-      {
-        tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
-        elements: [{
-          tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
-          behaviors: [{ type: 'callback', value: { ...P2P_REFRESH_ACTION, ...(chatId ? { chat_id: chatId } : {}) } }],
-        }],
-      },
+      { tag: 'column', width: 'weighted', weight: 2, vertical_align: 'center', elements: [md(P2P_CONSOLE_HINT)] },
+      button('统计', P2P_STATS_ACTION),
+      button('刷新', P2P_REFRESH_ACTION),
     ],
   }
 }
 
-/** 单聊（1:1）只读面板：没有会话名和全局当前模型，唯一的按钮是结尾的刷新；账号与当前模型写在各会话自己的行里。 */
+/** 单聊（1:1）只读面板。账号与当前模型写在各会话自己的行里。 */
 export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   const count = (status: ConsolePeer['status']) => opts.peers.filter(peer => peer.status === status).length
   const awaiting = count('awaiting_permission')
@@ -232,7 +233,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   if (serializedCardBytes(full) <= CARD_JSON_SAFE_BYTES) return full
 
   // 普通消息、刷新应答与后续 patch 必须是同一张可写入的卡。先缩减错误详情和服务列表，
-  // 仍放不下才缩减项目或账号。总数、可见性提示和绑定单聊的刷新按钮始终保留。
+  // 仍放不下才缩减项目或账号。总数、可见性提示和绑定单聊的两个按钮始终保留。
   usage = usageSection(opts.accountUsages, Infinity)
   if (serializedCardBytes(card(projects, usage, host)) <= CARD_JSON_SAFE_BYTES) return card(projects, usage, host)
   if (serializedCardBytes(host) > 6_000) {

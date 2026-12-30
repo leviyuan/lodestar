@@ -84,6 +84,7 @@ jobs:
         run: |
           node --check dist/lodestar.js
           node --check dist/dsh-bridge.js
+          node --check dist/token-stats-worker.js
           node -e "Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('@larksuiteoapi/node-sdk'), import('cross-spawn')])"
           # desc: 在最低支持版本上实际运行 CLI 分发（--version/--help 不读写配置与数据目录）
           smoke_home="$(mktemp -d)"
@@ -125,4 +126,4 @@ jobs:
       - name: Test updates, CLI process safety, and native Windows system proxy and host discovery
         run: |
           # desc: 验证 Windows 更新流程、插件目录迁移、进程安全和主机信息
-          bun test src/config.test.ts src/agent-install.test.ts src/agent-updates.test.ts src/network-proxy.test.ts src/pid-guard.test.ts src/stop-cli.test.ts src/setup-spawn.test.ts src/codex-plugin-cache.test.ts src/managed-skill-cleanup.test.ts src/powershell.test.ts src/sysinfo-windows.test.ts src/top-processes.test.ts
+          bun test src/config.test.ts src/agent-install.test.ts src/agent-updates.test.ts src/network-proxy.test.ts src/pid-guard.test.ts src/stop-cli.test.ts src/setup-spawn.test.ts src/codex-plugin-cache.test.ts src/managed-skill-cleanup.test.ts src/powershell.test.ts src/sysinfo-windows.test.ts src/top-processes.test.ts src/token-stats

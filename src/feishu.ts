@@ -2618,6 +2618,16 @@ export async function sendFile(chatId: string, fileKey: string, onFailure?: (err
   return withChatMessageOrder(chatId, () => sendViaSdkWithRetry('File', chatId, 'file', JSON.stringify({ file_key: fileKey }), onFailure, signal))
 }
 
+/** 单文件报告直接用内存快照，沿用附件上传与发送的两段恢复窗口，不另外在磁盘留下 HTML。 */
+export async function sendHtmlFile(chatId: string, filename: string, html: string): Promise<void> {
+  const file = new Blob([html], { type: 'text/html;charset=utf-8' })
+  if (file.size > MAX_UPLOAD_BYTES) throw new Error('HTML 报告超过附件大小限制')
+  const key = await uploadMultipart(filename, 'file', file)
+  let failure: unknown
+  const sent = await sendFile(chatId, key, error => { failure = error })
+  if (!sent) throw failure ?? new Error('HTML 文件消息发送失败')
+}
+
 /** Upload a local file and post it as an image or file message in the
  * chat.  Type is inferred from extension.  Returns true on success.
  * All failures (missing file, oversize, upload reject, send reject)

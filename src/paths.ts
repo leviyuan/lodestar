@@ -90,6 +90,9 @@ export const AGENT_RUNTIMES_DIR = join(DATA_DIR, 'agent-runtimes')
  *  token 数(200000 / 1000000)。来源 = 每轮真实 turn 的 SDK modelUsage.contextWindow
  *  (CLI 按 [1m] 后缀记 1M)。仅使用 SDK 明确上报的数值，错误文本不构成容量观测。 */
 export const CONTEXT_WINDOW_CACHE_FILE = join(DATA_DIR, 'context-window-cache.json')
+/** 按月保存的设备 Token 日汇总与可重建的已扫描文件索引。 */
+export const TOKEN_STATS_DIR = join(DATA_DIR, 'token-stats')
+export const TOKEN_STATS_PRICES_FILE = join(TOKEN_STATS_DIR, 'prices.json')
 /** Persisted registrations for `/notify` cards that carry interactive
  * buttons. Each entry binds a `notify_id` → caller-supplied loopback
  * callback URL + the original card params (so a click can rebuild the

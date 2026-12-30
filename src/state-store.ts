@@ -109,6 +109,13 @@ export function takeUnreadableStateNotices(): string[] {
   return notices
 }
 
+/** Worker 有独立的模块状态，将其中产生的留底说明交给主线程，仍由下一条群消息带出。 */
+export function forwardUnreadableStateNotices(notices: string[]): void {
+  for (const notice of notices) {
+    if (!unreadableNotices.includes(notice)) unreadableNotices.push(notice)
+  }
+}
+
 export function writeJsonStateAtomic(filePath: string, value: unknown): void {
   const kept = unreadable.get(filePath)
   if (kept) {

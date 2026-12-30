@@ -1,6 +1,6 @@
 {
   "name": "@leviyuan/lodestar",
-  "version": "0.26.15",
+  "version": "0.26.16",
   "publishConfig": {
     "access": "public"
   },
@@ -36,10 +36,11 @@
     "ci": "bun run audit:production && bun run typecheck && bun run test && bun run test:randomized && bun run build",
     "audit:production": "bun audit --production",
     "build:daemon": "bun build cli.ts --target=node --packages=external --minify --banner='#!/usr/bin/env node' --outfile=dist/lodestar.js",
-    "build": "bun run build:daemon && bun run build:dsh && bun run build:obfuscate",
+    "build": "bun run build:daemon && bun run build:dsh && bun run build:token-stats && bun run build:obfuscate",
     "prepublishOnly": "bun run ci",
     "postinstall": "node scripts/postinstall.cjs",
     "build:dsh": "bun build src/dsh-bridge.ts --target=node --packages=external --minify --outfile=dist/dsh-bridge.js",
+    "build:token-stats": "bun build src/token-stats/worker.ts --target=node --packages=external --minify --outfile=dist/token-stats-worker.js",
     "build:obfuscate": "node scripts/obfuscate-dist.mjs"
   },
   "bin": {

@@ -1,0 +1,157 @@
+import type { AgentProvider } from '../agent-process'
+import { totalTokens, type TokenCollector, type TokenEvent, type Tokens } from './report'
+
+type RecordValue = Record<string, any>
+type TextProvider = Exclude<AgentProvider, 'agy'>
+
+function time(value: unknown): number {
+  return typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN
+}
+
+function id(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined
+}
+
+function codexTokens(u: RecordValue): Tokens {
+  const read = u.cached_input_tokens ?? u.input_tokens_details?.cached_tokens ?? 0
+  const write = u.cache_write_input_tokens ?? u.input_tokens_details?.cache_write_tokens ?? 0
+  const longWrite = u.cache_write_input_tokens_details?.ttl_12h_tokens
+    ?? u.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens ?? 0
+  return {
+    input: Number.isSafeInteger(u.input_tokens) ? u.input_tokens - read - write : NaN,
+    read, write, longWrite,
+    output: u.output_tokens,
+    reasoning: u.reasoning_output_tokens ?? u.output_tokens_details?.reasoning_tokens ?? null,
+  }
+}
+
+function increment(a: Tokens, b: Tokens): Tokens {
+  return {
+    input: a.input - b.input, read: a.read - b.read, write: a.write - b.write,
+    output: a.output - b.output, longWrite: a.longWrite - b.longWrite,
+    reasoning: a.reasoning === null || b.reasoning === null ? null : a.reasoning - b.reasoning,
+  }
+}
+
+/** 每个文件独立维护模型和累计基线。先更新基线，再由 collector 按事件时间过滤跨月文件。 */
+export class SessionRecords {
+  private model: unknown
+  private turn?: string
+  private session?: string
+  private forkedAt?: number
+  private previous?: Tokens
+  private readonly messages = new Map<string, TokenEvent & { final: boolean }>()
+
+  constructor(private readonly provider: TextProvider, private readonly collector: TokenCollector) {}
+
+  line(bytes: Buffer): void {
+    if (!bytes.length) return
+    // 视频、工具输出和对话正文可能很长。先在字节中筛选，普通内容无需转为 JS 字符串。
+    if (this.provider === 'codex') {
+      if (!bytes.includes('"token_count"') && !bytes.includes('"turn_context"')
+        && !bytes.includes('"session_meta"') && !bytes.includes('"model_rerouted"')) return
+    } else if (this.provider === 'claude') {
+      if (!bytes.includes('"usage"') || !bytes.includes('"assistant"')) return
+    } else if (!bytes.includes('"assistant/message"') && !bytes.includes('"request/context"')
+      && !bytes.includes('"request/header"') && !bytes.includes('"session"')) return
+    let entry: RecordValue
+    try { entry = JSON.parse(bytes.toString('utf8')) } catch {
+      this.collector.report.sources[this.provider].skipped++
+      return
+    }
+    switch (this.provider) {
+      case 'codex': this.codex(entry); break
+      case 'claude': this.claude(entry); break
+      case 'dsh': this.dsh(entry); break
+    }
+  }
+
+  private codex(entry: RecordValue): void {
+    const p = entry.payload
+    if (!p) return
+    if (entry.type === 'session_meta') {
+      this.session = id(p.id) ?? id(p.session_id)
+      this.model = p.model
+      if (p.forked_from_id) this.forkedAt = time(p.timestamp ?? entry.timestamp)
+      return
+    }
+    if (entry.type === 'turn_context') {
+      this.model = p.model ?? this.model
+      this.turn = id(p.turn_id)
+      return
+    }
+    if (entry.type !== 'event_msg') return
+    if (p.type === 'model_rerouted') this.model = p.to_model ?? p.toModel ?? this.model
+    if (p.type !== 'token_count' || !p.info) return
+    const at = time(entry.timestamp)
+    const { total_token_usage: cumulative, last_token_usage: last } = p.info
+    let usage = last ? codexTokens(last) : undefined
+    let key: string | undefined
+    if (cumulative && Number.isSafeInteger(cumulative.input_tokens) && Number.isSafeInteger(cumulative.output_tokens)) {
+      const current = codexTokens(cumulative)
+      const old = this.previous
+      this.previous = current
+      if (old) {
+        const delta = increment(current, old)
+        // 额度更新会复述上次调用；累计回退（恢复/重置）只计新基线里的本次调用。
+        if (totalTokens(delta) === 0 && current.output === old.output) return
+        if (delta.input >= 0 && delta.output >= 0 && delta.read >= 0 && delta.write >= 0) usage = delta
+      }
+      usage ??= current
+      key = `${this.turn ?? this.session ?? at}:${totalTokens(current)}:${current.output}`
+    } else if (usage) {
+      key = `${this.turn ?? this.session ?? ''}:${at}:${totalTokens(usage)}:${usage.output}`
+    }
+    if (this.forkedAt && at < this.forkedAt) return
+    if (!usage) { this.collector.report.sources.codex.skipped++; return }
+    this.collector.add('codex', { ...usage, at, model: p.info.model ?? p.model ?? this.model, key })
+  }
+
+  private claude(entry: RecordValue): void {
+    if (entry.type !== 'assistant') return
+    const m = entry.message
+    const u = m?.usage
+    if (!u || m.model === '<synthetic>') return
+    const request = id(entry.requestId) ?? id(entry.requestRef)
+    const key = id(m.id) ? `${m.id}:${request ?? ''}` : request ?? id(entry.uuid)
+    const longWrite = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
+    // 某些兼容接口在第一块只给出预估输入，最后一块才分开给出真实输入和缓存。
+    // 切勿把尚无任何输出的占位帧标为已入账，后续写入的结束块需要能修正它。
+    if (m.stop_reason === null && u.output_tokens === 0) return
+    const event = {
+      final: m.stop_reason != null,
+      key, at: time(entry.timestamp), model: m.model ?? entry.requestedModel,
+      input: u.input_tokens, read: u.cache_read_input_tokens ?? 0,
+      write: u.cache_creation_input_tokens ?? longWrite + (u.cache_creation?.ephemeral_5m_input_tokens ?? 0),
+      longWrite, output: u.output_tokens,
+      reasoning: u.output_tokens_details?.thinking_tokens ?? u.reasoning_output_tokens ?? null,
+    }
+    if (!key) { this.collector.add('claude', event); return }
+    // 同一个 assistant 消息的思考、文字和工具块会重复携带 usage，保留最完整的一次。
+    const old = this.messages.get(key)
+    if (!old || (event.final !== old.final ? event.final : totalTokens(event) > totalTokens(old))) {
+      this.messages.set(key, event)
+    }
+  }
+
+  private dsh(entry: RecordValue): void {
+    const d = entry.data
+    if (entry.type === 'session') this.session = id(entry.id)
+    if (entry.type === 'request/header') this.model = d?.header?.config?.model
+    if (entry.type === 'request/context') this.model = d?.model ?? this.model
+    if (entry.type !== 'assistant/message' || !d?.usage) return
+    const u = d.usage
+    const at = time(entry.time ?? entry.timestamp)
+    const key = id(d.message?.id) ?? (this.session && entry.seq != null ? `${this.session}:${entry.seq}` : undefined)
+    this.collector.add('dsh', {
+      key, at, model: d.model ?? d.message?.model ?? this.model, input: u.inputTokens,
+      read: u.cacheReadTokens ?? 0, write: u.cacheWriteTokens ?? 0, longWrite: 0,
+      output: u.outputTokens, reasoning: u.reasoningTokens ?? null,
+    })
+  }
+
+  finish(): void {
+    for (const message of this.messages.values()) this.collector.add('claude', message)
+    this.messages.clear()
+  }
+}

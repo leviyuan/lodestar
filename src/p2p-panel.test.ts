@@ -627,7 +627,7 @@ describe('1:1 reply', () => {
 function refreshValues(card: any): unknown[] {
   const values: unknown[] = []
   JSON.stringify(card, (_key, node) => {
-    if (node && typeof node === 'object' && node.type === 'callback') values.push(node.value)
+    if (node && typeof node === 'object' && node.type === 'callback' && node.value?.kind === 'p2p_panel_refresh') values.push(node.value)
     return node
   })
   return values
@@ -1059,6 +1059,17 @@ describe('daemon routing for 1:1 chats', () => {
       // 只读的群模式查询，核对按钮还没绑定单聊的旧面板。
       chatMode: 'feishu.fetchChatMode',
     })
+  })
+
+  test('statistics are routed before the Session guard and delivered outside the actor with completion tracking', () => {
+    const handler = source.statements.find((statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === 'handleCardAction')
+    const statements = [...handler!.body!.statements]
+    const index = statements.findIndex(s => ts.isIfStatement(s) && s.expression.getText(source) === "value.kind === 'p2p_token_stats'")
+    expect(index).toBeGreaterThan(-1)
+    expect(index).toBeLessThan(statements.findIndex(s => s.getText(source).includes('sessions.get(chatId)')))
+    expect(statements[index].getText(source)).toContain('__cardActionPresented: true')
+    expect(statements[index].getText(source)).toContain('__cardActionCompletion: deliverTokenStats(chatId, scanTokenHistory, feishu)')
   })
 
   // The refresh button has no Session behind it: it must be routed before the "会话不存在" guard,

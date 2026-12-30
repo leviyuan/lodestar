@@ -105,6 +105,8 @@ import {
   isP2pMessage, P2P_REFRESH_ANSWER_MS, P2P_REFRESH_SLOW_TOAST, p2pRefreshRefusal, p2pRefreshResponse, refreshP2pPanel, replyP2pPanel,
   type P2pPanelDeps,
 } from './src/p2p-panel'
+import { deliverTokenStats } from './src/token-stats/delivery'
+import { deviceScan } from './src/token-stats/scan'
 import { readAllAccountUsage } from './src/account-usage'
 import { readProcessDetails } from './src/process-details'
 import { readSysInfo } from './src/sysinfo'
@@ -487,6 +489,7 @@ const notifyReplies = createNotifyReplyRuntime({
   onWaitingChanged: chatId => sessions.get(chatId)?.refreshPendingAsks(),
   logError,
 })
+const scanTokenHistory = deviceScan(config.codex.env.CODEX_HOME, config.claude.env.CLAUDE_CONFIG_DIR)
 // 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息或更新面板。
 const p2pPanelDeps: P2pPanelDeps = {
   runningSessions: () => [...Session.all].filter(session => session.isRunning()),
@@ -725,7 +728,7 @@ function cardActionLabel(kind: string): string {
     token_source_enable: '启用账号',
     agent_identity_page: 'Agent 身份翻页',
     notify_callback: '通知反馈', notify_reply: '通知回复', notify_reply_cancel: '取消通知回复',
-    agent_project_cancel: '停止项目任务', p2p_panel_refresh: '刷新面板',
+    agent_project_cancel: '停止项目任务', p2p_panel_refresh: '刷新面板', p2p_token_stats: 'Token 统计',
     background_detail: '查看任务详情', background_detail_refresh: '刷新任务详情',
   }
   return labels[kind] ?? kind
@@ -942,6 +945,11 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
       String(value.run_id ?? ''), chatId, String(data?.context?.open_message_id ?? ''), userId,
     )
     return withBusinessOutcome({ toast: { type: 'success', content: cancelled ? '项目任务已停止' : '项目任务已结束' } }, true)
+  }
+
+  // admission 已核对按钮绑定的单聊。扫描、进度卡和附件由在途任务跟踪，不创建 Session。
+  if (value.kind === 'p2p_token_stats') {
+    return { __cardActionPresented: true, __cardActionCompletion: deliverTokenStats(chatId, scanTokenHistory, feishu) }
   }
 
   // 单聊面板结尾的刷新：单聊没有 Session，按点击人重读面板，期限内读完就随应答换卡并弹「刷新完成」，

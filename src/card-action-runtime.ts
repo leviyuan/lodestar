@@ -12,7 +12,7 @@ export const SUPPORTED_CARD_ACTION_KINDS = new Set([
   'token_source_enable',
   'agent_identity_page', 'model_page', 'notify_callback', 'notify_reply', 'notify_reply_cancel',
   'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'agent_project_cancel',
-  'p2p_panel_refresh', 'background_detail', 'background_detail_refresh',
+  'p2p_panel_refresh', 'p2p_token_stats', 'background_detail', 'background_detail_refresh',
 ])
 
 /** Admission validation runs synchronously before actor/dedupe reservation;
@@ -31,6 +31,9 @@ export function validateCardActionAdmission(data: any): string | null {
   }
   if ((!notification || message) && !validId(message)) {
     return '回调缺少原卡 message_id，操作未执行'
+  }
+  if (kind === 'p2p_token_stats' && value.chat_id !== chat) {
+    return '请在收到面板的原单聊里查看统计'
   }
   if (notification && (!validId(value.notify_id)
     || (kind === 'notify_callback' && !validId(value.button_id))
@@ -228,6 +231,8 @@ function cardActionSemanticKey(data: any): string {
   const kind = String(value?.kind ?? 'unknown')
   const chatId = String(data?.context?.open_chat_id ?? '')
   const messageId = String(data?.context?.open_message_id ?? '')
+  // 同一单聊从不同面板点统计也只开一个任务，结束后允许重新扫描。
+  if (kind === 'p2p_token_stats') return `${chatId}\u0000${kind}`
   let resource: unknown = null
   switch (kind) {
     case 'menu': resource = { request_id: value.request_id }; break
@@ -282,7 +287,7 @@ export function cardActionDedupeIdentity(data: any): CardActionDedupeIdentity {
     // 「详情」和「刷新」都允许再点，同一次投递只发送或更新一次。
     ...([
       'token_source_enable', 'agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove',
-      'model_custom_remove', 'notify_reply', 'p2p_panel_refresh', 'background_detail', 'background_detail_refresh',
+      'model_custom_remove', 'notify_reply', 'p2p_panel_refresh', 'p2p_token_stats', 'background_detail', 'background_detail_refresh',
     ].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
   }
 }

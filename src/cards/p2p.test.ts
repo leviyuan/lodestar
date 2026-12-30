@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
+import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, P2P_STATS_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
 import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './elements'
 import type { SysInfo } from '../sysinfo'
 import type { AccountUsage } from '../account-usage'
@@ -57,14 +57,19 @@ function interactions(card: any): { buttons: any[]; callbacks: unknown[] } {
   return { buttons, callbacks }
 }
 
-/** The last row: the 1:1 hint on the left, the refresh button on the right, both vertically centred, nothing else. */
+/** The last row: the 1:1 hint on the left, stats and refresh on the right, all vertically centred. */
 function expectFooter(card: any): void {
   const footer = card.body.elements.at(-1)
   expect(footer.tag).toBe('column_set')
-  expect(footer.columns).toHaveLength(2)
-  const [hint, action] = footer.columns
-  expect(hint).toMatchObject({ tag: 'column', width: 'weighted', weight: 3, vertical_align: 'center' })
+  expect(footer.columns).toHaveLength(3)
+  const [hint, stats, action] = footer.columns
+  expect(hint).toMatchObject({ tag: 'column', width: 'weighted', weight: 2, vertical_align: 'center' })
   expect(hint.elements).toEqual([{ tag: 'markdown', text_size: 'notation', content: P2P_CONSOLE_HINT }])
+  expect(stats).toMatchObject({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center' })
+  expect(stats.elements).toEqual([{
+    tag: 'button', text: { tag: 'plain_text', content: '统计' }, type: 'default', width: 'fill',
+    behaviors: [{ type: 'callback', value: { kind: 'p2p_token_stats' } }],
+  }])
   expect(action).toMatchObject({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center' })
   expect(action.elements).toEqual([{
     tag: 'button', text: { tag: 'plain_text', content: '刷新' }, type: 'default', width: 'fill',
@@ -121,7 +126,7 @@ describe('1:1 read-only panel card', () => {
     expectFooter(card)
     expect(JSON.stringify(card)).not.toContain('当前')
     // The refresh is the panel's only button; nothing on it acts on a project.
-    expect(interactions(card)).toEqual({ buttons: [expect.objectContaining({ text: { tag: 'plain_text', content: '刷新' } })], callbacks: [P2P_REFRESH_ACTION] })
+    expect(interactions(card).callbacks).toEqual([P2P_STATS_ACTION, P2P_REFRESH_ACTION])
   })
 
   test('the host lists the busiest processes under the load and the memory they add up to', () => {
@@ -170,7 +175,7 @@ describe('1:1 read-only panel card', () => {
     expect(invalid.elements[0].content).toContain('**虚拟内存**　MISS\n**换页**　MISS')
   })
 
-  test('every variant of the panel ends with the same refresh, and nothing else is clickable', () => {
+  test('every variant of the panel ends with stats and refresh, and nothing else is clickable', () => {
     const failed: AccountUsage = { id: 'glm', label: 'GLM', usage: { state: 'network', reason: 'offline', windows: [] } }
     const variants = [
       p2pConsoleCard({ peers, sysinfo, accountUsages }),
@@ -179,8 +184,8 @@ describe('1:1 read-only panel card', () => {
     ] as any[]
     for (const card of variants) {
       expectFooter(card)
-      expect(interactions(card).callbacks).toEqual([{ kind: 'p2p_panel_refresh' }])
-      expect(interactions(card).buttons).toHaveLength(1)
+      expect(interactions(card).callbacks).toEqual([P2P_STATS_ACTION, P2P_REFRESH_ACTION])
+      expect(interactions(card).buttons).toHaveLength(2)
     }
     // Refreshing patches the card that was sent, so it stays a shared, updatable card.
     expect(variants.every(card => card.config.update_multi === true)).toBe(true)
@@ -190,9 +195,11 @@ describe('1:1 read-only panel card', () => {
   test('the panel never carries a refresh result, and its refresh is bound to the 1:1 chat it is sent to', () => {
     const bound = p2pConsoleCard({ peers, sysinfo, accountUsages, chatId: 'oc_p2p' }) as any
     expect(JSON.stringify(bound)).not.toContain('刷新完成')
-    expect(bound.body.elements.at(-1).columns).toHaveLength(2)
-    expect(interactions(bound).callbacks).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
-    expect(interactions(bound).buttons).toHaveLength(1)
+    expect(bound.body.elements.at(-1).columns).toHaveLength(3)
+    expect(interactions(bound).callbacks).toEqual([
+      { kind: 'p2p_token_stats', chat_id: 'oc_p2p' }, { kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' },
+    ])
+    expect(interactions(bound).buttons).toHaveLength(2)
   })
 
   test('approvals and failed services are called out in the header, approvals in orange', () => {
@@ -339,7 +346,9 @@ describe('1:1 read-only panel card', () => {
     expect(text).toContain('DeepSeek')
     expect(blocks(card)).toHaveLength(1)
     expect(blocks(card)[0]).toContain('`*x`')
-    expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
+    expect(interactions(card).callbacks).toEqual([
+      { ...P2P_STATS_ACTION, chat_id: 'oc_panel' }, { ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' },
+    ])
   })
 
   test('oversized sections keep full totals and explicitly omit whole rows within the serialized byte budget', () => {
@@ -358,7 +367,9 @@ describe('1:1 read-only panel card', () => {
     expect(JSON.stringify(section(card, 'console_usage'))).toContain('DeepSeek')
     expect(JSON.stringify(section(card, 'console_host'))).toContain('已省略')
     expect(JSON.stringify(section(card, 'console_projects'))).toContain('已省略')
-    expect(interactions(card).callbacks).toEqual([{ ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' }])
+    expect(interactions(card).callbacks).toEqual([
+      { ...P2P_STATS_ACTION, chat_id: 'oc_panel' }, { ...P2P_REFRESH_ACTION, chat_id: 'oc_panel' },
+    ])
   })
 
   test('a project with too many sessions keeps itself and the rows that fit, and says how many are left out', () => {
