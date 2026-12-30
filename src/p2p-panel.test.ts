@@ -34,6 +34,7 @@ const SOMEONE_ELSE = `ou_${'9f8e7d6c'.repeat(4)}`
 const sysinfo: SysInfo = {
   cpu: { cores: 4, load1: 1.5, load5: 1, load15: 0.5 },
   mem: { totalBytes: 8 * 1024 ** 3, availBytes: 4 * 1024 ** 3, usedBytes: 4 * 1024 ** 3, percent: 50 },
+  swap: null,
   processes: { cpu: [], mem: [], errors: [] },
   disks: [],
   services: [],
@@ -541,7 +542,7 @@ describe('1:1 reply', () => {
         expect(usageSection.elements[1].header.title.content).toBe('⚠️ 额度读取失败 (1)')
         expect(usageSection.elements[1].elements[0].content).toBe('**额度**　读取超时')
         expect(section('console_host').elements[0].content.split('\n'))
-          .toEqual(['**负载**　MISS', '**内存**　MISS', '**硬盘**　MISS', '**服务** cc-* / codex-*　MISS'])
+          .toEqual(['**负载**　MISS', '**内存**　MISS', '**虚拟内存**　MISS', '**换页**　MISS', '**硬盘**　MISS', '**服务** cc-* / codex-*　MISS'])
 
         // Once the stalled request answers, the abandoned build issues nothing more:
         // no further owner or membership lookup, no quota read, no second message.

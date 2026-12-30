@@ -1,20 +1,20 @@
 /**
- * Lightweight host snapshot for the `hi` console panel —— CPU 负载、
- * 内存、占用最多的几个进程、工作目录所在磁盘、以及当前用户下的 cc-* / codex-* 服务。
+ * 单聊面板的主机信息 —— CPU 负载、内存、虚拟内存和换页速率、
+ * 占用最多的几个进程、工作目录所在磁盘、以及当前用户下的 cc-* / codex-* 服务。
  *
  * 服务前缀约定:AI 助手拉起的常驻进程通常走
  *   systemd-run --user --unit=cc-<project>-<purpose> -- <cmd>
  *   systemd-run --user --unit=codex-<project>-<purpose> -- <cmd>
- * `hi` 面板只列这两个前缀,是要让 daemon 这台机器上的"AI 拉起来的活儿"
+ * 单聊面板只列这两个前缀,是要让 daemon 这台机器上的"AI 拉起来的活儿"
  * 一眼可见,跟系统自带 / 第三方服务区分开。
  *
  * 所有数据源都是本机文件 / 系统调用,没有网络往返:
  *   os.loadavg()          —— Linux / macOS 的 1m / 5m / 15m
  *   os.cpus()             —— Windows 没有平均负载，取半秒内全部核心的占用
- *   /proc/meminfo          —— Linux Total / Available
- *   vm_stat + os.totalmem —— macOS 应用、wired、压缩内存
+ *   /proc/meminfo + vmstat —— Linux 内存、交换空间与换页
+ *   vm_stat + sysctl       —— macOS 应用、wired、压缩内存、交换空间与换页
  *   os.totalmem / freemem —— Windows 总量与可用内存（与任务管理器一致）
- *   top-processes.ts       —— 占 CPU、内存最多的几个进程
+ *   top-processes.ts       —— 占 CPU、内存最多的几个进程及 Windows 分页统计
  *   statfs(path)           —— 工作目录所在磁盘的容量
  *   /proc/uptime           —— monotonic seconds since boot (uptime 推算)
  *   systemctl --user show  —— cc-* / codex-* 服务的状态与启动时间
@@ -29,13 +29,14 @@
 
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { access, stat, statfs } from 'node:fs/promises'
+import { access, readFile, stat, statfs } from 'node:fs/promises'
 import { cpus, freemem, loadavg, totalmem } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { logError } from './log'
 import { POWERSHELL_TIMEOUT_MS, powershellArgs, powershellFailure } from './powershell'
-import { CPU_SAMPLE_MS, readLinuxProcesses, readMacProcesses, readWindowsProcesses, type TopProcesses } from './top-processes'
+import { linuxMemBytes, macPageSize, macPages, readUnixSwap, type SwapInfo } from './swap'
+import { CPU_SAMPLE_MS, readLinuxProcesses, readMacProcesses, readWindowsProcessAndSwap, type TopProcesses } from './top-processes'
 
 const execFileAsync = promisify(execFile)
 
@@ -122,6 +123,7 @@ export interface ServiceInfo {
 export interface SysInfo {
   cpu: CpuInfo | null
   mem: MemInfo | null
+  swap: SwapInfo | null
   processes: TopProcesses
   disks: DiskInfo[]
   services: ServiceInfo[]
@@ -147,45 +149,22 @@ function readCpu(): CpuInfo | null {
   }
 }
 
-function readMem(): MemInfo | null {
-  try {
-    const raw = readFileSync('/proc/meminfo', 'utf8')
-    const find = (k: string): number => {
-      const m = raw.match(new RegExp(`^${k}:\\s+(\\d+)\\s*kB`, 'm'))
-      if (!m) throw new Error(`/proc/meminfo 缺少 ${k}`)
-      return Number(m[1]) * 1024
-    }
-    const totalBytes = find('MemTotal')
-    const availBytes = find('MemAvailable')
-    if (totalBytes <= 0 || availBytes > totalBytes) throw new Error('/proc/meminfo 内存数据无效')
-    const usedBytes = totalBytes - availBytes
-    return {
-      totalBytes, availBytes, usedBytes,
-      percent: Math.round((usedBytes / totalBytes) * 100),
-    }
-  } catch (e) {
-    logError('sysinfo: read memory failed', e)
-    return null
-  }
+function parseLinuxMemory(raw: string): MemInfo {
+  const totalBytes = linuxMemBytes(raw, 'MemTotal')
+  const availBytes = linuxMemBytes(raw, 'MemAvailable')
+  if (totalBytes <= 0 || availBytes > totalBytes) throw new Error('/proc/meminfo 内存数据无效')
+  const usedBytes = totalBytes - availBytes
+  return { totalBytes, availBytes, usedBytes, percent: Math.round(usedBytes / totalBytes * 100) }
 }
 
 /** macOS 的已用内存 = 应用（anonymous - purgeable）+ wired + compressor。
  * 压缩部分取 occupied 而非 stored（压缩前页数），页大小取真实输出，兼容
  * Intel 的 4 KiB 和 Apple Silicon 的 16 KiB。不把可回收文件缓存算成已用。 */
 export function parseMacMemory(raw: string, totalBytes: number): MemInfo {
-  const pageMatch = raw.match(/^Mach Virtual Memory Statistics: \(page size of (\d+) bytes\)/m)
-  if (!pageMatch) throw new Error('vm_stat 缺少 page size')
-  const pageSize = Number(pageMatch[1])
-  if (!Number.isSafeInteger(pageSize) || pageSize <= 0 || !Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
-    throw new Error('macOS 内存总量或 page size 无效')
-  }
-  const pages = (key: string): number => {
-    const match = raw.match(new RegExp(`^${key}:\\s+(\\d+)\\.\\s*$`, 'm'))
-    if (!match || !Number.isSafeInteger(Number(match[1]))) throw new Error(`vm_stat 缺少或无效 ${key}`)
-    return Number(match[1])
-  }
-  const appPages = pages('Anonymous pages') - pages('Pages purgeable')
-  const usedBytes = (appPages + pages('Pages wired down') + pages('Pages occupied by compressor')) * pageSize
+  const pageSize = macPageSize(raw)
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) throw new Error('macOS 内存总量无效')
+  const appPages = macPages(raw, 'Anonymous pages') - macPages(raw, 'Pages purgeable')
+  const usedBytes = (appPages + macPages(raw, 'Pages wired down') + macPages(raw, 'Pages occupied by compressor')) * pageSize
   if (appPages < 0 || !Number.isSafeInteger(usedBytes) || usedBytes > totalBytes) {
     throw new Error('vm_stat 内存数据超出物理内存范围')
   }
@@ -205,13 +184,18 @@ export const runHostCommand: HostCommand = async (file, args, timeoutMs = 2000) 
   return stdout
 }
 
-export async function readMacMemory(command: HostCommand = runHostCommand): Promise<MemInfo | null> {
-  try {
-    return parseMacMemory(await command('/usr/bin/vm_stat', []), totalmem())
-  } catch (e) {
-    logError('sysinfo: read macOS memory failed', e)
+/** 第一次读取同时供物理内存和交换空间使用，某一项解析失败不影响其他项。 */
+export async function readUnixMemory(
+  platform: 'darwin' | 'linux', command: HostCommand = runHostCommand,
+  readProc = (path: string) => readFile(path, 'utf8'), sampleMs = CPU_SAMPLE_MS,
+) {
+  const memory = platform === 'darwin' ? command('/usr/bin/vm_stat', []) : readProc('/proc/meminfo')
+  const physical = memory.then(raw => platform === 'darwin' ? parseMacMemory(raw, totalmem()) : parseLinuxMemory(raw)).catch(e => {
+    logError('sysinfo: read memory failed', e)
     return null
-  }
+  })
+  const [mem, swap] = await Promise.all([physical, readUnixSwap(platform, memory, command, readProc, sampleMs)])
+  return { mem, swap }
 }
 
 interface LaunchdService extends ServiceInfo { pid: number | null }
@@ -648,21 +632,21 @@ export async function readSysInfo(workDir: string = process.cwd()): Promise<SysI
   if (process.platform === 'win32') {
     // 先采完 CPU 再启动 PowerShell：它启动时会占满一个核，不能算进这台机器的占用里。
     const cpu = await readWindowsCpu()
-    const [disks, processes, { services, error }] = await Promise.all([
-      readWorkDirDisk(workDir), readWindowsProcesses(runHostCommand), readWindowsServices(),
+    const [disks, { processes, swap }, { services, error }] = await Promise.all([
+      readWorkDirDisk(workDir), readWindowsProcessAndSwap(runHostCommand), readWindowsServices(),
     ])
-    return { cpu, mem: readWindowsMemory(), processes, disks, services, servicesError: error }
+    return { cpu, mem: readWindowsMemory(), swap, processes, disks, services, servicesError: error }
   }
   if (process.platform !== 'linux' && process.platform !== 'darwin') {
     return {
-      cpu: null, mem: null, processes: { cpu: null, mem: null, errors: [] }, disks: [], services: [],
+      cpu: null, mem: null, swap: null, processes: { cpu: null, mem: null, errors: [] }, disks: [], services: [],
       servicesError: `${process.platform}: sysinfo 暂未支持`,
     }
   }
   const cpu = readCpu()
-  const [disks, mem, processes, { services, error, byPid }] = await Promise.all([
+  const [disks, { mem, swap }, processes, { services, error, byPid }] = await Promise.all([
     readWorkDirDisk(workDir),
-    process.platform === 'darwin' ? readMacMemory() : readMem(),
+    readUnixMemory(process.platform),
     process.platform === 'darwin' ? readMacProcesses(runHostCommand) : readLinuxProcesses(),
     process.platform === 'darwin' ? readMacServices() : readServices(),
   ])
@@ -671,5 +655,5 @@ export async function readSysInfo(workDir: string = process.cwd()): Promise<SysI
     const service = byPid?.get(row.pid)
     if (service && service !== row.name) row.detail = service
   }
-  return { cpu, mem, processes, disks, services, servicesError: error }
+  return { cpu, mem, swap, processes, disks, services, servicesError: error }
 }

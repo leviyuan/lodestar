@@ -17,6 +17,7 @@ import { cpus } from 'node:os'
 import { basename } from 'node:path'
 import { logError } from './log'
 import { POWERSHELL_TIMEOUT_MS, powershellArgs, powershellFailure } from './powershell'
+import { pageRates, type SwapInfo } from './swap'
 import type { HostCommand } from './sysinfo'
 
 /** CPU 采样时长：系统的计数 10 到 16 毫秒才走一格，太短读数会跳。 */
@@ -160,22 +161,46 @@ export async function readLinuxProcesses(count = TOP_COUNT, root = '/proc', samp
   }
 }
 
-/** 隔半秒查两次全部进程。程序名就是文件名，不会含引号和反斜杠，可以直接拼成 JSON。 */
+/** 进程与换页共用半秒采样。进程、分页文件、换页计数各自输出一行 JSON 或 !错误，互不影响。
+ * Timestamp_PerfTime 可能超出 JS 的安全整数范围，先在 PowerShell 内减去首样本的值。
+ * 程序名就是文件名，不会含引号和反斜杠，可以直接拼成 JSON。 */
 const WINDOWS_PROCESSES_QUERY = `
+function WriteSampleRows($items, $failure) {
+  if ($failure) { [Console]::Out.WriteLine('!' + ($failure -split '[\\r\\n]')[0]) }
+  else { [Console]::Out.WriteLine('[' + ($items -join ',') + ']') }
+}
 try {
   $searcher = [wmisearcher]'SELECT ProcessId, ParentProcessId, Name, KernelModeTime, UserModeTime, WorkingSetSize FROM Win32_Process'
+  $memory = [wmisearcher]'SELECT Timestamp_PerfTime, Frequency_PerfTime, PagesInputPersec, PagesOutputPersec FROM Win32_PerfRawData_PerfOS_Memory'
+  $paging = @()
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $samples = foreach ($wait in 0, ${CPU_SAMPLE_MS}) {
     [Threading.Thread]::Sleep($wait)
-    $found = @($searcher.Get())
-    $at = $clock.ElapsedMilliseconds
-    $rows = foreach ($p in $found) {
-      $cpuMs = [long](($p.KernelModeTime + $p.UserModeTime) / 10000)
-      '[' + $p.ProcessId + ',' + $p.ParentProcessId + ',"' + $p.Name + '",' + $cpuMs + ',' + [long]$p.WorkingSetSize + ']'
-    }
-    '{"at":' + $at + ',"rows":[' + ($rows -join ',') + ']}'
+    try {
+      $m = @($memory.Get())[0]
+      if ($null -eq $m.Timestamp_PerfTime) { throw 'Missing Timestamp_PerfTime' }
+      if ($wait -eq 0) { $startTicks = [long]$m.Timestamp_PerfTime }
+      $ticks = [long]$m.Timestamp_PerfTime - $startTicks
+      $values = $ticks, $m.Frequency_PerfTime, $m.PagesInputPersec, $m.PagesOutputPersec, [Environment]::SystemPageSize
+      $paging += '[' + ($values -join ',') + ']'
+    } catch { $pagingError = $_.Exception.Message }
+    try {
+      $found = @($searcher.Get())
+      $at = $clock.ElapsedMilliseconds
+      $rows = foreach ($p in $found) {
+        $cpuMs = [long](($p.KernelModeTime + $p.UserModeTime) / 10000)
+        '[' + $p.ProcessId + ',' + $p.ParentProcessId + ',"' + $p.Name + '",' + $cpuMs + ',' + [long]$p.WorkingSetSize + ']'
+      }
+      '{"at":' + $at + ',"rows":[' + ($rows -join ',') + ']}'
+    } catch { $processError = $_.Exception.Message }
   }
-  [Console]::Out.Write('[' + ($samples -join ',') + ']')
+  try {
+    $usage = [wmisearcher]'SELECT CurrentUsage, AllocatedBaseSize FROM Win32_PageFileUsage'
+    $files = foreach ($f in $usage.Get()) { '[' + $f.CurrentUsage + ',' + $f.AllocatedBaseSize + ']' }
+  } catch { $usageError = $_.Exception.Message }
+  WriteSampleRows $samples $processError
+  WriteSampleRows $files $usageError
+  WriteSampleRows $paging $pagingError
 } catch {
   [Console]::Error.Write($_.Exception.Message)
   exit 1
@@ -184,10 +209,18 @@ try {
 
 interface WindowsSample { at: number; rows: Array<Snapshot & { parent: number }> }
 
+function windowsRows(raw: string, invalid: Error): unknown[] {
+  if (raw.startsWith('!')) throw new Error(raw.slice(1))
+  let rows: unknown
+  try { rows = JSON.parse(raw) } catch { throw invalid }
+  if (!Array.isArray(rows)) throw invalid
+  return rows
+}
+
 export function parseWindowsProcesses(raw: string): [WindowsSample, WindowsSample] {
   const invalid = new Error('进程查询结果无效')
-  const samples: unknown = JSON.parse(raw)
-  if (!Array.isArray(samples) || samples.length !== 2) throw invalid
+  const samples = windowsRows(raw, invalid)
+  if (samples.length !== 2) throw invalid
   return samples.map(sample => {
     const { at, rows } = (sample ?? {}) as Record<string, unknown>
     if (typeof at !== 'number' || !Array.isArray(rows) || !rows.length) throw invalid
@@ -199,24 +232,70 @@ export function parseWindowsProcesses(raw: string): [WindowsSample, WindowsSampl
   }) as [WindowsSample, WindowsSample]
 }
 
-export async function readWindowsProcesses(
-  command: HostCommand, count = TOP_COUNT, cores = cpus().length, daemonPid = process.pid,
-): Promise<TopProcesses> {
+function windowsCounters(raw: string, columns: number, invalid: Error): number[][] {
+  const rows = windowsRows(raw, invalid)
+  if (!rows.every(row => Array.isArray(row) && row.length === columns &&
+    row.every(n => Number.isSafeInteger(n) && n >= 0))) throw invalid
+  return rows as number[][]
+}
+
+function windowsSwap(files: string, paging: string): SwapInfo {
+  const swap: SwapInfo = { usage: null, rates: null, errors: [] }
   try {
-    const [before, after] = parseWindowsProcesses(
-      await command('powershell.exe', powershellArgs(WINDOWS_PROCESSES_QUERY), POWERSHELL_TIMEOUT_MS))
+    const invalid = new Error('分页文件用量无效')
+    let usedBytes = 0, totalBytes = 0
+    // 每个分页文件各一行，单位 MiB。成功返回空列表才是没有分页文件。
+    for (const [used, total] of windowsCounters(files, 2, invalid)) {
+      if (used > total) throw invalid
+      usedBytes += used * 1024 ** 2
+      totalBytes += total * 1024 ** 2
+    }
+    if (!Number.isSafeInteger(totalBytes)) throw invalid
+    swap.usage = { usedBytes, totalBytes }
+  } catch (e) {
+    logError('sysinfo: read Windows page file usage failed', e)
+    swap.errors.push(`分页文件：${e instanceof Error ? e.message : String(e)}`)
+  }
+  try {
+    // PerfRawData 的 Persec 是累计页数，包含映射文件。用计数器自身的时钟算间隔。
+    const invalid = new Error('系统换页计数或时间无效')
+    const rows = windowsCounters(paging, 5, invalid)
+    if (rows.length !== 2) throw invalid
+    const [[t0, hz0, in0, out0, size0], [t1, hz, in1, out1, size]] = rows
+    if (hz === 0 || hz !== hz0 || size !== size0) throw invalid
+    swap.rates = pageRates('paging', in1 - in0, out1 - out0, size, (t1 - t0) * 1000 / hz)
+  } catch (e) {
+    logError('sysinfo: read Windows paging counters failed', e)
+    swap.errors.push(`换页：${e instanceof Error ? e.message : String(e)}`)
+  }
+  return swap
+}
+
+export async function readWindowsProcessAndSwap(
+  command: HostCommand, count = TOP_COUNT, cores = cpus().length, daemonPid = process.pid,
+): Promise<{ processes: TopProcesses; swap: SwapInfo }> {
+  let swap: SwapInfo | undefined
+  try {
+    const raw = await command('powershell.exe', powershellArgs(WINDOWS_PROCESSES_QUERY), POWERSHELL_TIMEOUT_MS)
+    const [samples, files = '', paging = ''] = raw.split(/\r?\n/)
+    swap = windowsSwap(files, paging)
+    const [before, after] = parseWindowsProcesses(samples)
     const totalMs = (after.at - before.at) * cores
     if (!(totalMs > 0)) throw new Error('进程采样时间或核数无效')
     // 0 号是空闲时间，不是进程；daemon 自己为读主机信息启动的 PowerShell 也不算。
     const rows = after.rows.filter(row => row.pid !== 0 && !(row.parent === daemonPid && /^powershell\.exe$/i.test(row.name)))
-    return {
+    const processes = {
       cpu: ranked(cpuPercent(before.rows, rows, totalMs), count),
       mem: ranked(rows.map(({ pid, name, mem }) => ({ pid, name, value: mem })), count),
       errors: [],
     }
+    return { processes, swap }
   } catch (e) {
     const message = powershellFailure(e)
     logError('sysinfo: Windows process query failed', { message, code: (e as { code?: unknown }).code })
-    return { cpu: null, mem: null, errors: [message] }
+    return {
+      processes: { cpu: null, mem: null, errors: [message] },
+      swap: swap ?? { usage: null, rates: null, errors: [message] },
+    }
   }
 }

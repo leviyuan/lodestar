@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runHostCommand } from './sysinfo'
-import { parseMacPs, parseMacTop, parseWindowsProcesses, readLinuxProcesses, readMacProcesses, readWindowsProcesses } from './top-processes'
+import { parseMacPs, parseMacTop, parseWindowsProcesses, readLinuxProcesses, readMacProcesses, readWindowsProcessAndSwap } from './top-processes'
 
 const MiB = 1024 ** 2
 
@@ -166,7 +166,13 @@ describe('Windows process lists', () => {
       [5000, 1, 'chrome.exe', 10_400, 420 * MiB], [6000, 1, '微信.exe', 200, 500 * MiB],
     ] },
   ]
-  const read = (output: string) => readWindowsProcesses(async () => output, 3, 8, DAEMON)
+  const files = '[[8,128],[24,512]]'
+  const beforePages = [0, 10000, 250, 900, 16384]
+  const afterPages = [7500, 10000, 253, 906, 16384]
+  const paging = JSON.stringify([beforePages, afterPages])
+  const snapshot = (usage = files, rates = paging, processes = JSON.stringify(samples), count = 3) =>
+    readWindowsProcessAndSwap(async () => [processes, usage, rates, ''].join('\r\n'), count, 8, DAEMON)
+  const read = async (output: string, count = 3) => (await snapshot(files, paging, output, count)).processes
 
   test('CPU is the share of all cores during the sample, without the idle time and our own PowerShell', async () => {
     expect(await read(JSON.stringify(samples))).toEqual({
@@ -179,7 +185,42 @@ describe('Windows process lists', () => {
       errors: [],
     })
     // Somebody else's PowerShell counts like any other program.
-    expect((await readWindowsProcesses(async () => JSON.stringify(samples), 10, 8, DAEMON)).cpu!.map(row => row.pid)).toEqual([5000, 6000, 4, 900])
+    expect((await read(JSON.stringify(samples), 10)).cpu!.map(row => row.pid)).toEqual([5000, 6000, 4, 900])
+  })
+
+  test('paging totals all page files and uses the performance counter interval and system page size', async () => {
+    // Paging spans 750 ms even though the two process samples are 500 ms apart.
+    expect((await snapshot()).swap).toEqual({
+      usage: { usedBytes: 32 * MiB, totalBytes: 640 * MiB },
+      rates: { kind: 'paging', inBytesPerSec: 65536, outBytesPerSec: 131072 }, errors: [],
+    })
+    expect((await snapshot('[]', '[[0,1000,7,8,4096],[500,1000,7,8,4096]]')).swap).toEqual({
+      usage: { usedBytes: 0, totalBytes: 0 },
+      rates: { kind: 'paging', inBytesPerSec: 0, outBytesPerSec: 0 }, errors: [],
+    })
+  })
+
+  test('paging, page file usage and process queries can each fail independently', async () => {
+    for (const usage of ['!Access denied', '[[,2]]', '[[8,16],[null,1]]', '[[80,16]]', '[[-1,1]]']) {
+      const { processes, swap } = await snapshot(usage)
+      expect(processes.errors).toEqual([])
+      expect(swap.usage).toBeNull()
+      expect(swap.rates!.inBytesPerSec).toBe(65536)
+      expect(swap.errors).toHaveLength(1)
+    }
+    for (const rates of ['!No provider', '', '[]', ...[
+      beforePages, [8500, 0, 253, 906, 16384], [8500, 10000, 249, 906, 16384],
+      [8500, 10000, 253, null, 16384], [8500, 10000, 253, 906, 4096],
+    ].map(after => JSON.stringify([beforePages, after]))]) {
+      const { processes, swap } = await snapshot(files, rates)
+      expect(processes.errors).toEqual([])
+      expect(swap.rates).toBeNull()
+      expect(swap.usage!.usedBytes).toBe(32 * MiB)
+      expect(swap.errors).toHaveLength(1)
+    }
+    const failed = await snapshot(files, paging, '!Access denied')
+    expect(failed.processes.errors).toEqual(['Access denied'])
+    expect(failed.swap.errors).toEqual([])
   })
 
   test('an answer that cannot be used is an error, never an empty list', async () => {
@@ -198,12 +239,13 @@ describe('Windows process lists', () => {
 
   test('the query needs no module search and a failure is explained without it', async () => {
     let script = ''
-    const result = await readWindowsProcesses(async (file, args, timeoutMs) => {
+    const { processes, swap } = await readWindowsProcessAndSwap(async (file, args, timeoutMs) => {
       script = args.at(-1)!
       expect([file, timeoutMs]).toEqual(['powershell.exe', 10_000])
       throw Object.assign(new Error(`Command failed: ${file} ${args.join(' ')}`), { code: 1, stderr: 'Access is denied.\r\n' })
     })
-    expect(result).toEqual({ cpu: null, mem: null, errors: ['Access is denied.'] })
+    expect(processes).toEqual({ cpu: null, mem: null, errors: ['Access is denied.'] })
+    expect(swap).toEqual({ usage: null, rates: null, errors: ['Access is denied.'] })
     expect(script).toContain('FROM Win32_Process')
     // Cmdlets (Verb-Noun) may take 20 seconds to be found, see powershell.ts.
     expect(script).not.toMatch(/\b[A-Z][a-z]+-[A-Z]\w+/)
@@ -212,7 +254,7 @@ describe('Windows process lists', () => {
 
 test('this machine shows a process that keeps one core busy, with its memory', async () => {
   const read = (count: number) => process.platform === 'darwin' ? readMacProcesses(runHostCommand, count)
-    : process.platform === 'win32' ? readWindowsProcesses(runHostCommand, count) : readLinuxProcesses(count)
+    : process.platform === 'win32' ? readWindowsProcessAndSwap(runHostCommand, count).then(result => result.processes) : readLinuxProcesses(count)
   const oneCore = process.platform === 'win32' ? 100 / cpus().length : 100
   const busy = spawn(process.execPath, ['-e', 'const end = Date.now() + 25_000; while (Date.now() < end) {}'], { stdio: 'ignore' })
   try {

@@ -7,6 +7,11 @@ import type { AccountUsage } from '../account-usage'
 const sysinfo: SysInfo = {
   cpu: { cores: 8, load1: 0.42, load5: 0.37, load15: 0.29 },
   mem: { totalBytes: 16 * 1024 ** 3, availBytes: 6 * 1024 ** 3, usedBytes: 10 * 1024 ** 3, percent: 63 },
+  swap: {
+    usage: { usedBytes: 2 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 },
+    rates: { kind: 'swap', inBytesPerSec: 32 * 1024, outBytesPerSec: 0 },
+    errors: [],
+  },
   processes: {
     cpu: [{ pid: 101, name: 'node', value: 142.4 }, { pid: 102, name: 'Google Chrome Helper', value: 9.96 }, { pid: 103, name: 'bun', value: 0.44 }],
     mem: [{ pid: 104, name: 'java', value: 3 * 1024 ** 3 }, { pid: 101, name: 'node', value: 437 * 1024 ** 2 }, { pid: 105, name: '企业微信', value: 95 * 1024 ** 2 }],
@@ -130,6 +135,8 @@ describe('1:1 read-only panel card', () => {
       '　· `java` 3.0G',
       '　· `node` 437M',
       '　· `企业微信` 95M',
+      '**虚拟内存**　25% (2.0G/8.0G)',
+      '**换页**　换入 32K/s · 换出 0B/s',
       '**硬盘**　占用 80% · 剩余 15G',
     ])
 
@@ -148,6 +155,19 @@ describe('1:1 read-only panel card', () => {
     const idle = host({ ...sysinfo.processes, cpu: [] })
     expect(idle.elements[0].content.split('\n').slice(0, 3)).toEqual(['**负载**　0.42 / 0.37 / 0.29 (8核)', '　· 各进程都空闲', '**内存**　63% (10G/16G)'])
     expect(JSON.stringify(idle)).not.toContain('读取失败')
+  })
+
+  test('swap allocation and paging rates can fail independently and Windows labels all paging I/O', () => {
+    const host = (swap: SysInfo['swap']) => section(p2pConsoleCard({ peers: [], accountUsages: [], sysinfo: { ...sysinfo, swap } }), 'console_host')
+    const partial = host({ usage: { usedBytes: 0, totalBytes: 0 }, rates: null, errors: ['vm_stat <denied>'] })
+    expect(partial.elements[0].content).toContain('**虚拟内存**　未分配\n**换页**　MISS')
+    expect(partial.elements[0].content).not.toContain('denied')
+    expect(partial.elements.at(-1)).toMatchObject({ expanded: false,
+      header: { title: { content: '⚠️ 主机读取失败' } }, elements: [{ content: '虚拟内存：vm&#95;stat &#60;denied&#62;' }] })
+    const windows = host({ usage: null, rates: { kind: 'paging', inBytesPerSec: 127.7, outBytesPerSec: 2 * 1024 ** 2 }, errors: [] })
+    expect(windows.elements[0].content).toContain('**虚拟内存**　MISS\n**换页**　读入 128B/s · 写出 2M/s（含映射文件）')
+    const invalid = host({ usage: { usedBytes: 1, totalBytes: 0 }, rates: { kind: 'swap', inBytesPerSec: NaN, outBytesPerSec: -1 }, errors: [] })
+    expect(invalid.elements[0].content).toContain('**虚拟内存**　MISS\n**换页**　MISS')
   })
 
   test('every variant of the panel ends with the same refresh, and nothing else is clickable', () => {

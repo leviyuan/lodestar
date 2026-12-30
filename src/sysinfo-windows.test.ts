@@ -37,7 +37,7 @@ describe('Windows host snapshot', () => {
       '🟢 `codex-running` · 已运行 5m',
     ])
     // A task the user switched off does not count as broken, whatever its last run returned.
-    expect(failedServiceCount({ cpu: null, mem: null, processes, disks: [], services, servicesError: null })).toBe(3)
+    expect(failedServiceCount({ cpu: null, mem: null, swap: null, processes, disks: [], services, servicesError: null })).toBe(3)
     expect(parseWindowsTasks('[]')).toEqual([])
     // The scheduler keeps whole seconds; a task started this very second is not in the future.
     expect(parseWindowsTasks(JSON.stringify([{ ...tasks[0], startedAt: now + 400 }]), now)[0]!.stateAgoSec).toBe(0)
@@ -98,15 +98,15 @@ describe('Windows host snapshot', () => {
   test('the host section shows CPU usage where Windows has no load average', () => {
     const mem = readWindowsMemory(16 * 1024 ** 3, 4 * 1024 ** 3)
     const busy = { cpu: [{ pid: 5000, name: 'chrome.exe', value: 6.25 }], mem: [{ pid: 4312, name: 'vmmemWSL', value: 4 * 1024 ** 3 }], errors: [] }
-    const host = (cpu: { cores: number; percent: number }) => consoleHostContent({ cpu, mem, processes: busy, services: [], servicesError: null,
+    const host = (cpu: { cores: number; percent: number }) => consoleHostContent({ cpu, mem, swap: null, processes: busy, services: [], servicesError: null,
       disks: [{ totalBytes: 500 * 1024 ** 3, availBytes: 100 * 1024 ** 3, usedBytes: 400 * 1024 ** 3, percent: 80 }] })
     expect(host({ cores: 16, percent: 12 })).toBe(
       '**CPU**　12% (16核)\n　· `chrome.exe` 6.3%\n**内存**　75% (12G/16G)\n　· `vmmemWSL` 4.0G\n'
-      + '**硬盘**　占用 80% · 剩余 100G\n**服务** cc-* / codex-*　_无_')
+      + '**虚拟内存**　MISS\n**换页**　MISS\n**硬盘**　占用 80% · 剩余 100G\n**服务** cc-* / codex-*　_无_')
     expect(host({ cores: 0, percent: 12 })).toContain('**CPU**　MISS')
     expect(host({ cores: 16, percent: Number.NaN })).toContain('**CPU**　MISS')
     // The reason of a failed query folds away under the section like on the other systems.
-    const failed = consoleHostElement({ cpu: { cores: 16, percent: 12 }, mem, processes, disks: [], services: [], servicesError: '任务计划查询失败: <denied>' }) as any
+    const failed = consoleHostElement({ cpu: { cores: 16, percent: 12 }, mem, swap: null, processes, disks: [], services: [], servicesError: '任务计划查询失败: <denied>' }) as any
     expect(failed.elements[1].elements[0].content).toBe('服务列表：任务计划查询失败: &#60;denied&#62;')
   })
 })
@@ -135,7 +135,13 @@ test('Windows dispatch reads its own sources and samples the CPU before PowerShe
       assert.equal(args.length, 4)
       assert.equal(options.windowsHide, true)
       assert.equal(options.timeout, 10_000)
-      if (args[3].includes('Win32_Process')) return { stdout: JSON.stringify([0, 500].map(at => ({ at, rows: [[8, 1, 'a.exe', at / 5, 4096]] }))), stderr: '' }
+      if (args[3].includes('Win32_Process')) {
+        assert.match(args[3], /FROM Win32_PageFileUsage/)
+        assert.match(args[3], /FROM Win32_PerfRawData_PerfOS_Memory/)
+        const processes = [0, 500].map(at => ({ at, rows: [[8, 1, 'a.exe', at / 5, 4096]] }))
+        const pages = [[0, 1000, 2, 3, 4096], [500, 1000, 3, 7, 4096]]
+        return { stdout: [processes, [[32, 128]], pages].map(row => JSON.stringify(row)).join('\\r\\n'), stderr: '' }
+      }
       assert.match(args[3], /Schedule\\.Service/)
       assert.match(args[3], /\\^\\(cc-\\|codex-\\)/)
       return { stdout: '[{"name":"cc-daily","state":3,"result":0,"startedAt":' + (Date.now() - 60_000) + '}]\\r\\n', stderr: '' }
@@ -147,6 +153,11 @@ test('Windows dispatch reads its own sources and samples the CPU before PowerShe
     // Busy 200 of 800 ms over both cores; irq time is already part of sys.
     assert.deepEqual(info.cpu, { cores: 2, percent: 25 })
     assert.equal(info.mem.percent, 75)
+    assert.deepEqual(info.swap, {
+      usage: { usedBytes: 32 * 1024 ** 2, totalBytes: 128 * 1024 ** 2 },
+      rates: { kind: 'paging', inBytesPerSec: 8192, outBytesPerSec: 32768 },
+      errors: [],
+    })
     assert.equal(info.disks.length, 1)
     assert.equal(info.servicesError, null)
     assert.equal(info.services[0].name, 'cc-daily')
@@ -166,6 +177,9 @@ test.skipIf(process.platform !== 'win32')('this Windows machine answers every pa
   expect(info.cpu).toMatchObject({ cores: cpus().length, percent: expect.any(Number) })
   expect(info.mem!.totalBytes).toBe(totalmem())
   expect(info.mem!.percent).toBeGreaterThan(0)
+  expect(info.swap!.errors).toEqual([])
+  expect(info.swap!.usage!.usedBytes).toBeLessThanOrEqual(info.swap!.usage!.totalBytes)
+  expect(info.swap!.rates!.kind).toBe('paging')
   expect(info.disks[0]!.totalBytes).toBeGreaterThan(0)
   expect(info.processes.errors).toEqual([])
   expect(info.processes.mem).toHaveLength(3)

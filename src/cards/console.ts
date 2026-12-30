@@ -283,16 +283,38 @@ export function errorDetailsElement(title: string, lines: string[]): object {
   return foldedElement(`⚠️ ${title}`, lines.join('\n\n'))
 }
 
-/** 主机区要折叠的错误：进程占用、服务列表整体、服务运行时长读不到时把原因（转义后）收起来；
+/** 主机区要折叠的错误：进程占用、虚拟内存、服务列表整体、服务运行时长读不到时把原因（转义后）收起来；
  * 一次 ps 失败会落在每个运行中的服务上，同一原因只写一次。 */
 function hostErrorDetails(sysinfo?: SysInfo): string[] {
   if (!sysinfo) return []
   const uptimeErrors = [...new Set(sysinfo.services.flatMap(service => service.error ? [service.error] : []))]
   return [
     ...sysinfo.processes.errors.map(reason => `进程占用：${escapeInlineMarkdown(reason)}`),
+    ...(sysinfo.swap?.errors ?? []).map(reason => `虚拟内存：${escapeInlineMarkdown(reason)}`),
     ...(sysinfo.servicesError ? [`服务列表：${escapeInlineMarkdown(sysinfo.servicesError)}`] : []),
     ...uptimeErrors.map(reason => `运行时长：${escapeInlineMarkdown(reason)}`),
   ]
+}
+
+/** 容量与速率分别采集。Windows 的系统换页还包括映射文件的读写。 */
+function swapLines(swap: SysInfo['swap']): string[] {
+  const { usage, rates } = swap ?? {}
+  let capacity = 'MISS'
+  if (usage) {
+    const { usedBytes, totalBytes } = usage
+    if (Number.isSafeInteger(usedBytes) && Number.isSafeInteger(totalBytes) && usedBytes >= 0 && usedBytes <= totalBytes) {
+      capacity = totalBytes === 0 ? '未分配' : `${Math.round(usedBytes / totalBytes * 100)}% (${fmtBytes(usedBytes)}/${fmtBytes(totalBytes)})`
+    }
+  }
+  let speed = 'MISS'
+  if (rates && [rates.inBytesPerSec, rates.outBytesPerSec].every(n => Number.isFinite(n) && n >= 0)) {
+    const incoming = fmtBytes(Math.round(rates.inBytesPerSec))
+    const outgoing = fmtBytes(Math.round(rates.outBytesPerSec))
+    speed = rates.kind === 'paging'
+      ? `读入 ${incoming}/s · 写出 ${outgoing}/s（含映射文件）`
+      : `换入 ${incoming}/s · 换出 ${outgoing}/s`
+  }
+  return [`**虚拟内存**　${capacity}`, `**换页**　${speed}`]
 }
 
 /** 工作目录所在磁盘的占用与剩余：`占用 80% · 剩余 15G`。 */
@@ -319,12 +341,13 @@ function fmtCpu(percent: number): string {
   return `${percent < 9.95 ? percent.toFixed(1) : Math.round(percent)}%`
 }
 
-/** 主机区正文：负载（Windows 为 CPU 占用）、内存、硬盘各一行，前两行下面接占用最多的进程。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
+/** 主机区正文：负载（Windows 为 CPU 占用）、内存、虚拟内存、换页、硬盘各一行，前两行下面接占用最多的进程。服务列表读不到或没有服务时也写成一行；有服务时另放默认折叠的面板。 */
 export function consoleHostContent(sysinfo?: SysInfo): string {
   if (!sysinfo) {
     return [
       '**负载**　MISS',
       '**内存**　MISS',
+      ...swapLines(null),
       '**硬盘**　MISS',
       `**服务** ${SERVICE_LABEL}　MISS`,
     ].join('\n')
@@ -341,6 +364,7 @@ export function consoleHostContent(sysinfo?: SysInfo): string {
     lines.push('**内存**　MISS')
   }
   lines.push(...processLines(sysinfo.processes.mem, fmtBytes))
+  lines.push(...swapLines(sysinfo.swap))
   lines.push(diskLine(sysinfo.disks))
 
   if (sysinfo.servicesError) {
@@ -439,7 +463,7 @@ export function consoleProjectElement(
   }
 }
 
-/** 单聊面板的主机区：默认展开，标题只写「主机」，负载、内存、占用最多的进程、硬盘在正文里，服务列表另收进默认折叠的面板。 */
+/** 单聊面板的主机区：默认展开，标题只写「主机」，服务列表另收进默认折叠的面板。 */
 export function consoleHostElement(sysinfo?: SysInfo, elementId = ELEMENTS.consoleHost): object {
   return {
     tag: 'collapsible_panel',

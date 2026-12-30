@@ -15,6 +15,10 @@
 
 ## 主机信息
 
+- 单聊面板每次读取或刷新时采集一次交换空间和换页速率。用量、换页和物理内存可独立失败。计数器相隔约 500 毫秒读两次，差值乘系统页大小再除以实际间隔，计数回退或间隔无效时显示 `MISS`。不跨刷新缓存样本，不启动后台轮询。容量为零显示「未分配」，速率为零照常显示 `0B/s`。
+  - macOS 的 `sysctl -n vm.swapusage` 给出已用量和总量。第一次 `vm_stat` 复用物理内存读取，按实际页大小换算 `Swapins` 和 `Swapouts`。
+  - Linux 的 `/proc/meminfo` 同时提供物理内存与 `SwapTotal`、`SwapFree`。速率读取 `/proc/vmstat` 的 `pswpin`、`pswpout`，页大小取 `getconf PAGESIZE`。两端的换页都只统计交换空间，不能用普通文件读写计数替代。
+  - Windows 共用进程榜的 PowerShell 和采样间隔，汇总 `Win32_PageFileUsage` 的用量与容量。速率取 `Win32_PerfRawData_PerfOS_Memory` 的 `PagesInputPersec`、`PagesOutputPersec` 原始计数和性能计数器时钟，包含映射文件，卡片上明确标注。
 - `sysinfo.ts` 按平台采集单聊面板的主机信息（群里 hi 不再读取）：Linux 使用系统负载、`/proc/meminfo` 和用户 systemd；macOS 使用系统负载、`vm_stat` 的实际页大小及应用/wired/压缩内存、当前用户 `launchctl list` 和 `ps etime`；Windows 见下一条。各端只列 `cc-*` / `codex-*` 服务。硬盘只读 `readSysInfo(workDir)` 传入的工作目录所在磁盘（daemon 传 `[runtime].projects_root`，目录尚不存在时沿上级找最近的已有目录），不再固定读 `/` 与 `$HOME`，读不到时面板显示 MISS。launchd 已停止任务没有历史启动时间：只对已停任务（并发上限 8）用 `launchctl list <label>` 取它配置的 `StandardOutPath` / `StandardErrorPath`，以最新写入时间作为「上次活跃」（程序写日志的时间即它跑过的时间）；没配日志、任务已卸载、文件未创建或没有有效时间仍显示 MISS，也不据此标成“从未启动”，不改用 `log show` 这类慢查询或其他平台数据源。运行时长查询失败保留已读服务状态，服务行只写 `运行时长 MISS`，错误原文转义后收进默认折叠的 `⚠️ 主机读取失败` 面板（一次 ps 失败落在所有运行中服务上，同一原因只写一次），不转用其他平台数据源。工作目录（沿上级查找、`statfs`）与 launchd 日志写入时间都可能在失联的网络卷上，只用异步读取（`sysinfoFs`），不用同步文件调用卡住 daemon 事件循环；超时与 launchctl / ps 的 2 秒一致，超时按 MISS（工作目录超时不改报上级目录的磁盘），同一路径上一次读取还没返回时复用它，不叠加新的读取。
 - 占 CPU、内存最多的各 3 个进程由 `top-processes.ts` 读取，接在负载、内存两行下面，写程序名、占用和可选的说明。PID 不显示，程序名、脚本、目录、命令行也不进日志。采样口径与各平台自带工具一致。
   - macOS：CPU 取 `ps` 的 `%CPU`（最近几秒，100% 为一个核）。`top` 要隔整整一秒采两次才有 CPU（`-s 0` 的间隔只有约 20 毫秒，读数乱跳，`top` 自己排第一），不值得每次多等，所以 CPU 榜里没有内核 `kernel_task`（`ps` 不列它）。内存取 `top -l 1` 的 `MEM`，即「活动监视器」的「内存」；`ps` 的 rss 不含已压缩的部分，2026-12-27 实测虚拟机进程少报一半（1.5G 对 3.0G），排名也不对。`top` 把程序名截到 16 个字符，用 `ps` 的全名补上；先跑 `ps` 再跑 `top`，`top` 就不会上 CPU 榜。
