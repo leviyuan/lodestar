@@ -1086,11 +1086,13 @@ export function urgentPreview(sessionName: string, text: string): string {
 }
 
 /** Settings patch applied when a turn finishes — flips streaming off
- * and updates the chat-list preview with `⏱ duration · 📶 NK`
+ * and updates the chat-list preview with `⏱ duration · 📶 NK` and remaining work
  * (or just the suffix if interrupted before a result event). */
 export function streamingOffSettings(opts: {
   durationSec?: number
   outputTokens?: number | null
+  workload?: SessionWorkload
+  taskStatus?: string
   suffix?: string
 }): object {
   const parts: string[] = []
@@ -1101,6 +1103,9 @@ export function streamingOffSettings(opts: {
   if (opts.outputTokens != null && opts.outputTokens > 0) {
     parts.push(`📶 ${fmtTokens(opts.outputTokens)}`)
   }
+  const remaining = sessionWorkloadLabel(opts.workload)
+  if (remaining) parts.push(remaining)
+  if (opts.taskStatus) parts.push(opts.taskStatus)
   return {
     config: { streaming_mode: false, summary: { content: parts.join(' · ') } },
   }

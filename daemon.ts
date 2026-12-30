@@ -88,6 +88,7 @@ import {
   PerKeyActor,
   createCardActionAdmission,
   createPerChatAdmission,
+  type ActionCompletion,
   type CardActionAnswer,
 } from './src/card-action-runtime'
 import {
@@ -725,7 +726,7 @@ function cardActionLabel(kind: string): string {
     agent_identity_page: 'Agent 身份翻页',
     notify_callback: '通知反馈', notify_reply: '通知回复', notify_reply_cancel: '取消通知回复',
     agent_project_cancel: '停止项目任务', p2p_panel_refresh: '刷新面板',
-    background_detail: '查看任务详情',
+    background_detail: '查看任务详情', background_detail_refresh: '刷新任务详情',
   }
   return labels[kind] ?? kind
 }
@@ -908,6 +909,7 @@ const cardActionAdmission = createCardActionAdmission<any, object>({
       // 单聊面板刷新的应答在等面板（answerWithinMs）：到期还没读完才回这句，读完后原卡自动更新。
       if (kind === 'p2p_panel_refresh') return { toast: { type: 'info', content: P2P_REFRESH_SLOW_TOAST } }
       if (kind === 'background_detail') return { toast: { type: 'info', content: '正在发送任务详情…' } }
+      if (kind === 'background_detail_refresh') return { toast: { type: 'info', content: '正在刷新任务详情…' } }
       return { toast: { type: 'info', content: `⏳ ${cardActionLabel(kind)}已接收，后台处理中…` } }
     },
     inflight: () => ({ toast: { type: 'info', content: '相同操作正在处理…' } }),
@@ -978,19 +980,32 @@ async function handleCardAction(data: any, answer: CardActionAnswer<object> = as
   }
 
   const session = sessions.get(chatId)
+  if (value.kind === 'background_detail' || value.kind === 'background_detail_refresh') {
+    // Both methods validate ownership and build the snapshot before their first
+    // await. Keep that in the chat's FIFO, but let stop and answers run while
+    // Feishu is sending the card or the error receipt. Admission tracks both.
+    const completion = (async (): Promise<ActionCompletion> => {
+      try {
+        if (!session) throw new Error('任务详情已过期')
+        if (value.kind === 'background_detail') await session.showBackgroundTaskDetail(value.detail_id)
+        else await session.refreshBackgroundTaskDetail(value.detail_id, data.context.open_message_id)
+        return 'complete'
+      } catch (error) {
+        logError('daemon.card_action.failed', error)
+        if (sessions.get(chatId) === session) await publishCardActionFailure(data, error)
+        return 'retry'
+      }
+    })()
+    return { __cardActionPresented: true, __cardActionCompletion: completion }
+  }
   if (!session) {
-    const content = value.kind === 'background_detail' ? '任务详情已过期' : '会话不存在，请先发消息启动'
     return withBusinessOutcome(
-      { toast: { type: 'error', content } },
+      { toast: { type: 'error', content: '会话不存在，请先发消息启动' } },
       false,
     )
   }
 
   switch (value.kind) {
-    case 'background_detail': {
-      await session.showBackgroundTaskDetail(value.detail_id)
-      return withBusinessOutcome({ __cardActionPresented: true }, true)
-    }
     case 'permission': {
       const decision = String(value.decision ?? '')
       if (!['allow', 'allow_always', 'deny'].includes(decision)) {

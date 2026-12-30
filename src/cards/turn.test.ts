@@ -582,6 +582,17 @@ describe('main conversation card rendering', () => {
     expect(settings.config.summary.content).toBe(`✅ · ⏱ ${label} · 📶 420`)
   })
 
+  test('the completed chat-list preview adds live work, omits zero counts and preserves an unavailable count', () => {
+    const summary = (subagents: number, background: number | null) =>
+      (streamingOffSettings({ durationSec: 8, outputTokens: 420, workload: { subagents, background } }) as any)
+        .config.summary.content
+    expect(summary(2, 1)).toBe('✅ · ⏱ 8s · 📶 420 · 🤖2·⏳1')
+    expect(summary(0, 1)).toBe('✅ · ⏱ 8s · 📶 420 · ⏳1')
+    expect(summary(1, 0)).toBe('✅ · ⏱ 8s · 📶 420 · 🤖1')
+    expect(summary(0, 0)).toBe('✅ · ⏱ 8s · 📶 420')
+    expect(summary(0, null)).toEndWith('⏳MISS')
+  })
+
   test('a notice box is an orange frame without a fill or a click, with a bell next to bold words read literally', () => {
     const box = agentNoticeElement('改完了 *别删* <at id=all></at>\n`rm`', 'assistant_3') as any
     expect(box).toMatchObject({ tag: 'interactive_container', element_id: 'assistant_3', has_border: true, border_color: 'orange-400', behaviors: [] })

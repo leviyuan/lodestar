@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 
 import { actionCardResponse } from './card-action'
+import { ActionDeduper, createCardActionAdmission, PerKeyActor } from './card-action-runtime'
+import { drainDynamicWork, trackWork } from './inflight-work'
 import { neutralizeMarkdownImagesInCard, sanitizeMarkdownForCardKit } from './cards/elements'
 import { formatFeishuError, redactMemberIds } from './feishu-errors'
 
@@ -53,6 +55,84 @@ describe('post-ACK card action handling', () => {
   const make = new Function('feishu', 'sessions', 'logError', 'formatFeishuError', 'redactMemberIds',
     `${js}\nreturn { publish: publishCardActionResult, handle: handleCardAction, failure: publishCardActionFailure }`)
 
+  // Exercise the production ACK, tracking and completion wiring without importing the daemon.
+  const admission = source.statements.find(statement => ts.isVariableStatement(statement)
+    && statement.declarationList.declarations.some(d => d.name.getText(source) === 'cardActionAdmission'))!
+  const admissionJs = ts.transpileModule(admission.getText(source), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const wire = new Function('feishu', 'sessions', 'logError', 'formatFeishuError', 'redactMemberIds',
+    'chatActor', 'cardActionDeduper', 'createCardActionAdmission', 'trackCardActionWork',
+    `const shutdownRequested = false\n${js}\n${admissionJs}\nreturn cardActionAdmission`)
+
+  test.each(['background_detail', 'background_detail_refresh'])('%s releases the actor while delivery and failure receipts remain tracked', async kind => {
+    const actor = new PerKeyActor()
+    const work = new Set<Promise<unknown>>()
+    const drain = () => drainDynamicWork(() => [...actor.pending(), ...work])
+    const events: string[] = []
+    const receipts: string[] = []
+    let release!: () => void
+    const delivery = new Promise<void>(resolve => { release = resolve })
+    let releaseReceipt!: () => void
+    const receipt = new Promise<void>(resolve => { releaseReceipt = resolve })
+    let fail = false
+    let state = 'running'
+    const detail = async () => {
+      events.push(state)
+      if (fail) throw new Error('rejected for user ids: [ou_hidden]')
+      await delivery
+      events.push('delivered')
+    }
+    const session = { showBackgroundTaskDetail: detail, refreshBackgroundTaskDetail: detail }
+    const actions = wire({
+      async sendTextRaw(_chat: string, text: string) {
+        receipts.push(text)
+        await receipt
+        return 'ok'
+      },
+    }, new Map([['chat', session]]), () => {}, formatFeishuError, redactMemberIds, actor, new ActionDeduper(),
+    createCardActionAdmission, (p: Promise<unknown>) => trackWork(work, p))
+    const click = (event_id: string) => actions.accept({
+      event_id, context: { open_chat_id: 'chat', open_message_id: 'card' }, action: { value: { kind, detail_id: 'row' } },
+    }).toast.content
+    try {
+      expect(click('event-1')).toContain('正在')
+      expect(events).toEqual([])
+      await actor.enqueueWithin('chat', async () => { state = 'stopped'; events.push('stop') }, 1_000)
+      expect(events).toEqual(['running', 'stop'])
+      expect(work.size).toBeGreaterThan(0)
+      expect(click('duplicate')).toContain('相同操作')
+      release()
+      await drain()
+      expect(events).toEqual(['running', 'stop', 'delivered'])
+      expect(receipts).toEqual([])
+      expect(click('event-1')).toContain('近期已执行')
+
+      fail = true
+      expect(click('event-2')).toContain('正在')
+      await actor.enqueueWithin('chat', async () => { events.push('answer') }, 1_000)
+      expect(events.slice(-2)).toEqual(['stopped', 'answer'])
+      expect(receipts).toHaveLength(1)
+      expect(receipts[0]).toContain('任务详情失败')
+      expect(receipts[0]).not.toContain('ou_hidden')
+      expect(click('duplicate-2')).toContain('相同操作')
+      expect(work.size).toBeGreaterThan(0)
+      releaseReceipt()
+      await drain()
+      expect(click('event-2')).toContain('近期已执行')
+      fail = false
+      expect(click('retry')).toContain('正在')
+      actor.close()
+      await drain()
+      expect(events.slice(-2)).toEqual(['stopped', 'delivered'])
+      expect(work.size).toBe(0)
+    } finally {
+      release()
+      releaseReceipt()
+      await drain()
+    }
+  })
+
   const harness = () => {
     const replies: string[] = []
     const pending = { panelId: 'panel', cardMessageId: 'message' }
@@ -82,23 +162,73 @@ describe('post-ACK card action handling', () => {
         sent.push(id)
       },
     }]])
-    const { handle, publish, failure } = make({
+    const { handle, publish } = make({
       sendTextRaw: async (_chatId: string, text: string) => { receipts.push(text); return 'ok' },
     }, sessions, () => {}, formatFeishuError, redactMemberIds)
     const click = async (chatId: string, detailId: string) => {
       const event = { context: { open_chat_id: chatId, open_message_id: 'main' },
         action: { value: { kind: 'background_detail', detail_id: detailId, chat_id: 'chat' } } }
-      await handle(event).then((result: unknown) => publish(event, result), (error: unknown) => failure(event, error))
+      const result = await handle(event)
+      await publish(event, result)
+      return result.__cardActionCompletion
     }
-    await click('chat', 'known')
+    expect(await click('chat', 'known')).toBe('complete')
     expect(sent).toEqual(['known'])
     expect(receipts).toEqual([])
-    await click('chat', 'expired')
-    await click('other', 'known')
+    expect(await click('chat', 'expired')).toBe('retry')
+    expect(await click('other', 'known')).toBe('retry')
     expect(sessions.size).toBe(1)
     expect(sent).toEqual(['known'])
     expect(receipts).toHaveLength(2)
     for (const text of receipts) expect(text).toContain('任务详情已过期')
+  })
+
+  test('detail refresh uses only the callback chat and message, reports failures and posts no success receipt', async () => {
+    const refreshed: string[] = []
+    const receipts: string[] = []
+    const sessions = new Map([['chat', {
+      async refreshBackgroundTaskDetail(id: string, messageId: string) {
+        if (messageId !== 'detail') throw new Error('任务详情已过期')
+        refreshed.push(id)
+      },
+    }]])
+    const { handle, publish } = make({
+      sendTextRaw: async (_chatId: string, text: string) => { receipts.push(text); return 'ok' },
+    }, sessions, () => {}, formatFeishuError, redactMemberIds)
+    const click = async (chatId: string, messageId: string) => {
+      const event = { context: { open_chat_id: chatId, open_message_id: messageId },
+        action: { value: { kind: 'background_detail_refresh', detail_id: 'known', chat_id: 'chat', message_id: 'detail' } } }
+      const result = await handle(event)
+      await publish(event, result)
+      return result.__cardActionCompletion
+    }
+    expect(await click('chat', 'detail')).toBe('complete')
+    expect(refreshed).toEqual(['known'])
+    expect(receipts).toHaveLength(0)
+    expect(await click('other', 'detail')).toBe('retry')
+    expect(await click('chat', 'main')).toBe('retry')
+    expect(refreshed).toEqual(['known'])
+    expect(receipts).toHaveLength(2)
+    for (const text of receipts) {
+      expect(text).toContain('刷新任务详情')
+      expect(text).toContain('任务详情已过期')
+    }
+  })
+
+  test('a detail request that fails after session replacement cannot post its receipt to the new session', async () => {
+    let reject!: (error: Error) => void
+    const delivery = new Promise<void>((_, fail) => { reject = fail })
+    const sessions = new Map([['chat', { showBackgroundTaskDetail: () => delivery }]])
+    const receipts: string[] = []
+    const { handle } = make({
+      sendTextRaw: async (_chatId: string, text: string) => { receipts.push(text); return 'ok' },
+    }, sessions, () => {}, formatFeishuError, redactMemberIds)
+    const result = await handle({ context: { open_chat_id: 'chat', open_message_id: 'main' },
+      action: { value: { kind: 'background_detail', detail_id: 'old' } } })
+    sessions.set('chat', { showBackgroundTaskDetail: async () => {} })
+    reject(new Error('old session request failed'))
+    expect(await result.__cardActionCompletion).toBe('retry')
+    expect(receipts).toEqual([])
   })
 
   test('the actual result and the update error arrive together without member ids', async () => {

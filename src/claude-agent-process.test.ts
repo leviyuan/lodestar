@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, symlinkSync,
 import { delimiter, join, win32 } from 'node:path'
 import { beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as logModule from './log'
+import { readClaudeChildSettings } from './claude-transcript'
 
 const {
   buildClaudeSpawnPath,
@@ -117,7 +118,7 @@ describe('Claude native initialization and shared writer ownership', () => {
     } finally { await control.kill(); writer.release(); sdk.spy.mockRestore(); d.cleanup() }
   })
 
-  test('only a tracked child can report its applied effort through SubagentStop', async () => {
+  test('only tracked children report applied effort while running and their own reply on stop', async () => {
     const sdk = sdkFixture(), d = directories()
     const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max', model: 'claude-opus-5-5',
       transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a }) }) as any
@@ -126,7 +127,8 @@ describe('Claude native initialization and shared writer ownership', () => {
     try {
       await proc.initializationPromise()
       const { hooks } = sdk.captures[0]
-      expect(Object.keys(hooks)).toEqual(['SubagentStop'])
+      expect(sdk.captures[0].forwardSubagentText).toBe(true)
+      const beforeTool = hooks.PreToolUse[0].hooks[0]
       const observe = hooks.SubagentStop[0].hooks[0]
       const start = (id: string, extra = {}) => proc.handleMessage({
         type: 'system', subtype: 'task_started', task_id: id, task_type: 'local_agent', description: '检查', ...extra,
@@ -142,9 +144,17 @@ describe('Claude native initialization and shared writer ownership', () => {
       ]) expect(await observe(event)).toEqual({})
       expect(updates).toEqual([])
       const child = { ...stop, model: 'claude-haiku-5-5' }
-      expect(await observe(child)).toEqual({})
-      expect(await observe(child)).toEqual({})
+      const tool = { ...child, hook_event_name: 'PreToolUse' }
+      expect(await beforeTool({ ...tool, agent_id: undefined })).toEqual({})
+      expect(await beforeTool({ ...tool, agent_id: 'ambient' })).toEqual({})
+      expect(updates).toEqual([])
+      expect(await beforeTool(tool)).toEqual({})
+      expect(await beforeTool(tool)).toEqual({})
       expect(updates).toEqual([{ task_id: 'child', patch: { model: 'claude-haiku-5-5', effort: 'low' } }])
+      expect(await observe(child)).toEqual({})
+      expect(updates).toHaveLength(1)
+      await observe({ ...child, effort: { level: 'medium' }, last_assistant_message: '子代理的完整汇报' })
+      expect(updates.at(-1)).toEqual({ task_id: 'child', patch: { effort: 'medium', reply: '子代理的完整汇报' } })
       expect(proc.lastEffort).toBe('max')
       expect(proc.lastModel).toBe('claude:claude-opus-5-5')
       start('child', { run_id: 'next' })
@@ -153,6 +163,134 @@ describe('Claude native initialization and shared writer ownership', () => {
       await observe(child)
       expect(updates.at(-1)).toEqual({ task_id: 'child', patch: { effort: 'low' } })
     } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('a tool-free Claude child reports its own request before replying, even if the parent requested max', async () => {
+    const sdk = sdkFixture(), d = directories()
+    const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max', model: 'claude-opus-5-5',
+      transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a, CLAUDE_CODE_PROJECT_DIR_NAME: 'effort-test' }) }) as any
+    const updates: any[] = []
+    proc.on('bg_task_updated', (event: unknown) => updates.push(event))
+    try {
+      await proc.initializationPromise()
+      const sessionId = sdk.captures[0].sessionId
+      const dir = join(d.history, 'effort-test', sessionId, 'subagents')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, 'agent-child.jsonl')
+      const start = (run_id: string, when: number) => proc.handleMessage({
+        type: 'system', subtype: 'task_started', task_id: 'child', tool_use_id: 'spawn-' + run_id, run_id,
+        session_id: sessionId, written_at: new Date(when).toISOString(), task_type: 'local_agent', description: '检查',
+      })
+      const record = (when: number, effort: string) => JSON.stringify({ type: 'api-request', sessionId,
+        agentId: 'child', querySource: 'agent:builtin:general-purpose', timestamp: new Date(when).toISOString(),
+        params: { model: 'claude-sonnet-5-6', output_config: { effort } } }) + '\n'
+      const waitForLevel = async (level: string) => {
+        const until = Date.now() + 2000
+        while (updates.at(-1)?.patch.effort !== level && Date.now() < until) await Bun.sleep(10)
+        expect(updates.at(-1)).toEqual({ task_id: 'child', patch: { effort: level, model: 'claude-sonnet-5-6' } })
+      }
+      start('r1', 1000)
+      // The file may not exist on the first attempt. Ignore the old run
+      // while the CLI is still appending this one's request.
+      await Bun.sleep(65)
+      writeFileSync(path, record(1001, 'medium'))
+      await waitForLevel('medium')
+      start('r2', 2000)
+      await Bun.sleep(65)
+      expect(updates).toHaveLength(1)
+      writeFileSync(path, record(1001, 'medium') + record(2002, 'low'))
+      await waitForLevel('low')
+      expect(updates).toHaveLength(2)
+      expect(proc.lastEffort).toBe('max')
+      expect(proc.lastModel).toBe('claude:claude-opus-5-5')
+      start('r3', 3000)
+      writeFileSync(path, record(3002, 'xhigh'))
+      await sdk.captures[0].hooks.PreToolUse[0].hooks[0]({
+        hook_event_name: 'PreToolUse', agent_id: 'child', model: 'claude-sonnet-5-6', effort: { level: 'high' },
+      })
+      await Bun.sleep(80)
+      expect(updates.map(e => e.patch.effort)).toEqual(['medium', 'low', 'high'])
+    } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('a valid Agent receipt reads the child request written between launch and receipt without a task_started', async () => {
+    const sdk = sdkFixture(), d = directories()
+    const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'max',
+      transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a, CLAUDE_CODE_PROJECT_DIR_NAME: 'receipt-test' }) }) as any
+    const updates: any[] = []
+    proc.on('bg_task_updated', (e: unknown) => updates.push(e))
+    try {
+      await proc.initializationPromise()
+      const { sessionId } = sdk.captures[0]
+      const dir = join(d.history, 'receipt-test', sessionId, 'subagents')
+      mkdirSync(dir, { recursive: true })
+      const invoke = (id: string, name: string, agentId: string) => {
+        proc.handleMessage({ type: 'assistant', session_id: sessionId, written_at: new Date(1000).toISOString(),
+          message: { content: [{ type: 'tool_use', id, name, input: {} }] } })
+        proc.handleMessage({ type: 'user', session_id: sessionId,
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] },
+          tool_use_result: { status: 'async_launched', agentId } })
+      }
+      invoke('other', 'Bash', 'not-agent')
+      expect(proc.pendingChildSettings('not-agent')).toBeUndefined()
+      writeFileSync(join(dir, 'agent-child.jsonl'), JSON.stringify({
+        sessionId, agentId: 'child', type: 'api-request', timestamp: new Date(1001).toISOString(),
+        params: { model: 'sonnet', output_config: { effort: 'medium' } },
+      }))
+      invoke('launch', 'Agent', 'child')
+      const pending = proc.pendingChildSettings('child', 'launch')
+      expect(pending).toBeDefined()
+      await pending
+      expect(updates).toEqual([{ task_id: 'child', patch: { model: 'sonnet', effort: 'medium' } }])
+      // A late start is a confirmation, even when it omits the tool ID.
+      proc.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'child', run_id: 'r1', task_type: 'local_agent' })
+      proc.handleMessage({ type: 'assistant', agent_id: 'child', parent_tool_use_id: 'launch',
+        message: { model: 'rerouted', content: [] } })
+      expect(updates.at(-1)).toEqual({ task_id: 'child', patch: { model: 'rerouted' } })
+    } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('native default mode ignores the CLI placeholder high even on SubagentStop', async () => {
+    const sdk = sdkFixture(), d = directories()
+    const proc = new ClaudeAgentProcess({ workDir: d.root, effort: 'default',
+      transformEnv: env => ({ ...env, CLAUDE_CONFIG_DIR: d.a }) }) as any
+    const updates: any[] = []
+    proc.on('bg_task_updated', (e: any) => updates.push(e.patch))
+    try {
+      await proc.initializationPromise()
+      const { sessionId, hooks } = sdk.captures[0]
+      proc.handleMessage({ type: 'system', subtype: 'task_started', task_type: 'local_agent',
+        task_id: 'child', session_id: sessionId, description: '核对' })
+      await hooks.SubagentStop[0].hooks[0]({ hook_event_name: 'SubagentStop', agent_id: 'child',
+        effort: { level: 'high' }, last_assistant_message: '已核对' })
+      expect(updates).toEqual([{ reply: '已核对' }])
+    } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('only settings recorded by the current child count, and only an actual request can establish default', async () => {
+    const d = directories()
+    const dir = join(d.history, 'session', 'subagents')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'agent-child.jsonl')
+    const read = (uuid?: string) => readClaudeChildSettings(d.history, 'session', 'child', 1000, uuid)
+    const base = { type: 'api-request', sessionId: 'session', agentId: 'child', timestamp: new Date(1001).toISOString(),
+      params: { model: 'example', output_config: { effort: 'high' } } }
+    const row = (extra: object) => JSON.stringify({ ...base, ...extra }) + '\n'
+    try {
+      writeFileSync(file, row({ sessionId: 'other' }) + row({ agentId: 'other' }) + row({ querySource: 'title' })
+        + row({ timestamp: new Date(900).toISOString() }) + row({ type: 'api-request-blob' })
+        + row({ params: { model: 'example', output_config: { effort: 'unexpected' } } })
+        + row({ type: 'user', message: { content: 'effort high' } }) + '{"type":"api-request",')
+      expect(await read()).toBeUndefined()
+      expect(await readClaudeChildSettings(d.history, '../session', 'child', 0)).toBeUndefined()
+      expect(await readClaudeChildSettings(d.history, 'session', '../../child', 0)).toBeUndefined()
+      writeFileSync(file, row({ params: { model: 'example', output_config: {} } }))
+      expect(await read()).toEqual({ model: 'example', effort: 'default' })
+      writeFileSync(file, 'x'.repeat(300_000) + '\n' + row({ type: 'assistant', message: { model: 'answer' },
+        uuid: 'reply', timestamp: undefined, effort: 'xhigh', perTurnEffort: 'low' }))
+      expect(await read('earlier')).toBeUndefined()
+      expect(await read('reply')).toEqual({ model: 'answer', effort: 'xhigh' })
+    } finally { d.cleanup() }
   })
 
   test('text-only queries do not install subagent hooks', async () => {
@@ -590,6 +728,9 @@ describe('Claude manual compaction', () => {
     const proc = idle()
     const compaction = proc.compactThread()
     expect((await proc.input.next()).value.message.content).toEqual([{ type: 'text', text: '/compact' }])
+    expect(proc.compactionPending).toBe(true)
+    proc.handleMessage({ type: 'assistant', parent_tool_use_id: 'background-child',
+      message: { content: [{ type: 'text', text: 'Not enough messages to compact.' }] } })
     expect(proc.compactionPending).toBe(true)
     proc.handleMessage({ type: 'result', subtype: 'success', uuid: 'r', usage: { input_tokens: 1, output_tokens: 1 } })
     let done = false
@@ -1335,6 +1476,29 @@ describe('Claude user dialog bridge', () => {
       parentToolUseId: null,
     })
     expect(proc.lastAssistantUuid).toBe('assistant-main')
+  })
+
+  test('forwarded child text cannot advance the main checkpoint, expose thinking or start a scheduled turn', () => {
+    const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
+    const texts: unknown[] = []
+    const wakes: unknown[] = []
+    proc.on('assistant_text', (event: unknown) => texts.push(event))
+    proc.on('scheduled_turn_input', (event: unknown) => wakes.push(event))
+    proc.handleMessage({ type: 'assistant', uuid: 'main', message: { model: 'claude-opus-5-5', content: [] } })
+    proc.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'worker', tool_use_id: 'spawn',
+      task_type: 'local_agent', description: '核对' })
+    proc.handleMessage({ type: 'assistant', uuid: 'child', agent_id: 'worker', thinking_display: 'updates',
+      message: { model: 'claude-sonnet-5-5', content: [
+        { type: 'thinking', thinking: '' }, { type: 'thinking', thinking: '不显示' }, { type: 'text', text: '仅详情可见' },
+      ] } })
+    proc.handleMessage({ type: 'user', agent_id: 'worker', isMeta: true, promptSource: 'sdk', message: { content: '子代理输入' } })
+    proc.handleMessage({ type: 'system', subtype: 'task_started', task_id: 'worker', tool_use_id: 'resume',
+      task_type: 'local_agent', description: '继续' })
+    proc.handleMessage({ type: 'assistant', uuid: 'late', agent_id: 'worker', parent_tool_use_id: 'spawn',
+      message: { content: [{ type: 'text', text: '上轮迟到消息' }] } })
+    expect(texts).toEqual([{ uuid: 'child', parentToolUseId: 'spawn', text: '仅详情可见' }])
+    expect(proc.lastAssistantUuid).toBe('main')
+    expect(wakes).toEqual([])
   })
 
   test('uses session_state_changed running as turn start boundary', () => {

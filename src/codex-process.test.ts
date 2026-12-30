@@ -2535,6 +2535,27 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     expect(proc.lastEffort).toBe('max')
   })
 
+  test('idle child settings apply only on the next run, including model reroutes', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    const status = (type: string) => proc.handleNotification('thread/status/changed', { threadId: 'child', status: { type } })
+    proc.handleNotification('item/started', { threadId: 'main', item: {
+      type: 'subAgentActivity', id: 'spawn', kind: 'started', agentThreadId: 'child',
+      agentPath: '/root/review', model: 'original', reasoningEffort: 'low',
+    } })
+    status('active')
+    status('idle')
+    const settled = events.length
+    proc.handleNotification('thread/settings/updated', { threadId: 'child', threadSettings: { model: 'next', effort: 'high' } })
+    proc.handleNotification('model/rerouted', { threadId: 'child', toModel: 'rerouted' })
+    expect(events).toHaveLength(settled)
+    status('active')
+    expect(events.filter(([event]) => event === 'bg_task_started').map(([, run]) => [run.model, run.effort]))
+      .toEqual([['original', 'low'], ['rerouted', 'high']])
+    proc.handleNotification('thread/settings/updated', { threadId: 'child', threadSettings: { effort: 'medium' } })
+    expect(events.at(-1)).toEqual(['bg_task_updated', { task_id: 'child', patch: { effort: 'medium' } }])
+  })
+
   test('Code Mode joins the resolved creation model and the exact spawn call, then separates follow-up runs', () => {
     const { proc, events } = makeProc()
     proc.sessionId = 'main'
@@ -2871,6 +2892,40 @@ describe('codex subagent item filtering (main-card cleanliness)', () => {
     expect(steps[1][1]).toMatchObject({
       thread_id: 'sub-thread-1', tool: 'Bash', phase: 'completed', brief: '→ 3 passed',
     })
+  })
+
+  test('subagent file reads expose paths and receipts only, even on failure and mixed command pipelines', () => {
+    const secret = 'PRIVATE_FILE_SENTINEL'
+    for (const [item, selection, failed] of [
+      [{ type: 'commandExecution', command: 'cat source.ts | sort', commandActions: [
+        { type: 'read', path: 'source.ts' }, { type: 'unknown', command: 'sort' },
+      ], aggregatedOutput: secret, exitCode: 0 }, 'source.ts', false],
+      [{ type: 'dynamicToolCall', namespace: 'files', tool: 'read_file',
+        arguments: { path: 'notes.txt', offset: 1, limit: 2, extra: secret },
+        contentItems: [{ type: 'inputText', text: secret }], success: false }, 'notes.txt · offset 1 · limit 2', true],
+      [{ type: 'mcpToolCall', server: 'filesystem', tool: 'read_text_file',
+        arguments: { path: 'README.md' }, error: { message: secret } }, 'README.md', true],
+    ] as const) {
+      const { proc, events } = makeProc()
+      for (const phase of ['started', 'completed']) {
+        proc.handleNotification('item/' + phase, { item: { ...item, id: 'read' }, threadId: 'child' })
+      }
+      expect(events.map(([, e]) => e.brief)).toEqual([selection, failed ? '→ ❌ 读取失败' : '→ 已读取'])
+      expect(JSON.stringify(events)).not.toContain(secret)
+    }
+  })
+
+  test('subagent read detection survives a missing action list on completion and stays scoped to its thread', () => {
+    const { proc, events } = makeProc()
+    const item = { id: 'same-id', type: 'commandExecution' }
+    proc.handleNotification('item/started', { threadId: 'reader', item: {
+      ...item, command: 'cat test.ts', commandActions: [{ type: 'read', path: 'test.ts' }],
+    } })
+    proc.handleNotification('item/completed', { threadId: 'builder', item: { ...item, aggregatedOutput: 'build OK', exitCode: 0 } })
+    proc.handleNotification('item/completed', { threadId: 'reader', item: { ...item, aggregatedOutput: 'sensitive text', exitCode: 1 } })
+    expect(events.map(([, e]) => e.brief)).toEqual(['test.ts', '→ build OK', '→ ❌ 读取失败'])
+    expect(JSON.stringify(events)).not.toContain('sensitive text')
+    expect(proc.subagentReadItems.size).toBe(0)
   })
 
   test('subagent Bash step brief unwraps PowerShell-wrapped desc command', () => {

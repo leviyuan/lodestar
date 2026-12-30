@@ -41,6 +41,8 @@ import {
 } from './codex-process'
 import {
   bgTaskTypeOf,
+  bindBgAgentLaunch,
+  ownsBgTool,
   liveElapsed,
   type LiveElapsedMode,
 } from './cards/background'
@@ -216,7 +218,16 @@ const ANONYMOUS_COMPACTION_DEDUPE_MS = 10_000
 /** 模型写完通知标签后，等这一轮收尾的时间：写在最后的，收尾紧随其后，文件送达、卡片定稿后再推送；
  * 到时还没收尾，就是中途的消息（答完用户插进来的提问接着干活，或 Antigravity 的后台命令占着这一轮），立即推送。 */
 const AGENT_NOTICE_CLOSE_GRACE_MS = 2_000
-const MONITOR_TOOL_ID_LIMIT = 256
+const BACKGROUND_TOOL_LIMIT = 256
+type BackgroundInput = Pick<BgTaskStartedEvent, 'command' | 'prompt' | 'requestedEffort'> & {
+  monitor?: boolean
+  taskId?: string
+}
+
+function requestedChildEffort(input: any): string | undefined {
+  return isClaudeReasoningEffort(input?.effort) ? input.effort : undefined
+}
+
 /** A turn closed with messages queued behind it: the batch continues on a new
  * card, which owns the normal completion states, not an interruption. */
 const MID_TURN_HANDOFF_SUFFIX = '📨 转交新卡'
@@ -270,6 +281,8 @@ interface TurnOpenOwner {
 
 interface TurnCloseSnapshot {
   previousNotice?: Promise<void>
+  workload?: Promise<cards.SessionWorkload>
+  trackedBackground: number
   turn: TurnState
   lastUserOpenId: string
   proc: AgentProcess | null
@@ -406,12 +419,25 @@ export class Session {
   backgroundTasks: cards.BgTaskEntry[] = []
   pendingBgTasks: cards.BgTaskEntry[] = []
   private readonly agentCards: AgentCards
-  private readonly backgroundPanel = new SessionBackground()
+  private readonly backgroundPanel = new SessionBackground({
+    pendingSettings: task => this.proc?.pendingChildSettings?.(task.id, task.toolUseId),
+    reportFailure: error => this.reportBackgroundWriteFailure(error),
+    evict: tasks => {
+      this.backgroundTasks = this.backgroundTasks.filter(task => !tasks.has(task))
+      for (const task of tasks) {
+        if (!task.toolUseId) continue
+        this.backgroundInputs.delete(task.toolUseId)
+        this.nativeAgentTools.delete(task.toolUseId)
+      }
+    },
+  })
   private backgroundRefreshTimer: ReturnType<typeof setTimeout> | null = null
   private backgroundSync: Promise<boolean> | null = null
   private readonly backgroundWriteErrors = new Set<string>()
-  private lastMainTaskToolUseId: string | null = null
-  private nativeAgentTools = new Map<string, { confirmed: boolean; input: any }>()
+  private nativeAgentTools = new Map<string, { confirmed: boolean; modelObserved: boolean; input: any }>()
+  /** Concurrent Claude starts may lack a tool ID. Accumulate each native
+   * record by task ID until a receipt associates it with its visible slot. */
+  private readonly unboundAgentStarts = new Map<string, cards.BgTaskEntry>()
   /** turn 收尾后有后台任务结算 → SDK 会自发开一轮恢复轮(task_notification
    *  合并结果),该轮 init 没有伴随用户消息。置位后,下一个无用户批次的 init
    *  据此开 bg_task_resume 卡承接输出;任何 turn 开卡即消费(结算通知会被
@@ -421,7 +447,8 @@ export class Session {
    * 裸 init 本身不开卡，收到主线程首条真实活动（思考、正文、工具或提问）时立即开恢复卡并回放该活动；
    * 用户消息先到时这一轮并入用户的卡（见 sendClaimedUserText）。 */
   private unclaimedClaudeInit = false
-  private readonly monitorToolUseIds = new Set<string>()
+  /** Tool inputs and SDK task starts can arrive in either order, even across card changes. */
+  private readonly backgroundInputs = new Map<string, BackgroundInput>()
   /** 无 currentTurn 时到达的 assistant 正文(恢复轮开卡前的窗口期 / 开卡
    *  失败)。openTurnCard 落地时并入新卡;result/exit 时纯文本兜底推送。
    *  决不静默丢弃(2026-07-04 etmmo 终报告事故:恢复轮 6.6KB 合并终报告
@@ -748,7 +775,10 @@ export class Session {
     return [...this.backgroundTasks, ...this.pendingBgTasks]
       .filter(task => task.type === 'subagent' && !cards.isBgTerminal(task)).length
   }
-  /** What still runs beside the main turn, for the hi/bl status rows. Subagents are
+  private activeBackgroundProcesses(): number {
+    return this.backgroundTasks.filter(task => task.type !== 'subagent' && !cards.isBgTerminal(task)).length
+  }
+  /** What still runs beside the main turn, for hi/bl and the chat-list preview. Subagents are
    * the running rows of the shared task card (foreground included, every backend).
    * Background processes prefer the backend's own live set (Claude's SDK level,
    * Codex's background terminals) and fall back to the task card's non-subagent
@@ -757,7 +787,7 @@ export class Session {
     const proc = this.proc
     if (!proc?.isAlive()) return { background: 0, subagents: 0 }
     const subagents = this.activeSubagents()
-    const tracked = this.backgroundTasks.filter(task => task.type !== 'subagent' && !cards.isBgTerminal(task)).length
+    const tracked = this.activeBackgroundProcesses()
     if (!proc.backgroundProcessCount) return { background: tracked, subagents }
     try {
       return { background: (await proc.backgroundProcessCount()) ?? tracked, subagents }
@@ -1816,7 +1846,9 @@ export class Session {
     // 先清掉尚未发出的中间摘要，避免旧进度覆盖终态。
     cardkit.cancelSummary(cardId)
     const footerFailures = failures.length
-    let settingsLanded = await cardkit.patchSettingsChecked(cardId, settings, onFailure)
+    // A child can finish while the footer is in flight. Pick up that change
+    // here, in the same synchronous block that queues the terminal PATCH.
+    let settingsLanded = await cardkit.patchSettingsChecked(cardId, this.backgroundPanel.summarySettings(cardId) ?? settings, onFailure)
     if (!settingsLanded && failures.length > footerFailures && failures.at(-1)?.code === 200860) {
       settingsLanded = await cardkit.patchSettingsChecked(cardId, cards.streamingOffSettings({ suffix: short.summary }), onFailure)
     }
@@ -1957,7 +1989,7 @@ export class Session {
     this.modelSettingsChange = null
     this.invalidateTurnOpen()
     this.unclaimedClaudeInit = false
-    this.monitorToolUseIds.clear()
+    this.backgroundInputs.clear()
     this.stoppingProc = null
     this.blockedProc = null
     this.blockedProcReason = null
@@ -1975,7 +2007,7 @@ export class Session {
     this.modelSettingsChange = null
     this.invalidateTurnOpen()
     this.unclaimedClaudeInit = false
-    this.monitorToolUseIds.clear()
+    this.backgroundInputs.clear()
     this.proc = null
     this.agentCapability = null
     if (this.stoppingProc === proc) this.stoppingProc = null
@@ -2608,7 +2640,7 @@ export class Session {
     this.invalidateTurnOpen()
     this.bgResumePending = false
     this.unclaimedClaudeInit = false
-    this.monitorToolUseIds.clear()
+    this.backgroundInputs.clear()
     // 用户主动停止:孤儿缓冲随轮作废,不兜底推送。
     this.discardOrphanAssistant()
     this.pendingAsks.clear()
@@ -4305,13 +4337,19 @@ export class Session {
 
   /** 当前双池快照 —— 喂给纯函数累积器的入参。 */
   private bgStore(): cards.BgStore {
-    return { active: this.backgroundTasks, pending: this.pendingBgTasks }
+    const active = this.unboundAgentStarts.size
+      ? [...this.backgroundTasks, ...this.unboundAgentStarts.values()] : this.backgroundTasks
+    return { active, pending: this.pendingBgTasks }
   }
 
   /** 把 BgStore 双池结果写回 backgroundTasks(active)+ pendingBgTasks。
    *  bg_task_* 事件与子 agent tool_use/tool_result 累积的统一落点。 */
   private applyBgStore(next: cards.BgStore): void {
-    this.backgroundTasks = next.active
+    this.backgroundTasks = this.unboundAgentStarts.size ? next.active.filter(task => {
+      if (!this.unboundAgentStarts.has(task.id)) return true
+      this.unboundAgentStarts.set(task.id, task)
+      return false
+    }) : next.active
     this.pendingBgTasks = next.pending
   }
 
@@ -4327,8 +4365,63 @@ export class Session {
   /** parentToolUseId 是否归属某个已知后台 task(active 入卡池或 pending 观察池)。
    *  子 agent 前台跑时在 pending,提升后在 active,两池都要认才能持续累积 steps。 */
   private bgTaskOwns(parentToolUseId: string): boolean {
-    return this.backgroundTasks.some(t => t.toolUseId === parentToolUseId)
-      || this.pendingBgTasks.some(t => t.toolUseId === parentToolUseId)
+    return this.unboundAgentStarts.has(parentToolUseId)
+      || this.backgroundTasks.some(t => ownsBgTool(t, parentToolUseId))
+      || this.pendingBgTasks.some(t => ownsBgTool(t, parentToolUseId))
+  }
+
+  private unboundAgentSlots(): cards.BgTaskEntry[] {
+    return this.backgroundTasks.filter(task => task.type === 'subagent' &&
+      task.id === task.toolUseId && !cards.isBgTerminal(task))
+  }
+
+  /** Only an exact SDK pair (or a single unambiguous legacy pair) can
+   * combine a launch with an existing task. Preserve its button and any
+   * progress that came between task_started and the receipt. */
+  private bindAgentSlot(toolId: string, taskId: string, backgrounded = false): boolean {
+    const slot = this.backgroundTasks.find(task => task.type === 'subagent'
+      && task.toolUseId === toolId && task.id === toolId && !cards.isBgTerminal(task))
+    if (!slot) return false
+    const native = this.unboundAgentStarts.get(taskId) ?? this.backgroundTasks.find(task => task.id === taskId)
+    if (native && (native.type !== 'subagent' || native.toolUseId && native.toolUseId !== toolId)) return false
+    if (native && native !== slot && !this.unboundAgentStarts.delete(taskId)) {
+      this.backgroundPanel.mergeLaunchRows(toolId, taskId)
+    }
+    const tool = this.nativeAgentTools.get(toolId)
+    if (tool) {
+      tool.confirmed = true
+      if (native?.model && native !== slot) tool.modelObserved = true
+    }
+    const bound = native && native !== slot ? bindBgAgentLaunch(slot, native) : { ...slot, id: taskId }
+    if (backgrounded) {
+      bound.isBackgrounded = true
+      bound.explicitForeground = undefined
+    }
+    this.backgroundTasks = this.backgroundTasks.map(task => task === slot ? bound : task)
+      .filter(task => task !== native)
+    return true
+  }
+
+  private rememberBackgroundInput(id: string, input: BackgroundInput): void {
+    this.backgroundInputs.delete(id)
+    this.backgroundInputs.set(id, input)
+    if (this.backgroundInputs.size > BACKGROUND_TOOL_LIMIT) {
+      this.backgroundInputs.delete(this.backgroundInputs.keys().next().value!)
+    }
+    const task = this.backgroundTasks.find(t => t.toolUseId === id)
+      ?? this.pendingBgTasks.find(t => t.toolUseId === id)
+    if (task) this.attachBackgroundInput(task, input)
+  }
+
+  private attachBackgroundInput(task: cards.BgTaskEntry, input: BackgroundInput): void {
+    const { command, prompt, requestedEffort, monitor } = input
+    this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
+      task_id: task.id, patch: {
+        command, prompt: task.prompt ?? prompt, requestedEffort,
+        ...(monitor ? { monitor: true, is_backgrounded: true } : {}),
+      },
+    }))
+    this.onBackgroundTaskChanged()
   }
 
   hasPendingAgentTool(): boolean {
@@ -4362,6 +4455,10 @@ export class Session {
   /** Only a button owned by this session can select a task. */
   showBackgroundTaskDetail(detailId: string): Promise<void> {
     return this.backgroundPanel.showDetail(detailId, this.chatId)
+  }
+
+  refreshBackgroundTaskDetail(detailId: string, messageId: string): Promise<void> {
+    return this.backgroundPanel.refreshDetail(detailId, messageId)
   }
 
   hasActiveBackgroundWork(): boolean {
@@ -4470,15 +4567,15 @@ export class Session {
     // 避免它在最后一次面板更新前误以为所有任务都已经收尾。
     if (!chatGone) {
       this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn)
-      await Promise.all([this.refreshBackgroundCardFull(), this.backgroundPanel.flushDetails()])
+      await this.refreshBackgroundCardFull()
     }
     this.stopBackgroundRefresh()
     if (chatGone) this.backgroundPanel.dispose()
     else this.backgroundPanel.reset()
     this.backgroundTasks = []
     this.nativeAgentTools.clear()
-    this.monitorToolUseIds.clear()
-    this.lastMainTaskToolUseId = null
+    this.backgroundInputs.clear()
+    this.unboundAgentStarts.clear()
   }
 
   /** Claude SDK Cron prompts are injected outside Lodestar's sendUserText
@@ -4966,10 +5063,16 @@ export class Session {
       this.handleThreadGoalCleared()
     })
     on('assistant_text', ({ text, parentToolUseId }: { text: string; parentToolUseId: string | null }) => {
-      // SDK/CLI 若转发子 Agent assistant 正文，会在 parentToolUseId 上标归属；
-      // 其工具已进后台任务详情，正文同样不得泄漏进主对话卡。后台任务的可见进度/
-      // 终稿由 task_progress/task_notification 权威事件承载。
-      if (parentToolUseId) return
+      // 只在详情里展示子代理的公开回复，不经过主对话的文件和通知标签处理。
+      if (parentToolUseId) {
+        const task = this.unboundAgentStarts.get(parentToolUseId)
+          ?? this.backgroundTasks.find(t => t.type === 'subagent' && ownsBgTool(t, parentToolUseId))
+        if (task && text.trim() && !cards.isBgTerminal(task)) {
+          this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { task_id: task.id, patch: { reply: text } }))
+          this.onBackgroundTaskChanged()
+        }
+        return
+      }
       if (this.currentTurn?.quotaWaitNotified) this.currentTurn.quotaWaitNotified = false
       renderOnCard(() => this.appendAssistant(text))
     })
@@ -4989,13 +5092,25 @@ export class Session {
         renderOnCard(() => this.currentTurn?.outboundSeenPaths.clear())
       }
       const shownInput = input
+      if (name === 'Bash' || name === 'PowerShell' || name === 'Monitor') {
+        const monitor = p.provider === 'claude' && name === 'Monitor'
+        const command = typeof input?.command === 'string' && input.command.trim() ? input.command : undefined
+        if (monitor || command) this.rememberBackgroundInput(id, { command, monitor })
+      } else if (parentToolUseId && p.provider === 'claude' && (name === 'Task' || name === 'Agent')) {
+        // Nested launches are steps on their parent. Keep the child's own
+        // assignment for its separate task_started, without a main placeholder.
+        this.rememberBackgroundInput(id, {
+          prompt: typeof input?.prompt === 'string' ? input.prompt : undefined,
+          requestedEffort: requestedChildEffort(input),
+        })
+      }
       // 子 agent 内的工具调用(parentToolUseId 非空)不上主卡 —— 只累积进对应后台
       // task 的 steps[](点击详情可见)。与 codex 侧 isSubagentThread 分流同构:
       // 主卡只承载主 agent,子 agent 过程不把主卡面板数刷爆。parentToolUseId 无
       // 归属 task(如 canUseTool 合成的 AskUserQuestion)不在此列,仍走主卡。
       if (parentToolUseId && this.bgTaskOwns(parentToolUseId)) {
         this.applyBgStore(cards.applyBgToolUse(
-          { active: this.backgroundTasks, pending: this.pendingBgTasks },
+          this.bgStore(),
           parentToolUseId, id, name, shownInput,
         ))
         this.onBackgroundTaskChanged()
@@ -5019,42 +5134,34 @@ export class Session {
         // SDK task id (or resurrect a completed run) with a placeholder.
         const bound = p.provider === 'claude'
           ? this.backgroundTasks.find(task => task.toolUseId === id && task.id !== id) : undefined
-        this.nativeAgentTools.set(id, { confirmed: !!bound, input })
+        this.nativeAgentTools.set(id, { confirmed: !!bound, modelObserved: !!bound?.model, input })
         // Codex exposes each child separately through collab lifecycle events.
         // Claude's native tool is itself the initial task until task_started
         // supplies its SDK id. Both paths keep launch details off the main card.
         if (p.provider !== 'claude') return
+        const requestedEffort = requestedChildEffort(input)
         const model = input?.model === 'inherit' || input?.subagent_type === 'fork'
           ? this.currentTurn?.model ?? p.lastModel ?? undefined
           : typeof input?.model === 'string' ? input.model : undefined
         if (bound) {
           const prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : ''
-          if ((!bound.prompt && prompt) || (!bound.model && model)) {
+          if ((!bound.prompt && prompt) || (!bound.model && model) || bound.requestedEffort !== requestedEffort) {
             this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
-              task_id: bound.id, patch: { prompt: bound.prompt || prompt, model: bound.model || model },
+              task_id: bound.id, patch: { prompt: bound.prompt || prompt, model: bound.model || model, requestedEffort },
             }))
             this.onBackgroundTaskChanged()
           }
         } else {
-          this.lastMainTaskToolUseId = id
           this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
             task_id: id, tool_use_id: id, task_type: 'subagent',
             description: shownInput?.description || shownInput?.name || '子 Agent',
             prompt: shownInput?.prompt, subagent_type: input?.subagent_type,
-            model,
+            model, requestedEffort,
             ...(input?.run_in_background === true ? { is_backgrounded: true } : {}),
           }))
           this.onBackgroundTaskChanged()
         }
         return
-      }
-      if (!parentToolUseId && p.provider === 'claude' && name === 'Monitor') {
-        this.monitorToolUseIds.delete(id)
-        this.monitorToolUseIds.add(id)
-        if (this.monitorToolUseIds.size > MONITOR_TOOL_ID_LIMIT) {
-          const oldest = this.monitorToolUseIds.values().next().value
-          if (oldest !== undefined) this.monitorToolUseIds.delete(oldest)
-        }
       }
       renderOnCard(() => sessionTools.addTool(this, id, name, input))
       // 主线程发起新 tool_use = 主 agent 没在等 pending 里的 task → 它们是后台,提升入卡。
@@ -5063,10 +5170,22 @@ export class Session {
     })
     on('tool_result', ({ tool_use_id, content, is_error, parentToolUseId, input, structured }: any) => {
       const shownContent = content
+      // Some SDK starts omit tool_use_id. Only an explicit receipt can bind a
+      // parallel command in that case, never the most recently seen shell.
+      if (p.provider === 'claude' && !is_error && typeof structured?.backgroundTaskId === 'string') {
+        const shell = this.backgroundInputs.get(tool_use_id)
+        if (shell) shell.taskId = structured.backgroundTaskId
+        const task = this.backgroundTasks.find(t => t.id === structured.backgroundTaskId)
+          ?? this.pendingBgTasks.find(t => t.id === structured.backgroundTaskId)
+        if (shell && task && (task.type === 'shell' || task.type === 'monitor')
+          && (!task.command || shell.monitor && task.type !== 'monitor')) {
+          this.attachBackgroundInput(task, shell)
+        }
+      }
       // 子 agent 内的工具结果同 tool_use:只回填后台 task steps,不上主卡面板。
       if (parentToolUseId && this.bgTaskOwns(parentToolUseId)) {
         this.applyBgStore(cards.applyBgToolResult(
-          { active: this.backgroundTasks, pending: this.pendingBgTasks },
+          this.bgStore(),
           parentToolUseId, tool_use_id, shownContent, is_error,
         ))
         this.onBackgroundTaskChanged()
@@ -5075,30 +5194,43 @@ export class Session {
       }
       const nativeTool = !parentToolUseId && this.nativeAgentTools.get(tool_use_id)
       if (nativeTool) {
-        this.nativeAgentTools.delete(tool_use_id)
-        if (this.lastMainTaskToolUseId === tool_use_id) this.lastMainTaskToolUseId = null
-        // Native Agent receipts can identify the selected model before the first child message.
-        if (!is_error && p.provider === 'claude' && typeof structured?.resolvedModel === 'string') {
-          const task = this.backgroundTasks.find(entry => entry.toolUseId === tool_use_id)
-          if (task) {
-            this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
-              task_id: task.id, patch: { model: structured.resolvedModel },
-            }))
-            this.onBackgroundTaskChanged()
+        if (p.provider === 'claude' && !is_error && !nativeTool.confirmed) {
+          const asynchronous = structured?.status === 'async_launched'
+          const id = (asynchronous || structured?.status === 'completed') && typeof structured?.agentId === 'string'
+            ? structured.agentId : undefined
+          // A synchronous result with no task_started is settled below. A
+          // structured asynchronous receipt alone is a real native launch.
+          if (id && (asynchronous || this.unboundAgentStarts.has(id) || this.backgroundTasks.some(t => t.id === id))) {
+            if (this.bindAgentSlot(tool_use_id, id, asynchronous)) this.onBackgroundTaskChanged()
+          } else if (!id && this.unboundAgentStarts.size === 1 && this.unboundAgentSlots().length === 1) {
+            if (this.bindAgentSlot(tool_use_id, this.unboundAgentStarts.keys().next().value!, asynchronous)) this.onBackgroundTaskChanged()
           }
         }
-        // The SDK can launch asynchronously even when run_in_background was
-        // omitted. Its structured receipt also binds the real task id if the
-        // start event is missing. Never parse the model-visible receipt text.
-        if (p.provider === 'claude' && !is_error && !nativeTool.confirmed
-          && structured?.status === 'async_launched' && typeof structured.agentId === 'string' && structured.agentId) {
-          logDiagnostic('session: Claude background task bound by launch receipt')
-          this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
-            task_id: structured.agentId, tool_use_id, task_type: 'subagent', is_backgrounded: true,
-            description: nativeTool.input?.description ?? '',
-          }))
-          nativeTool.confirmed = true
-          this.onBackgroundTaskChanged()
+        this.nativeAgentTools.delete(tool_use_id)
+        // The completed synchronous Agent receipt contains the actual text
+        // and usage. An async launch receipt only describes the assignment.
+        if (!is_error && p.provider === 'claude' && structured) {
+          const task = this.backgroundTasks.find(entry => entry.toolUseId === tool_use_id)
+          if (task) {
+            const patch: BgTaskUpdatedEvent['patch'] = {}
+            if (structured.status === 'async_launched' && structured.agentId === task.id
+              && !cards.isBgTerminal(task) && !task.isBackgrounded) patch.is_backgrounded = true
+            if (!nativeTool.modelObserved && typeof structured.resolvedModel === 'string') patch.model = structured.resolvedModel
+            if (!task.prompt && typeof structured.prompt === 'string') patch.prompt = structured.prompt
+            if (structured.status === 'completed') {
+              if (Array.isArray(structured.content)) patch.reply = structured.content
+                .filter((block: any) => block?.type === 'text' && typeof block.text === 'string')
+                .map((block: any) => block.text).join('\n')
+              const { totalTokens, totalToolUseCount, totalDurationMs } = structured
+              if ([totalTokens, totalToolUseCount, totalDurationMs].every(n => Number.isSafeInteger(n) && n >= 0)) {
+                patch.usage = { total_tokens: totalTokens, tool_uses: totalToolUseCount, duration_ms: totalDurationMs }
+              }
+            }
+            if (Object.keys(patch).length) {
+              this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { task_id: task.id, patch }))
+              this.onBackgroundTaskChanged()
+            }
+          }
         }
         // A background launch receipt is not the child's result. Only an
         // unbound synchronous invocation or a failed launch settles here.
@@ -5234,18 +5366,41 @@ export class Session {
       }
     })
     on('bg_task_started', (e: BgTaskStartedEvent) => {
-      // SDK 若没填 tool_use_id,用最近的主线程 Task tool_use id 兜底 —— 子 agent 消息
-      //  的 parent_tool_use_id 等于它,据此才能把 steps 关联到 task。
-      const mayBindAgent = p.provider === 'claude'
+      const mayBindAgent = p.provider === 'claude' && !e.parent_task_id
         && (!e.task_type || bgTaskTypeOf(e.task_type, e.subagent_type) === 'subagent')
-      const toolUseId = e.tool_use_id ?? (mayBindAgent ? this.lastMainTaskToolUseId : null) ?? undefined
+      let toolUseId = e.tool_use_id
+      if (mayBindAgent && !toolUseId && !this.backgroundTasks.some(t => t.id === e.task_id)) {
+        const candidates = this.unboundAgentSlots()
+        if (candidates.length === 1 && !this.nativeAgentTools.has(candidates[0].toolUseId!)) {
+          // Legacy result with no structured association, followed by one start.
+          toolUseId = candidates[0].toolUseId
+        } else if (this.unboundAgentStarts.size < candidates.length && !this.unboundAgentStarts.has(e.task_id)) {
+          // The visible Agent tools already occupy rows. Keep orphaned native
+          // data off the panel until we can join it without guessing.
+          this.unboundAgentStarts.set(e.task_id, cards.applyBgTaskStarted(cards.emptyBgStore(), {
+            ...e, task_type: 'subagent',
+          }).active[0])
+          return
+        }
+      }
+      if (mayBindAgent && toolUseId && (this.unboundAgentStarts.has(e.task_id)
+        || this.backgroundTasks.some(t => t.id === e.task_id && !t.toolUseId))) {
+        this.bindAgentSlot(toolUseId, e.task_id, e.is_backgrounded)
+      }
       const nativeTool = toolUseId ? this.nativeAgentTools.get(toolUseId) : undefined
-      if (nativeTool) nativeTool.confirmed = true
-      const isMonitorTool = !!(toolUseId && this.monitorToolUseIds.has(toolUseId))
+      if (nativeTool) {
+        nativeTool.confirmed = true
+        if (e.model) nativeTool.modelObserved = true
+      }
+      const input = toolUseId ? this.backgroundInputs.get(toolUseId)
+        : [...this.backgroundInputs.values()].find(item => item.taskId === e.task_id)
       this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
         ...e,
         tool_use_id: toolUseId,
-        ...(isMonitorTool ? { task_type: 'monitor', daemon: true } : {}),
+        command: e.command ?? input?.command,
+        prompt: e.prompt || input?.prompt,
+        requestedEffort: e.requestedEffort ?? input?.requestedEffort,
+        ...(input?.monitor ? { task_type: 'monitor', daemon: true } : {}),
       }))
       this.onBackgroundTaskChanged()
     })
@@ -5254,26 +5409,26 @@ export class Session {
       this.onBackgroundTaskChanged()
     })
     on('bg_task_updated', (e: BgTaskUpdatedEvent) => {
+      if (p.provider === 'claude' && e.tool_use_id) this.bindAgentSlot(e.tool_use_id, e.task_id)
+      if (p.provider === 'claude' && typeof e.patch.model === 'string' && e.patch.model.trim()) {
+        const toolId = this.backgroundTasks.find(t => t.id === e.task_id)?.toolUseId
+        const tool = toolId && this.nativeAgentTools.get(toolId)
+        if (tool) tool.modelObserved = true
+      }
       this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { ...e, patch: { ...e.patch } }))
       this.onBackgroundTaskChanged(p.provider === 'claude' && e.patch.status === 'completed'
         ? { id: e.task_id, interim: true } : undefined)
     })
     on('bg_task_settled', (e: BgTaskSettledEvent) => {
+      if (p.provider === 'claude') {
+        const candidates = !e.tool_use_id && this.unboundAgentStarts.has(e.task_id) &&
+          this.unboundAgentStarts.size === 1 ? this.unboundAgentSlots() : []
+        const toolId = e.tool_use_id ?? (candidates.length === 1 ? candidates[0].toolUseId : undefined)
+        if (toolId) this.bindAgentSlot(toolId, e.task_id)
+      }
       const wasPendingForeground = this.pendingBgTasks.some(t => t.id === e.task_id)
       const trackedActive = this.backgroundTasks.find(t => t.id === e.task_id)
       const store = this.bgStore()
-      if (p.provider === 'claude' && e.tool_use_id && !trackedActive && !wasPendingForeground) {
-        // A notification linking both ids can still retire an unbound
-        // placeholder when neither a start nor a structured receipt arrived.
-        const slot = store.active.find(task => task.type === 'subagent'
-          && task.id === e.tool_use_id && task.toolUseId === e.tool_use_id && !cards.isBgTerminal(task))
-        if (slot) {
-          logDiagnostic('session: Claude background task bound by completion')
-          const tool = this.nativeAgentTools.get(e.tool_use_id)
-          if (tool) tool.confirmed = true
-          store.active = store.active.map(task => task === slot ? { ...task, id: e.task_id } : task)
-        }
-      }
       renderOnCard(() => this.currentTurn?.outboundSeenPaths.clear())
       this.applyBgStore(cards.applyBgTaskSettled(store, e))
       // turn 已收尾后才结算的后台任务:Claude SDK 会自发开一轮恢复轮合并结果,
@@ -5376,7 +5531,7 @@ export class Session {
       void this.flushOrphanAssistantToChat('process exit')
       this.bgResumePending = false
       this.unclaimedClaudeInit = false
-      this.monitorToolUseIds.clear()
+      this.backgroundInputs.clear()
       this.bgResumeCardless = false
       this.clearMultiMsgBuffer('process exit')
       this.pendingUserMessageCount = 0
@@ -5435,6 +5590,12 @@ export class Session {
    * 或未收到 task_notification 就到达回合 result，不能把已结束的前台子 Agent 留在活跃池里一直显示为运行中。 */
   private settleForegroundTurnSubagents(provider: AgentProvider, isError: boolean): void {
     if (provider !== 'claude') return
+    if (this.unboundAgentStarts.size === 1) {
+      const slots = this.unboundAgentSlots()
+      if (slots.length === 1 && this.bindAgentSlot(slots[0].id, this.unboundAgentStarts.keys().next().value!)) {
+        this.onBackgroundTaskChanged()
+      }
+    }
     let store = this.bgStore()
     let changed = false
     for (const task of this.backgroundTasks) {
@@ -5445,15 +5606,23 @@ export class Session {
         task_id: task.id,
         status: isError ? 'failed' : 'completed',
       })
-      if (task.toolUseId) {
-        this.nativeAgentTools.delete(task.toolUseId)
-        if (this.lastMainTaskToolUseId === task.toolUseId) this.lastMainTaskToolUseId = null
-      }
+      if (task.toolUseId) this.nativeAgentTools.delete(task.toolUseId)
       changed = true
     }
     if (changed) {
       this.applyBgStore(store)
       this.onBackgroundTaskChanged()
+    }
+    // Never allow an unresolved foreground launch in a finished turn to
+    // become the sole candidate of a later turn. Background slots may
+    // still get their exact association on a late task_notification.
+    if (this.unboundAgentStarts.size && !this.unboundAgentSlots().length) {
+      const ongoing = [...this.unboundAgentStarts.values()].filter(t => t.isBackgrounded && !cards.isBgTerminal(t))
+      this.unboundAgentStarts.clear()
+      if (ongoing.length) {
+        this.backgroundTasks.push(...ongoing)
+        this.onBackgroundTaskChanged()
+      }
     }
   }
 
@@ -7596,6 +7765,10 @@ export class Session {
     const proc = this.proc
     const snapshot: TurnCloseSnapshot = {
       previousNotice: turn.trigger === 'bg_task_resume' ? this.closingNotice : undefined,
+      // Start on this turn's process, before an upload, rotation or account
+      // refresh can let a later turn launch more work. Urgent previews stay literal.
+      workload: !suffix && !turn.agentNotice ? this.workload() : undefined,
+      trackedBackground: this.activeBackgroundProcesses(),
       turn,
       lastUserOpenId: this.lastUserOpenId,
       proc,
@@ -7801,12 +7974,18 @@ export class Session {
     const urgent = notice ?? errorNotice(suffix)
     const footer = footerLine2 ? `${footerLine1}\n${footerLine2}` : footerLine1
     const shortSummary = notice ?? (suffix ? '已结束' : '✅')
-    this.backgroundPanel.close(cardId)
+    const workload = snapshot.workload ? await snapshot.workload : undefined
+    const outputTokens = opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined
+    this.backgroundPanel.close(cardId, !urgent && workload ? {
+      durationSec: elapsed, outputTokens,
+      backgroundOffset: workload.background === null ? null : workload.background - snapshot.trackedBackground,
+    } : undefined)
     const result = await this.settleTerminalCard(cardId, footer, cards.streamingOffSettings(urgent ? {
       suffix: cards.urgentPreview(this.sessionName, urgent),
     } : {
       durationSec: elapsed,
-      outputTokens: opts.hasFreshResult ? snapshot.lastTurnUsage?.output_tokens : undefined,
+      outputTokens,
+      workload,
       suffix,
     }), {
       footer: suffix ? '结果见消息' : '✅',

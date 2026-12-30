@@ -496,11 +496,11 @@ describe('CardActionAdmission integration', () => {
     expect(h.admission.accept(event)).toEqual({ state: 'completed' })
   })
 
-  test('task details require a valid token and merge simultaneous clicks only for the selected row', async () => {
+  test.each(['background_detail', 'background_detail_refresh'])('%s requires a valid token and merges simultaneous clicks only for the selected row', async kind => {
     const gate = deferred<void>()
     const h = admissionHarness({ afterAck: () => gate.promise })
     const click = (eventId: string, detail_id: unknown) =>
-      actionEvent(eventId, 'chat-a', { kind: 'background_detail', detail_id })
+      actionEvent(eventId, 'chat-a', { kind, detail_id })
     for (const id of [undefined, null, 1, ['row-a'], '', ' row-a']) {
       expect(h.admission.accept(click('invalid', id))).toMatchObject({ state: 'invalid' })
     }

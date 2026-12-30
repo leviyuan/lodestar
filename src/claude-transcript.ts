@@ -1,6 +1,8 @@
-import { realpathSync } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { isClaudeReasoningEffort, type ClaudeReasoningEffort } from './agent-process'
 
 /** Native history naming: canonical cwd, ASCII path encoding, and the native long-path hash. */
 export interface ClaudeTranscriptOptions {
@@ -31,4 +33,53 @@ export function claudeTranscriptDir(workDir: string, options: ClaudeTranscriptOp
 
 export function claudeTranscriptPath(workDir: string, sessionId: string, options: ClaudeTranscriptOptions = {}): string {
   return join(claudeTranscriptDir(workDir, options), `${sessionId}.jsonl`)
+}
+
+const CHILD_TAIL_BYTES = 256 * 1024
+const NATIVE_ID = /^[a-zA-Z0-9_-]{1,128}$/
+
+/** The CLI appends api-request before the child gets its first response.
+ * Only that child's own request/assistant rows carry the applied setting.
+ * Skip schema, prompt and tool content, and never look up a different file. */
+export async function readClaudeChildSettings(
+  dir: string, sessionId: string, agentId: string, startedAt: number, assistantUuid?: string,
+): Promise<{ model?: string; effort: ClaudeReasoningEffort } | undefined> {
+  if (!NATIVE_ID.test(sessionId) || !NATIVE_ID.test(agentId)) return
+  const path = join(dir, sessionId, 'subagents', `agent-${agentId}.jsonl`)
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || !stat.size) return
+    const start = Math.max(0, stat.size - CHILD_TAIL_BYTES)
+    const buffer = Buffer.alloc(stat.size - start)
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
+    const lines = buffer.toString('utf8', 0, bytesRead).split('\n')
+    for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
+      const line = lines[i]
+      if (!line.includes('"api-request"') && !line.includes('"assistant"')) continue
+      let row
+      try { row = JSON.parse(line) } catch { continue } // concurrent append
+      if (row?.sessionId !== sessionId || row.agentId !== agentId) continue
+      const request = row.type === 'api-request'
+      if (!request && row.type !== 'assistant') continue
+      // A resumed worker appends to its previous file. The SDK's written_at
+      // and the request timestamp are both on the CLI's clock.
+      const exact = !request && assistantUuid && row.uuid === assistantUuid
+      if (!exact && !(typeof row.timestamp === 'string' && Date.parse(row.timestamp) >= startedAt)) continue
+      if (request && row.querySource && !String(row.querySource).startsWith('agent:')) continue
+      const model = request ? row.params?.model : row.message?.model
+      if (model === '<synthetic>') continue
+      const level = request ? row.params?.output_config?.effort : row.effort ?? row.perTurnEffort
+      if (isClaudeReasoningEffort(level)) {
+        return { effort: level, model: typeof model === 'string' ? model.trim() || undefined : undefined }
+      }
+      // A real request with no effort parameter uses the model default.
+      // Absence of a record or an unrecognized value cannot establish this.
+      if (request && level == null && typeof model === 'string' && model.trim()) {
+        return { model: model.trim(), effort: 'default' }
+      }
+    }
+  } finally {
+    await file.close()
+  }
 }

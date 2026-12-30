@@ -5,6 +5,8 @@
 - Codex 上游换了模型来回答（`model/rerouted`）时，footer 写实际回答的模型，并另发一次提醒卡，不能只写日志。
 - Codex 通过 app-server JSON-RPC 管理 thread、turn、权限、提问、plan/goal、usage、compaction 和 collab 子 Agent。未知或畸形协议仅记录固定类别摘要并合并重复；已知未消费事件静默，不记录 payload、命令输出、diff、字段路径或关联 ID。
 - 原生子代理创建时读取 `subAgentActivity.model` 和 `reasoningEffort`。模型和推理强度分别更新，优先采用子线程当前设置或改派结果，其次是创建时的实际值，最后才是派发时的请求值。仅有模型改派时不覆盖档位，空值不覆盖已有值。新建线程的 `thread/start` 打开 `experimentalRawEvents`，仅将 `collaboration.spawn_agent` 和 `followup_task` 的明文任务按父线程、回合、调用 ID 与活动类型关联。原始消息不转发、不写日志，压缩通知沿用原有处理。
+- 子代理结束后，`thread/settings/updated` 和 `model/rerouted` 只更新子线程设置缓存。下次运行开始时再用最新设置，不能把新模型和档位补到旧运行的行或详情。
+- 子代理的 `commandExecution.commandActions` 含原生 `read` 时，整个命令的聚合输出都不进入进度事件。按子线程和调用 ID 记住已识别的读取，结束事件省略动作列表时仍隐藏结果。动态工具和 MCP 中明确的文件读取同样只展示路径、范围和读取状态。
 - 续接和分叉可能拿不到上述调用参数。没有原生任务正文时，只认子线程第一条 `commentary` 首行的「任务：…」补报。进度和最终回复单独处理，同一子线程重新启动时清掉上一次的说明和结果。密文、普通工具输出和主线程输入都不作为任务正文。
 - Codex 任务计划工具沿用原生默认配置，不在新建、恢复或 fork 的启动参数中覆盖 `tools.update_plan.enabled`；仅 Claude SDK 显式启用任务清单工具。
 - Codex 启动会话时的握手、`thread/start`、`thread/resume`、`thread/fork` 和落盘确认的 `thread/read` 都使用 10 分钟请求时限，主会话初始化总共最多等 10 分钟。独立的目录、额度等控制请求仍用原时限。daemon 恢复使用 `restoreAfterDaemonRestart` 保留失败意图，成功恢复或用户明确启动/停止后才解除；不得让排队消息在恢复失败后清空原会话。

@@ -5,7 +5,7 @@ export const AGENT_CARD_TASK_KIND_ORDER: readonly AgentCardTaskKind[] = [
   'delegated', 'project', 'subagent', 'background',
 ]
 
-/** 子代理与后台进程的通用图标。主卡折叠标题附中文类别，任务行在标题前标出图标。
+/** 子代理与后台进程的通用图标。主卡折叠标题只显示图标和数字，任务行在标题前标出图标。
  * 进行中状态与后台进程的 ⏳ 只写一次。hi / bl 和单聊面板只写图标与数量。 */
 export const AGENT_CARD_TASK_KIND_ICON: Readonly<Record<'subagent' | 'background', string>> = {
   subagent: '🤖',

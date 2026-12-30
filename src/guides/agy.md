@@ -2,7 +2,7 @@
 
 ## 产品约定
 
-- Antigravity CLI 经 ACP 支持回合中追加（再发一个 `session/prompt` 即 steer）、交互提问（`elicitation/create` 转为 AskUserQuestion 卡）、图片输入、上下文占用（`usage_update`）、`session/cancel` 打断与项目 `.mcp.json`；步骤清单（`update_steps`）转成与 Codex 计划相同的实时计划面板（另有跳过、失败两种状态）；转入后台的命令（⏳）和子 Agent（🤖）在主卡页脚后的折叠面板中展示，点「详情」另发跟随任务自动更新的卡片，`hi`/`bl` 统计仍在运行的任务。定时任务（`schedule`）登记后收尾；常驻命令结束或常驻 cron 触发后 agy 自行唤醒的输出另开唤醒卡承载（没有原生结束信号，按静默期结束）；agy 自有工具（定时、后台任务、子 Agent 管理、发消息、工作流、产物等）按中文展示；它本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 在同一 ACP 会话里发送 `/compact`。
+- Antigravity CLI 经 ACP 支持回合中追加（再发一个 `session/prompt` 即 steer）、交互提问（`elicitation/create` 转为 AskUserQuestion 卡）、图片输入、上下文占用（`usage_update`）、`session/cancel` 打断与项目 `.mcp.json`；步骤清单（`update_steps`）转成与 Codex 计划相同的实时计划面板（另有跳过、失败两种状态）；转入后台的命令（⏳）和子 Agent（🤖）在主卡页脚后的折叠面板中展示，点「详情」另发独立快照，点右上角「刷新」原地查看该次运行的最新状态，`hi`/`bl` 统计仍在运行的任务。定时任务（`schedule`）登记后收尾；常驻命令结束或常驻 cron 触发后 agy 自行唤醒的输出另开唤醒卡承载（没有原生结束信号，按静默期结束）；agy 自有工具（定时、后台任务、子 Agent 管理、发消息、工作流、产物等）按中文展示；它本身没有分叉/回退（无头模式拒绝 `/fork`、`/rewind`，ACP 没有 fork 能力）：`fk`/`bk` 说明这一原因后不执行；`rs` 经 `agy acp` 列出同目录会话后在本群就地续接，拒绝别的群正在使用的会话；`cm` 在同一 ACP 会话里发送 `/compact`。
 
 ## 实现约束
 

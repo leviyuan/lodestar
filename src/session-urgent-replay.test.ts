@@ -45,7 +45,7 @@ function setup(bootInit = true) {
   const feed = async (msgs: any[], gap = 5) => { for (const m of msgs) { proc.handleMessage(m); await tick(gap) } }
   // Synchronous SDK bursts are faster than a Feishu card open.
   const burst = (...msgs: any[]) => { for (const m of msgs) proc.handleMessage(m) }
-  return { session, feed, burst }
+  return { session, proc, feed, burst }
 }
 const init = { type: 'system', subtype: 'init', session_id: 's1' }
 const result = (text = 'ok') => ({ type: 'result', subtype: 'success', is_error: false, result: text, session_id: 's1', usage: { input_tokens: 10, output_tokens: 2 } })
@@ -227,6 +227,155 @@ test('a launch receipt binds a missing task_started and a final empty level sett
     await feed([level([])])
     expect(session.backgroundTasks).toMatchObject([{ id: 'worker', status: 'completed' }])
     expect(urgentPushes).toEqual([])
+  } finally { session.dispose() }
+})
+
+const agentStart = (task_id: string, tool_use_id?: string, run_id?: string) =>
+  sys('task_started', { ...agentEntry(task_id), tool_use_id, run_id, is_backgrounded: true, description: '检查' })
+const agentReceipt = (tool: string, agentId: string, resolvedModel?: string) =>
+  ({ ...toolResult(tool), tool_use_result: { status: 'async_launched', agentId, resolvedModel } })
+const agentReport = (task_id: string, tool_use_id: string) =>
+  sys('task_notification', { task_id, tool_use_id, status: 'completed', summary: `完成 ${task_id}` })
+
+test('parallel starts without tool IDs bind by receipt, preserving early progress and the exact launch buttons', async () => {
+  const { session, burst, proc } = setup()
+  try {
+    await session.onUserMessage('并发', [], 'ou_user', 'om_user')
+    burst(init, toolUse('a', 'Agent', { prompt: '任务甲' }), toolUse('b', 'Task', { prompt: '任务乙' }))
+    const ids = session.backgroundPanel.page.rows.map((row: any) => row.detailId)
+    burst(agentStart('B'), agentStart('A'),
+      sys('task_progress', { task_id: 'B', summary: '进度乙' }),
+      { ...toolUse('inner', 'Bash', { command: 'echo test' }), agent_id: 'B' },
+      { ...toolResult('inner', 'echoed'), agent_id: 'B' })
+    await proc.observeSubagent({ hook_event_name: 'PreToolUse', agent_id: 'A', effort: { level: 'medium' } })
+    expect(session.activeSubagents()).toBe(2)
+    expect(session.backgroundPanel.page.rows).toHaveLength(2)
+    expect(session.currentTurn.toolByUseId.has('inner')).toBe(false)
+    burst(agentReceipt('a', 'A'), agentReceipt('b', 'B'))
+    expect(session.backgroundTasks).toMatchObject([
+      { id: 'A', toolUseId: 'a', effort: 'medium', prompt: '任务甲' },
+      { id: 'B', toolUseId: 'b', summary: '进度乙', prompt: '任务乙' },
+    ])
+    expect(session.backgroundTasks[1].steps[0].brief).toContain('echoed')
+    expect(session.backgroundPanel.page.rows.map((row: any) => row.detailId)).toEqual(ids)
+    burst(agentReport('B', 'b'))
+    expect(session.activeSubagents()).toBe(1)
+    expect(session.backgroundTasks[0].status).toBe('running')
+    burst(agentReport('A', 'a'))
+    expect(session.activeSubagents()).toBe(0)
+    for (const [index, task] of ['A', 'B'].entries()) {
+      await session.showBackgroundTaskDetail(ids[index])
+      expect(JSON.stringify(sentCards.at(-1))).toContain(`完成 ${task}`)
+    }
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('a notification can bind parallel launches before their receipts without reviving a finished task', async () => {
+  const { session, burst } = setup()
+  try {
+    await session.onUserMessage('并发', [], 'ou_user', 'om_user')
+    burst(init, toolUse('a', 'Agent', { prompt: '甲' }), toolUse('b', 'Agent', { prompt: '乙' }),
+      agentStart('B'), agentStart('A'), agentReport('B', 'b'), agentReceipt('a', 'A'), agentReceipt('b', 'B'))
+    expect(session.backgroundTasks).toMatchObject([
+      { id: 'A', toolUseId: 'a', status: 'running' },
+      { id: 'B', toolUseId: 'b', status: 'completed', summary: '完成 B' },
+    ])
+    expect(session.backgroundPanel.page.rows).toHaveLength(2)
+    burst(agentReport('A', 'a'))
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('a native child message with both IDs can resolve a pending row before the launch receipt', async () => {
+  const { session, burst } = setup()
+  try {
+    await session.onUserMessage('派发', [], 'ou_user', 'om_user')
+    burst(init, toolUse('a', 'Agent', { model: 'requested', prompt: '甲' }),
+      toolUse('b', 'Agent', { prompt: '乙' }), agentStart('A'), agentStart('B'),
+      { type: 'assistant', agent_id: 'A', parent_tool_use_id: 'a',
+        message: { model: 'observed', content: [{ type: 'text', text: '进展' }] } })
+    expect(session.backgroundTasks[0]).toMatchObject({ id: 'A', prompt: '甲', model: 'observed', reply: '进展' })
+    burst(agentReceipt('a', 'A', 'stale'), agentReceipt('b', 'B'))
+    expect(session.backgroundTasks).toMatchObject([{ id: 'A', model: 'observed' }, { id: 'B', prompt: '乙' }])
+    burst(agentReport('A', 'a'), agentReport('B', 'b'))
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('a start before the tool and without a tool ID keeps both already-issued buttons after merging', async () => {
+  const { session, burst } = setup()
+  try {
+    await session.onUserMessage('先收到启动', [], 'ou_user', 'om_user')
+    burst(init, agentStart('child'), toolUse('spawn', 'Agent', { prompt: '启动说明' }))
+    const ids = session.backgroundPanel.page.rows.map((row: any) => row.detailId)
+    burst(agentReceipt('spawn', 'child'), agentReport('child', 'spawn'))
+    expect(session.backgroundTasks).toHaveLength(1)
+    expect(session.backgroundPanel.page.rows).toHaveLength(1)
+    for (const id of ids) {
+      await session.showBackgroundTaskDetail(id)
+      expect(JSON.stringify(sentCards.at(-1))).toContain('启动说明')
+      expect(JSON.stringify(sentCards.at(-1))).toContain('完成 child')
+    }
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('old run commands and results cannot reach the main card or change the model after multiple resumes', async () => {
+  const { session, burst } = setup()
+  try {
+    await session.onUserMessage('多次续跑', [], 'ou_user', 'om_user')
+    burst(init, agentStart('child', 'x', 'r1'), agentReport('child', 'x'),
+      agentStart('child', 'y', 'r2'), agentReport('child', 'y'), agentStart('child', 'z', 'r3'),
+      { ...text('本轮进度', 'z'), agent_id: 'child', message: { ...text('本轮进度').message, model: 'new' } })
+    for (const [id, agent_id] of [['x', 'child'], ['x', undefined], ['y', 'child'], ['other', 'child']]) {
+      const stale = toolUse(`old-${id}`, 'Bash', { command: 'echo not-main' }, id)
+      burst({ ...stale, agent_id, message: { ...stale.message, model: 'old' } },
+        { ...toolResult(`old-${id}`, 'not-main', id), agent_id })
+    }
+    burst(agentReport('child', 'x'))
+    expect(session.currentTurn.toolByUseId.size).toBe(0)
+    expect(session.backgroundTasks).toMatchObject([{ model: 'new', reply: '本轮进度', status: 'running', steps: [] }])
+    burst(agentReport('child', 'z'))
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('a receipt alone registers child hooks; an earlier child model wins over the launch snapshot', async () => {
+  const { session, burst, proc } = setup()
+  try {
+    await session.onUserMessage('缺失启动事件', [], 'ou_user', 'om_user')
+    burst(init, toolUse('a', 'Agent', { model: 'request' }), agentReceipt('a', 'A', 'receipt-model'),
+      toolUse('b', 'Agent', { model: 'request' }), agentStart('B', 'b'),
+      { type: 'assistant', agent_id: 'B', parent_tool_use_id: 'b', message: { model: 'observed', content: [] } },
+      agentReceipt('b', 'B', 'outdated'))
+    await proc.observeSubagent({ hook_event_name: 'SubagentStop', agent_id: 'A', effort: { level: 'medium' },
+      last_assistant_message: '子代理完整报告' })
+    expect(session.backgroundTasks).toMatchObject([
+      { id: 'A', model: 'receipt-model', effort: 'medium', reply: '子代理完整报告' }, { id: 'B', model: 'observed' },
+    ])
+    burst(agentReport('A', 'a'), agentReport('B', 'b'))
+    await session.closeTurnCard()
+  } finally { session.dispose() }
+})
+
+test('a late Monitor input promotes a foreground shell, including one identified by the receipt alone', async () => {
+  const { session, burst } = setup()
+  try {
+    await session.onUserMessage('监控', [], 'ou_user', 'om_user')
+    burst(init, sys('task_started', { task_id: 'one', task_type: 'local_bash', tool_use_id: 'tool-1', is_backgrounded: false }),
+      toolUse('tool-1', 'Monitor', { command: 'monitor 1' }),
+      sys('task_started', { task_id: 'two', task_type: 'local_bash', is_backgrounded: true }),
+      toolUse('tool-2', 'Monitor', { command: 'monitor 2' }),
+      { ...toolResult('tool-2'), tool_use_result: { backgroundTaskId: 'two' } })
+    expect(session.pendingBgTasks).toHaveLength(0)
+    expect(session.backgroundTasks).toMatchObject([
+      { id: 'one', command: 'monitor 1', type: 'monitor', isBackgrounded: true, daemon: true },
+      { id: 'two', command: 'monitor 2', type: 'monitor', isBackgrounded: true, daemon: true },
+    ])
+    expect(session.hasBackgroundedWork()).toBe(false)
+    burst(...done('one', 'tool-1'), ...done('two', 'tool-2'))
+    await session.closeTurnCard()
   } finally { session.dispose() }
 })
 

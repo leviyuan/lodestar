@@ -147,6 +147,7 @@ export {
   hasActiveBgTask,
   isAwaitedBgTask,
   backgroundTasksPanel,
+  backgroundTransferNote,
   backgroundTaskDetailCard,
   backgroundTaskSummary,
   backgroundTaskKind,

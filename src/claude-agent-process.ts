@@ -52,7 +52,7 @@ import { bgTaskTypeOf } from './cards/background'
 import { observeContextWindow } from './context-window-observe'
 import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-session-lease'
 import { LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
-import { claudeTranscriptPath, type ClaudeTranscriptOptions } from './claude-transcript'
+import { claudeTranscriptDir, claudeTranscriptPath, readClaudeChildSettings, type ClaudeTranscriptOptions } from './claude-transcript'
 
 /** 空闲进程结束输入后自行退出的等待上限；实测几毫秒，SessionEnd hook 等会更久。 */
 const IDLE_EXIT_GRACE_MS = 1_000
@@ -602,6 +602,7 @@ export interface BgTaskUsage {
 export interface BgTaskStartedEvent {
   task_id: string
   tool_use_id?: string
+  parent_task_id?: string
   task_type?: string
   description: string
   subagent_type?: string
@@ -609,6 +610,9 @@ export interface BgTaskStartedEvent {
   model?: string
   /** Only a reasoning level reported for this child, never the parent setting. */
   effort?: string
+  /** Only an explicit launch request, separate from the applied setting. */
+  requestedEffort?: string
+  command?: string
   workflow_name?: string
   prompt?: string
   is_backgrounded?: boolean
@@ -627,6 +631,8 @@ export interface BgTaskProgressEvent {
 
 export interface BgTaskUpdatedEvent {
   task_id: string
+  /** The SDK can first link a child to its launch on a forwarded message. */
+  tool_use_id?: string
   patch: {
     status?: BgTaskStatus
     description?: string
@@ -635,8 +641,14 @@ export interface BgTaskUpdatedEvent {
     title?: string
     model?: string
     effort?: string
+    requestedEffort?: string
+    command?: string
+    reply?: string
+    usage?: BgTaskUsage
     /** Task input can arrive after the native child has started. */
     prompt?: string
+    /** A late Monitor tool can identify a shell task after task_started. */
+    monitor?: boolean
     end_time?: number
     total_paused_ms?: number
     error?: string
@@ -736,11 +748,16 @@ export class ClaudeAgentProcess extends EventEmitter {
   private emittedToolUseIds = new Set<string>()
   private emittedToolResultIds = new Set<string>()
   private ignoredTaskIds = new Set<string>()
+  /** Only a real Agent or Task invocation may register an SDK child via its
+   * receipt. Remember the call time because the first request can predate it. */
+  private readonly agentLaunches = new Map<string, number>()
+  private readonly retiredAgentTools = new Set<string>()
   /** SendMessage resumes reuse task_id. The SDK orders run_id strings within
    * one task, so a late update from a prior run cannot close the new run. */
   private readonly latestTaskRuns = new Map<string, {
-    runId?: string; toolId?: string; previousToolId?: string
-    subagent?: boolean; model?: string; effort?: EffortLevel
+    runId?: string; toolId?: string; receiptOnly?: boolean
+    subagent?: boolean; model?: string; effort?: ClaudeReasoningEffort
+    startedAt: number; assistantUuid?: string; readingSettings?: Promise<void>
   }>()
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
@@ -896,7 +913,13 @@ export class ClaudeAgentProcess extends EventEmitter {
           toolConfig: {
             askUserQuestion: { previewFormat: 'markdown' },
           },
-          ...(!this.opts.controlOnly && !textOnly ? { hooks: { SubagentStop: [{ hooks: [this.observeSubagentStop] }] } } : {}),
+          ...(!this.opts.controlOnly && !textOnly ? {
+            forwardSubagentText: true,
+            hooks: {
+              PreToolUse: [{ hooks: [this.observeSubagent] }],
+              SubagentStop: [{ hooks: [this.observeSubagent] }],
+            },
+          } : {}),
           canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
           includePartialMessages: false,
           systemPrompt: textOnly ? this.opts.appendSystemPrompt ?? '' : {
@@ -1265,7 +1288,8 @@ export class ClaudeAgentProcess extends EventEmitter {
           ? new NothingToCompactError()
           : new Error(text.trim() || 'Claude /compact 未完成，原生未返回原因'))
       }
-      const onAssistantText = (e: { text?: string } | undefined) => {
+      const onAssistantText = (e: { text?: string; parentToolUseId?: string | null } | undefined) => {
+        if (e?.parentToolUseId) return
         // 不带本地命令标记的旧原生输出：只认固定的无需压缩文案。
         const text = e?.text ?? ''
         if (NOTHING_TO_COMPACT_TEXTS.some(fixed => text.includes(fixed))) failWithNativeText(text)
@@ -1432,6 +1456,20 @@ export class ClaudeAgentProcess extends EventEmitter {
 
   private handleMessage(message: SDKMessage): void {
     const raw = message as any
+    if (raw.type === 'assistant' || raw.type === 'user') {
+      // Check before dispatching any model, command, reply or result. A
+      // resumed agent may see late messages from more than one previous run.
+      const parent = raw.parent_tool_use_id
+      const run = this.latestTaskRuns.get(raw.agent_id)
+      if (this.ignoredTaskIds.has(raw.agent_id) || this.retiredAgentTools.has(parent)
+        || parent && run?.toolId && parent !== run.toolId) return
+      if (run?.subagent && !run.toolId && parent && this.agentLaunches.has(parent)) {
+        run.toolId = parent
+        this.safeEmit('bg_task_updated', {
+          task_id: raw.agent_id, tool_use_id: parent, patch: {},
+        } satisfies BgTaskUpdatedEvent)
+      }
+    }
     if (typeof raw.session_id === 'string' && raw.session_id) this.sessionId = raw.session_id
     switch (raw.type) {
       case 'system':
@@ -1495,17 +1533,37 @@ export class ClaudeAgentProcess extends EventEmitter {
     const runId = typeof raw.run_id === 'string' ? raw.run_id : undefined
     if (runId && latest?.runId && runId < latest.runId) return true
     if (raw.subtype === 'task_started') {
-      const toolId = typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined
-      this.latestTaskRuns.delete(id)
-      this.latestTaskRuns.set(id, {
-        runId, toolId, previousToolId: toolId === latest?.toolId ? latest?.previousToolId : latest?.toolId,
-      })
-      if (this.latestTaskRuns.size > EMITTED_ID_LIMIT) this.latestTaskRuns.delete(this.latestTaskRuns.keys().next().value!)
+      const toolId = typeof raw.tool_use_id === 'string' && raw.tool_use_id ? raw.tool_use_id : undefined
+      if (latest?.receiptOnly && (!toolId || latest.toolId === toolId)) {
+        // A launch receipt can arrive before the SDK's first start event.
+        latest.runId = runId
+        latest.receiptOnly = false
+        return false
+      }
+      if (latest?.subagent && latest.toolId && latest.toolId !== toolId) rememberEmittedId(this.retiredAgentTools, latest.toolId)
+      if (toolId) this.retiredAgentTools.delete(toolId)
+      const written = typeof raw.written_at === 'string' ? Date.parse(raw.written_at) : NaN
+      this.rememberTaskRun(id, toolId, Number.isFinite(written) ? written : Date.now(), runId)
     }
-    // Older producers have no run_id. Ignore only a notification positively
-    // identified as the previous invocation, never an unknown tool.
-    return raw.subtype === 'task_notification' && !runId && !!latest?.toolId && !!latest.previousToolId
-      && raw.tool_use_id === latest.previousToolId
+    return raw.subtype === 'task_notification' && !runId && this.retiredAgentTools.has(raw.tool_use_id)
+  }
+
+  private rememberTaskRun(id: string, toolId: string | undefined, startedAt: number, runId?: string): void {
+    this.latestTaskRuns.delete(id)
+    this.latestTaskRuns.set(id, { runId, toolId, startedAt })
+    if (this.latestTaskRuns.size > EMITTED_ID_LIMIT) this.latestTaskRuns.delete(this.latestTaskRuns.keys().next().value!)
+  }
+
+  private registerAgentReceipt(toolId: string, startedAt: number, taskId: string): void {
+    if (this.ignoredTaskIds.has(taskId) || this.retiredAgentTools.has(toolId)) return
+    const run = this.latestTaskRuns.get(taskId)
+    if (!run) this.rememberTaskRun(taskId, toolId, startedAt)
+    else if (run.toolId && run.toolId !== toolId) return
+    const child = this.latestTaskRuns.get(taskId)!
+    if (!run) child.receiptOnly = true
+    child.toolId = toolId
+    child.subagent = true
+    this.observeChildRequest(taskId)
   }
 
   private handleSystemMessage(raw: any): void {
@@ -1596,10 +1654,14 @@ export class ClaudeAgentProcess extends EventEmitter {
         }
         if (taskId) this.ignoredTaskIds.delete(taskId)
         const run = this.latestTaskRuns.get(taskId)
-        if (run) run.subagent = bgTaskTypeOf(raw.task_type, raw.subagent_type) === 'subagent'
+        if (run) {
+          run.subagent ||= bgTaskTypeOf(raw.task_type, raw.subagent_type) === 'subagent'
+          if (run.subagent) this.observeChildRequest(taskId)
+        }
         this.safeEmit('bg_task_started', {
           task_id: taskId,
-          tool_use_id: typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined,
+          tool_use_id: run?.toolId,
+          ...(typeof raw.parent_task_id === 'string' ? { parent_task_id: raw.parent_task_id } : {}),
           task_type: typeof raw.task_type === 'string' ? raw.task_type : undefined,
           description: String(raw.description ?? ''),
           subagent_type: typeof raw.subagent_type === 'string' ? raw.subagent_type : undefined,
@@ -1709,19 +1771,68 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.safeEmit('model_refusal', notice)
   }
 
-  /** SubagentStop reports the child's applied level after native downgrades.
-   * Agent input is only a request. Observe this task alone and leave the SDK's
-   * stop decision unchanged, without waiting for a card write. */
-  private readonly observeSubagentStop: HookCallback = async input => {
-    if (input.hook_event_name !== 'SubagentStop' || !this.alive || this.expectedExit) return {}
+  pendingChildSettings(taskId: string, toolUseId?: string): Promise<void> | undefined {
+    const run = this.latestTaskRuns.get(taskId)
+    if (!run?.subagent || run.effort || (toolUseId && run.toolId && run.toolId !== toolUseId)) return
+    return run.readingSettings
+  }
+
+  /** No tool call is required. The request may reach disk shortly after
+   * task_started. Retry just that append window, then try again on the first
+   * child response. A native tool/stop hook supersedes an in-flight read. */
+  private observeChildRequest(taskId: string): void {
+    const run = this.latestTaskRuns.get(taskId)
+    const sessionId = this.sessionId ?? this.nativeSessionId
+    if (!run?.subagent || run.effort || run.readingSettings || !sessionId || !this.transcriptOptions) return
+    const dir = claudeTranscriptDir(this.opts.workDir, this.transcriptOptions)
+    const current = () => this.alive && !this.expectedExit && !run.effort
+      && this.latestTaskRuns.get(taskId) === run && sessionId === (this.sessionId ?? this.nativeSessionId)
+    const read = async () => {
+      for (const delay of [40, 120, 350, 1_000, 3_000]) {
+        await new Promise<void>(resolve => setTimeout(resolve, delay).unref?.())
+        if (!current()) return
+        try {
+          const settings = await readClaudeChildSettings(dir, sessionId, taskId, run.startedAt, run.assistantUuid)
+          if (!current()) return
+          if (!settings) continue
+          run.effort = settings.effort
+          const patch: BgTaskUpdatedEvent['patch'] = { effort: settings.effort }
+          if (settings.model && !run.model) patch.model = run.model = settings.model
+          this.safeEmit('bg_task_updated', { task_id: taskId, patch } satisfies BgTaskUpdatedEvent)
+          return
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+    }
+    run.readingSettings = read()
+      .catch(error => logError('claude-agent-process: subagent settings read failed', error))
+      .finally(() => { run.readingSettings = undefined })
+  }
+
+  /** A tool hook can report the applied effort while the child is still working.
+   * The stop hook covers children with no tools and supplies their actual report.
+   * Neither hook changes a tool/stop decision or waits for a card write. */
+  private readonly observeSubagent: HookCallback = async input => {
+    if ((input.hook_event_name !== 'PreToolUse' && input.hook_event_name !== 'SubagentStop')
+      || !input.agent_id || !this.alive || this.expectedExit) return {}
     const run = this.latestTaskRuns.get(input.agent_id)
     if (!run?.subagent) return {}
     const model = typeof input.model === 'string' ? input.model.trim() : ''
     const level = input.effort?.level
     const patch: BgTaskUpdatedEvent['patch'] = {}
     if (!run.model && model && model !== '<synthetic>') patch.model = run.model = model
-    if (isClaudeReasoningEffort(level) && level !== 'default' && level !== run.effort) patch.effort = run.effort = level
-    if (patch.model || patch.effort) this.safeEmit('bg_task_updated', { task_id: input.agent_id, patch } satisfies BgTaskUpdatedEvent)
+    // In default mode we pass a placeholder 'high' to the CLI alongside
+    // CLAUDE_CODE_EFFORT_LEVEL=unset. Hooks echo it even when no effort went
+    // over the wire. Only the actual child request can settle that case.
+    if (this.opts.effort !== 'default' && isClaudeReasoningEffort(level) && level !== 'default' && level !== run.effort) {
+      patch.effort = run.effort = level
+    }
+    if (input.hook_event_name === 'SubagentStop' && typeof input.last_assistant_message === 'string'
+      && input.last_assistant_message.trim()) patch.reply = input.last_assistant_message
+    if (patch.model || patch.effort || patch.reply) {
+      this.safeEmit('bg_task_updated', { task_id: input.agent_id, patch } satisfies BgTaskUpdatedEvent)
+    }
     return {}
   }
 
@@ -1733,30 +1844,46 @@ export class ClaudeAgentProcess extends EventEmitter {
         if (run.toolId === parent) { agentId = id; break }
       }
     }
-    const taskId = agentId || parent
+    // A forwarded assistant can beat both task_started and the receipt.
+    // In that window only the exact launch tool has a visible row.
+    const taskId = parent && this.agentLaunches.has(parent) && (!agentId || !this.latestTaskRuns.has(agentId))
+      ? parent : agentId || parent
     if (!taskId || this.ignoredTaskIds.has(taskId)) return
     const run = this.latestTaskRuns.get(taskId)
     if (run) {
-      if (run.model === model || parent && run.previousToolId === parent) return
+      if (run.model === model) return
       run.model = model
     }
     this.safeEmit('bg_task_updated', { task_id: taskId, patch: { model } } satisfies BgTaskUpdatedEvent)
   }
 
+  private messageParent(raw: any): string | null {
+    if (typeof raw.parent_tool_use_id === 'string' && raw.parent_tool_use_id) return raw.parent_tool_use_id
+    if (typeof raw.agent_id !== 'string' || !raw.agent_id) return null
+    return this.latestTaskRuns.get(raw.agent_id)?.toolId || raw.agent_id
+  }
+
   private handleAssistantMessage(raw: any): void {
-    this.confirmSteeringInputs(raw)
-    if (!raw.parent_tool_use_id) this.lastThinkingTokens = null
     const message = raw.message
-    const parentToolUseId = typeof raw.parent_tool_use_id === 'string' && raw.parent_tool_use_id
-      ? raw.parent_tool_use_id
-      : null
+    const agentId = typeof raw.agent_id === 'string' ? raw.agent_id : undefined
+    const parentToolUseId = this.messageParent(raw)
+    if (agentId) {
+      const run = this.latestTaskRuns.get(agentId)
+      if (run?.subagent && !run.effort && !run.assistantUuid && typeof raw.uuid === 'string') {
+        run.assistantUuid = raw.uuid
+        this.observeChildRequest(agentId)
+      }
+    }
+    if (!parentToolUseId) {
+      this.confirmSteeringInputs(raw)
+      this.lastThinkingTokens = null
+    }
     // SDK/CLI 在开启子 Agent 文本转发或部分兼容路由上会把子 Agent assistant
     // 消息送进主 query() stream。只有主线程 UUID 才是本会话可 fork 的
     // checkpoint；子 Agent UUID 属于另一份 transcript，不能污染 rs/fk 锚点。
     if (!parentToolUseId && typeof raw.uuid === 'string') this.lastAssistantUuid = raw.uuid
     // footer/hi 显示主 Agent 实际在用的模型：子 Agent 的回复可能来自别的模型，
     // 本地命令输出等占位消息的 model 是 `<synthetic>`，都不能顶掉它。
-    const agentId = typeof raw.agent_id === 'string' ? raw.agent_id : undefined
     const model = typeof message?.model === 'string' ? message.model.trim() : ''
     if (model && model !== '<synthetic>') {
       if (parentToolUseId || agentId) this.observeSubagentModel(agentId, parentToolUseId, model)
@@ -1780,11 +1907,13 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     for (const block of content) {
       if (!block || typeof block !== 'object') continue
-      const update = this.progressUpdates.read(raw, block)
+      // forwardSubagentText also carries thinking blocks. Only explicit child
+      // text belongs in details. Keep the main turn's progress parser isolated.
+      const update = parentToolUseId ? null : this.progressUpdates.read(raw, block)
       if (update) {
         say(update)
       } else if (block.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
-        this.rememberServerToolInput(block.text)
+        if (!parentToolUseId) this.rememberServerToolInput(block.text)
         if (isServerToolScaffoldText(block.text)) continue
         say(block.text)
       } else if (block.type === 'tool_use' && block.name === USER_MESSAGE_TOOL && typeof block.id === 'string') {
@@ -1793,11 +1922,11 @@ export class ClaudeAgentProcess extends EventEmitter {
         rememberEmittedId(this.emittedToolResultIds, block.id)
         if (typeof block.input?.text === 'string' && block.input.text.trim()) say(block.input.text)
       } else if (block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
-        this.emitToolUseOnce(block.id, block.name, block.input ?? {}, parentToolUseId)
+        this.emitToolUseOnce(block.id, block.name, block.input ?? {}, parentToolUseId, raw.written_at)
       } else if (block.type === 'server_tool_use' && typeof block.id === 'string' && typeof block.name === 'string') {
         this.emitToolUseOnce(block.id, serverToolName(block.name), {
           tool: block.name,
-          input: this.serverToolInput(block.name, block.input ?? {}),
+          input: parentToolUseId ? block.input ?? {} : this.serverToolInput(block.name, block.input ?? {}),
         }, parentToolUseId)
       } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
         this.emitToolResultOnce(
@@ -1810,8 +1939,13 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
   }
 
-  private emitToolUseOnce(id: string, name: string, input: any, parentToolUseId: string | null): void {
+  private emitToolUseOnce(id: string, name: string, input: any, parentToolUseId: string | null, writtenAt?: string): void {
     if (!rememberEmittedId(this.emittedToolUseIds, id)) return
+    if (name === 'Agent' || name === 'Task') {
+      const written = typeof writtenAt === 'string' ? Date.parse(writtenAt) : NaN
+      this.agentLaunches.set(id, Number.isFinite(written) ? written : Date.now())
+      if (this.agentLaunches.size > EMITTED_ID_LIMIT) this.agentLaunches.delete(this.agentLaunches.keys().next().value!)
+    }
     if (!name.trim()) {
       logDiagnostic('claude-agent-process: tool name missing')
       name = 'MISS'
@@ -1854,6 +1988,15 @@ export class ClaudeAgentProcess extends EventEmitter {
     structured?: unknown,
   ): void {
     if (!rememberEmittedId(this.emittedToolResultIds, toolUseId)) return
+    const startedAt = this.agentLaunches.get(toolUseId)
+    if (startedAt !== undefined) {
+      this.agentLaunches.delete(toolUseId)
+      if (!isError && structured && typeof structured === 'object' && 'status' in structured
+        && structured.status === 'async_launched' && 'agentId' in structured
+        && typeof structured.agentId === 'string' && structured.agentId) {
+        this.registerAgentReceipt(toolUseId, startedAt, structured.agentId)
+      }
+    }
     this.safeEmit('tool_result', {
       tool_use_id: toolUseId,
       content,
@@ -1865,17 +2008,18 @@ export class ClaudeAgentProcess extends EventEmitter {
 
   private handleUserMessage(raw: any): void {
     const rawContent = raw.message?.content
+    const parentToolUseId = this.messageParent(raw)
     // CronCreate 的 SDK 定时唤醒实测形状:user + isMeta=true +
     // promptSource='sdk' + string content。手动输入是 text block 数组；图片
     // 结果虽也是 meta string，但没有 promptSource=sdk；task-notification 则
     // isMeta 为空。只认完整组合，避免普通 internal user 消息误开定时卡。
     if (
-      raw.isMeta === true &&
+      !parentToolUseId && raw.isMeta === true &&
       raw.promptSource === 'sdk' &&
       typeof rawContent === 'string' &&
       rawContent.trim()
     ) {
-      if (!raw.parent_tool_use_id) this.sdkTurnOpen = !this.compactionPending
+      this.sdkTurnOpen = !this.compactionPending
       this.safeEmit('scheduled_turn_input', {
         text: rawContent,
         promptId: typeof raw.promptId === 'string' && raw.promptId ? raw.promptId : null,
@@ -1904,7 +2048,7 @@ export class ClaudeAgentProcess extends EventEmitter {
         ? toolResult
         : undefined
       this.emitToolResultOnce(block.tool_use_id, output, block.is_error === true || toolResult?.interrupted === true,
-        raw.parent_tool_use_id ?? null, structured)
+        parentToolUseId, structured)
     }
   }
 
