@@ -20,15 +20,20 @@ export function runScan(input: ScanInput, onProgress: Listener): Promise<TokenRe
   return new Promise((resolve, reject) => {
     const url = new URL(import.meta.url.endsWith('.ts') ? './worker.ts' : './token-stats-worker.js', import.meta.url)
     const worker = new Worker(url, { workerData: input })
+    let report: TokenReport | undefined
     const fail = () => reject(new Error('历史统计线程未返回报告'))
     worker.on('message', message => {
       if (message.notices?.length) forwardUnreadableStateNotices(message.notices)
       if (message.progress) onProgress(message.progress)
-      else if (message.report) resolve(message.report)
+      else if (message.report) report = message.report
       else fail()
     })
     worker.once('error', fail)
-    worker.once('exit', fail) // 已收到结果时 promise 已结算；异常退出时不能让进度卡一直等待。
+    // Worker 交出报告后还要释放原生资源，退出才是本次扫描真正完成的边界。
+    worker.once('exit', code => {
+      if (code === 0 && report) resolve(report)
+      else fail()
+    })
   })
 }
 

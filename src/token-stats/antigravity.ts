@@ -4,12 +4,15 @@ import protobuf from 'protobufjs/minimal.js'
 import type { TokenCollector } from './report'
 
 // Bun 源码和 Node 发布包均用运行时内建的 SQLite。项目的 @types/node 还没有 node:sqlite。
+interface HistoryStatement {
+  iterate(): Iterable<{ metadata: Uint8Array }>
+  get(index: number): { data: Uint8Array } | undefined
+  finalize?(): void
+}
+
 interface HistoryDatabase {
-  prepare(sql: string): {
-    iterate(): Iterable<{ metadata: Uint8Array }>
-    get(index: number): { data: Uint8Array } | undefined
-  }
-  close(): void
+  prepare(sql: string): HistoryStatement
+  close(throwOnError?: boolean): void
 }
 
 async function openHistory(path: string): Promise<HistoryDatabase> {
@@ -54,11 +57,12 @@ function generationModel(bytes: Uint8Array, modelId: number): string | undefined
 export async function readAgyHistory(path: string, collector: TokenCollector): Promise<void> {
   const db = await openHistory(path)
   const status = collector.report.sources.agy
+  let steps: HistoryStatement | undefined
+  let generations: HistoryStatement | undefined
   try {
     // SQLite 的生成记录也有一份用量副本，只取模型。实际消耗只从 steps.metadata.9 读一次。
-    const steps = db.prepare('SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx')
+    steps = db.prepare('SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx')
     const models = new Map<number, string>()
-    let generations: ReturnType<HistoryDatabase['prepare']> | undefined
     try {
       generations = db.prepare('SELECT data FROM gen_metadata WHERE idx = ? AND length(data) <= 67108864')
     } catch { status.failed++ }
@@ -90,5 +94,15 @@ export async function readAgyHistory(path: string, collector: TokenCollector): P
         })
       } catch { status.skipped++ }
     }
-  } finally { db.close() }
+  } finally {
+    // Bun 的默认 close() 会等未释放的语句被回收，Windows 上这段时间文件仍被锁住。
+    // node:sqlite 由 DatabaseSync.close() 统一释放语句。
+    try {
+      generations?.finalize?.()
+      steps?.finalize?.()
+    } finally {
+      if (process.versions.bun) db.close(true)
+      else db.close()
+    }
+  }
 }

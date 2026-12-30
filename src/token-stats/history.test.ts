@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { expect, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import protobuf from 'protobufjs/minimal.js'
@@ -50,7 +50,7 @@ function writeConversation(file: string, at: number) {
     step.finalize()
     generation.finalize()
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
-  } finally { db.close() }
+  } finally { db.close(true) }
   // macOS 的 Bun 可保留空的 WAL。模拟已经没有旁文件的原生 agy 历史。
   rmSync(file + '-wal', { force: true })
   rmSync(file + '-shm', { force: true })
@@ -116,5 +116,23 @@ test('a corrupt file, a malformed usage record and a missing root are visible an
     expect(report.sources.dsh.failed).toBe(1)
     expect(report.sources.agy.failed).toBe(1)
     expect(summarize(report.rows)).toMatchObject({ total: 26, requests: 1, unpriced: 26, usd: null })
+  } finally { cleanup() }
+})
+
+test('a completed scan releases agy statements immediately, even without worker shutdown or garbage collection', async () => {
+  const { roots, cleanup } = fixture()
+  try {
+    const file = join(roots.agy[0], 'source.db')
+    const asOf = Date.now()
+    writeConversation(file, asOf - 10_000)
+    for (let i = 0; i < 3; i++) {
+      const report = await scanHistory(roots, asOf)
+      expect(report.sources.agy).toEqual({ found: true, files: 1, failed: 0, skipped: 0 })
+      expect(summarize(report.rows).total).toBe(144)
+      renameSync(file, file + '.moved')
+      renameSync(file + '.moved', file)
+    }
+    rmSync(file)
+    expect(readdirSync(roots.agy[0])).toEqual([])
   } finally { cleanup() }
 })
