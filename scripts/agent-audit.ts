@@ -28,13 +28,16 @@ export const AGENT_AUDIT_EXCEPTIONS: readonly AgentAuditException[] = [
   'GHSA-p96f-8xj2-g85p', 'GHSA-mpg7-vg3p-wc3m', 'GHSA-ffhw-4r4q-5cwv', 'GHSA-7c32-79xj-j3jp',
   'GHSA-72fp-85cc-g945', 'GHSA-xm6h-2993-3ch9', 'GHSA-9hmx-4f52-v64x', 'GHSA-9239-v992-p74f',
   'GHSA-5qxq-cgm8-6j7r', 'GHSA-343g-5v7x-x325',
+  'GHSA-hjrx-998g-jwmr', 'GHSA-9pfw-68pj-348w', 'GHSA-2h56-6pjq-xv8m', 'GHSA-5vw7-xqq4-x9hg',
+  'GHSA-5mp5-f8vr-fwgg', 'GHSA-qm2x-gh7j-rqqf', 'GHSA-8282-h5g3-523j', 'GHSA-844h-fxvq-x544',
+  'GHSA-p4w4-63wp-74wq', 'GHSA-fv35-hr65-fh5c', 'GHSA-q375-c72j-q2hj',
 ].map((advisory): AgentAuditException => ({
   agent: 'dsh',
   advisory,
   package: 'tar',
-  reason: 'node-tar 7.x 的一组归档解析公告只在 8.x 修复；@deepseek-ai/dsh-upstream-skills 声明 tar ^7.5.22，'
+  reason: 'node-tar 7.x 的归档处理公告只在 8.x 修复。@deepseek-ai/dsh-upstream-skills 声明 tar ^7.5.22，'
     + '且用到的无输入 t() 解析流在 8.x 重写后不再提供，覆盖到 8.x 会让 DSH 上游技能下载失效。DSH 只用 strict 模式列出'
-    + '归档内容，拒绝符号链接与越界路径、只保留普通文件，文件由 DSH 自己写出、不经 tar 解压。经用户同意临时豁免，等 DSH 迁到 tar 8 或 7.x 出修复。',
+    + '归档内容，拒绝符号链接与越界路径、只保留普通文件，文件由 DSH 自己写出，仍有解析差异和资源消耗风险。经用户同意临时豁免，等 DSH 迁到 tar 8 或 7.x 出修复。',
 }))
 
 export interface AgentAuditDeps {
