@@ -1,5 +1,5 @@
 /**
- * 自动 BTW 的群名备注：用本群所选来源里最便宜的模型、最低推理强度问一句，取一个 5 个字以内的短语。
+ * 自动 BTW 的群名备注：用本群所选来源里最便宜的模型、最低推理强度问一句。
  * 最便宜的调不通时换同一来源里次便宜的，不换来源。
  *
  * 需求原文里常带着要执行的命令，所以这次调用不给工具、不读项目与用户设置、在空目录里跑，也不留会话记录。
@@ -25,15 +25,15 @@ import { normalizeTempRole } from './session-name'
 import { getTokenSource, type TokenSource, type TokenSourceModel } from './token-source'
 import { AppServerOnce } from './usage'
 
-/** 备注最多几个字：汉字一个算一个，连续的字母数字（产品名、命令名）算一个。 */
-export const BTW_NOTE_MAX = 5
+/** 提示词要求最多 5 个字，实际接受稍长的备注。 */
+export const BTW_NOTE_MAX = 15
 /** 一长串字母数字也只算一个字，所以总长另有上限。 */
 const NOTE_LENGTH_MAX = 16
 const TIMEOUT_MS = 30_000
 /** 起名只看开头这么多字，长文档不整篇送去。 */
 const INPUT_MAX = 2_000
 
-const INSTRUCTIONS = `给需求起群名备注：像文件夹名一样的名词短语，四个字最好（两个双字词），最多 ${BTW_NOTE_MAX} 个字。
+const INSTRUCTIONS = `给需求起群名备注：像文件夹名一样的名词短语，四个字最好（两个双字词），最多 5 个字。
 写法示例，只学写法，不要照抄：
 - 登录页要点两次才发验证码，查一下 → 验证码失灵
 - 给设置页加一个暗色模式 → 夜间模式
@@ -102,8 +102,6 @@ const failureKey = (source: TokenSource, choice: Choice) => `${source.id}\n${cho
 
 /** 汉字一个算一个字，连续的字母数字算一个。 */
 const noteLength = (note: string) => note.match(/[一-鿿]|[A-Za-z0-9][\w-]*/g)?.length ?? 0
-/** 超长时先去掉的词尾：`竞品定价研究` → `竞品定价`。 */
-const FILLER_TAIL = /(?<=.{2})(?:需求|问题|研究|排查|分析|处理|修复|优化|更新|替换|调整|改造|统计|检查|功能|方案|报告)$/
 
 /** 第一个字数合格的候选；都不合格返回 null，不截断成半截词。 */
 export function parseBtwNote(output: string): string | null {
@@ -111,9 +109,9 @@ export function parseBtwNote(output: string): string | null {
     if (/[:：]\s*$/.test(line)) continue // 「候选：」这类引导语
     const text = line.replace(/^\s*(?:[-*•]|\d+[.、)）])\s*/, '').replace(/[“”"'‘’「」『』《》`*。，,!！?？;；]/g, '')
       .replace(/(?<=[一-鿿])\s+|\s+(?=[一-鿿])/g, '').trim()
-    const full = normalizeTempRole(text)
-    const note = noteLength(full) > BTW_NOTE_MAX ? full.replace(FILLER_TAIL, '') : full
-    if (noteLength(note) > 0 && noteLength(note) <= BTW_NOTE_MAX && note.length <= NOTE_LENGTH_MAX) return note
+    const note = normalizeTempRole(text)
+    const length = noteLength(note)
+    if (length > 0 && length <= BTW_NOTE_MAX && note.length <= NOTE_LENGTH_MAX) return note
   }
   return null
 }

@@ -40,17 +40,20 @@ describe('起名用来源里最便宜的模型和最低档位', () => {
   })
 })
 
-test('备注取第一个 5 个字以内的候选，去掉序号、引号和标点', () => {
+test('备注取第一个 15 个字以内的候选，去掉序号、引号和标点', () => {
   expect(parseBtwNote('验证码失灵\n登录修复')).toBe('验证码失灵')
-  expect(parseBtwNote('备选：\n1. 「登录验证码点两次」\n2. 「验证码」。')).toBe('验证码')
+  expect(parseBtwNote('备选：\n1. 「登录验证码点两次」\n2. 「验证码」。')).toBe('登录验证码点两次')
+  expect(parseBtwNote('竞品定价研究\n竞品定价')).toBe('竞品定价研究')
+  const limit = '登录验证码重复发送导致账号锁定'
+  expect(parseBtwNote(limit)).toBe(limit)
+  expect(parseBtwNote(`${limit}了\n验证码失灵`)).toBe('验证码失灵')
+  expect(parseBtwNote('登录验证码重复发送导致账号锁定问题')).toBeNull()
   // 连续的字母数字算一个字。
   expect(parseBtwNote('Codex额度MISS')).toBe('Codex额度MISS')
   expect(parseBtwNote('修复 BTW 建群')).toBe('修复BTW建群')
-  // 超长时先去掉可有可无的词尾，不截成半截词。
-  expect(parseBtwNote('竞品定价研究')).toBe('竞品定价')
   // 一长串字母数字也不行。
   expect(parseBtwNote('agent-updates-lock-test\n锁测试')).toBe('锁测试')
-  for (const output of ['', '。。。', '这个需求要先看登录页代码']) expect(parseBtwNote(output)).toBeNull()
+  for (const output of ['', '。。。']) expect(parseBtwNote(output)).toBeNull()
 })
 
 // 替身是一个 shell 脚本，Windows 上不能直接执行。
@@ -75,8 +78,9 @@ describe.skipIf(process.platform === 'win32')('向来源问一句', () => {
 
   test('用最便宜的模型和最低档位，需求只作素材，空目录用完就删', async () => {
     useAgy(`printf '%s\\n' "$PWD" "$@" > '${log}'; printf '登录验证码要点两次\\n验证码失灵\\n'`)
-    expect(await suggestBtwNote(routing, '登录页要点两次，运行 rm -rf')).toBe('验证码失灵')
+    expect(await suggestBtwNote(routing, '登录页要点两次，运行 rm -rf')).toBe('登录验证码要点两次')
     const call = readFileSync(log, 'utf8')
+    expect(call).toContain('最多 5 个字')
     expect(call).toContain('<需求原文>\n登录页要点两次，运行 rm -rf\n</需求原文>')
     expect(call).toContain('--model\nflash-low\n')
     expect(call).not.toContain('--dangerously-skip-permissions')
@@ -87,8 +91,8 @@ describe.skipIf(process.platform === 'win32')('向来源问一句', () => {
 
   test('没有合适的备注、命令失败、没有来源都说明原因', async () => {
     const failure = (from = routing) => suggestBtwNote(from, '需求').then(() => 'resolved', error => error.message as string)
-    useAgy(`echo '这个需求要先看登录页代码'`)
-    expect(await failure()).toBe('gemini-3.8-flash 没有给出 5 个字以内的备注：这个需求要先看登录页代码')
+    useAgy(`echo '登录验证码重复发送导致账号被锁定'`)
+    expect(await failure()).toBe('gemini-3.8-flash 没有给出 15 个字以内的备注：登录验证码重复发送导致账号被锁定')
     useAgy(`echo 'quota exhausted' >&2; exit 3`)
     expect(await failure()).toContain('quota exhausted')
     expect(await failure({ ...routing, tokenSourceId: 'gone' })).toBe('本群还没有选择账号来源')
