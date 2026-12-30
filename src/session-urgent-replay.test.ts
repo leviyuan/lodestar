@@ -10,6 +10,7 @@ const { ClaudeAgentProcess } = await import('./claude-agent-process')
 const cardkit = await import('./cardkit')
 
 const originalFetch = globalThis.fetch
+const replayCards = new Set<string>()
 let n = 0
 let fetchDelay = 0
 beforeEach(() => {
@@ -20,10 +21,19 @@ beforeEach(() => {
     n++
     if (fetchDelay) await new Promise(resolve => setTimeout(resolve, fetchDelay))
     const data = path === '/cards/id_convert' ? { card_id: `card_${n}` } : {}
+    if (data.card_id) replayCards.add(data.card_id)
     return new Response(JSON.stringify({ code: 0, data }), { headers: { 'Content-Type': 'application/json' } })
   }) as typeof fetch
 })
-afterEach(() => { globalThis.fetch = originalFetch })
+afterEach(async () => {
+  // 回合结束后后台面板仍可能补写摘要和任务。先关掉本用例的写入入口并排空队列，
+  // 避免上轮的 PATCH/PUT 消费后续 Card Kit 测试精确编排的响应。
+  try { await Promise.all([...replayCards].map(id => cardkit.dispose(id))) }
+  finally {
+    replayCards.clear()
+    globalThis.fetch = originalFetch
+  }
+})
 
 const tick = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms))
 async function until(cond: () => boolean, ms = 5000) {
