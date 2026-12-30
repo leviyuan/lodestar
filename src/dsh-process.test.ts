@@ -363,6 +363,15 @@ describe('DSH native runtime through Lodestar bridge', () => {
     expect(updated).toContainEqual(expect.objectContaining({
       task_id: 'child-descriptor', patch: { title: '检查登录流程' },
     }))
+    const header = (reasoningEffort: unknown) => (proc as any).runtime.emit('notification', {
+      method: 'session.event', params: { sessionId: 'child-descriptor', event: {
+        type: 'request/header', data: { header: { config: { model: 'child-model', reasoningEffort } } },
+      } },
+    })
+    header('low')
+    expect(updated.at(-1)).toEqual({ task_id: 'child-descriptor', patch: { model: 'child-model', effort: 'low' } })
+    header('invalid')
+    expect(updated.at(-1)).toEqual({ task_id: 'child-descriptor', patch: { model: 'child-model' } })
     expect(started).toHaveLength(0)
     await proc.kill()
   }, 15_000)

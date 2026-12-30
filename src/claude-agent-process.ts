@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import {
   type AccountInfo,
   type EffortLevel,
+  type HookCallback,
   type McpServerConfig,
   type ModelInfo,
   type Query,
@@ -606,6 +607,8 @@ export interface BgTaskStartedEvent {
   subagent_type?: string
   /** 子 Agent 使用的模型。启动时未知，可在子线程首次回复时补齐。 */
   model?: string
+  /** Only a reasoning level reported for this child, never the parent setting. */
+  effort?: string
   workflow_name?: string
   prompt?: string
   is_backgrounded?: boolean
@@ -631,6 +634,9 @@ export interface BgTaskUpdatedEvent {
      * `subagent/descriptor` label); only ever fills/replaces the header. */
     title?: string
     model?: string
+    effort?: string
+    /** Task input can arrive after the native child has started. */
+    prompt?: string
     end_time?: number
     total_paused_ms?: number
     error?: string
@@ -732,7 +738,10 @@ export class ClaudeAgentProcess extends EventEmitter {
   private ignoredTaskIds = new Set<string>()
   /** SendMessage resumes reuse task_id. The SDK orders run_id strings within
    * one task, so a late update from a prior run cannot close the new run. */
-  private readonly latestTaskRuns = new Map<string, { runId?: string; toolId?: string; previousToolId?: string; model?: string }>()
+  private readonly latestTaskRuns = new Map<string, {
+    runId?: string; toolId?: string; previousToolId?: string
+    subagent?: boolean; model?: string; effort?: EffortLevel
+  }>()
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
   private pendingServerToolInputs: PendingServerToolInput[] = []
@@ -887,6 +896,7 @@ export class ClaudeAgentProcess extends EventEmitter {
           toolConfig: {
             askUserQuestion: { previewFormat: 'markdown' },
           },
+          ...(!this.opts.controlOnly && !textOnly ? { hooks: { SubagentStop: [{ hooks: [this.observeSubagentStop] }] } } : {}),
           canUseTool: (toolName, input, opts) => this.canUseTool(toolName, input, opts),
           includePartialMessages: false,
           systemPrompt: textOnly ? this.opts.appendSystemPrompt ?? '' : {
@@ -1585,6 +1595,8 @@ export class ClaudeAgentProcess extends EventEmitter {
           return
         }
         if (taskId) this.ignoredTaskIds.delete(taskId)
+        const run = this.latestTaskRuns.get(taskId)
+        if (run) run.subagent = bgTaskTypeOf(raw.task_type, raw.subagent_type) === 'subagent'
         this.safeEmit('bg_task_started', {
           task_id: taskId,
           tool_use_id: typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined,
@@ -1695,6 +1707,22 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     logDiagnostic(fallback ? 'claude-agent-process: model refusal fallback' : 'claude-agent-process: model refusal without fallback')
     this.safeEmit('model_refusal', notice)
+  }
+
+  /** SubagentStop reports the child's applied level after native downgrades.
+   * Agent input is only a request. Observe this task alone and leave the SDK's
+   * stop decision unchanged, without waiting for a card write. */
+  private readonly observeSubagentStop: HookCallback = async input => {
+    if (input.hook_event_name !== 'SubagentStop' || !this.alive || this.expectedExit) return {}
+    const run = this.latestTaskRuns.get(input.agent_id)
+    if (!run?.subagent) return {}
+    const model = typeof input.model === 'string' ? input.model.trim() : ''
+    const level = input.effort?.level
+    const patch: BgTaskUpdatedEvent['patch'] = {}
+    if (!run.model && model && model !== '<synthetic>') patch.model = run.model = model
+    if (isClaudeReasoningEffort(level) && level !== 'default' && level !== run.effort) patch.effort = run.effort = level
+    if (patch.model || patch.effort) this.safeEmit('bg_task_updated', { task_id: input.agent_id, patch } satisfies BgTaskUpdatedEvent)
+    return {}
   }
 
   /** SDK assistant.agent_id 就是 task_id。老版本只给 parent_tool_use_id，

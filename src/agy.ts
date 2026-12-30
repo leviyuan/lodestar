@@ -99,7 +99,7 @@ function displayWithoutEffort(display: string): string {
   return display.replace(/\s*\((?:low|medium|high|x-?high|max)\)\s*$/i, '').trim()
 }
 
-function effortSuffix(slug: string): Exclude<AgyReasoningEffort, 'default'> | null {
+export function agyEffortSuffix(slug: string): Exclude<AgyReasoningEffort, 'default'> | null {
   const at = slug.lastIndexOf('-')
   if (at <= 0) return null
   const suffix = slug.slice(at + 1)
@@ -114,7 +114,7 @@ function effortSuffix(slug: string): Exclude<AgyReasoningEffort, 'default'> | nu
 export function groupAgyModels(entries: AgyCatalogEntry[], configuredEffort?: string): TokenSourceModel[] {
   const groups = new Map<string, { display: string; slugs: Map<AgyReasoningEffort, string> }>()
   for (const { slug, display } of entries) {
-    const suffix = effortSuffix(slug)
+    const suffix = agyEffortSuffix(slug)
     const model = suffix ? slug.slice(0, slug.length - suffix.length - 1) : slug
     const group = groups.get(model) ?? { display: displayWithoutEffort(display) || model, slugs: new Map() }
     const effort: AgyReasoningEffort = suffix ?? 'default'

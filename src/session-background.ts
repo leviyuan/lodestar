@@ -1,11 +1,13 @@
 import { randomBytes } from 'node:crypto'
 import * as cards from './cards'
 import * as cardkit from './cardkit'
+import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
+import { BackgroundDetail } from './session-background-detail'
 import type { TurnState } from './session-types'
 
 /** Keep space for the conversation and its other live panels. Extra rows
- * are sent only on request, using the same compact two-line layout. */
+ * are sent only on request, using the same compact layout. */
 const ROWS_PER_PAGE = 12
 const HISTORY_LIMIT = 128
 const token = () => randomBytes(16).toString('hex')
@@ -14,6 +16,11 @@ interface Row {
   task: cards.BgTaskEntry
   detailId: string
   awaitingReport?: boolean
+}
+
+export interface TaskReport {
+  id: string
+  interim: boolean
 }
 
 function isFinished({ task, awaitingReport }: Row): boolean {
@@ -38,12 +45,15 @@ export class SessionBackground {
   private readonly latest = new Map<string, Row>()
   private readonly history = new Map<string, Row>()
   private readonly more = new Map<string, string[]>()
+  private details = new Map<Row, Set<BackgroundDetail>>()
+  private readonly closingDetails = new Set<BackgroundDetail>()
+  private disposed = false
   private pending: Row[] = []
   private page?: Page
 
   /** Capture progress immediately, including events during sendCard/id_convert.
    * The main card doesn't need to be rewritten for changes to detail text. */
-  observe(tasks: readonly cards.BgTaskEntry[], turn: TurnState | null, interimId?: string): boolean {
+  observe(tasks: readonly cards.BgTaskEntry[], turn: TurnState | null, report?: TaskReport): boolean {
     let changed = false
     for (const task of tasks) {
       const key = task.displayId ?? task.toolUseId ?? task.id
@@ -53,15 +63,26 @@ export class SessionBackground {
       // the very same run. Only a real restart should get another button.
       if (row && (!cards.isBgTerminal(row.task) || cards.isBgTerminal(task) || task.waiting)) {
         const old = row.task
+        if (task.waiting && cards.isBgTerminal(old) && !cards.isBgTerminal(task)) {
+          // A new turn may have skipped the completed row and trimmed its button
+          // before Claude corrected it. With no open turn, open() inherits it.
+          this.history.set(row.detailId, row)
+          if (turn && this.page?.cardId === turn.cardId && !this.page.rows.includes(row)) this.page.rows.push(row)
+        }
         // Claude can send task_updated(completed) before task_notification
         // tells us the child is actually waiting for its own background work.
-        const awaitingReport = task.type === 'subagent' && task.id === interimId
+        // Model and effort can arrive in between. Only a task report can
+        // confirm a provisional completion without changing its status.
+        const awaitingReport = task.type === 'subagent' && task.status === 'completed'
+          && (report?.id === task.id ? report.interim : row.awaitingReport)
         if (row.awaitingReport && !awaitingReport) changed = true
         row.awaitingReport = awaitingReport
-        if (task.status !== old.status || task.model !== old.model || task.waiting !== old.waiting
+        if (task.status !== old.status || task.model !== old.model || task.effort !== old.effort || task.waiting !== old.waiting
           || task.type !== old.type || (task.title || task.description) !== (old.title || old.description)
           || task.endTime !== old.endTime || cards.isBgTerminal(task) && task.usage !== old.usage) changed = true
         row.task = task
+        // Progress and tool steps only change the open detail messages.
+        this.details.get(row)?.forEach(view => view.refresh())
         continue
       }
       changed = true
@@ -93,7 +114,10 @@ export class SessionBackground {
     const keep = new Set(this.page?.rows)
     for (const [id, row] of this.history) {
       if (this.history.size <= HISTORY_LIMIT) break
-      if (!keep.has(row) && cards.isBgTerminal(row.task)) this.history.delete(id)
+      if (!keep.has(row) && cards.isBgTerminal(row.task)) {
+        this.history.delete(id)
+        if (isFinished(row)) this.details.delete(row)
+      }
     }
   }
 
@@ -108,9 +132,37 @@ export class SessionBackground {
     })
   }
 
-  detail(id: string): object {
+  async showDetail(id: string, chatId: string): Promise<void> {
+    if (this.disposed) throw new Error('任务详情已过期')
     const row = this.history.get(id)
-    if (row) return cards.backgroundTaskDetailCard(row.task, Date.now())
+    const card = row ? cards.backgroundTaskDetailCard(row.task, Date.now()) : this.moreCard(id)
+    const live = row && !isFinished(row)
+    const generation = this.details
+    let failure: unknown
+    const messageId = await feishu.sendCard(chatId, card, error => { failure = error })
+    if (!messageId) throw new Error(`任务详情发送失败，${formatChatFeishuError(failure)}`)
+    if (!live || this.disposed) return
+    const view = new BackgroundDetail(chatId, messageId, row, card)
+    if (this.details !== generation) {
+      // The process exited before sendCard returned. Its original row is now
+      // frozen. Finish this message once without subscribing to the next run.
+      if (isFinished(row)) {
+        this.closingDetails.add(view)
+        try {
+          view.refresh()
+          await view.flush()
+        } finally { this.closingDetails.delete(view) }
+      }
+      return
+    }
+    let views = this.details.get(row)
+    if (!views) this.details.set(row, views = new Set())
+    views.add(view)
+    // The native task may have made progress or finished while sendCard was pending.
+    view.refresh()
+  }
+
+  private moreCard(id: string): object {
     const ids = this.more.get(id)
     if (!ids) throw new Error('任务详情已过期')
     const rows = ids.map(key => this.history.get(key)).filter((item): item is Row => !!item)
@@ -123,6 +175,10 @@ export class SessionBackground {
         ...(rows.length < ids.length ? [{ tag: 'markdown', content: `另有 ${ids.length - rows.length} 项详情已过期。` }] : []),
       ] },
     }
+  }
+
+  async flushDetails(): Promise<void> {
+    await Promise.all([...this.details.values()].flatMap(views => [...views].map(view => view.flush())))
   }
 
   /** The footer is a stable anchor even when a plan or task list arrives
@@ -199,7 +255,15 @@ export class SessionBackground {
     return true
   }
 
+  dispose(): void {
+    this.disposed = true
+    for (const view of this.closingDetails) view.stop()
+    this.reset()
+  }
+
   reset(): void {
+    for (const views of this.details.values()) for (const view of views) view.stop()
+    this.details = new Map()
     if (this.page?.retained) void cardkit.dispose(this.page.cardId)
     this.page = undefined
     this.pending = []

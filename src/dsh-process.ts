@@ -407,10 +407,15 @@ export class DshProcess extends EventEmitter implements AgentProcess {
         } else if (e.type === 'user/message' && !sub && typeof params.inputId === 'string') {
           if (this.steeringInputs.delete(params.inputId)) this.safeEmit('user_input_consumed', { inputId: params.inputId })
         } else if (e.type === 'request/header' && sub) {
-          const model = data.header?.config?.model
-          if (typeof model === 'string' && model.trim()) {
+          const config = data.header?.config
+          const model = typeof config?.model === 'string' ? config.model.trim() : ''
+          const effort = config?.reasoningEffort
+          if (model || isDshReasoningEffort(effort)) {
             this.safeEmit('bg_task_updated', {
-              task_id: params.sessionId, patch: { model: model.trim() },
+              task_id: params.sessionId, patch: {
+                ...(model ? { model } : {}),
+                ...(isDshReasoningEffort(effort) ? { effort } : {}),
+              },
             } satisfies BgTaskUpdatedEvent)
           }
         } else if (e.type === 'request/header') {

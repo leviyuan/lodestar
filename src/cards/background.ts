@@ -11,6 +11,7 @@ import type {
   BgTaskStatus,
 } from '../claude-agent-process'
 import { sliceWholeCharacters } from '../markdown-code'
+import { escapeInlineMarkdown } from './account-usage'
 import { ELEMENTS, sanitizeMarkdownForCardKit } from './elements'
 import { formatDuration } from './duration'
 import { claudeModelDisplayName } from './model-refusal'
@@ -38,9 +39,11 @@ export interface BgTaskEntry {
   title?: string
   /** 后端报告的任务模型。普通后台命令可能没有模型。 */
   model?: string
+  /** 子代理自己的推理档位，可能在模型名之后才上报。 */
+  effort?: string
   subagentType?: string
   workflowName?: string
-  /** 子 agent 任务描述(task_started.prompt)。 */
+  /** 子代理的任务正文，启动时未知的可以后补。 */
   prompt?: string
   status: BgTaskStatus
   /** 任务启动时刻(ms) —— 算运行时长的起点。 */
@@ -138,8 +141,12 @@ export function isAwaitedBgTask(t: BgTaskEntry): boolean {
 
 // ── 累积器(纯函数,不可变更新;now 默认 Date.now()) ────────────────────
 
-function taskModel(model: unknown): string | undefined {
-  return typeof model === 'string' ? model.trim().replace(/\s+/g, ' ') || undefined : undefined
+function singleLine(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') || undefined : undefined
+}
+
+function taskText(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined
 }
 
 export function applyBgTaskStarted(
@@ -184,10 +191,12 @@ export function applyBgTaskStarted(
       // started is the task's identity (including late 补名); progress never
       // touches the title, so the row keeps naming the task.
       title: e.description || t.title || t.description,
-      model: taskModel(e.model) ?? t.model,
+      model: singleLine(e.model) ?? t.model,
+      effort: singleLine(e.effort) ?? (isBgTerminal(t) ? undefined : t.effort),
       subagentType: e.subagent_type ?? t.subagentType,
       workflowName: e.workflow_name ?? t.workflowName,
-      prompt: e.prompt ?? t.prompt,
+      // 同一运行的 SDK 补报可以为空。任务 ID 复用时不能把上一轮的指令当成新任务。
+      prompt: taskText(e.prompt) ?? (isBgTerminal(t) ? undefined : t.prompt),
     })
     if (inPending && (type === 'subagent' || confirmedBackground)) return {
       active: [...store.active, ...store.pending.filter(matches).map(patchField)],
@@ -206,10 +215,11 @@ export function applyBgTaskStarted(
     type,
     description: e.description,
     title: e.description,
-    model: taskModel(e.model),
+    model: singleLine(e.model),
+    effort: singleLine(e.effort),
     subagentType: e.subagent_type,
     workflowName: e.workflow_name,
-    prompt: e.prompt,
+    prompt: taskText(e.prompt),
     status: 'running',
     startedAt: now,
     steps: [],
@@ -245,6 +255,14 @@ export function applyBgTaskProgress(store: BgStore, e: BgTaskProgressEvent): BgS
 export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgStore {
   const idxPending = store.pending.findIndex(t => t.id === e.task_id)
   const p = e.patch
+  const updatedText = (t: BgTaskEntry) => ({
+    // 标题补报时一并替换启动占位，保留已独立更新的进度。
+    description: p.description ?? (t.description === t.title ? p.title : undefined) ?? t.description,
+    title: p.title ?? t.title,
+    prompt: taskText(p.prompt) ?? t.prompt,
+    model: singleLine(p.model) ?? t.model,
+    effort: singleLine(p.effort) ?? t.effort,
+  })
   // 前台 task 被后台化(is_backgrounded:true) —— 提升到 active,带 steps。
   // 「观察池 → 入卡」的唯一路径。SDK 触发:Ctrl+B / background_tasks 控制请求 /
   // background:true 子 agent 被标记后台。
@@ -257,9 +275,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
       ...(p.daemon !== undefined ? { daemon: p.daemon } : {}),
       ...(p.waiting !== undefined ? { waiting: p.waiting || undefined } : {}),
       status: p.status ?? entry.status,
-      description: p.description ?? entry.description,
-      title: p.title ?? entry.title,
-      model: taskModel(p.model) ?? entry.model,
+      ...updatedText(entry),
       error: p.error ?? entry.error,
       endTime: p.end_time ?? entry.endTime,
     }
@@ -276,9 +292,7 @@ export function applyBgTaskUpdated(store: BgStore, e: BgTaskUpdatedEvent): BgSto
     const patchField = (t: BgTaskEntry): BgTaskEntry => ({
       ...t,
       status: p.status ?? t.status,
-      description: p.description ?? t.description,
-      title: p.title ?? t.title,
-      model: taskModel(p.model) ?? t.model,
+      ...updatedText(t),
       error: p.error ?? t.error,
       isBackgrounded: p.is_backgrounded ?? t.isBackgrounded,
       ...(p.is_backgrounded === true ? { explicitForeground: undefined } : {}),
@@ -569,6 +583,7 @@ function taskDuration(t: BgTaskEntry, now: number): string {
 
 function renderDetailBody(t: BgTaskEntry, now: number): string {
   const kind = backgroundTaskKind(t)
+  const terminal = isBgTerminal(t)
   // 类别用图标，具体任务类型（后台命令 / 监控 / 工作流）仍写中文；与类别同名时不再重复。
   const kindLabel = agentCardTaskKindLabel(kind)
   const kindName = agentCardTaskKindName(kind)
@@ -577,16 +592,19 @@ function renderDetailBody(t: BgTaskEntry, now: number): string {
     `**${kindLabel}${typeLabel !== kindName ? ` · ${typeLabel}` : ''}**`,
     ownerOf(t) !== typeLabel ? ownerOf(t) : '',
     t.model ? `模型 ${t.model}` : t.type === 'subagent' ? '模型 MISS' : '',
-    `${isBgTerminal(t) ? '用时' : '已用'} ${taskDuration(t, now)}`,
-    isBgTerminal(t) ? '' : '查看时快照',
+    t.type === 'subagent' ? `推理强度 ${t.effort || 'MISS'}` : '',
+    `${terminal ? '用时' : '已用'} ${taskDuration(t, now)}`,
   ].filter(Boolean).join(' · ')
+  // description 会随进度变化。详情优先展示实际任务正文，缺失时仍保留启动时的说明。
+  const description = taskText(t.description)
+  const title = taskText(t.title) ?? description
+  const task = taskText(t.prompt) ?? title ?? '说明 MISS'
+  const progress = description && description !== title && description !== task && description !== t.summary
+    ? description : undefined
   // 结果与失败原因按卡片 JSON 字节截断，与委派 run 共用预算：原因最多 6000 字节，结果用 20000 的其余部分。
   const error = t.error ? boundedResultBytes(t.error, TASK_ERROR_PREVIEW_BYTES) : ''
   const body = (resultBytes: number): string => {
-    const lines: string[] = [
-      metadata,
-      t.description || '说明 MISS',
-    ]
+    const lines = [metadata]
     if (t.usage) {
       const usage = [
         Number.isSafeInteger(t.usage.tool_uses) && t.usage.tool_uses >= 0 ? `工具 ${t.usage.tool_uses} 次` : '',
@@ -594,13 +612,15 @@ function renderDetailBody(t: BgTaskEntry, now: number): string {
       ].filter(Boolean)
       if (usage.length) lines.push(usage.join(' · '))
     }
-    if (error) lines.push(`⚠ ${error}`)
-    // 终态摘要(子 agent 最终答复 / Claude task summary)置顶并完整展示;
-    // 任务说明只保留短摘要,最近动作仍然跟在后面。
-    if (t.summary) lines.push('', `**${isBgTerminal(t) ? '结果' : '进度'}**`, isBgTerminal(t)
-      ? boundedResultBytes(t.summary, resultBytes)
-      : compactTaskContent(t.summary))
-    if (t.prompt) lines.push('', '**任务说明**', compactTaskContent(t.prompt))
+    lines.push('', '**任务说明**', compactTaskContent(task))
+    if (error) lines.push('', `⚠ ${error}`)
+    if (terminal) {
+      if (t.summary && t.summary !== t.error) lines.push('', '**结果**', boundedResultBytes(t.summary, resultBytes))
+    } else if (progress || t.summary) {
+      lines.push('', '**进度**')
+      if (progress) lines.push(compactTaskContent(progress))
+      if (t.summary) lines.push(compactTaskContent(t.summary))
+    }
     if (t.steps.length) {
       lines.push('', '**最近动作**')
       for (const step of t.steps.slice(-3)) lines.push(`- ${step.brief}`)
@@ -642,29 +662,45 @@ function detailButton(text: string, detailId: string): object {
   }
 }
 
-/** 两个单行纯文本组件分别省略超长内容，标题换行或截断都不会挤掉第二行。 */
+const ROW_STATUS: Record<BgTaskStatus, readonly [string, string]> = {
+  running: ['执行中', 'blue'],
+  pending: ['待执行', 'orange'],
+  paused: ['已暂停', 'orange'],
+  completed: ['已完成', 'green'],
+  failed: ['失败', 'red'],
+  killed: ['已终止', 'grey'],
+}
+
+/** Keep the task name prominent. The compact status line leaves the time
+ * visible even when a narrow client has to wrap a long model name. */
 function backgroundTaskRow(task: BgTaskEntry, detailId: string, now: number): object {
-  const model = task.model ? shortLabel(claudeModelDisplayName(task.model), 20)
+  const icon = agentCardTaskKindLabel(backgroundTaskKind(task))
+  const title = shortLabel(singleLine(task.title) ?? singleLine(task.description) ?? '说明 MISS', 60)
+  const [state, color] = task.waiting && !isBgTerminal(task)
+    ? ['等待后台', 'orange'] : ROW_STATUS[task.status] ?? ['运行中', 'blue']
+  const model = task.model ? shortLabel(claudeModelDisplayName(task.model), 18)
     : task.type === 'subagent' ? '模型 MISS' : TYPE_LABEL[task.type]
+  const settings = task.type === 'subagent' && (task.model || task.effort)
+    ? `${model}/${shortLabel(task.effort || 'MISS', 16)}` : model
+  const meta = `<font color='${color}'>● ${state}</font><font color='grey'> · ${taskDuration(task, now)} · ${escapeInlineMarkdown(settings)}</font>`
   return {
     tag: 'column_set', flex_mode: 'none', horizontal_spacing: '4px',
     columns: [
       {
-        tag: 'column', width: 'weighted', weight: 1, vertical_spacing: '0px',
+        tag: 'column', width: 'weighted', weight: 1, vertical_spacing: '2px',
         elements: [
-          { tag: 'div', text: { tag: 'plain_text', lines: 1, content: backgroundTaskSummary(task) } },
-          { tag: 'div', text: {
-            tag: 'plain_text', lines: 1, text_size: 'notation', text_color: 'grey',
-            content: `${model} · ${taskDuration(task, now)}`,
-          } },
+          { tag: 'div', text: { tag: 'plain_text', lines: 2, content: `${icon}  ${title}` } },
+          { tag: 'markdown', text_size: 'notation', content: meta },
         ],
       },
-      { tag: 'column', width: 'auto', vertical_align: 'bottom', elements: [detailButton('详情', detailId)] },
+      { tag: 'column', width: 'auto', vertical_align: 'center', elements: [
+        { ...detailButton('详情', detailId), type: 'default', size: 'small' },
+      ] },
     ],
   }
 }
 
-/** 主卡末尾只放计数与两行摘要。超出主卡容量时，保留总数和查看剩余任务的入口。 */
+/** 主卡末尾只放计数与任务摘要。超出主卡容量时，保留总数和查看剩余任务的入口。 */
 export function backgroundTasksPanel(
   items: readonly { task: BgTaskEntry, detailId: string }[],
   now: number,
@@ -678,12 +714,13 @@ export function backgroundTasksPanel(
   if (overflow && remaining > 0) elements.push(detailButton(`查看其余 ${remaining} 项`, overflow.detailId))
   return {
     tag: 'collapsible_panel', element_id: ELEMENTS.backgroundTasks, expanded: false,
-    header: { title: { tag: 'plain_text', content: title } },
-    vertical_spacing: '8px', padding: '6px', elements,
+    header: { title: { tag: 'plain_text', content: title }, background_color: 'grey-50' },
+    border: { color: 'grey-100', corner_radius: '8px' },
+    vertical_spacing: '12px', padding: '6px', elements,
   }
 }
 
-/** 点击「详情」后单独发送的静态快照，不参与主卡刷新。 */
+/** 独立详情卡，随任务状态原地更新，不改主卡。 */
 export function backgroundTaskDetailCard(task: BgTaskEntry, now: number) {
   const title = backgroundTaskSummary(task)
   return {

@@ -25,7 +25,7 @@ import { extname, isAbsolute, join } from 'node:path'
 import type { AgentModel, AgentProcess, AgentReasoningEffort, AgyReasoningEffort } from './agent-process'
 import { AnswerNotRepresentableError, isAgyReasoningEffort, NothingToCompactError, SESSION_INIT_TIMEOUT_MS } from './agent-process'
 import { scrubAgentHostEnv } from './agent-env'
-import { AGY_SAFE_ARG, AGY_WAKE_GRACE_MS, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
+import { AGY_SAFE_ARG, AGY_WAKE_GRACE_MS, agyEffortSuffix, agyFailureText, agySpawnFailureText, agyStderrTail, groupAgyModels, readAgyModels } from './agy'
 import { AgyAcpClosedError, AgyAcpConnection, AgyAcpRpcError, AgyAcpTimeoutError, type AcpId } from './agy-acp'
 import { rememberAgyTier } from './agy-usage'
 import type { CodexResultMeta, CodexUsage, TurnPlanStep } from './codex-process'
@@ -2225,13 +2225,27 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       if (tool.agent) {
         const agent = agySubagentInput(name, input, update.title)
         const requested = pickString(input ?? {}, ['Model', 'model'])?.trim()
-        // 执行中切换的选择只对下一轮生效。明确继承时使用当前回合的模型。
-        const model = requested === 'inherit' ? this.lastModel : requested
+        // The native slug includes its effort. Only split a known catalog
+        // entry. An explicit inherit refers to the currently applied model.
+        let model = requested === 'inherit' ? this.lastModel : requested
+        let effort: AgyReasoningEffort | undefined
+        if (requested === 'inherit') {
+          if (this.confirmedModel?.model === model) effort = this.confirmedModel?.effort
+        } else if (requested) {
+          const suffix = agyEffortSuffix(requested)
+          if (suffix) {
+            const base = requested.slice(0, -suffix.length - 1)
+            if (this.opts.isCatalogModel?.(base, suffix) && this.opts.resolveModelSlug(base, suffix) === requested) {
+              model = base
+              effort = suffix
+            }
+          }
+        }
         this.safeEmit('tool_use', { id, name: 'Agent', input: agent, parentToolUseId: null })
         // 纯唤醒（没有 prompt）里启动的记下唤醒序号：ACP 不会让哪个 prompt 等它结束（见 finishTurn）。
         this.subagents.set(id, { settled: false, wakeSeq: turn.autonomous && !turn.prompts.length ? turn.seq : null })
         this.safeEmit('bg_task_started', { task_id: id, tool_use_id: id, task_type: 'agent', description: agent.description,
-          ...(model ? { model } : {}),
+          ...(model ? { model } : {}), ...(effort ? { effort } : {}),
           ...(agent.prompt ? { prompt: agent.prompt } : {}), ...(agent.subagent_type ? { subagent_type: agent.subagent_type } : {}) })
       } else {
         const normalized = normalizeAgyTool(name, input)

@@ -212,6 +212,8 @@ export function isCodexReasoningEffort(value: unknown): value is CodexReasoningE
   return typeof value === 'string' && CODEX_REASONING_EFFORTS.includes(value as CodexReasoningEffort)
 }
 
+type CollabSetting = { value: string; source: 'requested' | 'created' | 'current' }
+
 export interface CanUseToolRequest {
   request_id: string
   tool_name: string
@@ -435,8 +437,12 @@ export class CodexProcess extends EventEmitter {
   // agentThreadId → 任务自述(spawn/followup 的 prompt 首行)。行标题优先用它,
   // agentPath 只是代号;两者都在时不能让代号盖掉任务说明。
   private collabAgentTitles = new Map<string, string>()
-  // 子线程设置与 spawn 信息可先于 subAgentActivity 到达。只记模型，不凭它创建任务。
-  private collabAgentModels?: Map<string, string>
+  // 子线程设置与 spawn 信息可先于 subAgentActivity 到达。不凭这些信息创建任务。
+  private collabAgentSettings?: Map<string, { model?: CollabSetting; effort?: CollabSetting }>
+  // Code Mode only reports a path on subAgentActivity. Join its id with the
+  // parent's call in the same turn. Never retain the full raw event.
+  private collabCalls?: Map<string, string>
+  private collabFollowups?: Map<string, string>
   // agentThreadId → 已 emit 的终态,防同一 agent 的多次 wait item 重复结算。
   private collabAgentSettled = new Set<string>()
   // agentThreadId → 是否见过 active(thread/status/changed)。子线程首个 idle 是
@@ -713,6 +719,11 @@ export class CodexProcess extends EventEmitter {
   }
 
   private handleNotification(method: string, params: any): void {
+    if (method === 'rawResponse/completed') return
+    if (method === 'rawResponseItem/completed' && params?.item?.type === 'function_call') {
+      this.rememberCollabCall(params)
+      return
+    }
     // ── 子 agent 线程分流(入口级)────────────────────────────────────
     // app-server 的 v2 通知(thread/turn/item 级)全部附带发出线程的 threadId。
     // 子 agent 的 turn/completed、agentMessage/delta、tokenUsage、turn/diff
@@ -721,8 +732,9 @@ export class CodexProcess extends EventEmitter {
     // 每个子线程 idle 后紧跟一条 SDK result)。子线程通知只允许驱动后台任务。
     if (this.isSubagentThread(params)) {
       if (method === 'thread/status/changed') this.handleThreadStatusChanged(params)
-      else if (method === 'thread/settings/updated') this.observeCollabModel(params.threadId, params.threadSettings?.model)
-      else if (method === 'model/rerouted') this.observeCollabModel(params.threadId, params.toModel)
+      else if (method === 'thread/settings/updated') this.observeCollabSettings(params.threadId,
+        params.threadSettings?.model, params.threadSettings?.effort, 'current')
+      else if (method === 'model/rerouted') this.observeCollabSettings(params.threadId, params.toModel, undefined, 'current')
       else if (method === 'item/started') this.handleSubagentItemStarted(params)
       else if (method === 'item/completed') this.handleSubagentItemCompleted(params)
       // 其余(delta/turn/usage/diff/plan):子 agent 过程噪音,吞掉。
@@ -735,11 +747,15 @@ export class CodexProcess extends EventEmitter {
       return
     }
     switch (method) {
+      case 'rawResponseItem/completed':
+        // Keep native compaction handling above. Other raw payloads, including
+        // instructions and tool output, must never reach consumers or logs.
+        return
       case 'thread/started': {
         const thread = params.thread
         // 此通知的 id 嵌在 thread 内，入口的 threadId 分流看不到它。
         if (thread?.parentThreadId && this.sessionId && thread.id !== this.sessionId) {
-          this.observeCollabModel(thread.id, thread.model)
+          this.observeCollabSettings(thread.id, thread.model, thread.reasoningEffort, 'created')
           return
         }
         if (thread?.id) this.sessionId = thread.id
@@ -996,7 +1012,7 @@ export class CodexProcess extends EventEmitter {
       return
     }
     // 多 agent 编排 item 不走通用 tool_use 映射,先喂给 collab 状态机。
-    if (this.feedCollabItem(item, 'started')) return
+    if (this.feedCollabItem(params, 'started')) return
     const mapped = mapStartedItem(item, this.opts.workDir)
     if (!mapped) {
       if (!['reasoning', 'agentMessage'].includes(item.type)) logUnhandledAppServerEvent('ITEM_STARTED_UNMAPPED')
@@ -1010,7 +1026,7 @@ export class CodexProcess extends EventEmitter {
   private handleSubagentItemStarted(params: any): void {
     const item = params?.item
     if (!item?.id) return
-    if (this.feedCollabItem(item, 'started')) return
+    if (this.feedCollabItem(params, 'started')) return
     this.emitSubagentStep(item, 'started', params)
   }
 
@@ -1021,14 +1037,25 @@ export class CodexProcess extends EventEmitter {
     const item = params?.item
     if (!item?.id) return
     if (item.type === 'agentMessage') {
-      const text = typeof item.text === 'string' ? item.text : ''
+      let text = typeof item.text === 'string' ? item.text : ''
       if (text) {
         const threadId = typeof params?.threadId === 'string' ? params.threadId : ''
+        if (!this.collabAgentNames.has(threadId) || this.collabAgentSettled.has(threadId)) return
+        // Resumed/forked threads and encrypted assignments may expose no
+        // prompt. Accept only the child's explicit opening task declaration.
+        if (item.phase === 'commentary' && !this.collabAgentSummaries.has(threadId)) {
+          const declared = /^\s*任务[：:][ \t]*([^\r\n]+)/.exec(text)
+          if (declared?.[1].trim()) {
+            if (!this.collabAgentTitles.has(threadId)) this.patchCollabAssignment(threadId, declared[1].trim())
+            text = text.slice(declared[0].length).trimStart()
+          }
+        }
         this.collabAgentSummaries.set(threadId, text)
+        if (text) this.emit('bg_task_progress', { task_id: threadId, summary: text })
       }
       return
     }
-    if (this.feedCollabItem(item, 'completed')) return
+    if (this.feedCollabItem(params, 'completed')) return
     this.emitSubagentStep(item, 'completed', params)
   }
 
@@ -1048,7 +1075,7 @@ export class CodexProcess extends EventEmitter {
       this.emit('sleep_ended', { id: item.id })
       return
     }
-    if (this.feedCollabItem(item, 'completed')) return
+    if (this.feedCollabItem(params, 'completed')) return
     const mapped = mapCompletedItem(item, this.opts.workDir, this.sessionId ?? undefined)
     if (!mapped) {
       if (item.type !== 'reasoning') logUnhandledAppServerEvent('ITEM_COMPLETED_UNMAPPED')
@@ -1083,25 +1110,71 @@ export class CodexProcess extends EventEmitter {
     return !!this.sessionId && !!threadId && threadId !== this.sessionId
   }
 
-  /** spawnAgent 的 model 只是请求值，不能覆盖子线程已经回报的实际设置或改派。 */
-  private observeCollabModel(threadId: string, raw: unknown, requested = false): void {
-    if (typeof threadId !== 'string' || !threadId || typeof raw !== 'string' || !raw.trim()) return
-    const models = this.collabAgentModels ??= new Map()
-    const model = raw.trim()
-    if (models.get(threadId) === model || requested && models.has(threadId)) return
-    models.set(threadId, model)
-    if (models.size > 5000) models.delete(models.keys().next().value!)
+  /** Resolve fields independently: a reroute reports the model alone and must
+   * not block a late creation effort. Never infer settings from the parent. */
+  private observeCollabSettings(threadId: string, model: unknown, effort: unknown, source: CollabSetting['source']): void {
+    if (typeof threadId !== 'string' || !threadId) return
+    const settings = this.collabAgentSettings ??= new Map()
+    const current = settings.get(threadId) ?? {}
+    const patch: BgTaskUpdatedEvent['patch'] = {}
+    for (const field of ['model', 'effort'] as const) {
+      const raw = field === 'model' ? model : effort
+      if (typeof raw !== 'string' || !raw.trim()) continue
+      const previous = current[field]
+      if (previous && (source === 'requested' || source === 'created' && previous.source === 'current')) continue
+      const value = raw.trim()
+      current[field] = { value, source }
+      if (previous?.value !== value) patch[field] = value
+    }
+    if (!patch.model && !patch.effort) return
+    settings.set(threadId, current)
+    if (settings.size > 5000) settings.delete(settings.keys().next().value!)
     if (this.collabAgentNames?.has(threadId)) {
-      this.emit('bg_task_updated', { task_id: threadId, patch: { model } } satisfies BgTaskUpdatedEvent)
+      this.emit('bg_task_updated', { task_id: threadId, patch } satisfies BgTaskUpdatedEvent)
     }
   }
 
+  private rememberCollabCall({ threadId, turnId, item }: any): void {
+    if (!this.sessionId || (threadId !== this.sessionId && !this.collabAgentNames?.has(threadId))
+      || typeof turnId !== 'string' || !turnId || typeof item.call_id !== 'string' || !item.call_id
+      || item.namespace !== 'collaboration' || !['spawn_agent', 'followup_task'].includes(item.name)
+      || typeof item.arguments !== 'string') return
+    let prompt: unknown
+    try { prompt = JSON.parse(item.arguments)?.message }
+    catch { logDiagnostic('codex-process: invalid subagent assignment'); return }
+    if (typeof prompt !== 'string' || !collabTaskTitle(prompt)) return
+    const calls = this.collabCalls ??= new Map()
+    const kind = item.name === 'spawn_agent' ? 'started' : 'interacted'
+    calls.set(JSON.stringify([threadId, turnId, item.call_id, kind]), prompt.slice(0, 32_768))
+    if (calls.size > 128) calls.delete(calls.keys().next().value!)
+  }
+
+  private patchCollabAssignment(threadId: string, prompt: string): void {
+    const title = collabTaskTitle(prompt)
+    if (!title) return
+    this.collabAgentTitles.set(threadId, title)
+    this.emit('bg_task_updated', { task_id: threadId, patch: { title, prompt } } satisfies BgTaskUpdatedEvent)
+  }
+
   private startCollabAgent(threadId: string, description: string, prompt?: string): void {
-    const model = this.collabAgentModels?.get(threadId)
+    const settings = this.collabAgentSettings?.get(threadId)
     this.emit('bg_task_started', {
       task_id: threadId, task_type: 'local_agent', description,
-      ...(prompt ? { prompt } : {}), ...(model ? { model } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(settings?.model ? { model: settings.model.value } : {}),
+      ...(settings?.effort ? { effort: settings.effort.value } : {}),
     } satisfies BgTaskStartedEvent)
+  }
+
+  private restartCollabAgent(threadId: string, prompt = this.collabFollowups?.get(threadId)): void {
+    this.collabFollowups?.delete(threadId)
+    this.collabAgentSettled.delete(threadId)
+    this.collabAgentSummaries.delete(threadId)
+    this.collabAgentTitles.delete(threadId)
+    const title = collabTaskTitle(prompt)
+    if (title) this.collabAgentTitles.set(threadId, title)
+    this.startCollabAgent(threadId, title ?? this.collabAgentNames.get(threadId) ?? diagnosticIdLabel(threadId), prompt)
+    this.emit('bg_task_updated', { task_id: threadId, patch: { is_backgrounded: true } } satisfies BgTaskUpdatedEvent)
   }
 
   /** thread/status/changed → 子 agent 生命周期。这是 exec-cell 编排(gpt-5.6-sol
@@ -1122,12 +1195,7 @@ export class CodexProcess extends EventEmitter {
       // 在重新 active 时作废 —— 复用 translateAgentState 的翻活路径不合适
       // (它面向 agentsStates 形状),这里直接清标记 + running patch。
       if (this.collabAgentSettled.has(threadId)) {
-        this.collabAgentSettled.delete(threadId)
-        this.startCollabAgent(threadId, this.collabAgentNames.get(threadId) ?? diagnosticIdLabel(threadId))
-        this.emit('bg_task_updated', {
-          task_id: threadId,
-          patch: { is_backgrounded: true },
-        } satisfies BgTaskUpdatedEvent)
+        this.restartCollabAgent(threadId)
       }
       this.emit('bg_task_updated', {
         task_id: threadId,
@@ -1145,7 +1213,7 @@ export class CodexProcess extends EventEmitter {
       this.emit('bg_task_settled', {
         task_id: threadId,
         status: status === 'systemError' ? 'failed' : 'completed',
-        summary: this.collabAgentSummaries.get(threadId) ?? undefined,
+        summary: this.collabAgentSummaries.get(threadId) || undefined,
       } satisfies BgTaskSettledEvent)
     }
   }
@@ -1170,15 +1238,32 @@ export class CodexProcess extends EventEmitter {
     })
   }
 
-  private feedCollabItem(item: any, phase: 'started' | 'completed'): boolean {
+  private feedCollabItem(params: any, phase: 'started' | 'completed'): boolean {
+    const item = params.item
     if (item.type === 'subAgentActivity') {
       const threadId = typeof item.agentThreadId === 'string' ? item.agentThreadId : ''
       if (!threadId) return true // 吞掉,不进通用映射也不进 UNHANDLED 噪音
+      if (item.kind === 'started') this.observeCollabSettings(threadId, item.model, item.reasoningEffort, 'created')
+      const key = JSON.stringify([params.threadId, params.turnId, item.id, item.kind])
+      const prompt = this.collabCalls?.get(key)
+      if (prompt) {
+        this.collabCalls!.delete(key)
+        if (item.kind === 'interacted' && this.collabAgentSettled.has(threadId)) {
+          // The old row is a snapshot of the previous run until active arrives.
+          const pending = this.collabFollowups ??= new Map()
+          pending.set(threadId, prompt)
+          if (pending.size > 128) pending.delete(pending.keys().next().value!)
+        } else if (this.collabAgentNames.has(threadId)) {
+          this.patchCollabAssignment(threadId, prompt)
+        }
+      }
       if (item.kind === 'started' && !this.collabAgentNames.has(threadId)) {
         const name = collabAgentDisplayName(item.agentPath, threadId)
         this.collabAgentNames.set(threadId, name)
+        const title = collabTaskTitle(prompt)
+        if (title) this.collabAgentTitles.set(threadId, title)
         // The row must name the task; agentPath is only a codename.
-        this.startCollabAgent(threadId, this.collabAgentTitles.get(threadId) ?? name)
+        this.startCollabAgent(threadId, this.collabAgentTitles.get(threadId) ?? name, prompt)
         // Codex ultra 编排的子 agent 生而并行(主 agent spawn 后自己继续跑),
         // 直接后台化入卡 —— 不等主线程推进信号。
         this.emit('bg_task_updated', {
@@ -1208,11 +1293,11 @@ export class CodexProcess extends EventEmitter {
     if (item.type === 'collabAgentToolCall') {
       const states = item.agentsStates
       if (item.tool === 'spawnAgent') {
-        for (const id of collabReceiverThreadIds(item)) this.observeCollabModel(id, item.model, true)
+        for (const id of collabReceiverThreadIds(item)) this.observeCollabSettings(id, item.model, item.reasoningEffort, 'requested')
       }
       if (states && typeof states === 'object') {
         for (const [threadId, state] of Object.entries(states)) {
-          if (item.tool === 'spawnAgent') this.observeCollabModel(threadId, item.model, true)
+          if (item.tool === 'spawnAgent') this.observeCollabSettings(threadId, item.model, item.reasoningEffort, 'requested')
           this.translateAgentState(threadId, state as any, item)
         }
       }
@@ -1297,21 +1382,14 @@ export class CodexProcess extends EventEmitter {
         }
         return
       }
-      this.collabAgentSettled.delete(threadId)
-      const name = this.collabAgentTitles.get(threadId)
-        ?? this.collabAgentNames.get(threadId) ?? collabAgentDisplayName(null, threadId)
-      this.startCollabAgent(threadId, name)
-      this.emit('bg_task_updated', {
-        task_id: threadId,
-        patch: { is_backgrounded: true },
-      } satisfies BgTaskUpdatedEvent)
+      this.restartCollabAgent(threadId, promptTitle ? item.prompt : undefined)
     }
     if (!this.collabAgentNames.has(threadId)) {
       // 先于 subAgentActivity 到达(spawn 的 inProgress item 先落)。v2 wire 不带
       // receiverAgents,这里没有 agentPath —— 先用 prompt 首行当任务标题(有就
       // 用它,没有才用中性占位名),subAgentActivity 到达时仍以任务标题优先。
       const name = promptTitle ?? '子 agent'
-      this.collabAgentNames.set(threadId, name)
+      this.collabAgentNames.set(threadId, '子 agent')
       this.startCollabAgent(threadId, name, collabPromptText(item.prompt))
       const promoted: BgTaskUpdatedEvent = {
         task_id: threadId,
@@ -1713,7 +1791,9 @@ export class CodexProcess extends EventEmitter {
       method = 'thread/start'
       res = await this.request(method, {
         ...params,
-        experimentalRawEvents: false,
+        // Code Mode subAgentActivity has the resolved model but no assignment.
+        // The paired collaboration function call provides its original text.
+        experimentalRawEvents: true,
         persistExtendedHistory: false,
       }, SESSION_INIT_TIMEOUT_MS)
     }
@@ -2659,7 +2739,7 @@ function collabAgentDisplayName(agentPath: unknown, threadId: string): string {
  *  任务名,交给 agentPath/占位名兜底。 */
 function collabTaskTitle(prompt: unknown): string | undefined {
   if (typeof prompt !== 'string' || !prompt.trim()) return undefined
-  if (prompt.startsWith('gAAAA') && !/[一-鿿]/.test(prompt)) return undefined
+  if (prompt.trimStart().startsWith('gAAAA')) return undefined
   const line = prompt.split(/\r?\n/).map(part => part.trim()).find(Boolean)
   if (!line) return undefined
   return line.length <= 60 ? line : `${line.slice(0, 59)}…`
@@ -2669,7 +2749,7 @@ function collabTaskTitle(prompt: unknown): string | undefined {
  *  (gAAAAAB…,2000 字乱码会糊满面板),归一成占位说明。 */
 function collabPromptText(prompt: unknown): string | undefined {
   if (typeof prompt !== 'string' || !prompt) return undefined
-  if (prompt.startsWith('gAAAA') && !/[一-鿿]/.test(prompt)) return '(继承主线程历史的密文任务书)'
+  if (prompt.trimStart().startsWith('gAAAA')) return '(继承主线程历史的密文任务书)'
   return prompt
 }
 

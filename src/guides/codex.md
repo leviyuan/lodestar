@@ -4,6 +4,8 @@
 
 - Codex 上游换了模型来回答（`model/rerouted`）时，footer 写实际回答的模型，并另发一次提醒卡，不能只写日志。
 - Codex 通过 app-server JSON-RPC 管理 thread、turn、权限、提问、plan/goal、usage、compaction 和 collab 子 Agent。未知或畸形协议仅记录固定类别摘要并合并重复；已知未消费事件静默，不记录 payload、命令输出、diff、字段路径或关联 ID。
+- 原生子代理创建时读取 `subAgentActivity.model` 和 `reasoningEffort`。模型和推理强度分别更新，优先采用子线程当前设置或改派结果，其次是创建时的实际值，最后才是派发时的请求值。仅有模型改派时不覆盖档位，空值不覆盖已有值。新建线程的 `thread/start` 打开 `experimentalRawEvents`，仅将 `collaboration.spawn_agent` 和 `followup_task` 的明文任务按父线程、回合、调用 ID 与活动类型关联。原始消息不转发、不写日志，压缩通知沿用原有处理。
+- 续接和分叉可能拿不到上述调用参数。没有原生任务正文时，只认子线程第一条 `commentary` 首行的「任务：…」补报。进度和最终回复单独处理，同一子线程重新启动时清掉上一次的说明和结果。密文、普通工具输出和主线程输入都不作为任务正文。
 - Codex 任务计划工具沿用原生默认配置，不在新建、恢复或 fork 的启动参数中覆盖 `tools.update_plan.enabled`；仅 Claude SDK 显式启用任务清单工具。
 - Codex 启动会话时的握手、`thread/start`、`thread/resume`、`thread/fork` 和落盘确认的 `thread/read` 都使用 10 分钟请求时限，主会话初始化总共最多等 10 分钟。独立的目录、额度等控制请求仍用原时限。daemon 恢复使用 `restoreAfterDaemonRestart` 保留失败意图，成功恢复或用户明确启动/停止后才解除；不得让排队消息在恢复失败后清空原会话。
 - Codex 的 `Selected model is at capacity` 按用户要求持续退避重试（5s 起、60s 封顶），保留当前任务和模型，直到成功或用户停止。响应流断开、建连失败、原生重试耗尽（`responseStreamDisconnected`、`httpConnectionFailed`、`responseStreamConnectionFailed`、`responseTooManyFailedAttempts`，HTTP 状态缺省/null 或 408/500/502/503/504）、`serverOverloaded` 和明确的请求/路由查询超时，每个任务共用最多 10 次自动重试，间隔 5s/10s/20s/40s，之后每次 60s，预算不因错误类型交替或穿插容量错误而重置；耗尽保留原始错误。`other`/无类型只匹配已确认的原生断流、建连、超时及临时 HTTP 错误文案，远程压缩前缀沿用同一分类；`workspace routing discovery failed` 必须在同一回合先有原生重试事件明确报告路由查询超时，不能借用其他回合或子线程的原因。等待状态按满载/连接中断/压缩连接中断/服务暂时异常显示。仅在 `turn/completed` 确认失败或 `turn/start` 明确拒绝后重试，已接受的输入通过原 thread 续跑，不重放原任务；控制请求超时等结果未知、明确鉴权/额度/参数错误、活动回合不可追加、未知类型及无临时故障依据的内部错误仍正常结算。

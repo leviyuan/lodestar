@@ -64,7 +64,7 @@ import { createAgentProcess } from './agent-launch'
 import { agentApiUrl } from './agent-runtime'
 import { createAgentCards } from './agent-cards-runtime'
 import type { AgentCards } from './agent-cards'
-import { SessionBackground } from './session-background'
+import { SessionBackground, type TaskReport } from './session-background'
 import { getTokenSource, getTokenSourceForAccount, listEnabledTokenSourcesByAgent, tokenSourceProcessRevision, tokenSourceRuntimeModel, type TokenSource } from './token-source'
 import { boundCodexAccount, codexAccountInUse, codexAccounts, codexLoginExpired, DEFAULT_CODEX_ACCOUNT, isCodexLoginPending, processCodexAccount } from './codex-accounts'
 import { automaticCodexAccountId, hasOtherCodexAccount, requireUsableCodexAccount } from './codex-account-scheduler'
@@ -3296,7 +3296,7 @@ export class Session {
   dispose(): void {
     this.modelPanelRefreshEpoch++
     this.stopBackgroundRefresh()
-    this.backgroundPanel.reset()
+    this.backgroundPanel.dispose()
     Session.all.delete(this)
   }
 
@@ -4335,9 +4335,9 @@ export class Session {
     return this.nativeAgentTools.size > 0
   }
 
-  private onBackgroundTaskChanged(interimId?: string): void {
+  private onBackgroundTaskChanged(report?: TaskReport): void {
     // 详情始终从最新事件取。最近动作、进度等不影响摘要，无需重画折叠面板。
-    if (this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn, interimId)) this.paintBackground()
+    if (this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn, report)) this.paintBackground()
   }
 
   private stopBackgroundRefresh(): void {
@@ -4359,13 +4359,9 @@ export class Session {
     }).catch(error => this.reportBackgroundWriteFailure(error))
   }
 
-  /** Only a button owned by this session can select the snapshot to send. */
-  async showBackgroundTaskDetail(detailId: string): Promise<void> {
-    const card = this.backgroundPanel.detail(detailId)
-    let failure: unknown
-    if (!await feishu.sendCard(this.chatId, card, error => { failure = error })) {
-      throw new Error(`任务详情发送失败，${formatChatFeishuError(failure)}`)
-    }
+  /** Only a button owned by this session can select a task. */
+  showBackgroundTaskDetail(detailId: string): Promise<void> {
+    return this.backgroundPanel.showDetail(detailId, this.chatId)
   }
 
   hasActiveBackgroundWork(): boolean {
@@ -4472,10 +4468,13 @@ export class Session {
     }
     // 旧写入完成时按当时的状态决定是否释放卡片。等它结束再把剩余任务标为已终止，
     // 避免它在最后一次面板更新前误以为所有任务都已经收尾。
-    this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn)
-    if (!chatGone) await this.refreshBackgroundCardFull()
+    if (!chatGone) {
+      this.backgroundPanel.observe(this.backgroundTasks, this.currentTurn)
+      await Promise.all([this.refreshBackgroundCardFull(), this.backgroundPanel.flushDetails()])
+    }
     this.stopBackgroundRefresh()
-    this.backgroundPanel.reset()
+    if (chatGone) this.backgroundPanel.dispose()
+    else this.backgroundPanel.reset()
     this.backgroundTasks = []
     this.nativeAgentTools.clear()
     this.monitorToolUseIds.clear()
@@ -5018,21 +5017,31 @@ export class Session {
         this.onMainThreadAdvance()
         // A native start can already have bound this tool. Never replace an
         // SDK task id (or resurrect a completed run) with a placeholder.
-        const confirmed = p.provider === 'claude'
-          && this.backgroundTasks.some(task => task.toolUseId === id && task.id !== id)
-        this.nativeAgentTools.set(id, { confirmed, input })
+        const bound = p.provider === 'claude'
+          ? this.backgroundTasks.find(task => task.toolUseId === id && task.id !== id) : undefined
+        this.nativeAgentTools.set(id, { confirmed: !!bound, input })
         // Codex exposes each child separately through collab lifecycle events.
         // Claude's native tool is itself the initial task until task_started
         // supplies its SDK id. Both paths keep launch details off the main card.
-        if (p.provider === 'claude' && !confirmed) {
+        if (p.provider !== 'claude') return
+        const model = input?.model === 'inherit' || input?.subagent_type === 'fork'
+          ? this.currentTurn?.model ?? p.lastModel ?? undefined
+          : typeof input?.model === 'string' ? input.model : undefined
+        if (bound) {
+          const prompt = typeof input?.prompt === 'string' ? input.prompt.trim() : ''
+          if ((!bound.prompt && prompt) || (!bound.model && model)) {
+            this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), {
+              task_id: bound.id, patch: { prompt: bound.prompt || prompt, model: bound.model || model },
+            }))
+            this.onBackgroundTaskChanged()
+          }
+        } else {
           this.lastMainTaskToolUseId = id
           this.applyBgStore(cards.applyBgTaskStarted(this.bgStore(), {
             task_id: id, tool_use_id: id, task_type: 'subagent',
             description: shownInput?.description || shownInput?.name || '子 Agent',
             prompt: shownInput?.prompt, subagent_type: input?.subagent_type,
-            model: input?.model === 'inherit' || input?.subagent_type === 'fork'
-              ? this.currentTurn?.model ?? p.lastModel ?? undefined
-              : typeof input?.model === 'string' ? input.model : undefined,
+            model,
             ...(input?.run_in_background === true ? { is_backgrounded: true } : {}),
           }))
           this.onBackgroundTaskChanged()
@@ -5246,7 +5255,8 @@ export class Session {
     })
     on('bg_task_updated', (e: BgTaskUpdatedEvent) => {
       this.applyBgStore(cards.applyBgTaskUpdated(this.bgStore(), { ...e, patch: { ...e.patch } }))
-      this.onBackgroundTaskChanged(p.provider === 'claude' && e.patch.status === 'completed' ? e.task_id : undefined)
+      this.onBackgroundTaskChanged(p.provider === 'claude' && e.patch.status === 'completed'
+        ? { id: e.task_id, interim: true } : undefined)
     })
     on('bg_task_settled', (e: BgTaskSettledEvent) => {
       const wasPendingForeground = this.pendingBgTasks.some(t => t.id === e.task_id)
@@ -5280,7 +5290,7 @@ export class Session {
       ) {
         this.bgResumePending = true
       }
-      this.onBackgroundTaskChanged()
+      this.onBackgroundTaskChanged({ id: e.task_id, interim: false })
     })
     on('bg_tasks_level', ({ activeTaskIds }) => {
       if (p.provider !== 'claude') return

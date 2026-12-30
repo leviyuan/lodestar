@@ -854,7 +854,7 @@ describe('AgyProcess turns', () => {
     expect(named(events, 'tool_use')[0]).toEqual({ id: 'call_a', name: 'Agent',
       input: { description: '命令执行者', prompt: '运行 echo sub-ok 并报告输出', subagent_type: 'self' }, parentToolUseId: null })
     expect(named(events, 'bg_task_started')[0]).toEqual({ task_id: 'call_a', tool_use_id: 'call_a', task_type: 'agent',
-      description: '命令执行者', prompt: '运行 echo sub-ok 并报告输出', subagent_type: 'self', model: 'gemini-4-neon' })
+      description: '命令执行者', prompt: '运行 echo sub-ok 并报告输出', subagent_type: 'self', model: 'gemini-4-neon', effort: 'xhigh' })
     expect(named(events, 'bg_task_settled')).toEqual([{ task_id: 'call_a', tool_use_id: 'call_a', status: 'completed', summary: '' }])
     expect(order(events, ([name]) => name === 'bg_task_settled')).toBeLessThan(order(events, ([name]) => name === 'result'))
 
@@ -862,9 +862,24 @@ describe('AgyProcess turns', () => {
     await waitFor(() => named(events, 'bg_task_started').length === 2)
     expect(named(events, 'bg_task_started')[1]).toMatchObject({ task_id: 'call_b', description: '浏览器子 Agent', prompt: '打开网页' })
     expect(named(events, 'bg_task_started')[1].model).toBeUndefined()
+    expect(named(events, 'bg_task_started')[1].effort).toBeUndefined()
     proc.sendInterrupt()
     await waitFor(() => named(events, 'result').length === 2)
     expect(named(events, 'bg_task_settled')[1]).toEqual({ task_id: 'call_b', tool_use_id: 'call_b', status: 'stopped', summary: '' })
+  })
+
+  test('a subagent model slug supplies its own effort only when confirmed by the catalog', async () => {
+    const { proc, events } = launch({ prompts: [{ events: [
+      tool('known', 'invoke_subagent', { Model: 'gemini-4-neon-low', Prompt: '检查输入' }),
+      tool('unknown', 'invoke_subagent', { Model: 'custom-low', Prompt: '检查输出' }),
+    ] }] }, { isCatalogModel: model => model === 'gemini-4-neon' })
+    proc.sendInitialize()
+    proc.sendUserText('交叉检查')
+    await waitFor(() => named(events, 'result').length === 1)
+    const [known, unknown] = named(events, 'bg_task_started')
+    expect(known).toMatchObject({ model: 'gemini-4-neon', effort: 'low' })
+    expect(unknown.model).toBe('custom-low')
+    expect(unknown.effort).toBeUndefined()
   })
 })
 
