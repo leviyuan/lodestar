@@ -588,8 +588,7 @@ function firstString(...values: unknown[]): string | undefined {
 // ── 后台任务 / 子 agent 生命周期事件 payload ─────────────────────────
 // 对应 SDK 的 task_started / task_progress / task_updated / task_notification
 // 四个 system subtype(见 handleSystemMessage 的 case 分支)。session 据此维护
-// backgroundTasks 状态并驱动后台游标卡。之前这四个 subtype 全落 default 静默丢,
-// 子 agent 启动后全程黑盒直到 tool_result 回来。
+// backgroundTasks 状态并驱动主卡上的后台任务列表。
 
 export type BgTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'killed' | 'paused'
 
@@ -605,6 +604,8 @@ export interface BgTaskStartedEvent {
   task_type?: string
   description: string
   subagent_type?: string
+  /** 子 Agent 使用的模型。启动时未知，可在子线程首次回复时补齐。 */
+  model?: string
   workflow_name?: string
   prompt?: string
   is_backgrounded?: boolean
@@ -629,6 +630,7 @@ export interface BgTaskUpdatedEvent {
     /** Durable task title learned after the row started (e.g. DSH's
      * `subagent/descriptor` label); only ever fills/replaces the header. */
     title?: string
+    model?: string
     end_time?: number
     total_paused_ms?: number
     error?: string
@@ -730,7 +732,7 @@ export class ClaudeAgentProcess extends EventEmitter {
   private ignoredTaskIds = new Set<string>()
   /** SendMessage resumes reuse task_id. The SDK orders run_id strings within
    * one task, so a late update from a prior run cannot close the new run. */
-  private readonly latestTaskRuns = new Map<string, { runId?: string; toolId?: string; previousToolId?: string }>()
+  private readonly latestTaskRuns = new Map<string, { runId?: string; toolId?: string; previousToolId?: string; model?: string }>()
   /** Set when the SDK takes an input from the local queue; reset at each result. */
   private nativeInputTaken = false
   private pendingServerToolInputs: PendingServerToolInput[] = []
@@ -1575,8 +1577,7 @@ export class ClaudeAgentProcess extends EventEmitter {
         if (typeof raw.content === 'string') this.safeEmit('local_command_output', { text: raw.content })
         return
       // ── 后台任务 / 子 agent 生命周期(SDK 的 task_* 消息族,统一 type:'system')
-      // 全部 emit 出去给 session 维护 backgroundTasks 状态 + 驱动后台游标卡。
-      // 之前落 default 静默丢,子 agent 启动后全程黑盒直到 tool_result 回来。
+      // 交给 Session 维护主卡的后台任务列表。
       case 'task_started': {
         const taskId = String(raw.task_id ?? '')
         if (isIgnoredSdkTask(raw)) {
@@ -1696,6 +1697,24 @@ export class ClaudeAgentProcess extends EventEmitter {
     this.safeEmit('model_refusal', notice)
   }
 
+  /** SDK assistant.agent_id 就是 task_id。老版本只给 parent_tool_use_id，
+   * 用本轮的工具关联找回任务，分块回复只在实际模型变更时刷新一次。 */
+  private observeSubagentModel(agentId: string | undefined, parent: string | null, model: string): void {
+    if (!agentId && parent) {
+      for (const [id, run] of this.latestTaskRuns) {
+        if (run.toolId === parent) { agentId = id; break }
+      }
+    }
+    const taskId = agentId || parent
+    if (!taskId || this.ignoredTaskIds.has(taskId)) return
+    const run = this.latestTaskRuns.get(taskId)
+    if (run) {
+      if (run.model === model || parent && run.previousToolId === parent) return
+      run.model = model
+    }
+    this.safeEmit('bg_task_updated', { task_id: taskId, patch: { model } } satisfies BgTaskUpdatedEvent)
+  }
+
   private handleAssistantMessage(raw: any): void {
     this.confirmSteeringInputs(raw)
     if (!raw.parent_tool_use_id) this.lastThinkingTokens = null
@@ -1709,11 +1728,16 @@ export class ClaudeAgentProcess extends EventEmitter {
     if (!parentToolUseId && typeof raw.uuid === 'string') this.lastAssistantUuid = raw.uuid
     // footer/hi 显示主 Agent 实际在用的模型：子 Agent 的回复可能来自别的模型，
     // 本地命令输出等占位消息的 model 是 `<synthetic>`，都不能顶掉它。
-    if (!parentToolUseId && typeof message?.model === 'string' && message.model && message.model !== '<synthetic>') {
-      this.lastModel = claudeModelKey(message.model)
-      // 原生自己回到了原模型（主线程回复又来自它），降级状态随之结束。
-      const original = this.refusalFallback?.originalModel
-      if (original && sameClaudeModel(message.model, original)) this.refusalFallback = null
+    const agentId = typeof raw.agent_id === 'string' ? raw.agent_id : undefined
+    const model = typeof message?.model === 'string' ? message.model.trim() : ''
+    if (model && model !== '<synthetic>') {
+      if (parentToolUseId || agentId) this.observeSubagentModel(agentId, parentToolUseId, model)
+      else {
+        this.lastModel = claudeModelKey(model)
+        // 原生自己回到了原模型（主线程回复又来自它），降级状态随之结束。
+        const original = this.refusalFallback?.originalModel
+        if (original && sameClaudeModel(model, original)) this.refusalFallback = null
+      }
     }
     const content = Array.isArray(message?.content) ? message.content : []
     if (!parentToolUseId && typeof raw.local_command_source === 'string') {

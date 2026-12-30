@@ -496,6 +496,28 @@ describe('CardActionAdmission integration', () => {
     expect(h.admission.accept(event)).toEqual({ state: 'completed' })
   })
 
+  test('task details require a valid token and merge simultaneous clicks only for the selected row', async () => {
+    const gate = deferred<void>()
+    const h = admissionHarness({ afterAck: () => gate.promise })
+    const click = (eventId: string, detail_id: unknown) =>
+      actionEvent(eventId, 'chat-a', { kind: 'background_detail', detail_id })
+    for (const id of [undefined, null, 1, ['row-a'], '', ' row-a']) {
+      expect(h.admission.accept(click('invalid', id))).toMatchObject({ state: 'invalid' })
+    }
+    const first = click('first', 'row-a')
+    expect(h.admission.accept(first)).toEqual({ state: 'accepted' })
+    expect(h.admission.accept(click('double', 'row-a'))).toEqual({ state: 'inflight' })
+    expect(h.admission.accept(click('other', 'row-b'))).toEqual({ state: 'accepted' })
+    expect(h.executeCalls()).toBe(0)
+    gate.resolve()
+    await h.drain()
+    expect(h.executeCalls()).toBe(2)
+    expect(h.admission.accept(first)).toEqual({ state: 'completed' })
+    expect(h.admission.accept(click('again', 'row-a'))).toEqual({ state: 'accepted' })
+    await h.drain()
+    expect(h.executeCalls()).toBe(3)
+  })
+
   test('paging back and refreshing again stay available while duplicate deliveries remain suppressed', async () => {
     const h = admissionHarness()
     for (const [index, page] of [1, 0, 1, 1].entries()) {

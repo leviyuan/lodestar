@@ -4,8 +4,6 @@ import { isCardCapacityFailure, type CardWriteFailure, type CardWriteResult } fr
 import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './cards/elements'
 import { feishuErrorDetails, formatFeishuError } from './feishu-errors'
 import type { AgentRunSnapshot } from './agent-run-types'
-import type { BgTaskEntry } from './cards/background'
-import type { AgentCardTaskKind } from './cards/task-kind'
 import { withChatMessageOrder } from './chat-message-order'
 import { logError } from './log'
 
@@ -40,18 +38,17 @@ interface CardGroup {
 }
 
 interface TaskRow {
-  dedicated?: boolean
   key: string
   chatId: string
   elementId: string
   element: object
   bytes?: number
   summary: string
-  kind: AgentCardTaskKind
+  kind: 'delegated' | 'project'
   status: string
   terminal: boolean
-  progressState?: string
-  attach?: (messageId: string) => void
+  progressState: string
+  attach: (messageId: string) => void
 }
 
 // Each snapshot is immutable. Cache its escaped size once, and allow space
@@ -79,25 +76,16 @@ class CardCreationError extends Error {
   }
 }
 
-/** All carded work shares placement, capacity and streaming ownership. */
+/** Session delegations share the chat tail. Each visible project run owns its own card. */
 export class AgentCards {
   private readonly tails = new Map<string, CardGroup>()
   private readonly byTask = new Map<string, CardGroup>()
-  private readonly background = new Map<string, Map<string, { task: BgTaskEntry; version: number; pendingSettings?: boolean }>>()
   /** Rows cut out of a card that is no longer the chat tail. They own no card
    * until `createDetached` rebuilds them together at the tail. */
   private readonly detached = new Map<string, Map<string, TaskRow>>()
-  private readonly failedSettings = new Map<CardGroup, { error: unknown }>()
+  private readonly failedSettings = new Map<CardGroup, { movedRow?: string }>()
 
   constructor(private readonly deps: AgentCardsDeps) {}
-
-  add(run: AgentRunSnapshot): Promise<void> {
-    return this.addRow(runRow(run))
-  }
-
-  async update(run: AgentRunSnapshot, terminal = false, progressOnly = false): Promise<void> {
-    await this.updateRow(runRow(run), terminal, false, progressOnly)
-  }
 
   /** A new chat card is about to be sent. Cut every unfinished row out of the
    * current shared card so it cannot stay behind the new card; completed rows
@@ -116,7 +104,7 @@ export class AgentCards {
       for (const group of groups) {
         const rows = [...group.rows.values()]
         // Project cards are per-run and never join the shared tail card.
-        if (rows.length > 0 && rows.every(row => row.dedicated)) continue
+        if (rows.length > 0 && rows.every(row => row.kind === 'project')) continue
         if (group !== tail && rows.every(row => group.settled.has(row.key))) continue
         await this.detachActive(group, errors)
       }
@@ -129,56 +117,8 @@ export class AgentCards {
     return withChatMessageOrder(chatId, () => this.createDetached(chatId))
   }
 
-  /** Snapshots are immutable. Unchanged entries do not produce Card Kit writes.
-   * Native follow-ups get a fresh row; late terminal corrections update the old row. */
-  syncBackground(chatId: string, owner: string, tasks: BgTaskEntry[]): Promise<void> {
-    return withChatMessageOrder(chatId, async () => {
-      // A detached row must get its card back before it is treated as history.
-      await this.createDetached(chatId)
-      const pendingSettings = new Map(this.failedSettings)
-      let entries = this.background.get(owner)
-      if (!entries) this.background.set(owner, entries = new Map())
-      const errors: unknown[] = []
-      for (const task of tasks) {
-        const id = task.displayId ?? task.toolUseId ?? task.id
-        const previous = entries.get(id)
-        if (previous?.task === task && !previous.pendingSettings) continue
-        const restarted = previous && cards.isBgTerminal(previous.task) && !cards.isBgTerminal(task)
-        const version = (previous?.version ?? 0) + (restarted ? 1 : 0)
-        const key = `background:${owner}:${id}:${version}`
-        const row: TaskRow = {
-          key, chatId, elementId: cards.BG_ELEMENTS.panel(key),
-          element: cards.backgroundTaskPanel({ ...task, id: key }),
-          summary: cards.backgroundTaskSummary(task), kind: cards.backgroundTaskKind(task),
-          status: task.status, terminal: cards.isBgTerminal(task),
-        }
-        try {
-          if (!previous || restarted) await this.addRow(row)
-          else {
-            const progressOnly = !previous.pendingSettings && isBackgroundProgress(previous.task, task)
-            if (!await this.updateRow(row, row.terminal, true, progressOnly)) continue
-          }
-          entries.set(id, { task, version })
-        } catch (error) {
-          // The row may have landed even when settings failed. Preserve that
-          // terminal boundary so a native follow-up gets its own row, while
-          // keeping the failed settings eligible for retry.
-          if (this.byTask.get(key)?.rows.get(key) === row) {
-            entries.set(id, { task, version, pendingSettings: true })
-          }
-          errors.push(error)
-        }
-      }
-      await this.retrySettings(chatId, pendingSettings, errors)
-      if (errors.length) throw new AggregateError(errors, errors.map(String).join('; '))
-    })
-  }
-
-  releaseBackground(owner: string): void {
-    this.background.delete(owner)
-  }
-
-  private addRow(row: TaskRow): Promise<void> {
+  add(run: AgentRunSnapshot): Promise<void> {
+    const row = runRow(run)
     return withChatMessageOrder(row.chatId, async () => {
       // The row was already cut out of an earlier card; its card is rebuilt here
       // with the newest snapshot instead of a second copy being appended.
@@ -191,18 +131,19 @@ export class AgentCards {
       // A successful append followed by a settings failure still owns its row.
       const existing = this.byTask.get(row.key)
       if (existing) {
-        await this.updateRow(row, row.terminal, true)
+        await this.updateRow(row, row.terminal, false)
         return
       }
-      const group = row.dedicated ? undefined : this.tails.get(row.chatId)
+      const group = row.kind === 'project' ? undefined : this.tails.get(row.chatId)
       if (group) {
         const atTail = await this.deps.getChatTailMessageId(row.chatId) === group.messageId
         if (atTail) {
           if (this.deps.getElementCount(group.cardId) < CARD_ROW_SOFT_LIMIT && fitsGroup(group, row)) {
             const result = await this.deps.addElementResult(group.cardId, row.element)
             if (result.landed) {
+              // A body write can reopen streaming on a previously closed card.
+              if (group.settled.size === group.rows.size) group.settingsJson = undefined
               this.attach(group, row)
-              // Appending to a completed card reopens the group for this run.
               await this.settingsForRow(group, row)
               return
             }
@@ -235,58 +176,56 @@ export class AgentCards {
     })
   }
 
-  private updateRow(row: TaskRow, terminal = false, allowTerminalCorrection = false, progressOnly = false): Promise<boolean> {
-    return withChatMessageOrder(row.chatId, async () => {
-      let group = this.byTask.get(row.key)
-      if (!group) {
-        // A failed tail rebuild may have left no live card. A terminal or
-        // input request cannot rely on another progress event to present it.
-        // Durable history and disposed cards are never re-created.
-        if (this.updateDetached(row) && (terminal || row.status === 'needs_input')) {
-          await this.createDetached(row.chatId)
-        }
-        return true
+  update(run: AgentRunSnapshot, terminal = false, progressOnly = false): Promise<void> {
+    const row = runRow(run)
+    return this.withSettingsRetry(row.chatId, () => this.updateRow(row, terminal, progressOnly), row.key)
+  }
+
+  private async updateRow(row: TaskRow, terminal: boolean, progressOnly: boolean): Promise<void> {
+    let group = this.byTask.get(row.key)
+    if (!group) {
+      // A failed tail rebuild may have left no live card. A terminal or
+      // input request cannot rely on another progress event to present it.
+      // Durable history and disposed cards are never re-created.
+      if (this.updateDetached(row) && (terminal || row.status === 'needs_input')) {
+        await this.createDetached(row.chatId)
       }
-      if (group.settled.has(row.key) && !allowTerminalCorrection) {
-        // A progress callback admitted before finalization must not reopen a
-        // completed card; failed terminal settings may still be retried.
-        if (terminal) await this.settingsForRow(group, group.rows.get(row.key)!)
-        return true
+      return
+    }
+    if (group.settled.has(row.key)) {
+      // A progress callback admitted before finalization must not reopen a
+      // completed card; failed terminal settings may still be retried.
+      if (terminal) await this.settingsForRow(group, group.rows.get(row.key)!)
+      return
+    }
+    const errors: unknown[] = []
+    const split = group.rows.size > 1 && !fitsGroup(group, row)
+    const result = split ? null : await this.deps.replaceElementResult(group.cardId, row.elementId, row.element)
+    if (result && !result.landed) {
+      const previous = group.rows.get(row.key)
+      if (progressOnly && !terminal && !row.terminal && !group.pendingSettings && !isCapacity(result)
+        && previous?.status === 'running' && row.status === previous.status
+        && row.kind === previous.kind && row.summary === previous.summary && row.progressState === previous.progressState) {
+        logError('agent: task progress refresh failed', writeError('agent task row update', result))
+        return
       }
-      // 完成后的正文更新可能由 Card Kit 自动重开 streaming。旧的设置缓存
-      // 此时不能证明远端仍已关闭，即便补充结果没有改变标题和摘要。
-      if (group.settled.size === group.rows.size) group.settingsJson = undefined
-      const errors: unknown[] = []
-      const split = group.rows.size > 1 && !fitsGroup(group, row)
-      const result = split ? null : await this.deps.replaceElementResult(group.cardId, row.elementId, row.element)
-      if (result && !result.landed) {
-        const previous = group.rows.get(row.key)
-        if (progressOnly && !terminal && !row.terminal && !group.pendingSettings && !isCapacity(result)
-          && previous?.status === 'running' && row.status === previous.status
-          && row.kind === previous.kind && row.summary === previous.summary && row.progressState === previous.progressState) {
-          logError('agent: task progress refresh failed', writeError('agent task row update', result))
-          return false
-        }
-        if (!isCapacity(result) || group.rows.size === 1) throw writeError('agent task row update', result)
-      }
-      if (!result?.landed) {
-        // A later result can exhaust the shared card's byte capacity. Move only
-        // this row, keeping every other running task attached to its own card.
-        group = await this.moveRow(group, row, errors)
-      }
-      group.rows.set(row.key, row)
-      if (terminal) group.settled.add(row.key)
-      else group.settled.delete(row.key)
-      try { await this.settingsForRow(group, row) }
-      catch (error) { errors.push(error) }
-      if (errors.length) throw combinedError(errors)
-      return true
-    })
+      if (!isCapacity(result) || group.rows.size === 1) throw writeError('agent task row update', result)
+    }
+    if (!result?.landed) {
+      // A later result can exhaust the shared card's byte capacity. Move only
+      // this row, keeping every other running task attached to its own card.
+      group = await this.moveRow(group, row, errors)
+    }
+    group.rows.set(row.key, row)
+    if (terminal) group.settled.add(row.key)
+    else group.settled.delete(row.key)
+    try { await this.settingsForRow(group, row) }
+    catch (error) { errors.push(error) }
+    if (errors.length) throw combinedError(errors)
   }
 
   closeChat(chatId: string): Promise<void> {
-    return withChatMessageOrder(chatId, async () => {
-      const pendingSettings = new Map(this.failedSettings)
+    return this.withSettingsRetry(chatId, async () => {
       const errors: unknown[] = []
       // Shutdown still owes detached rows a card before closing their group.
       try { await this.createDetached(chatId) }
@@ -296,7 +235,6 @@ export class AgentCards {
         try { await this.seal(group) }
         catch (error) { errors.push(error) }
       }
-      await this.retrySettings(chatId, pendingSettings, errors)
       if (errors.length) throw combinedError(errors)
     })
   }
@@ -305,7 +243,7 @@ export class AgentCards {
     group.rows.set(row.key, row)
     this.byTask.set(row.key, group)
     if (row.terminal) group.settled.add(row.key)
-    row.attach?.(group.messageId)
+    row.attach(group.messageId)
   }
 
   private async create(rows: TaskRow[]): Promise<CardGroup> {
@@ -332,10 +270,10 @@ export class AgentCards {
     }
     this.deps.recordCardCreated(cardId, rows.length)
     const group: CardGroup = {
-      cardId, messageId, chatId: row.chatId, rows: new Map(), settled: new Set(), sealed: row.dedicated === true,
+      cardId, messageId, chatId: row.chatId, rows: new Map(), settled: new Set(), sealed: row.kind === 'project',
     }
     for (const item of rows) this.attach(group, item)
-    if (!row.dedicated) this.tails.set(row.chatId, group)
+    if (row.kind !== 'project') this.tails.set(row.chatId, group)
     return group
   }
 
@@ -458,7 +396,7 @@ export class AgentCards {
         throw new Error(`${error.message}; the previous card may still show its earlier state`)
       }
     } catch (error) { errors.push(error) }
-    try { await this.settings(old) }
+    try { await this.settings(old, row.key) }
     catch (error) { errors.push(error) }
     return group
   }
@@ -477,26 +415,37 @@ export class AgentCards {
     }
   }
 
-  private async settings(group: CardGroup): Promise<void> {
+  private async settings(group: CardGroup, movedRow = this.failedSettings.get(group)?.movedRow): Promise<void> {
     try {
       await this.applySettings(group)
       this.failedSettings.delete(group)
     } catch (error) {
-      // Keep sealed groups reachable even after their last row moves away or
-      // its background owner is released. A new marker records each attempt.
-      this.failedSettings.set(group, { error })
+      // Keep sealed groups reachable even after their last row moves away.
+      // A new marker records each attempt.
+      this.failedSettings.set(group, { movedRow })
       throw error
     }
   }
 
-  private async retrySettings(chatId: string, pending: ReadonlyMap<CardGroup, { error: unknown }>, errors: unknown[]): Promise<void> {
-    for (const [group, failure] of pending) {
-      // A task update may already have settled or retried this group. Never
-      // issue a second retry for that same group in the current batch.
-      if (group.chatId !== chatId || this.failedSettings.get(group) !== failure) continue
-      try { await this.settings(group) }
+  /** A split may leave a previous card with unconfirmed settings. Retry it
+   * when the moved run updates or the chat closes. Other runs must not
+   * inherit this presentation failure in their own history. */
+  private withSettingsRetry(chatId: string, work: () => Promise<void>, runKey?: string): Promise<void> {
+    return withChatMessageOrder(chatId, async () => {
+      if (!this.failedSettings.size) return work()
+      const pending = new Map(this.failedSettings)
+      const errors: unknown[] = []
+      try { await work() }
       catch (error) { errors.push(error) }
-    }
+      for (const [group, failure] of pending) {
+        // Skip a group that was already settled or retried during this update.
+        if (group.chatId !== chatId || this.failedSettings.get(group) !== failure) continue
+        if (runKey !== undefined && runKey !== failure.movedRow) continue
+        try { await this.settings(group) }
+        catch (error) { errors.push(error) }
+      }
+      if (errors.length) throw combinedError(errors)
+    })
   }
 
   private async applySettings(group: CardGroup): Promise<void> {
@@ -537,7 +486,6 @@ function runRow(run: AgentRunSnapshot): TaskRow {
   const { cardMessageId: _cardMessageId, presentationErrors: _presentationErrors, promptArtifact: _promptArtifact, ...state } = run
   return {
     key: `run:${run.runId}`, chatId: run.chatId, elementId: cards.agentRunElementId(run.runId),
-    dedicated: run.owner?.kind === 'project',
     element: cards.agentRunElement(run), summary: cards.agentRunSummary(run), kind: run.owner?.kind === 'project' ? 'project' : 'delegated', status: run.status,
     terminal: run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled',
     // Steps may arrive alongside a result or input request from another worker.
@@ -552,12 +500,6 @@ function runRow(run: AgentRunSnapshot): TaskRow {
 
 function isCapacity(result: CardWriteResult): boolean {
   return isCardCapacityFailure(result.failure?.code, result.failure)
-}
-
-function isBackgroundProgress(previous: BgTaskEntry, task: BgTaskEntry): boolean {
-  return previous.status === 'running' && task.status === 'running'
-    && Object.keys({ ...previous, ...task }).every(key => key === 'steps' || key === 'usage' || key === 'lastToolName'
-      || previous[key as keyof BgTaskEntry] === task[key as keyof BgTaskEntry])
 }
 
 class AgentCardWriteError extends Error {

@@ -11,16 +11,17 @@ import {
   isBgTerminal,
   hasActiveBgTask,
   isAwaitedBgTask,
-  backgroundTaskPanel,
+  backgroundTaskDetailCard,
+  backgroundTasksPanel,
   backgroundTaskSummary,
   emptyBgStore,
-  BG_ELEMENTS,
   elapsedBucket,
   liveElapsed,
   LIVE_ELAPSED_SECOND_FOOTER_TICK_MS,
   type BgTaskEntry,
   type BgStore,
 } from './background'
+import { CARD_JSON_SAFE_BYTES, ELEMENTS, serializedCardBytes } from './elements'
 
 const mk = (over: Partial<BgTaskEntry> & Pick<BgTaskEntry, 'id' | 'status'>): BgTaskEntry => ({
   type: 'subagent',
@@ -81,6 +82,26 @@ describe('liveElapsed', () => {
 })
 
 describe('applyBgTaskStarted — 白名单直入 active / 前台落 pending', () => {
+  test('子代理替换临时任务 ID 时保留模型，原生补报只接纳非空模型名', () => {
+    let store = applyBgTaskStarted(emptyBgStore(), {
+      task_id: 'tool', tool_use_id: 'tool', task_type: 'subagent', description: '审查', model: ' sonnet ',
+    })
+    store = applyBgTaskStarted(store, { task_id: 'sdk', tool_use_id: 'tool', description: '审查' })
+    expect(store.active).toHaveLength(1)
+    expect(store.active[0]).toMatchObject({ id: 'sdk', model: 'sonnet' })
+    store = applyBgTaskUpdated(store, { task_id: 'sdk', patch: { model: 'claude-sonnet-4-6' } })
+    for (const model of ['  ', undefined, 123 as unknown as string]) {
+      store = applyBgTaskUpdated(store, { task_id: 'sdk', patch: { model } })
+    }
+    expect(store.active[0].model).toBe('claude-sonnet-4-6')
+  })
+
+  test('任务从观察池提升时接受模型补报', () => {
+    const store = applyBgTaskStarted(emptyBgStore(), { task_id: 'u1', description: '审查' })
+    const promoted = applyBgTaskUpdated(store, { task_id: 'u1', patch: { model: ' gpt-5\n', is_backgrounded: true } })
+    expect(promoted.active[0].model).toBe('gpt-5')
+  })
+
   test('workflow 白名单直入 active 并标 isBackgrounded', () => {
     let s = emptyBgStore()
     s = applyBgTaskStarted(s, { task_id: 'w1', task_type: 'local_workflow', description: '跑 spec', workflow_name: 'spec' }, 1000)
@@ -469,24 +490,90 @@ describe('子 Agent 等待自己的后台工作 — 行保持运行中', () => {
   })
 })
 
-describe('任务面板：标题简洁，详情折叠', () => {
-  test('长说明保持单行，展开保留错误、结果及最近三步', () => {
-    const panel = backgroundTaskPanel(mk({
+describe('主卡末尾的后台任务', () => {
+  const button = (detailId: string, content = '详情') => ({
+    tag: 'button', type: 'primary_text', size: 'tiny', text: { tag: 'plain_text', content },
+    behaviors: [{ type: 'callback', value: { kind: 'background_detail', detail_id: detailId } }],
+  })
+
+  test('只折叠一层，标题含两类总数，展开后每项仅两行和右下角小按钮', () => {
+    const child = mk({
+      id: '01a01228-ebc1-7593-95b3-3175513ed9a4', status: 'running', title: '审查\n登录',
+      model: 'claude-opus-5-5', description: '最新进展', summary: '详细信息', prompt: '任务输入',
+    })
+    const process = mk({ id: 'shell', type: 'shell', status: 'failed', description: '构建', endTime: 7_000, error: '命令错误' })
+    const panel = backgroundTasksPanel([{ task: child, detailId: 'a' }, { task: process, detailId: 'b' }], 45_990)
+    expect(panel.tag).toBe('collapsible_panel')
+    expect(panel.expanded).toBe(false)
+    expect(panel.element_id).toBe(ELEMENTS.backgroundTasks)
+    expect(panel.element_id).toMatch(/^[a-zA-Z][a-zA-Z0-9_]{0,19}$/)
+    expect(panel.header.title.content).toBe('⏳ 后台进程 1 · 🤖 子代理 1')
+    expect(panel.elements).toHaveLength(2)
+    for (const [i, [title, metadata, id]] of [
+      ['⏳ 🤖正在执行 · 审查 登录', 'Opus 5.5 · 45s', 'a'],
+      ['❌ ⏳失败 · 构建', '后台命令 · 7s', 'b'],
+    ].entries()) {
+      expect(panel.elements[i]).toMatchObject({
+        tag: 'column_set', flex_mode: 'none', columns: [
+          { elements: [
+            { tag: 'div', text: { tag: 'plain_text', lines: 1, content: title } },
+            { tag: 'div', text: { tag: 'plain_text', lines: 1, content: metadata, text_size: 'notation' } },
+          ] },
+          { width: 'auto', vertical_align: 'bottom', elements: [button(id)] },
+        ],
+      })
+    }
+    for (const hidden of [child.id, '最新进展', '详细信息', '任务输入', '命令错误']) {
+      expect(JSON.stringify(panel)).not.toContain(hidden)
+    }
+  })
+
+  test('保留零计数，未知子代理模型显示 MISS，终态优先取后端用时', () => {
+    const task = mk({ id: 'a', status: 'completed', endTime: 4_000, usage: { total_tokens: 100, tool_uses: 2, duration_ms: 2_500 } })
+    const panel = backgroundTasksPanel([{ task, detailId: 'opaque' }], 100_000)
+    expect(panel.header.title.content).toBe('⏳ 后台进程 0 · 🤖 子代理 1')
+    expect(JSON.stringify(panel.elements)).toContain('模型 MISS · 2.5s')
+    expect(JSON.stringify(panel.elements)).not.toContain('tokens')
+    expect(backgroundTaskDetailCard(task, 100_000).body.elements[0].content).toContain('工具 2 次 · 100 tokens')
+  })
+
+  test('长标题和长模型名保留完整字符，省略后仍有时长，详情保留原始模型名', () => {
+    const model = 'a'.repeat(19) + '🍎b'
+    const task = mk({ id: 'a', status: 'running', description: 'a'.repeat(38) + '🍎b', model })
+    const panel = backgroundTasksPanel([{ task, detailId: 'opaque' }], 90_000)
+    const data = JSON.stringify(panel)
+    expect(data).toContain('a'.repeat(19) + '… · 1.5m')
+    expect(data).not.toContain('\\ud83c')
+    expect(backgroundTaskDetailCard(task, 90_000).body.elements[0].content).toContain(model)
+  })
+
+  test('超过容量仅显示可容纳的任务和查看其余项入口，计数用总数', () => {
+    const task = mk({ id: 'a', status: 'running' })
+    const panel = backgroundTasksPanel([{ task, detailId: 'one' }], 0, { detailId: 'more', background: 3, subagents: 8 })
+    expect(panel.header.title.content).toBe('⏳ 后台进程 3 · 🤖 子代理 8')
+    expect(panel.elements).toHaveLength(2)
+    expect(panel.elements[1]).toEqual(button('more', '查看其余 10 项'))
+  })
+})
+
+describe('任务详情：单独发送一张静态卡片', () => {
+  const detail = (task: BgTaskEntry) => backgroundTaskDetailCard(task, 45_000)
+
+  test('长说明保持单行，详情保留错误、结果及最近三步', () => {
+    const panel = detail(mk({
       id: 'long', status: 'failed', description: '很长的说明\n'.repeat(30), error: '读取失败', summary: '部分结果',
       steps: [1, 2, 3, 4].map(i => ({ toolUseId: String(i), tool: 'Read', brief: `检查步骤 ${i}` })),
-    })) as any
-    expect(panel.expanded).toBe(false)
+    }))
     expect(panel.header.title.content).not.toContain('\n')
     expect(panel.header.title.content.length).toBeLessThan(60)
-    const body = panel.elements[0].content
+    const body = panel.body.elements[0].content
     expect(body).toContain('读取失败')
     expect(body).toContain('部分结果')
     expect(body).not.toContain('检查步骤 1')
     expect(body).toContain('检查步骤 4')
   })
-  test('结果与失败原因按卡片 JSON 字节截断，一行任务连同所在卡片都不超过 30 KB', () => {
+  test('结果与失败原因按卡片 JSON 字节截断，详情整卡不超预算', () => {
     const steps = [1, 2, 3].map(i => ({ toolUseId: String(i), tool: 'Bash', brief: `检查步骤 ${i} ${'说明'.repeat(150)}` }))
-    const card = (t: BgTaskEntry) => ({ schema: '2.0', config: { update_multi: true }, body: { elements: [backgroundTaskPanel(t)] } })
     for (const summary of [
       `${'中文结论段落，包含“引号”与换行。\n'.repeat(3_000)}结果尾`,
       `${'English result line with "quotes" and <tags> & more.\n'.repeat(3_000)}结果尾`,
@@ -494,8 +581,8 @@ describe('任务面板：标题简洁，详情折叠', () => {
       for (const error of [undefined, `失败原因 ${'E'.repeat(30_000)}原因尾`]) {
         const t = mk({ id: 'big', type: 'subagent', status: error ? 'failed' : 'completed', description: '审查', summary, error,
           prompt: '任务说明'.repeat(200), steps })
-        const content = (backgroundTaskPanel(t) as any).elements[0].content as string
-        expect(Buffer.byteLength(JSON.stringify(card(t)))).toBeLessThan(30_000)
+        const content = detail(t).body.elements[0].content
+        expect(serializedCardBytes(detail(t))).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
         expect(content).not.toContain('结果尾')
         expect(content).not.toContain('原因尾')
         expect(content.match(/…\n\n_结果超过卡片安全上限，已截断。_/g)).toHaveLength(error ? 2 : 1)
@@ -505,47 +592,41 @@ describe('任务面板：标题简洁，详情折叠', () => {
       }
     }
     // 没超预算的结果完整展示，进度摘要仍是短摘要。
-    const done = (backgroundTaskPanel(mk({ id: 'small', status: 'completed', summary: `${'完整'.repeat(2_000)}结果尾` })) as any).elements[0].content
+    const done = detail(mk({ id: 'small', status: 'completed', summary: `${'完整'.repeat(2_000)}结果尾` })).body.elements[0].content
     expect(done).toContain('结果尾')
     expect(done).not.toContain('已截断')
   })
 
-  test('标题只展示状态与短说明，类型放入详情', () => {
-    const t = mk({ id: 't1', type: 'subagent', description: '搜索认证', status: 'running', startedAt: 0, subagentType: 'Explore' })
-    const panel = backgroundTaskPanel(t) as any
-    expect(panel.tag).toBe('collapsible_panel')
-    expect(panel.expanded).toBe(false)
-    expect(panel.element_id).toBe(BG_ELEMENTS.panel('t1'))
-    expect(panel.header.title.content).toBe('⏳ 🤖正在执行 · 搜索认证')
-    expect(panel.elements[0].content).toContain('Explore')
-    expect(panel.elements[0].content).not.toContain('<1m')
-  })
-
-  test('运行中详情不展示静止的计时数字', () => {
-    const t = mk({ id: 't1', type: 'subagent', description: '搜索认证', status: 'running', startedAt: 0, subagentType: 'Explore' })
-    const panel = backgroundTaskPanel(t) as any
-    expect(panel.elements[0].content).not.toContain('45s')
-    expect(panel.header.title.content).not.toContain('<1m')
+  test('运行时快照标记用时，模型全名和进度只进入详情', () => {
+    const task = mk({ id: 'child', status: 'running', description: '搜索认证', model: 'claude-opus-5-5-20260901', subagentType: 'Explore', summary: '命中 3 处' })
+    const card = detail(task)
+    expect(card.schema).toBe('2.0')
+    expect(card.header.title.content).toBe('⏳ 🤖正在执行 · 搜索认证')
+    expect(card.config.summary.content).toBe(card.header.title.content)
+    expect(card.body.elements.map(element => element.tag)).toEqual(['markdown'])
+    const body = card.body.elements[0].content
+    for (const value of ['Explore', '模型 claude-opus-5-5-20260901', '已用 45s', '快照', '进度', '命中 3 处']) {
+      expect(body).toContain(value)
+    }
   })
 
   test('完成任务在详情显示实际耗时', () => {
     const t = mk({ id: 't1', type: 'shell', description: 'build', status: 'completed', startedAt: 0, usage: { total_tokens: 10, tool_uses: 1, duration_ms: 10_800_000 } })
-    const panel = backgroundTaskPanel(t) as any
-    expect(panel.elements[0].content).toContain('用时 3h')
+    const panel = detail(t)
+    expect(panel.body.elements[0].content).toContain('用时 3h')
   })
 
   test('失败状态在标题可见，详情保留耗时', () => {
     const t = mk({ id: 't1', status: 'failed', startedAt: 0, usage: { total_tokens: 1, tool_uses: 1, duration_ms: 12000 } })
-    const panel = backgroundTaskPanel(t) as any
+    const panel = detail(t)
     expect(panel.header.title.content).toContain('失败')
-    expect(panel.elements[0].content).toContain('12s')
+    expect(panel.body.elements[0].content).toContain('12s')
   })
 
   test('运行中摘要可见，不堆砌用量元数据', () => {
     const t = mk({ id: 't1', type: 'subagent', description: 'd', status: 'running', subagentType: 'Explore', usage: { total_tokens: 1200, tool_uses: 8, duration_ms: 1000 }, summary: '命中 3 处' })
-    const panel = backgroundTaskPanel(t) as any
-    const body = panel.elements[0]
-    expect(body.element_id).toBe(BG_ELEMENTS.body('t1'))
+    const panel = detail(t)
+    const body = panel.body.elements[0]
     expect(body.content).not.toContain('1.2K tok')
     expect(body.content).toContain('命中 3 处')
     expect(body.content).toContain('进度')
@@ -555,8 +636,8 @@ describe('任务面板：标题简洁，详情折叠', () => {
     let s: BgStore = { active: [mk({ id: 't1', type: 'subagent', toolUseId: 'p', description: '搜索', status: 'running', subagentType: 'Explore', prompt: '找 auth 代码' })], pending: [] }
     s = applyBgToolUse(s, 'p', 'tu_1', 'Grep', { pattern: 'auth', path: 'src' })
     s = applyBgToolResult(s, 'p', 'tu_1', '命中 3 处', false)
-    const panel = backgroundTaskPanel(s.active[0]) as any
-    const body = panel.elements[0]
+    const panel = detail(s.active[0])
+    const body = panel.body.elements[0]
     expect(body.content).toContain('Grep')
     expect(body.content).toContain('命中 3 处')
     expect(body.content).not.toContain('执行过程')
@@ -564,35 +645,35 @@ describe('任务面板：标题简洁，详情折叠', () => {
   })
 
   test('标题用 ⏳ 和 🤖 区分后台进程与子 Agent', () => {
-    const processPanel = backgroundTaskPanel(mk({ id: 'shell', type: 'shell', description: '构建', status: 'failed' })) as any
-    const childPanel = backgroundTaskPanel(mk({ id: 'child', type: 'subagent', description: '检查', status: 'failed' })) as any
+    const processPanel = detail(mk({ id: 'shell', type: 'shell', description: '构建', status: 'failed' }))
+    const childPanel = detail(mk({ id: 'child', type: 'subagent', description: '检查', status: 'failed' }))
     expect(processPanel.header.title.content).toContain('❌ ⏳失败')
     expect(childPanel.header.title.content).toContain('❌ 🤖失败')
     // 后台进程的图标就是「进行中」的 ⏳：同一个图标只写一次。
-    const runningProcessPanel = backgroundTaskPanel(mk({ id: 'run', type: 'shell', description: '构建', status: 'running' })) as any
+    const runningProcessPanel = detail(mk({ id: 'run', type: 'shell', description: '构建', status: 'running' }))
     expect(runningProcessPanel.header.title.content).toBe('⏳正在执行 · 构建')
     // 详情里的类别同样用图标，具体类型（后台命令）仍写中文。
-    expect(processPanel.elements[0].content).toContain('⏳ · 后台命令')
-    expect(childPanel.elements[0].content).toContain('🤖')
-    expect(childPanel.elements[0].content).not.toContain('子 Agent')
+    expect(processPanel.body.elements[0].content).toContain('⏳ · 后台命令')
+    expect(childPanel.body.elements[0].content).toContain('🤖')
+    expect(childPanel.body.elements[0].content).not.toContain('子 Agent')
   })
 
   test('终态结果完整展示，任务说明只显示精简摘要', () => {
-    const panel = backgroundTaskPanel(mk({
+    const panel = detail(mk({
       id: 'long-content', type: 'subagent', description: '检查', status: 'completed',
       prompt: `先检查 ${'任务细节 '.repeat(200)}任务末尾标记`,
       summary: `${'完整结果 '.repeat(1000)}结果末尾标记`,
-    })) as any
-    const body = panel.elements[0].content
+    }))
+    const body = panel.body.elements[0].content
     expect(body).toContain('任务内容已精简')
     expect(body).not.toContain('任务末尾标记')
     expect(body).toContain('结果末尾标记')
 
-    const oversized = backgroundTaskPanel(mk({
+    const oversized = detail(mk({
       id: 'oversized-result', type: 'subagent', description: '检查', status: 'completed',
       summary: `${'完整结果 '.repeat(2000)}结果截断标记`,
-    })) as any
-    const oversizedBody = oversized.elements[0].content
+    }))
+    const oversizedBody = oversized.body.elements[0].content
     expect(oversizedBody).toContain('结果超过卡片安全上限，已截断')
     expect(oversizedBody).not.toContain('结果截断标记')
   })
@@ -667,20 +748,5 @@ describe('promotePendingOnAdvance — 主线程推进判后台', () => {
     expect(m2.active[0]).toMatchObject({ type: 'monitor', daemon: true, isBackgrounded: true })
     const mate = applyBgTaskStarted(emptyBgStore(), { task_id: 'tm1', task_type: 'in_process_teammate', description: 'worker' })
     expect(mate.active[0]).toMatchObject({ type: 'subagent' })
-  })
-})
-
-describe('background element ids for UUID task ids', () => {
-  test('codex agent thread UUID maps to cardkit-legal short element id (<=20 chars, stable)', () => {
-    const uuid = '01a01228-ebc1-7593-95b3-3175513ed9a4'
-    const panel = BG_ELEMENTS.panel(uuid)
-    const body = BG_ELEMENTS.body(uuid)
-    // 飞书规则:字母开头、字母数字下划线、<=20 字符
-    expect(panel).toMatch(/^[a-zA-Z][a-zA-Z0-9_]*$/)
-    expect(panel.length).toBeLessThanOrEqual(20)
-    expect(body.length).toBeLessThanOrEqual(20)
-    // 稳定:同 id 同 hash;不同 id 不同 hash(此样本对)
-    expect(BG_ELEMENTS.panel(uuid)).toBe(panel)
-    expect(BG_ELEMENTS.panel('01a01228-ebc1-7593-95b3-3175513ed9a5')).not.toBe(panel)
   })
 })

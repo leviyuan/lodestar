@@ -2428,6 +2428,7 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
         tool: 'spawnAgent',
         status: 'inProgress',
         prompt: '调查 history_orders 接口',
+        model: 'gpt-6-mini',
         receiverThreadIds: ['agent-thread-2'],
         agentsStates: { 'agent-thread-2': { status: 'running', message: null } },
       },
@@ -2443,7 +2444,7 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     // 行标题是子 Agent 的任务(prompt 首行),不是 agentPath 代号,也不被后续步骤覆盖。
     const bgStarted = events.filter(([e]) => e === 'bg_task_started')
     expect(bgStarted.at(-1)?.[1]).toMatchObject({
-      task_id: 'agent-thread-2', description: '调查 history_orders 接口', prompt: '调查 history_orders 接口',
+      task_id: 'agent-thread-2', description: '调查 history_orders 接口', prompt: '调查 history_orders 接口', model: 'gpt-6-mini',
     })
     proc.handleNotification('item/started', {
       item: {
@@ -2477,6 +2478,30 @@ describe('codex collab agent translation (ultra multi-agent)', () => {
     expect(results).toHaveLength(1)
     expect(results[0][1].tool_use_id).toBe('spawn-1')
     expect(results[0][1].content).toContain('agent-thread-2: running')
+  })
+
+  test('child model settings work on either side of the task start and never change the main thread', () => {
+    const { proc, events } = makeProc()
+    proc.sessionId = 'main'
+    proc.lastModel = 'main-model'
+    proc.handleNotification('thread/started', { thread: { id: 'child', parentThreadId: 'main', model: 'initial' } })
+    expect(proc.sessionId).toBe('main')
+    expect(events).toHaveLength(0)
+    proc.handleNotification('item/started', { threadId: 'main',
+      item: { type: 'subAgentActivity', id: 'first', kind: 'started', agentThreadId: 'child', agentPath: '/root/review' },
+    })
+    expect(events[0][1]).toMatchObject({ task_id: 'child', model: 'initial' })
+    proc.handleNotification('thread/settings/updated', { threadId: 'child', threadSettings: { model: 'chosen' } })
+    proc.handleNotification('model/rerouted', { threadId: 'child', fromModel: 'chosen', toModel: 'actual' })
+    proc.handleNotification('item/completed', { threadId: 'main',
+      item: { type: 'collabAgentToolCall', id: 'launch', tool: 'spawnAgent', model: 'requested',
+        receiverThreadIds: ['child'], agentsStates: {}, status: 'completed' },
+    })
+    expect(events.filter(([name, event]) => name === 'bg_task_updated' && event.patch.model)).toEqual([
+      ['bg_task_updated', { task_id: 'child', patch: { model: 'chosen' } }],
+      ['bg_task_updated', { task_id: 'child', patch: { model: 'actual' } }],
+    ])
+    expect(proc.lastModel).toBe('main-model')
   })
 
   test('a later spawn prompt upgrades the agentPath row title to the real task', () => {

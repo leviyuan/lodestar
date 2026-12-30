@@ -12,7 +12,7 @@ export const SUPPORTED_CARD_ACTION_KINDS = new Set([
   'token_source_enable',
   'agent_identity_page', 'model_page', 'notify_callback', 'notify_reply', 'notify_reply_cancel',
   'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'agent_project_cancel',
-  'p2p_panel_refresh',
+  'p2p_panel_refresh', 'background_detail',
 ])
 
 /** Admission validation runs synchronously before actor/dedupe reservation;
@@ -39,6 +39,9 @@ export function validateCardActionAdmission(data: any): string | null {
   }
   if (kind === 'permission' && !['allow', 'allow_always', 'deny'].includes(value.decision)) {
     return '无效的权限决定，操作未执行'
+  }
+  if (kind === 'background_detail' && !validId(value.detail_id)) {
+    return '任务详情按钮缺少有效标识，操作未执行'
   }
   return null
 }
@@ -236,6 +239,7 @@ function cardActionSemanticKey(data: any): string {
     case 'temp_resume_select': resource = { panel_id: value.panel_id }; break
     case 'token_source_enable': resource = { source_id: value.source_id }; break
     case 'agent_project_cancel': resource = { run_id: value.run_id }; break
+    case 'background_detail': resource = { detail_id: value.detail_id }; break
     case 'agent_identity_page': resource = { panel_id: value.panel_id, page: value.page }; break
     case 'model_page': resource = { panel_id: value.panel_id, source_id: value.source_id, page: value.page }; break
     case 'model_list_open': resource = { panel_id: value.panel_id, source_id: value.source_id, mode: value.mode }; break
@@ -274,7 +278,8 @@ export function cardActionDedupeIdentity(data: any): CardActionDedupeIdentity {
     businessKey: `semantic\u0000${cardActionSemanticKey(data)}`,
     // 单聊面板的刷新可以一再点：处理中的双击仍按 inflight 合并，处理完马上能再刷。
     // 「启用」只是重查并给出下一步，处理好之后要能在原卡上再点。
-    ...(['token_source_enable', 'agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply', 'p2p_panel_refresh'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
+    // 再点「详情」可查看最新进展，同一次投递只发一张卡。
+    ...(['token_source_enable', 'agent_identity_page', 'model_page', 'model_list_open', 'model_add', 'model_remove', 'model_custom_remove', 'notify_reply', 'p2p_panel_refresh', 'background_detail'].includes(data?.action?.value?.kind) ? { repeatable: true } : {}),
   }
 }
 

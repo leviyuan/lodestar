@@ -4,7 +4,6 @@ import { agentRunElementId } from './cards/agents'
 import type { AgentRunSnapshot } from './agent-run-types'
 import type { CardWriteResult } from './cardkit'
 import { withChatMessageOrder } from './chat-message-order'
-import type { BgTaskEntry } from './cards/background'
 
 function run(id: string, chatId = 'chat'): AgentRunSnapshot {
   return {
@@ -20,10 +19,6 @@ function terminal(value: AgentRunSnapshot): void {
   value.status = 'completed'
   value.workers[0]!.status = 'completed'
   value.workers[0]!.output = `结果 ${value.runId}`
-}
-
-function background(id: string, type: BgTaskEntry['type'] = 'shell'): BgTaskEntry {
-  return { id, type, description: `检查 ${id}`, status: 'running', startedAt: Date.now(), steps: [] }
 }
 
 function failure(code: number, message = 'card over max size'): CardWriteResult {
@@ -88,177 +83,18 @@ describe('shared delegation card lifecycle', () => {
     expect(h.disposed.size).toBe(0)
   })
 
-  test('delegated runs, native children and background jobs share one collapsed card', async () => {
+  test('a rejected settings update retries its existing row without duplication', async () => {
     const h = harness()
-    const delegated = run('delegated')
-    const child = background('native-child', 'subagent')
-    const shell = background('build')
-    await Promise.all([
-      h.cards.add(delegated),
-      h.cards.syncBackground('chat', 'session', [child, shell]),
-    ])
-    expect(h.sent).toHaveLength(1)
-    const rows = [...h.elements.get('message-1')!.values()]
-    expect(rows).toHaveLength(3)
-    expect(rows.every(row => row.tag === 'collapsible_panel' && row.expanded === false)).toBe(true)
-    expect(h.settings.get('message-1').config.summary.content).toBe('3项进行中')
-    const completedChild = { ...child, status: 'completed' as const, summary: '子任务已完成', endTime: Date.now() }
-    await h.cards.syncBackground('chat', 'session', [completedChild, shell])
-    terminal(delegated)
-    await h.cards.update(delegated, true)
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
-    expect(h.settings.get('message-1').config.summary.content).toBe('⏳1')
-    const failedShell = { ...shell, status: 'failed' as const, error: '构建失败', endTime: Date.now() }
-    await h.cards.syncBackground('chat', 'session', [completedChild, failedShell])
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(false)
-    expect(h.settings.get('message-1').config.summary.content).toBe('❌ 1失败·2完成')
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('构建失败')
-  })
-
-  test('late SDK task ids keep one row; native follow-ups retain the previous result', async () => {
-    const h = harness()
-    const child = { ...background('tool-id', 'subagent'), toolUseId: 'tool-id' }
-    await h.cards.syncBackground('chat', 'session', [child])
-    const bound = { ...child, id: 'sdk-task-id' }
-    await h.cards.syncBackground('chat', 'session', [bound])
-    expect(h.elements.get('message-1')!.size).toBe(1)
-    const completed = { ...bound, status: 'completed' as const, summary: '上一轮结果' }
-    await h.cards.syncBackground('chat', 'session', [completed])
-    await h.cards.syncBackground('chat', 'session', [{ ...bound, startedAt: Date.now() + 1000 }])
-    expect(h.sent).toHaveLength(1)
-    expect(h.elements.get('message-1')!.size).toBe(2)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('上一轮结果')
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
-  })
-
-  test('process owners and delegated run ids cannot collide with native task ids', async () => {
-    const h = harness()
-    await h.cards.add(run('same-id'))
-    await h.cards.syncBackground('chat', 'process-a', [background('same-id')])
-    await h.cards.syncBackground('chat', 'process-b', [background('same-id')])
-    expect(h.sent).toHaveLength(1)
-    expect(h.elements.get('message-1')!.size).toBe(3)
-    expect([...h.elements.get('message-1')!.keys()].every(id => /^[A-Za-z][A-Za-z0-9_]{0,19}$/.test(id))).toBe(true)
-  })
-
-  test('unchanged snapshots do not write; new messages clear unfinished rows into a tail card', async () => {
-    const h = harness()
-    const child = background('child', 'subagent')
-    const shell = background('shell')
-    await h.cards.syncBackground('chat', 'session', [child, shell])
-    const replace = h.deps.replaceElementResult
-    h.deps.replaceElementResult = async () => { throw new Error('unexpected unchanged write') }
-    await h.cards.syncBackground('chat', 'session', [child, shell])
-    h.deps.replaceElementResult = replace
-    h.tails.set('chat', 'new-user-message')
-    await h.cards.add(run('later-delegation'))
-    // 旧卡只剩一句迁移说明，两个运行中的任务随新委派一起落到新卡。
-    expect(h.sent).toHaveLength(2)
-    expect(h.elements.get('message-1')!.size).toBe(1)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('迁至')
-    expect(h.elements.get('message-2')!.size).toBe(3)
-    const completed = [child, shell].map(task => ({ ...task, status: 'completed' as const }))
-    await h.cards.syncBackground('chat', 'session', completed)
-    expect(h.disposed.has('message-1')).toBe(true)
-    expect(h.disposed.has('message-2')).toBe(false)
-    expect(h.elements.get('message-2')!.size).toBe(3)
-    await h.cards.syncBackground('chat', 'session', completed)
-    expect(h.sent).toHaveLength(2)
-  })
-
-  test('a rejected settings update retries its existing native row without duplication', async () => {
-    const h = harness()
-    await h.cards.add(run('delegated'))
-    const child = background('child', 'subagent')
+    await h.cards.add(run('first'))
+    const next = run('second')
     const patch = h.deps.patchSettingsChecked
     h.deps.patchSettingsChecked = async () => false
-    await expect(h.cards.syncBackground('chat', 'session', [child])).rejects.toThrow('settings update MISS')
+    await expect(h.cards.add(next)).rejects.toThrow('settings update MISS')
     h.deps.patchSettingsChecked = patch
-    await h.cards.syncBackground('chat', 'session', [child])
+    await h.cards.add(next)
     expect(h.sent).toHaveLength(1)
     expect(h.elements.get('message-1')!.size).toBe(2)
-  })
-
-  test('background progress failures leave the last confirmed snapshot and remain retryable', async () => {
-    const h = harness()
-    const child = background('child', 'subagent')
-    await h.cards.syncBackground('chat', 'session', [child])
-    const progress = {
-      ...child, lastToolName: 'Read', usage: { total_tokens: 100, tool_uses: 1, duration_ms: 1000 },
-      steps: [{ toolUseId: 'read', tool: 'Read', brief: '读取任务文件' }],
-    }
-    const replace = h.deps.replaceElementResult
-    let attempts = 0
-    h.deps.replaceElementResult = async (...args) => ++attempts === 1
-      ? failure(300317, 'progress sequence rejected') : replace(...args)
-    await h.cards.syncBackground('chat', 'session', [progress])
-    expect(attempts).toBe(1)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).not.toContain('读取任务文件')
-    await h.cards.syncBackground('chat', 'session', [progress])
-    expect(attempts).toBe(2)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('读取任务文件')
-    await h.cards.syncBackground('chat', 'session', [progress])
-    expect(attempts).toBe(2)
-    await h.cards.syncBackground('chat', 'session', [{ ...progress, status: 'completed', summary: '任务结果' }])
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(false)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('任务结果')
-  })
-
-  test('a mixed background batch still reports terminal failures', async () => {
-    const h = harness()
-    const progress = background('progress'), terminal = background('terminal')
-    await h.cards.syncBackground('chat', 'session', [progress, terminal])
-    let attempts = 0
-    h.deps.replaceElementResult = async () => failure(300317, ++attempts === 1 ? 'progress rejected' : 'terminal rejected')
-    const error = await h.cards.syncBackground('chat', 'session', [
-      { ...progress, lastToolName: 'Read' }, { ...terminal, status: 'completed', summary: '任务结果' },
-    ]).catch(error => error)
-    expect(error).toBeInstanceOf(AggregateError)
-    expect(error.errors).toHaveLength(1)
-    expect(String(error)).toContain('terminal rejected')
-    expect(String(error)).not.toContain('progress rejected')
-  })
-
-  test('background progress never suppresses settings failures or their pending retries', async () => {
-    const h = harness()
-    const child = background('child', 'subagent')
-    await h.cards.syncBackground('chat', 'session', [child])
-    const patch = h.deps.patchSettingsChecked
-    h.deps.patchSettingsChecked = async (cardId, _settings, onFailure) => {
-      onFailure?.({ cardId, operation: 'patchSettings', code: 300317, logId: 'progress-settings', message: 'settings rejected' })
-      return false
-    }
-    const progress = { ...child, lastToolName: 'Read' }
-    await expect(h.cards.syncBackground('chat', 'session', [progress]))
-      .rejects.toThrow('settings update MISS: code=300317 message=settings rejected log_id=progress-settings')
-    const replace = h.deps.replaceElementResult
-    h.deps.replaceElementResult = async () => failure(300317, 'pending settings row rejected')
-    await expect(h.cards.syncBackground('chat', 'session', [progress])).rejects.toThrow('pending settings row rejected')
-    h.deps.replaceElementResult = replace
-    h.deps.patchSettingsChecked = patch
-    await h.cards.syncBackground('chat', 'session', [progress])
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
-  })
-
-  test('first background rows and meaningful changes retain write failures', async () => {
-    const h = harness()
-    await h.cards.add(run('delegated'))
-    h.deps.addElementResult = async () => failure(300317, 'first row rejected')
-    await expect(h.cards.syncBackground('chat', 'session', [background('first')])).rejects.toThrow('first row rejected')
-
-    const changes: Partial<BgTaskEntry>[] = [
-      { status: 'paused' }, { status: 'pending' }, { status: 'completed' },
-      { id: 'sdk-id' }, { type: 'subagent' }, { description: '新任务说明' }, { prompt: '任务正文' },
-      { startedAt: 1 }, { error: '后台错误' }, { summary: '任务结果' },
-    ]
-    for (const change of changes) {
-      const next = harness()
-      const child = { ...background('child'), displayId: 'stable' }
-      await next.cards.syncBackground('chat', 'session', [child])
-      next.deps.replaceElementResult = async () => failure(300317, 'meaningful update rejected')
-      await expect(next.cards.syncBackground('chat', 'session', [{ ...child, ...change }]))
-        .rejects.toThrow('meaningful update rejected')
-    }
+    expect(h.settings.get('message-1').config.summary.content).toBe('委派2')
   })
 
   test('delegated tasks needing input still report row write failures', async () => {
@@ -311,81 +147,17 @@ describe('shared delegation card lifecycle', () => {
     await expect(h.cards.update(delegated, false, true)).rejects.toThrow('pending settings row rejected')
   })
 
-  test('background progress keeps capacity and migration cleanup failures visible', async () => {
+  test('delegated progress keeps capacity and migration cleanup failures visible', async () => {
     const h = harness()
-    const child = background('child')
-    await h.cards.syncBackground('chat', 'session', [child])
+    const first = run('first')
+    await h.cards.add(first)
     h.deps.replaceElementResult = async () => failure(200860)
-    const progress = { ...child, lastToolName: 'Read' }
-    await expect(h.cards.syncBackground('chat', 'session', [progress])).rejects.toThrow('card over max size')
-    await h.cards.add(run('delegated'))
+    first.workers[0]!.steps.push({ at: '2026-09-13T00:00:01Z', phase: 'started', tool: 'Read', detail: '读取任务文件' })
+    await expect(h.cards.update(first, false, true)).rejects.toThrow('card over max size')
+    await h.cards.add(run('second'))
     h.deps.deleteElementChecked = async () => false
-    await expect(h.cards.syncBackground('chat', 'session', [progress])).rejects.toThrow('moved task row deletion MISS')
+    await expect(h.cards.update(first, false, true)).rejects.toThrow('moved task row deletion MISS')
     expect(h.sent).toHaveLength(2)
-  })
-
-  test('native follow-up preserves a result whose terminal settings failed', async () => {
-    const h = harness()
-    const child = background('child', 'subagent')
-    await h.cards.syncBackground('chat', 'session', [child])
-    const patch = h.deps.patchSettingsChecked
-    h.deps.patchSettingsChecked = async () => false
-    await expect(h.cards.syncBackground('chat', 'session', [{ ...child, status: 'completed', summary: '已完成的结果' }]))
-      .rejects.toThrow('settings update MISS')
-    h.deps.patchSettingsChecked = patch
-    await h.cards.syncBackground('chat', 'session', [{ ...child, description: '继续检查', startedAt: child.startedAt + 1000 }])
-    expect(h.elements.get('message-1')!.size).toBe(2)
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('已完成的结果')
-  })
-
-  test('native terminal corrections and byte-capacity rotation preserve other delegated work', async () => {
-    const h = harness()
-    const delegated = run('delegated')
-    const child = background('child', 'subagent')
-    await h.cards.add(delegated)
-    await h.cards.syncBackground('chat', 'session', [child])
-    const complete = { ...child, status: 'completed' as const, summary: '结果' }
-    await h.cards.syncBackground('chat', 'session', [complete])
-    const replace = h.deps.replaceElementResult
-    h.deps.replaceElementResult = async (id, key, element) => id === 'message-1' && key.startsWith('bg_')
-      ? failure(200860) : replace(id, key, element)
-    await h.cards.syncBackground('chat', 'session', [{ ...complete, status: 'failed', error: '原生终态纠正' }])
-    expect(h.sent).toHaveLength(2)
-    expect(h.elements.get('message-1')!.size).toBe(1)
-    expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
-    expect(JSON.stringify([...h.elements.get('message-2')!.values()])).toContain('原生终态纠正')
-    terminal(delegated)
-    await h.cards.update(delegated, true)
-    expect(h.disposed.has('message-1')).toBe(true)
-  })
-
-  test('late tool ownership preserves the stable task row', async () => {
-    const h = harness()
-    const child = { ...background('sdk-id', 'subagent'), displayId: 'sdk-id' }
-    await h.cards.syncBackground('chat', 'session', [child])
-    await h.cards.syncBackground('chat', 'session', [{ ...child, toolUseId: 'late-tool' }])
-    expect(h.sent).toHaveLength(1)
-    expect(h.elements.get('message-1')!.size).toBe(1)
-  })
-
-  test('capacity rotation can correct an entirely completed shared card before disposing it', async () => {
-    const h = harness()
-    const first = { ...background('first'), status: 'completed' as const }
-    const second = { ...background('second'), status: 'completed' as const }
-    await h.cards.syncBackground('chat', 'session', [first, second])
-    const replace = h.deps.replaceElementResult
-    h.deps.replaceElementResult = async (id, key, element) => id === 'message-1'
-      ? failure(200860) : replace(id, key, element)
-    const remove = h.deps.deleteElementChecked
-    h.deps.deleteElementChecked = async (id, key) => {
-      expect(h.disposed.has(id)).toBe(false)
-      return remove(id, key)
-    }
-    await h.cards.syncBackground('chat', 'session', [{ ...first, status: 'failed', error: '原生失败结果' }, second])
-    expect(h.sent).toHaveLength(2)
-    expect(h.disposed.has('message-1')).toBe(true)
-    expect(h.settings.get('message-2').config.streaming_mode).toBe(false)
   })
 
   test('concurrent calls append unique rows and only the last task closes streaming', async () => {
@@ -444,15 +216,14 @@ describe('shared delegation card lifecycle', () => {
 
   test('prepareNewCard keeps completed history and rebuildTailCard restores unfinished rows at the tail', async () => {
     const h = harness()
-    const done = background('done', 'subagent')
-    const running = background('running', 'subagent')
-    await h.cards.syncBackground('chat', 'session', [done, running])
-    await h.cards.syncBackground('chat', 'session', [
-      { ...done, status: 'completed' as const, summary: '子任务完成' }, running,
-    ])
+    const done = run('done')
+    await h.cards.add(done)
+    await h.cards.add(run('running'))
+    terminal(done)
+    await h.cards.update(done, true)
     await h.cards.prepareNewCard('chat')
     expect(h.elements.get('message-1')!.size).toBe(1)
-    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('子任务完成')
+    expect(JSON.stringify([...h.elements.get('message-1')!.values()])).toContain('结果 done')
     expect(JSON.stringify([...h.elements.get('message-1')!.values()])).not.toContain('检查 running')
     expect(h.settings.get('message-1').config.streaming_mode).toBe(false)
     h.tails.set('chat', 'main-card')
@@ -485,7 +256,7 @@ describe('shared delegation card lifecycle', () => {
     await expect(h.cards.rebuildTailCard('chat')).rejects.toThrow('agent card creation failed')
     expect(h.sent).toHaveLength(1)
     h.deps.sendCard = send
-    await h.cards.syncBackground('chat', 'session', [background('new')])
+    await h.cards.add(run('new'))
     expect(h.sent).toHaveLength(2)
     expect(h.sent[1]!.card.body.elements).toHaveLength(1)
     const rebuilt = JSON.stringify([...h.elements.get('message-2')!.values()])
@@ -579,9 +350,13 @@ describe('shared delegation card lifecycle', () => {
 
   test('splitting an append to a completed card reconfirms its cached closed settings', async () => {
     const h = harness()
-    const first = { ...background('first'), status: 'completed' as const }
-    const second = { ...background('second'), status: 'completed' as const }
-    await h.cards.syncBackground('chat', 'session', [first, second])
+    const first = run('first'), second = run('second')
+    await h.cards.add(first)
+    await h.cards.add(second)
+    for (const task of [first, second]) {
+      terminal(task)
+      await h.cards.update(task, true)
+    }
     const originalSettings = structuredClone(h.settings.get('message-1'))
     const append = h.deps.addElementResult
     h.deps.addElementResult = async (cardId, element) => {
@@ -612,10 +387,11 @@ describe('shared delegation card lifecycle', () => {
     expect(h.settings.get('message-2').config.streaming_mode).toBe(true)
   })
 
-  test('settings capacity after a background result splits once and confirms the new snapshot', async () => {
+  test('settings capacity after a delegated result splits once and confirms the new snapshot', async () => {
     const h = harness()
-    const child = background('child', 'subagent'), other = background('other')
-    await h.cards.syncBackground('chat', 'session', [child, other])
+    const child = run('child')
+    await h.cards.add(child)
+    await h.cards.add(run('other'))
     const patch = h.deps.patchSettingsChecked
     let capacityFailures = 0
     h.deps.patchSettingsChecked = async (cardId, settings, onFailure) => {
@@ -626,24 +402,26 @@ describe('shared delegation card lifecycle', () => {
       }
       return patch(cardId, settings, onFailure)
     }
-    const completed = { ...child, status: 'completed' as const, summary: '完整子任务结果' }
-    await h.cards.syncBackground('chat', 'session', [completed, other])
+    terminal(child)
+    await h.cards.update(child, true)
     expect(h.sent).toHaveLength(2)
     expect(capacityFailures).toBe(1)
     expect(h.elements.get('message-1')!.size).toBe(1)
-    expect(JSON.stringify([...h.elements.get('message-2')!.values()])).toContain('完整子任务结果')
+    expect(JSON.stringify([...h.elements.get('message-2')!.values()])).toContain('结果 child')
     expect(h.settings.get('message-1').config.streaming_mode).toBe(true)
     expect(h.settings.get('message-2').config.streaming_mode).toBe(false)
     h.deps.replaceElementResult = async () => { throw new Error('unchanged snapshot must not retry') }
-    await h.cards.syncBackground('chat', 'session', [completed, other])
+    await h.cards.update(child, true)
     expect(h.sent).toHaveLength(2)
   })
 
   test('row capacity migration frees space before settling the full old card', async () => {
     const h = harness()
-    const first = { ...background('first'), status: 'completed' as const }
-    const second = { ...background('second'), status: 'completed' as const }
-    await h.cards.syncBackground('chat', 'session', [first, second])
+    const first = run('first'), second = run('second')
+    await h.cards.add(first)
+    await h.cards.add(second)
+    terminal(first)
+    await h.cards.update(first, true)
     const replace = h.deps.replaceElementResult
     h.deps.replaceElementResult = async (cardId, key, element) => cardId === 'message-1'
       ? failure(200860) : replace(cardId, key, element)
@@ -652,8 +430,8 @@ describe('shared delegation card lifecycle', () => {
       if (cardId === 'message-1') expect(h.elements.get(cardId)!.size).toBe(1)
       return patch(cardId, settings, onFailure)
     }
-    // A correction to a completed card invalidates its old streaming settings.
-    await h.cards.syncBackground('chat', 'session', [{ ...first, status: 'failed', error: '原生终态纠正' }, second])
+    terminal(second)
+    await h.cards.update(second, true)
     expect(h.sent).toHaveLength(2)
     expect(h.disposed.has('message-1')).toBe(true)
     expect(h.settings.get('message-2').config.streaming_mode).toBe(false)
@@ -711,11 +489,13 @@ describe('shared delegation card lifecycle', () => {
     expect(h.settings.get('message-2').config.streaming_mode).toBe(false)
   })
 
-  test('background sync retries failed old-card settings without rewriting unchanged old rows', async () => {
+  test('a repeated terminal update retries failed old-card settings without rewriting unchanged old rows', async () => {
     const h = harness()
-    const first = { ...background('first'), status: 'completed' as const }
-    const second = background('second')
-    await h.cards.syncBackground('chat', 'session', [first, second])
+    const first = run('first'), second = run('second')
+    await h.cards.add(first)
+    await h.cards.add(second)
+    terminal(first)
+    await h.cards.update(first, true)
     const patch = h.deps.patchSettingsChecked
     let oldSettingsAttempts = 0, oldRowWrites = 0, rejectOldSettings = true
     const replace = h.deps.replaceElementResult
@@ -734,30 +514,39 @@ describe('shared delegation card lifecycle', () => {
       }
       return patch(cardId, settings, onFailure)
     }
-    const completed = { ...second, status: 'completed' as const }
-    await expect(h.cards.syncBackground('chat', 'session', [first, completed])).rejects.toThrow('old card settings rejected')
+    terminal(second)
+    await expect(h.cards.update(second, true)).rejects.toThrow('old card settings rejected')
     expect(oldSettingsAttempts).toBe(2)
     expect(oldRowWrites).toBe(1)
     expect(h.disposed.has('message-1')).toBe(false)
-    await expect(h.cards.syncBackground('chat', 'session', [first, completed])).rejects.toThrow('old card settings rejected')
+    // A separate project invocation in the same chat must not report this
+    // migration failure as its own progress or finalization error.
+    const project = run('separate')
+    project.owner = { kind: 'project', name: 'repo', chatId: 'chat', workDir: '/repo' }
+    await h.cards.add(project)
+    terminal(project)
+    await h.cards.update(project, true)
+    expect(oldSettingsAttempts).toBe(2)
+    await expect(h.cards.update(second, true)).rejects.toThrow('old card settings rejected')
     expect(oldSettingsAttempts).toBe(3)
     expect(oldRowWrites).toBe(1)
     rejectOldSettings = false
-    await h.cards.syncBackground('chat', 'session', [first, completed])
+    await h.cards.update(second, true)
     expect(oldSettingsAttempts).toBe(4)
     expect(oldRowWrites).toBe(1)
     expect(h.disposed.has('message-1')).toBe(true)
     expect(h.settings.get('message-1').config.streaming_mode).toBe(false)
-    await h.cards.syncBackground('chat', 'session', [first, completed])
+    await h.cards.update(second, true)
     expect(oldSettingsAttempts).toBe(4)
   })
 
-  test('closeChat drains failed sealed groups after their background owners are released', async () => {
+  test('closeChat drains failed sealed groups after their last active row has moved', async () => {
     const h = harness()
-    const first = { ...background('first'), status: 'completed' as const }
-    const second = background('second')
-    await h.cards.syncBackground('chat', 'first-owner', [first])
-    await h.cards.syncBackground('chat', 'second-owner', [second])
+    const first = run('first'), second = run('second')
+    await h.cards.add(first)
+    await h.cards.add(second)
+    terminal(first)
+    await h.cards.update(first, true)
     const patch = h.deps.patchSettingsChecked
     h.deps.patchSettingsChecked = async (cardId, settings, onFailure) => {
       if (cardId === 'message-1') {
@@ -767,10 +556,8 @@ describe('shared delegation card lifecycle', () => {
       }
       return patch(cardId, settings, onFailure)
     }
-    await expect(h.cards.syncBackground('chat', 'second-owner', [{ ...second, status: 'completed' }]))
-      .rejects.toThrow('old card settings rejected')
-    h.cards.releaseBackground('first-owner')
-    h.cards.releaseBackground('second-owner')
+    terminal(second)
+    await expect(h.cards.update(second, true)).rejects.toThrow('old card settings rejected')
     h.deps.patchSettingsChecked = patch
     await h.cards.closeChat('chat')
     expect([...h.disposed].sort()).toEqual(['message-1', 'message-2'])

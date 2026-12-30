@@ -2465,6 +2465,31 @@ describe('Claude safety refusal fallback', () => {
     proc.handleMessage({ type: 'assistant', uuid: 'main', message: { model: 'claude-opus-5-5-20261101', content: [] } })
     expect(proc.lastModel).toBe('claude:claude-opus-5-5-20261101')
   })
+
+  test('a child reply patches only its task, including older SDK replies with just the parent tool id', () => {
+    const { proc } = capture()
+    const updates: unknown[] = []
+    proc.on('bg_task_updated', (event: unknown) => updates.push(event))
+    const start = (tool: string) => proc.handleMessage({ type: 'system', subtype: 'task_started',
+      task_id: 'child', tool_use_id: tool, task_type: 'local_agent', description: '检查' })
+    const reply = (tool: string, model: string, agentId?: string) => proc.handleMessage({
+      type: 'assistant', parent_tool_use_id: tool, agent_id: agentId, message: { model, content: [] },
+    })
+    start('launch')
+    reply('launch', 'claude-haiku-5-5', 'child')
+    reply('launch', 'claude-haiku-5-5', 'child')
+    reply('launch', '<synthetic>', 'child')
+    reply('launch', 'claude-sonnet-5-5')
+    start('resume')
+    reply('launch', 'stale', 'child')
+    reply('resume', 'claude-opus-5-5', 'child')
+    expect(updates).toEqual([
+      { task_id: 'child', patch: { model: 'claude-haiku-5-5' } },
+      { task_id: 'child', patch: { model: 'claude-sonnet-5-5' } },
+      { task_id: 'child', patch: { model: 'claude-opus-5-5' } },
+    ])
+    expect(proc.lastModel).toBe('claude:claude-opus-5-5')
+  })
 })
 
 describe('Claude protocol log privacy', () => {

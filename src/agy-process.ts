@@ -2224,10 +2224,14 @@ export class AgyProcess extends EventEmitter implements AgentProcess {
       this.markBatchEnd(turn)
       if (tool.agent) {
         const agent = agySubagentInput(name, input, update.title)
+        const requested = pickString(input ?? {}, ['Model', 'model'])?.trim()
+        // 执行中切换的选择只对下一轮生效。明确继承时使用当前回合的模型。
+        const model = requested === 'inherit' ? this.lastModel : requested
         this.safeEmit('tool_use', { id, name: 'Agent', input: agent, parentToolUseId: null })
         // 纯唤醒（没有 prompt）里启动的记下唤醒序号：ACP 不会让哪个 prompt 等它结束（见 finishTurn）。
         this.subagents.set(id, { settled: false, wakeSeq: turn.autonomous && !turn.prompts.length ? turn.seq : null })
         this.safeEmit('bg_task_started', { task_id: id, tool_use_id: id, task_type: 'agent', description: agent.description,
+          ...(model ? { model } : {}),
           ...(agent.prompt ? { prompt: agent.prompt } : {}), ...(agent.subagent_type ? { subagent_type: agent.subagent_type } : {}) })
       } else {
         const normalized = normalizeAgyTool(name, input)

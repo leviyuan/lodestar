@@ -5,7 +5,6 @@ import { basename, join } from 'node:path'
 import { USER_MESSAGE_TOOL } from './claude-user-message'
 import { channelInstructions, STEERING_NOTE, withSteeringNote } from './instructions'
 import { FileDeliveryBatch } from './file-delivery'
-import type { CardWriteFailure } from './cardkit'
 import type { FileDeliverySnapshot } from './file-delivery-types'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
@@ -7636,7 +7635,7 @@ describe('Session claude subagent tool calls stay off the main card', () => {
       expect(t1.steps[0].brief).toContain('→ file body')
       // 主卡 toolByUseId 不含子 agent 工具 —— 没走 addTool/completeTool
       expect(session.currentTurn.toolByUseId.has('sub_read_1')).toBe(false)
-      // 启动工具也归入委派面板，SDK task id 回填后仍然只有一项。
+      // 启动工具也归入后台面板，SDK task id 回填后仍然只有一项。
       expect(session.currentTurn.toolByUseId.has('task_main_1')).toBe(false)
       expect(session.backgroundTasks).toHaveLength(1)
       await cardkit.flush('card_subagent_iso')
@@ -8331,78 +8330,332 @@ describe('Session startup account assignment labels', () => {
   })
 })
 
-describe('Session background tasks in shared delegation cards', () => {
-  function makeRunningTask(id: string): any {
-    return { id, type: 'shell', description: `bg ${id}`, status: 'running', startedAt: Date.now() - 5000, steps: [] }
+describe('Session background tasks after the main card footer', () => {
+  function setup(name: string, start = true) {
+    const session = new Session(name, 'chat_id') as any
+    const proc = new FakeAgentProc('claude', 'claude-session-1')
+    session.proc = proc
+    session.wireProc(proc)
+    if (start) {
+      session.currentTurn = { ...turnState(name), provider: 'claude' }
+      cardkit.recordCardCreated(name, 1)
+    }
+    const launch = (id: string, type = 'local_bash') => proc.emit('bg_task_started', {
+      task_id: id, task_type: type, description: `任务 ${id}`, is_backgrounded: true,
+    })
+    const finish = (id: string, summary = '完成结果') => proc.emit('bg_task_settled', {
+      task_id: id, status: 'completed', summary,
+    })
+    const open = async () => {
+      const owner = session.beginTurnOpen(proc, session.procEpoch, true)
+      try { return await session.openTurnCard(owner, '', 'user_message') }
+      finally { session.releaseTurnOpen(owner) }
+    }
+    return { session, proc, launch, finish, open }
   }
 
-  test('stop drains visible tasks as killed and drops ordinary foreground commands', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'claude-session-1')
-    session.proc = proc
-    session.backgroundTasks = [makeRunningTask('t1'), makeRunningTask('t2')]
-    session.pendingBgTasks = [makeRunningTask('foreground')]
-    await session.refreshBackgroundCardFull()
-    session.scheduleBackgroundRefresh()
+  function panelWrites(cardId: string) {
+    return calls.filter(call => call.path === `/cards/${cardId}/elements/background_tasks`
+      || call.path === `/cards/${cardId}/elements` && String(call.body?.elements).includes('"element_id":"background_tasks"'))
+  }
 
-    await session.stop('已终止', { announce: false })
+  function latest(cardId: string) {
+    const call = panelWrites(cardId).at(-1)!
+    return call.method === 'PUT' ? JSON.parse(call.body.element) : JSON.parse(call.body.elements)[0]
+  }
 
-    expect(proc.killCalls).toBe(1)
-    expect(session.backgroundTasks).toEqual([])
-    expect(session.pendingBgTasks).toEqual([])
-    expect(session.backgroundSync).toBeNull()
-    expect(session.backgroundRefreshTimer).toBeNull()
-    expect(sentCards).toHaveLength(1)
-    const writes = calls.filter(call => call.method === 'PUT').map(call => String(call.body.element)).join('\n')
-    expect(writes).toContain('已终止')
-    expect(writes).not.toContain('foreground')
-    expect(updatedCards).toHaveLength(0)
-    const settings = calls.filter(call => call.path.endsWith('/settings')).at(-1)!
-    expect(JSON.parse(settings.body.settings).config.streaming_mode).toBe(false)
-    await session.agentCards.closeChat('chat_id')
+  const detailId = (panel: any, index = 0) =>
+    panel.elements[index].columns[1].elements[0].behaviors[0].value.detail_id
+
+  test('the summary is inserted once after the clock, while tools, plans and replies stay above it', async () => {
+    const { session, proc, launch, finish } = setup('bg_after_footer')
+    try {
+      proc.emit('bg_task_started', { task_id: 'fg', task_type: 'local_bash', description: '前台' })
+      finish('fg')
+      expect(panelWrites('bg_after_footer')).toHaveLength(0)
+      launch('shell')
+      launch('child', 'local_agent')
+      proc.emit('turn_plan_updated', { plan: [{ step: '计划', status: 'inProgress' }] })
+      proc.emit('assistant_text', { text: '主回复', parentToolUseId: null })
+      proc.emit('assistant_block_stop', { parentToolUseId: null })
+      await cardkit.flush('bg_after_footer')
+      const writes = panelWrites('bg_after_footer')
+      expect(writes.filter(call => call.method === 'POST')).toHaveLength(1)
+      expect(writes[0]!.body).toMatchObject({ type: 'insert_after', target_element_id: 'footer' })
+      const panel = latest('bg_after_footer')
+      expect(panel.expanded).toBe(false)
+      expect(panel.header.title.content).toBe('⏳ 后台进程 1 · 🤖 子代理 1')
+      expect(panel.elements).toHaveLength(2)
+      expect(JSON.stringify(panel)).not.toContain('前台')
+      expect(calls.find(call => String(call.body?.elements).includes('主回复'))?.body.target_element_id).toBe('plan_live')
+      expect(sentCards).toHaveLength(0)
+      expect(session.currentTurn.toolByUseId.size).toBe(0)
+    } finally { await session.stop('测试完成', { announce: false }) }
   })
 
-  test('a new main card moves running work to the chat tail', async () => {
-    const session = new Session('probe', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'claude-session-1')
-    session.proc = proc
-    session.backgroundTasks = [makeRunningTask('running')]
-    await session.refreshBackgroundCardFull()
+  test('opening-window events land even when the child finishes before card conversion; finished rows do not carry to a new turn', async () => {
+    const { session, proc, launch, finish, open } = setup('bg_open', false)
+    const opening = open()
+    launch('fast', 'local_agent')
+    finish('fast')
+    proc.emit('bg_task_started', { task_id: 'build', task_type: 'local_bash', description: '后台构建' })
+    proc.emit('bg_task_updated', { task_id: 'build', patch: { is_backgrounded: true } })
+    const first = await opening
+    await session.backgroundSync
+    const panel = latest(first.cardId)
+    expect(panel.elements).toHaveLength(2)
+    expect(JSON.stringify(panel)).toContain('🤖完成')
     expect(sentCards).toHaveLength(1)
-    const panel = (sentCards[0] as any).body.elements[0].element_id as string
-    const converted = new Map<string, string>()
-    const convert = session.agentCards.deps.convertMessageToCard
-    session.agentCards.deps.convertMessageToCard = async (messageId: string) => {
-      const cardId = await convert(messageId)
-      converted.set(messageId, cardId)
-      return cardId
-    }
-    const owner = session.beginTurnOpen(proc, 0, true)
-    let turn: any = null
+    await session.closeTurnCard()
+    expect(session.backgroundRefreshTimer).toBeNull()
+    const second = await open()
+    await session.backgroundSync
+    expect(cardkit.isDisposed(first.cardId)).toBe(true)
+    expect(latest(second.cardId).header.title.content).toBe('⏳ 后台进程 1 · 🤖 子代理 0')
+    expect(sentCards).toHaveLength(2)
+    finish('build')
+    await session.closeTurnCard()
+    const third = await open()
+    await session.backgroundSync
+    expect(panelWrites(third.cardId)).toHaveLength(0)
+    await session.closeTurnCard()
+    await session.showBackgroundTaskDetail(detailId(panel, panel.elements.findIndex((row: any) => JSON.stringify(row).includes('fast'))))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('完成结果')
+  })
+
+  test('buttons follow native id binding, isolate chats, snapshot progress without rewriting, and keep separate follow-up results', async () => {
+    const { session, proc, finish, launch } = setup('bg_details')
+    const other = new Session('second', 'other_chat')
+    proc.emit('tool_use', { id: 'internal-tool-id', name: 'Agent',
+      input: { description: '检查接口', model: 'sonnet', run_in_background: true }, parentToolUseId: null })
+    await session.backgroundSync
+    const first = latest('bg_details')
+    const id = detailId(first)
+    expect(JSON.stringify(first)).not.toContain('internal-tool-id')
+    expect(JSON.stringify(first)).toContain('sonnet')
+    await expect(other.showBackgroundTaskDetail(id)).rejects.toThrow('已过期')
+    await expect(session.showBackgroundTaskDetail('internal-tool-id')).rejects.toThrow('已过期')
+    proc.emit('tool_result', { tool_use_id: 'internal-tool-id', is_error: false, parentToolUseId: null,
+      structured: { status: 'async_launched', agentId: 'native', resolvedModel: 'real-model' } })
+    proc.emit('bg_task_progress', { task_id: 'native', summary: '正在核对返回值' })
+    await cardkit.flush('bg_details')
+    const before = calls.length
+    await session.showBackgroundTaskDetail(id)
+    expect(sentCards).toHaveLength(1)
+    expect(JSON.stringify(sentCards[0])).toContain('正在核对返回值')
+    expect(JSON.stringify(sentCards[0])).toContain('real-model')
+    expect(JSON.stringify(latest('bg_details'))).not.toContain('正在核对返回值')
+    expect(calls).toHaveLength(before)
+    expect(updatedCards).toHaveLength(0)
+    finish('native', '第一轮独立结果')
+    launch('native', 'local_agent')
+    finish('native', '第二轮独立结果')
+    await session.backgroundSync
+    const panel = latest('bg_details')
+    expect(panel.elements).toHaveLength(2)
+    expect(detailId(panel)).toBe(id)
+    expect(detailId(panel, 1)).not.toBe(id)
+    await session.closeTurnCard()
+    await session.showBackgroundTaskDetail(id)
+    await session.showBackgroundTaskDetail(detailId(panel, 1))
+    expect(JSON.stringify(sentCards[1])).toContain('第一轮独立结果')
+    expect(JSON.stringify(sentCards[2])).toContain('第二轮独立结果')
+    expect(JSON.stringify(sentCards[0])).not.toContain('第一轮独立结果')
+    const send = spyOn(feishu, 'sendCard').mockImplementation(async (_chatId, _card, onFailure) => {
+      onFailure?.({ code: 230025, message: 'send rejected' })
+      return null
+    })
+    try { await expect(session.showBackgroundTaskDetail(id)).rejects.toThrow('send rejected') }
+    finally { send.mockRestore() }
+  })
+
+  test('stop settles the panel before the process exits and does not create a standalone card', async () => {
+    const { session, proc, launch } = setup('bg_stop_order')
+    launch('running')
+    proc.emit('bg_task_started', { task_id: 'fg', task_type: 'local_bash', description: '前台' })
+    await session.backgroundSync
+    let release!: () => void
+    const exiting = new Promise<void>(resolve => { release = resolve })
+    const kill = proc.kill.bind(proc)
+    proc.kill = async () => { await exiting; await kill() }
+    const stopping = session.stop('daemon SIGTERM', { announce: false })
     try {
-      turn = await session.openTurnCard(owner, '', 'user_message')
-      expect(turn).not.toBeNull()
-      // 委派卡 → 主卡 → 重建后的委派卡
-      expect(sentCards).toHaveLength(3)
-      expect((sentCards[2] as any).body.elements[0].element_id).toBe(panel)
-      expect(calls.some(call => call.method === 'DELETE' && call.path.includes(`/elements/${panel}`))).toBe(true)
-      const rebuiltCardId = converted.get('om_status_3')
-      expect(rebuiltCardId).toBeTruthy()
-      // 后续任务进度只能写重建后的群尾卡，不能回到旧卡。
-      session.backgroundTasks = [{ ...session.backgroundTasks[0], summary: '检查中' }]
-      await session.refreshBackgroundCardFull()
-      const write = calls.find(call => call.method === 'PUT' && String(call.body.element).includes('检查中'))
-      expect(write?.path).toContain(`/cards/${rebuiltCardId}`)
-    } finally {
-      session.agentCards.deps.convertMessageToCard = convert
-      if (turn) {
-        session.stopFooterStatus(turn)
-        await cardkit.dispose(turn.cardId)
+      await waitUntil(() => session.backgroundTasks.length === 0)
+      expect(proc.isAlive()).toBe(true)
+      expect(JSON.stringify(latest('bg_stop_order'))).toContain('已终止')
+      expect(JSON.stringify(latest('bg_stop_order'))).not.toContain('前台')
+    } finally { release(); await stopping }
+    expect(session.pendingBgTasks).toEqual([])
+    expect(session.backgroundRefreshTimer).toBeNull()
+    expect(session.backgroundSync).toBeNull()
+    expect(sentCards).toHaveLength(0)
+    expect(cardkit.isDisposed('bg_stop_order')).toBe(true)
+  })
+
+  test('reset during a late settlement still writes the final stopped row before disposing', async () => {
+    const { session, launch, finish } = setup('bg_pending_reset')
+    launch('A')
+    launch('B')
+    await session.closeTurnCard()
+    finish('A')
+    await session.resetBackgroundTasks()
+    const panel = latest('bg_pending_reset')
+    expect(JSON.stringify(panel.elements[0])).toContain('完成 · 任务 A')
+    expect(JSON.stringify(panel.elements[1])).toContain('已终止 · 任务 B')
+    expect(cardkit.isDisposed('bg_pending_reset')).toBe(true)
+    expect(sentCards).toHaveLength(0)
+  })
+
+  test('a capacity failure arriving after turn close is reported if no continuation can take over', async () => {
+    const { session, launch, finish, open } = setup('bg_late_full', false)
+    const turn = await open()
+    launch('child', 'local_agent')
+    await session.backgroundSync
+    const base = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname.endsWith('/elements/background_tasks')) {
+        return Response.json({ code: 200860, msg: 'card over max size' })
       }
-      session.releaseTurnOpen(owner)
-      await session.resetBackgroundTasks()
-      await session.agentCards.closeChat('chat_id')
+      return base(input, init)
+    }) as typeof fetch
+    finish('child')
+    await session.closeTurnCard()
+    expect(sentCards).toHaveLength(1)
+    expect(sentRawTexts).toHaveLength(1)
+    expect(sentRawTexts[0]).toContain('200860')
+    expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+  })
+
+  test('a Claude completion patch can be corrected to waiting after the main turn has closed', async () => {
+    const { session, proc, launch, finish } = setup('bg_wait')
+    launch('child', 'local_agent')
+    await session.closeTurnCard()
+    const id = detailId(latest('bg_wait'))
+    proc.emit('bg_task_updated', { task_id: 'child', patch: { status: 'completed', end_time: Date.now() } })
+    await session.backgroundSync
+    expect(cardkit.isDisposed('bg_wait')).toBe(false)
+    proc.emit('bg_task_updated', { task_id: 'child', patch: { status: 'running', waiting: true } })
+    await session.backgroundSync
+    const panel = latest('bg_wait')
+    expect(panel.elements).toHaveLength(1)
+    expect(detailId(panel)).toBe(id)
+    expect(JSON.stringify(panel)).toContain('等待自己的后台任务')
+    finish('child')
+    await session.backgroundSync
+    expect(cardkit.isDisposed('bg_wait')).toBe(true)
+    expect(JSON.stringify(latest('bg_wait'))).toContain('完成 · 任务 child')
+  })
+
+  test('a late settlement re-closes the retained main card without changing its final summary', async () => {
+    const { session, launch, finish } = setup('bg_late')
+    launch('job')
+    await session.closeTurnCard()
+    expect(cardkit.isDisposed('bg_late')).toBe(false)
+    const base = globalThis.fetch
+    let reopened = false
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!reopened && init?.method === 'PUT') {
+        reopened = true
+        return Response.json({ code: 300309, msg: 'closed' })
+      }
+      return base(input, init)
+    }) as typeof fetch
+    finish('job', '结算结果')
+    await session.backgroundSync
+    expect(reopened).toBe(true)
+    expect(JSON.stringify(latest('bg_late'))).toContain('完成')
+    expect(JSON.parse(calls.at(-1)!.body.settings)).toEqual({ config: { streaming_mode: false } })
+    expect(cardkit.isDisposed('bg_late')).toBe(true)
+    expect(sentCards).toHaveLength(0)
+    await session.showBackgroundTaskDetail(detailId(latest('bg_late')))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('结算结果')
+  })
+
+  test('continuations recreate the panel after the new footer and use the same detail token', async () => {
+    const { session, launch, finish } = setup('bg_rotate')
+    const turn = session.currentTurn
+    launch('running')
+    await session.backgroundSync
+    const old = detailId(latest(turn.cardId))
+    session.startMidTurnRotate(turn)
+    await turn.rotating
+    expect(sentCards).toHaveLength(1)
+    expect(panelWrites(turn.cardId)[0]!.body).toMatchObject({ type: 'insert_after', target_element_id: 'footer' })
+    expect(detailId(latest(turn.cardId))).toBe(old)
+    finish('running')
+    await session.closeTurnCard()
+    expect(JSON.stringify(latest(turn.cardId))).toContain('完成')
+    expect(cardkit.isDisposed('bg_rotate')).toBe(true)
+  })
+
+  test('failed inserts retry after the footer without creating a card or repeating one fault', async () => {
+    const { session, proc, launch, finish, open } = setup('bg_insert_error', false)
+    const turn = await open()
+    const base = globalThis.fetch
+    let attempts = 0
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await base(input, init)
+      if (init?.method === 'POST' && String(init.body).includes('background_tasks') && ++attempts <= 2) {
+        return Response.json({ code: 300121, msg: 'panel insert rejected', log_id: `attempt-${attempts}` })
+      }
+      return response
+    }) as typeof fetch
+    launch('first', 'local_agent')
+    await waitUntil(() => sentRawTexts.length > 0)
+    proc.emit('bg_task_updated', { task_id: 'first', patch: { model: 'updated-model' } })
+    await waitUntil(() => attempts === 2 && !session.backgroundSync)
+    expect(sentRawTexts).toHaveLength(1)
+    expect(sentRawTexts[0]).toContain('panel insert rejected')
+    finish('first')
+    await session.backgroundSync
+    expect(attempts).toBe(3)
+    for (const call of panelWrites(turn.cardId)) {
+      expect(call.body).toMatchObject({ type: 'insert_after', target_element_id: 'footer' })
     }
+    expect(JSON.stringify(latest(turn.cardId))).toContain('🤖完成')
+    await session.closeTurnCard()
+    expect(sentCards).toHaveLength(1)
+    expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+  })
+
+  test('the last job beyond the first page releases a closed card even if the visible rows are unchanged', async () => {
+    const { session, launch, finish, open } = setup('bg_overflow_late', false)
+    for (let i = 0; i < 13; i++) {
+      launch(String(i))
+      if (i < 12) finish(String(i))
+    }
+    const turn = await open()
+    await session.closeTurnCard()
+    expect(cardkit.isDisposed(turn.cardId)).toBe(false)
+    const writes = panelWrites(turn.cardId).length
+    finish('12')
+    await session.backgroundSync
+    expect(cardkit.isDisposed(turn.cardId)).toBe(true)
+    expect(panelWrites(turn.cardId)).toHaveLength(writes)
+    await session.showBackgroundTaskDetail(latest(turn.cardId).elements.at(-1).behaviors[0].value.detail_id)
+    expect(JSON.stringify(sentCards.at(-1))).toContain('完成 · 任务 12')
+  })
+
+  test('a long list keeps its total and offers all remaining items on demand', async () => {
+    const { session, launch, open } = setup('bg_many', false)
+    for (let i = 0; i < 26; i++) launch(String(i))
+    expect(sentCards).toHaveLength(0)
+    const turn = await open()
+    await session.backgroundSync
+    const panel = latest(turn.cardId)
+    expect(panel.header.title.content).toContain('后台进程 26')
+    expect(panel.elements).toHaveLength(13)
+    expect(sentCards).toHaveLength(1)
+    await session.showBackgroundTaskDetail(panel.elements.at(-1).behaviors[0].value.detail_id)
+    const more = (sentCards[1] as any).body.elements[0]
+    expect(more.expanded).toBe(true)
+    expect(more.elements).toHaveLength(13)
+    await session.showBackgroundTaskDetail(more.elements.at(-1).behaviors[0].value.detail_id)
+    const last = (sentCards[2] as any).body.elements[0]
+    expect(last.elements).toHaveLength(2)
+    await session.showBackgroundTaskDetail(detailId(last, 1))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('任务 25')
+    await session.stop('测试结束', { announce: false })
   })
 
   test('mid-turn rotation keeps running work behind the new card', async () => {
@@ -8437,126 +8690,6 @@ describe('Session background tasks in shared delegation cards', () => {
     }
   })
 
-  test('stop waits for an admitted open, settles it, and namespaces a later process', async () => {
-    const session = new Session('background-open-generation', 'chat_id') as any
-    session.backgroundTasks = [makeRunningTask('same-id')]
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
-    const baseFetch = globalThis.fetch
-    let converting = false
-    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (new URL(String(input)).pathname.endsWith('/cards/id_convert')) {
-        converting = true
-        await gate
-      }
-      return baseFetch(input, init)
-    }) as typeof fetch
-    try {
-      const opening = session.refreshBackgroundCardFull()
-      await waitUntil(() => converting)
-      let resetDone = false
-      const resetting = session.resetBackgroundTasks().then(() => { resetDone = true })
-      await Promise.resolve()
-      expect(resetDone).toBe(false)
-      release()
-      await Promise.all([opening, resetting])
-      expect(session.backgroundTasks).toEqual([])
-      session.backgroundTasks = [makeRunningTask('same-id')]
-      await session.refreshBackgroundCardFull()
-      expect(sentCards).toHaveLength(1)
-      const appended = calls.filter(call => call.method === 'POST' && call.path.endsWith('/elements'))
-      expect(appended).toHaveLength(1)
-      const initialId = (sentCards[0] as any).body.elements[0].element_id
-      expect(JSON.parse(appended[0]!.body.elements)[0].element_id).not.toBe(initialId)
-    } finally {
-      release()
-      await session.resetBackgroundTasks()
-      await session.agentCards.closeChat('chat_id')
-      globalThis.fetch = baseFetch
-    }
-  })
-
-  test('stop settles the task rows while the process is still exiting', async () => {
-    const session = new Session('background-stop-order', 'chat_id') as any
-    const proc = new FakeAgentProc('claude', 'session-1')
-    session.proc = proc
-    session.wireProc(proc)
-    session.backgroundTasks = [makeRunningTask('running')]
-    await session.refreshBackgroundCardFull()
-    let exit!: () => void
-    const exiting = new Promise<void>(resolve => { exit = resolve })
-    const kill = proc.kill.bind(proc)
-    proc.kill = async () => { await exiting; await kill() }
-    const written = calls.length
-    const stopping = session.stop('daemon SIGTERM', { announce: false })
-    try {
-      // 任务行写完才清空；停机的时限很短，不能等进程退出后才开始写。
-      await waitUntil(() => session.backgroundTasks.length === 0)
-      expect(proc.isAlive()).toBe(true)
-      expect(JSON.stringify(calls.slice(written))).toContain('🛑')
-    } finally {
-      exit()
-      await stopping
-      await session.agentCards.closeChat('chat_id')
-    }
-    expect(proc.isAlive()).toBe(false)
-  })
-
-  test('a failed terminal update remains visible and can be retried without duplicate rows', async () => {
-    const session = new Session('background-update-failure', 'chat_id') as any
-    session.backgroundTasks = [makeRunningTask('running')]
-    await session.refreshBackgroundCardFull()
-    const patch = spyOn(session.agentCards.deps, 'patchSettingsChecked').mockResolvedValue(false)
-    try {
-      await expect(session.resetBackgroundTasks()).rejects.toThrow('settings update MISS')
-      expect(session.backgroundTasks[0].status).toBe('killed')
-    } finally { patch.mockRestore() }
-    await session.resetBackgroundTasks()
-    expect(session.backgroundTasks).toEqual([])
-    expect(sentCards).toHaveLength(1)
-    await session.agentCards.closeChat('chat_id')
-  })
-
-  test('repeated settings failures with new request ids notify once until the panel recovers', async () => {
-    const session = new Session('background-settings-notices', 'chat_id') as any
-    session.backgroundTasks = [makeRunningTask('running')]
-    await session.refreshBackgroundCardFull()
-    const patchSettings = session.agentCards.deps.patchSettingsChecked
-    let rejecting = true
-    let attempts = 0
-    const patch = spyOn(session.agentCards.deps, 'patchSettingsChecked').mockImplementation(
-      async (cardId: string, settings: object, onFailure?: (failure: CardWriteFailure) => void) => {
-        if (!rejecting) return patchSettings(cardId, settings, onFailure)
-        onFailure?.({ cardId, operation: 'patchSettings', code: 200860,
-          message: 'ErrMsg: card over max size;', logId: `settings-request-${++attempts}` })
-        return false
-      },
-    )
-    const refresh = () => session.refreshBackgroundCardFull().catch((error: unknown) => session.reportBackgroundWriteFailure(error))
-    try {
-      session.backgroundTasks = [{ ...session.backgroundTasks[0], status: 'completed', summary: '任务结果' }]
-      await refresh()
-      await refresh()
-      await refresh()
-      expect(attempts).toBe(3)
-      expect(sentRawTexts).toHaveLength(1)
-      expect(sentRawTexts[0]).toContain('code=200860 message=ErrMsg: card over max size; log_id=settings-request-1')
-      expect(sentCards).toHaveLength(1)
-
-      rejecting = false
-      await refresh()
-      rejecting = true
-      session.backgroundTasks = [{ ...session.backgroundTasks[0], summary: '补充任务结果' }]
-      await refresh()
-      expect(sentRawTexts).toHaveLength(2)
-      expect(sentRawTexts[1]).toContain('log_id=settings-request-4')
-    } finally {
-      patch.mockRestore()
-      await session.resetBackgroundTasks()
-      await session.agentCards.closeChat('chat_id')
-    }
-  })
-
   test('background error batches preserve new causes without repeating known ones', async () => {
     const session = new Session('background-notice-causes', 'chat_id') as any
     const failure = (id: number) => new Error(`agent card settings update MISS: code=200860 message=card over max size log_id=request-${id}`)
@@ -8576,7 +8709,7 @@ describe('Session background tasks in shared delegation cards', () => {
     expect(sentRawTexts).toHaveLength(2)
   })
 
-  test('a failed launch is visible in the delegation panel without a main tool panel', async () => {
+  test('a failed launch keeps the error in details without a main tool panel', async () => {
     const session = new Session('native-launch-failure', 'chat_id') as any
     const proc = new FakeAgentProc('claude', 'claude-session')
     session.proc = proc
@@ -8592,7 +8725,9 @@ describe('Session background tasks in shared delegation cards', () => {
       expect(session.backgroundTasks[0].status).toBe('failed')
       const rendered = calls.filter(call => call.method === 'PUT').map(call => String(call.body.element)).join('\n')
       expect(rendered).toContain('🤖失败')
-      expect(rendered).toContain('无法启动子 Agent')
+      expect(rendered).not.toContain('无法启动子 Agent')
+      await session.showBackgroundTaskDetail(detailId(latest('card_failed_child')))
+      expect(JSON.stringify(sentCards.at(-1))).toContain('无法启动子 Agent')
     } finally {
       session.stopFooterStatus(session.currentTurn)
       await session.resetBackgroundTasks()
@@ -8620,8 +8755,8 @@ describe('Session background tasks in shared delegation cards', () => {
       expect(session.backgroundTasks).toHaveLength(1)
       expect(session.backgroundTasks[0].status).toBe('completed')
       expect(session.currentTurn.toolByUseId.size).toBe(0)
-      expect(sentCards).toHaveLength(1)
-      expect(calls.filter(call => call.method === 'POST' && call.path.endsWith('/elements'))).toHaveLength(0)
+      expect(sentCards).toHaveLength(0)
+      expect(panelWrites('card_async_child').filter(call => call.method === 'POST')).toHaveLength(1)
     } finally {
       session.stopFooterStatus(session.currentTurn)
       await session.resetBackgroundTasks()
@@ -12300,7 +12435,11 @@ describe('Session phone notifications', () => {
       // 一条消息里写了几个标签以最后一个为准。
       expect(summaryAtPush).toEqual(['测试全部通过（probe[fix-bell]*修铃铛）'])
       // 卡片上换成正文后面一条单独的通知框，标签那一行和没用上的标签都不显示，页脚没有铃铛。
-      expect(inserted(cardId)).toEqual(['全部通过。', '🔔 测试全部通过'])
+      // 请求顺序中后台面板最先插入，位置在 footer 后，不挤进正文和通知框之间。
+      expect(inserted(cardId)).toEqual(['collapsible_panel', '全部通过。', '🔔 测试全部通过'])
+      expect(calls.find(call => call.path === `/cards/${cardId}/elements`
+        && String(call.body?.elements).includes('background_tasks'))?.body)
+        .toMatchObject({ type: 'insert_after', target_element_id: 'footer' })
       expect(footerOf(cardId)).toMatch(/^✅ ⏱ [^\n🔔]+\n└ 入 [^\n🔔]+$/u)
       for (const hidden of ['[[notice', '先别看']) expect(written(cardId)).not.toContain(hidden)
       // 收尾不会把已经写好的通知框再写一遍。

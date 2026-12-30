@@ -254,6 +254,15 @@ export function recordCardCreated(
   })
 }
 
+/** A background job can outlive the main reply. Keep the queue and sequence
+ * for late panel writes without retaining the whole turn via its callbacks. */
+export function releaseTurnReferences(cardId: string): void {
+  const s = cards.get(cardId)
+  if (!s) return
+  s.onFailure = undefined
+  s.page = undefined
+}
+
 /** Read the live element count maintained by addElement/deleteElement.
  * Returns 0 if the card has no state yet (which is also the right answer
  * for "this card has no elements that we know about"). */

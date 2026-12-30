@@ -133,7 +133,7 @@ const finalReport = (owner: string, tu: string) => [
   levelOf([]),
 ]
 
-/** 最后一张主卡的消息 ID（测试替身按发送顺序编号；后台任务卡同样占号，所以按卡片内容找）。 */
+/** 最后一张主卡的消息 ID（测试替身按发送顺序编号；其他卡片同样占号，所以按卡片内容找）。 */
 const lastTurnCard = () => {
   let i = sentCards.length
   while (i > 0 && !JSON.stringify(sentCards[i - 1]).includes('"element_id":"footer"')) i--

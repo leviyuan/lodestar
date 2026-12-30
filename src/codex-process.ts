@@ -435,6 +435,8 @@ export class CodexProcess extends EventEmitter {
   // agentThreadId → 任务自述(spawn/followup 的 prompt 首行)。行标题优先用它,
   // agentPath 只是代号;两者都在时不能让代号盖掉任务说明。
   private collabAgentTitles = new Map<string, string>()
+  // 子线程设置与 spawn 信息可先于 subAgentActivity 到达。只记模型，不凭它创建任务。
+  private collabAgentModels?: Map<string, string>
   // agentThreadId → 已 emit 的终态,防同一 agent 的多次 wait item 重复结算。
   private collabAgentSettled = new Set<string>()
   // agentThreadId → 是否见过 active(thread/status/changed)。子线程首个 idle 是
@@ -642,7 +644,7 @@ export class CodexProcess extends EventEmitter {
         // 分发异常(handler/emit listener 抛出)与坏 JSON 分开暴露:2026-08-18
         // 事故 —— cards barrel 漏导出 applySubagentStep,session listener 每个
         // subagent item 抛 TypeError,被这里误标成 bad json,整条消息分发中断,
-        // 后台卡僵死、主卡混乱。解析与分发分离后,一条 item 的 handler 异常只
+        // 后台任务面板僵死、主卡混乱。解析与分发分离后,一条 item 的 handler 异常只
         // 丢自己,不连坐后续消息;异常照实记日志等修复。
         logError('codex-process: dispatch error', e)
       }
@@ -716,10 +718,11 @@ export class CodexProcess extends EventEmitter {
     // 子 agent 的 turn/completed、agentMessage/delta、tokenUsage、turn/diff
     // 等若不在这里拦下,会冒充主轮信号:子 agent 一完成就 emit result 关掉主卡、
     // 子 delta 流进主卡正文、子 usage 覆盖主线程状态(2026-08-18 CrossEX 实测:
-    // 每个子线程 idle 后紧跟一条 SDK result)。子线程通知只允许驱动后台卡:
-    // item 级转 subagent_step,状态级由 handleThreadStatusChanged 消费,其余丢弃。
+    // 每个子线程 idle 后紧跟一条 SDK result)。子线程通知只允许驱动后台任务。
     if (this.isSubagentThread(params)) {
       if (method === 'thread/status/changed') this.handleThreadStatusChanged(params)
+      else if (method === 'thread/settings/updated') this.observeCollabModel(params.threadId, params.threadSettings?.model)
+      else if (method === 'model/rerouted') this.observeCollabModel(params.threadId, params.toModel)
       else if (method === 'item/started') this.handleSubagentItemStarted(params)
       else if (method === 'item/completed') this.handleSubagentItemCompleted(params)
       // 其余(delta/turn/usage/diff/plan):子 agent 过程噪音,吞掉。
@@ -734,6 +737,11 @@ export class CodexProcess extends EventEmitter {
     switch (method) {
       case 'thread/started': {
         const thread = params.thread
+        // 此通知的 id 嵌在 thread 内，入口的 threadId 分流看不到它。
+        if (thread?.parentThreadId && this.sessionId && thread.id !== this.sessionId) {
+          this.observeCollabModel(thread.id, thread.model)
+          return
+        }
         if (thread?.id) this.sessionId = thread.id
         return
       }
@@ -998,7 +1006,7 @@ export class CodexProcess extends EventEmitter {
   }
 
   /** 子 agent 线程的 item/started —— 入口分流后的专用通路,只转 subagent_step
-   *  (后台卡 steps),collab 编排 item(subAgentActivity 等)仍走 feedCollabItem。 */
+   *  (后台任务详情中的步骤),collab 编排 item(subAgentActivity 等)仍走 feedCollabItem。 */
   private handleSubagentItemStarted(params: any): void {
     const item = params?.item
     if (!item?.id) return
@@ -1075,6 +1083,27 @@ export class CodexProcess extends EventEmitter {
     return !!this.sessionId && !!threadId && threadId !== this.sessionId
   }
 
+  /** spawnAgent 的 model 只是请求值，不能覆盖子线程已经回报的实际设置或改派。 */
+  private observeCollabModel(threadId: string, raw: unknown, requested = false): void {
+    if (typeof threadId !== 'string' || !threadId || typeof raw !== 'string' || !raw.trim()) return
+    const models = this.collabAgentModels ??= new Map()
+    const model = raw.trim()
+    if (models.get(threadId) === model || requested && models.has(threadId)) return
+    models.set(threadId, model)
+    if (models.size > 5000) models.delete(models.keys().next().value!)
+    if (this.collabAgentNames?.has(threadId)) {
+      this.emit('bg_task_updated', { task_id: threadId, patch: { model } } satisfies BgTaskUpdatedEvent)
+    }
+  }
+
+  private startCollabAgent(threadId: string, description: string, prompt?: string): void {
+    const model = this.collabAgentModels?.get(threadId)
+    this.emit('bg_task_started', {
+      task_id: threadId, task_type: 'local_agent', description,
+      ...(prompt ? { prompt } : {}), ...(model ? { model } : {}),
+    } satisfies BgTaskStartedEvent)
+  }
+
   /** thread/status/changed → 子 agent 生命周期。这是 exec-cell 编排(gpt-5.6-sol
    *  默认)下子 agent 的**唯一**终态信号 —— 该模式不发 collabAgentToolCall
    *  item,agentsStates 无从到达;子线程状态序列 idle(创建)→ active(跑)→
@@ -1085,7 +1114,7 @@ export class CodexProcess extends EventEmitter {
     const status = params?.status?.type
     if (!threadId || typeof status !== 'string') return
     // 只关心已知子 agent(名字表里有);主线程 / 未知线程(尚未 spawn 信号的)
-    // 的状态变化不驱动后台卡。
+    // 的状态变化不驱动后台任务面板。
     if (!this.collabAgentNames?.has(threadId)) return
     if (status === 'active') {
       this.collabAgentWasActive.add(threadId)
@@ -1094,11 +1123,7 @@ export class CodexProcess extends EventEmitter {
       // (它面向 agentsStates 形状),这里直接清标记 + running patch。
       if (this.collabAgentSettled.has(threadId)) {
         this.collabAgentSettled.delete(threadId)
-        this.emit('bg_task_started', {
-          task_id: threadId,
-          task_type: 'local_agent',
-          description: this.collabAgentNames.get(threadId) ?? diagnosticIdLabel(threadId),
-        } satisfies BgTaskStartedEvent)
+        this.startCollabAgent(threadId, this.collabAgentNames.get(threadId) ?? diagnosticIdLabel(threadId))
         this.emit('bg_task_updated', {
           task_id: threadId,
           patch: { is_backgrounded: true },
@@ -1126,7 +1151,7 @@ export class CodexProcess extends EventEmitter {
   }
 
   /** 子 agent 的过程 item → subagent_step 事件(session 据此累积进 bg task 的
-   *  steps,后台卡展开可见),不进主卡。只转有信息量的工具类 item —— reasoning
+   *  steps,点击详情可见),不进主卡。只转有信息量的工具类 item —— reasoning
    *  这类(mapStartedItem 不认识)每轮上百条,转成空 step 会把 steps 的 ~1000
    *  字符预算刷满,挤掉真正有用的 Bash/FileChange 记录(trimSteps 保新丢旧)。 */
   private emitSubagentStep(item: any, phase: 'started' | 'completed', params: any): void {
@@ -1153,11 +1178,7 @@ export class CodexProcess extends EventEmitter {
         const name = collabAgentDisplayName(item.agentPath, threadId)
         this.collabAgentNames.set(threadId, name)
         // The row must name the task; agentPath is only a codename.
-        this.emit('bg_task_started', {
-          task_id: threadId,
-          task_type: 'local_agent',
-          description: this.collabAgentTitles.get(threadId) ?? name,
-        } satisfies BgTaskStartedEvent)
+        this.startCollabAgent(threadId, this.collabAgentTitles.get(threadId) ?? name)
         // Codex ultra 编排的子 agent 生而并行(主 agent spawn 后自己继续跑),
         // 直接后台化入卡 —— 不等主线程推进信号。
         this.emit('bg_task_updated', {
@@ -1173,11 +1194,7 @@ export class CodexProcess extends EventEmitter {
         const name = collabAgentDisplayName(item.agentPath, threadId)
         if (prev !== name && !this.collabAgentSettled.has(threadId)) {
           this.collabAgentNames.set(threadId, name)
-          this.emit('bg_task_started', {
-            task_id: threadId,
-            task_type: 'local_agent',
-            description: this.collabAgentTitles.get(threadId) ?? name,
-          } satisfies BgTaskStartedEvent)
+          this.startCollabAgent(threadId, this.collabAgentTitles.get(threadId) ?? name)
         }
       } else if (item.kind === 'interrupted') {
         // 打断等待新输入 → paused(计时停走),不冒充 running。
@@ -1190,14 +1207,18 @@ export class CodexProcess extends EventEmitter {
     }
     if (item.type === 'collabAgentToolCall') {
       const states = item.agentsStates
+      if (item.tool === 'spawnAgent') {
+        for (const id of collabReceiverThreadIds(item)) this.observeCollabModel(id, item.model, true)
+      }
       if (states && typeof states === 'object') {
         for (const [threadId, state] of Object.entries(states)) {
+          if (item.tool === 'spawnAgent') this.observeCollabModel(threadId, item.model, true)
           this.translateAgentState(threadId, state as any, item)
         }
       }
       // closeAgent 完成时 agentsStates 带的是关闭前快照(常见 running,见官方
       // close_agent.rs:subscribe_status 先取再 close)—— 收到的 receiver 无条件
-      // 结算成 stopped,否则 agent 已关、后台卡还在跑计时。
+      // 结算成 stopped,否则 agent 已关、后台任务面板还在跑计时。
       if (item.tool === 'closeAgent' && phase === 'completed' && item.status !== 'failed') {
         const ids = collabReceiverThreadIds(item)
         for (const threadId of ids) {
@@ -1212,7 +1233,7 @@ export class CodexProcess extends EventEmitter {
           } satisfies BgTaskSettledEvent)
         }
       }
-      // spawn 在主卡 timeline 留一行「派生 agent」摘要面板(状态由后台卡承载);
+      // spawn 在主卡 timeline 留一行「派生 agent」摘要面板(状态由后台任务面板承载);
       // 纯编排(wait/sendInput/resumeAgent/closeAgent)无独立信息量,不出面板。
       if (item.tool === 'spawnAgent') {
         if (phase === 'started') {
@@ -1251,12 +1272,7 @@ export class CodexProcess extends EventEmitter {
     if (promptTitle && this.collabAgentTitles.get(threadId) !== promptTitle) {
       this.collabAgentTitles.set(threadId, promptTitle)
       if (!this.collabAgentSettled.has(threadId)) {
-        this.emit('bg_task_started', {
-          task_id: threadId,
-          task_type: 'local_agent',
-          description: promptTitle,
-          prompt: collabPromptText(item.prompt),
-        } satisfies BgTaskStartedEvent)
+        this.startCollabAgent(threadId, promptTitle, collabPromptText(item.prompt))
       }
     }
     // 已终态的 agent 又收到 running —— followup_task/interaction 重新激活:
@@ -1284,11 +1300,7 @@ export class CodexProcess extends EventEmitter {
       this.collabAgentSettled.delete(threadId)
       const name = this.collabAgentTitles.get(threadId)
         ?? this.collabAgentNames.get(threadId) ?? collabAgentDisplayName(null, threadId)
-      this.emit('bg_task_started', {
-        task_id: threadId,
-        task_type: 'local_agent',
-        description: name,
-      } satisfies BgTaskStartedEvent)
+      this.startCollabAgent(threadId, name)
       this.emit('bg_task_updated', {
         task_id: threadId,
         patch: { is_backgrounded: true },
@@ -1300,13 +1312,7 @@ export class CodexProcess extends EventEmitter {
       // 用它,没有才用中性占位名),subAgentActivity 到达时仍以任务标题优先。
       const name = promptTitle ?? '子 agent'
       this.collabAgentNames.set(threadId, name)
-      const started: BgTaskStartedEvent = {
-        task_id: threadId,
-        task_type: 'local_agent',
-        description: name,
-        prompt: collabPromptText(item.prompt),
-      }
-      this.emit('bg_task_started', started)
+      this.startCollabAgent(threadId, name, collabPromptText(item.prompt))
       const promoted: BgTaskUpdatedEvent = {
         task_id: threadId,
         patch: { is_backgrounded: true },
@@ -2667,7 +2673,7 @@ function collabPromptText(prompt: unknown): string | undefined {
   return prompt
 }
 
-/** 子 agent 过程步骤的单行简报(后台卡 steps 展示用)。 */
+/** 子 agent 过程步骤的单行简报(后台任务详情中的步骤 展示用)。 */
 function subagentStepBrief(name: string, input: any, output?: string): string {
   const s = (x: unknown): string => typeof x === 'string' ? x : ''
   switch (name) {
@@ -2678,7 +2684,7 @@ function subagentStepBrief(name: string, input: any, output?: string): string {
         return c ? `→ ${c.slice(0, 60)}` : ''
       }
       // 与主卡工具面板共用 shell-command 解析,Windows PowerShell 包装 / desc
-      // 注释统一剥掉,后台卡 steps 显示中文说明而非 powershell.exe 路径。
+      // 注释统一剥掉,后台任务详情中的步骤 显示中文说明而非 powershell.exe 路径。
       return shellCommandDescription(s(input?.command)) || '(空命令)'
     }
     case 'FileChange': {
@@ -2715,7 +2721,7 @@ function collabSpawnDescription(item: any): string {
 }
 
 /** spawn 面板完成态输出:agentsStates 的可读摘要(每 agent 一行「线程:状态」),
- *  替代旧的 agentsStates JSON dump。真名由后台卡(subAgentActivity agentPath)
+ *  替代旧的 agentsStates JSON dump。真名由后台任务面板(subAgentActivity agentPath)
  *  承载,这里只有线程 id 的诊断前缀。 */
 function collabSpawnResult(item: any): string {
   const states = item.agentsStates

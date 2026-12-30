@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { resetFeishuMock, sentCards } from './feishu-test-mock'
-import type { BgTaskEntry } from './cards/background'
+import type { AgentRunSnapshot } from './agent-run-types'
 
 const { createAgentCards } = await import('./agent-cards-runtime')
 const cardkit = await import('./cardkit')
@@ -13,7 +13,7 @@ afterEach(async () => {
   await cardkit.dispose(cardId)
 })
 
-test('a late result on a completed task closes streaming again after Card Kit reopens it', async () => {
+test('appending a delegation to a completed card reopens streaming and closes it after the new result', async () => {
   let streaming = true
   const requests: Array<{ method: string; streaming?: boolean; code: number }> = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -31,13 +31,18 @@ test('a late result on a completed task closes streaming again after Card Kit re
     return Response.json({ code, msg: code ? 'streaming mode is closed' : 'ok' })
   }) as typeof fetch
   const cards = createAgentCards()
-  const task: BgTaskEntry = { id: 'native-task', type: 'subagent', description: '检查任务', status: 'running', startedAt: 1, steps: [] }
-  await cards.syncBackground('stream-test-chat', 'stream-test-owner', [task])
-  expect(sentCards).toHaveLength(1)
-  const completed: BgTaskEntry = { ...task, status: 'completed', summary: '第一条结果', endTime: 2 }
-  await cards.syncBackground('stream-test-chat', 'stream-test-owner', [completed])
+  const task = (runId: string): AgentRunSnapshot => ({
+    runId, chatId: 'stream-test-chat', sessionName: 'test', workDir: '/repo',
+    description: '检查任务', prompt: '请检查', status: 'running', depth: 0, createdAt: new Date(0).toISOString(), workers: [],
+  })
+  const first = task('first')
+  await cards.add(first)
+  await cards.update({ ...first, status: 'completed' }, true)
   expect(streaming).toBe(false)
-  await cards.syncBackground('stream-test-chat', 'stream-test-owner', [{ ...completed, summary: '补充的最终结果' }])
+  const second = task('second')
+  await cards.add(second)
+  expect(streaming).toBe(true)
+  await cards.update({ ...second, status: 'completed' }, true)
   expect(requests.some(request => request.code === 300309)).toBe(true)
   expect(requests.some(request => request.method === 'PATCH' && request.streaming === true)).toBe(true)
   expect(streaming).toBe(false)

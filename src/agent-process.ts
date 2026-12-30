@@ -277,7 +277,7 @@ export type AgentProcessEventMap = {
   can_use_tool: CanUseToolRequest
   hook_callback: HookCallbackRequest
   /** 后台任务/子 agent 生命周期(claude: SDK task_* 消息族;codex: collab 状态机
-   *  翻译)。session 据此维护双池(active/pending)驱动后台游标卡。 */
+   *  翻译)。session 据此维护双池(active/pending)驱动主卡页脚后的后台任务面板。 */
   bg_task_started: BgTaskStartedEvent
   bg_task_progress: BgTaskProgressEvent
   bg_task_updated: BgTaskUpdatedEvent

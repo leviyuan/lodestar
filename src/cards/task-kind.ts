@@ -1,14 +1,12 @@
-/** The three user-visible kinds of work shown on the shared task card. */
+/** Task categories used by delegation cards, the conversation panel and workload indicators. */
 export type AgentCardTaskKind = 'delegated' | 'project' | 'subagent' | 'background'
 
 export const AGENT_CARD_TASK_KIND_ORDER: readonly AgentCardTaskKind[] = [
   'delegated', 'project', 'subagent', 'background',
 ]
 
-/** 子 Agent 与后台进程在产品里的通用图标：任务卡行、`hi`、`bl` 和单聊面板都用它表示这两类，
- * 不再写中文类别名，任何地方都取同一份定义。委派与项目任务不在卡片正文里成段出现，仍用中文。
- * 后台进程的 ⏳ 与任务「进行中」的状态图标相同，同一个字符串里只写一次；共享卡摘要和
- * `hi`/`bl` 只写图标加数量（`🤖1`、`🤖1·⏳1`），不加 `⏳` 进行中前缀，以免读成后台进程缺数量。 */
+/** 子代理与后台进程的通用图标。主卡折叠标题附中文类别，任务行在标题前标出图标。
+ * 进行中状态与后台进程的 ⏳ 只写一次。hi / bl 和单聊面板只写图标与数量。 */
 export const AGENT_CARD_TASK_KIND_ICON: Readonly<Record<'subagent' | 'background', string>> = {
   subagent: '🤖',
   background: '⏳',

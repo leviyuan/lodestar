@@ -41,16 +41,17 @@ describe('card action callback response', () => {
 
 // Importing daemon.ts would start the live service. As in p2p-panel.test.ts,
 // exercise just the callback wiring with injected dependencies.
-describe('post-ACK card update fallback', () => {
+describe('post-ACK card action handling', () => {
   const source = ts.createSourceFile('daemon.ts', readFileSync(new URL('../daemon.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest)
-  const names = new Set(['cardActionLabel', 'rawCardFromActionResult', 'sendActionReceipt', 'publishCardActionResult'])
+  const names = new Set(['cardActionLabel', 'rawCardFromActionResult', 'sendActionReceipt', 'publishCardActionResult',
+    'publishCardActionFailure', 'withBusinessOutcome', 'handleCardAction'])
   const functions = source.statements.filter(statement =>
     ts.isFunctionDeclaration(statement) && statement.name && names.has(statement.name.text))
   const js = ts.transpileModule(functions.map(fn => fn.getText(source)).join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText
   const make = new Function('feishu', 'sessions', 'logError', 'formatFeishuError', 'redactMemberIds',
-    `${js}\nreturn publishCardActionResult`)
+    `${js}\nreturn { publish: publishCardActionResult, handle: handleCardAction, failure: publishCardActionFailure }`)
 
   const harness = () => {
     const replies: string[] = []
@@ -59,7 +60,7 @@ describe('post-ACK card update fallback', () => {
       modelCustomPrompt: pending as typeof pending | null,
       async onModelPanelCancel() { this.modelCustomPrompt = null },
     }
-    const publish = make({
+    const { publish } = make({
       updateCard: async () => { throw { code: 230031, msg: 'rejected for user ids: [ou_hidden]', log_id: 'trace' } },
       sendTextRaw: async (_chatId: string, text: string) => { replies.push(text); return 'ok' },
     }, new Map([['chat', session]]), () => {}, formatFeishuError, redactMemberIds)
@@ -71,6 +72,34 @@ describe('post-ACK card update fallback', () => {
     }
     return { replies, run, session }
   }
+
+  test('task details are sent by the current chat session without replacing the main card or posting a receipt', async () => {
+    const sent: string[] = []
+    const receipts: string[] = []
+    const sessions = new Map([['chat', {
+      async showBackgroundTaskDetail(id: string) {
+        if (id !== 'known') throw new Error('任务详情已过期')
+        sent.push(id)
+      },
+    }]])
+    const { handle, publish, failure } = make({
+      sendTextRaw: async (_chatId: string, text: string) => { receipts.push(text); return 'ok' },
+    }, sessions, () => {}, formatFeishuError, redactMemberIds)
+    const click = async (chatId: string, detailId: string) => {
+      const event = { context: { open_chat_id: chatId, open_message_id: 'main' },
+        action: { value: { kind: 'background_detail', detail_id: detailId, chat_id: 'chat' } } }
+      await handle(event).then((result: unknown) => publish(event, result), (error: unknown) => failure(event, error))
+    }
+    await click('chat', 'known')
+    expect(sent).toEqual(['known'])
+    expect(receipts).toEqual([])
+    await click('chat', 'expired')
+    await click('other', 'known')
+    expect(sessions.size).toBe(1)
+    expect(sent).toEqual(['known'])
+    expect(receipts).toHaveLength(2)
+    for (const text of receipts) expect(text).toContain('任务详情已过期')
+  })
 
   test('the actual result and the update error arrive together without member ids', async () => {
     const h = harness()
