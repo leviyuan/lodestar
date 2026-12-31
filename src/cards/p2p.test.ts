@@ -110,23 +110,23 @@ describe('1:1 read-only panel card', () => {
     expectFooter(card)
   })
 
-  test('the TPM ranking uses 10m, then 1h and 1d, keeping even very small rates but excluding older models', () => {
+  test('the TPM ranking uses active-minute averages for 10m, then 1h and 1d, excluding older models', () => {
     const now = Date.now()
     const counter = new TpmCounter(now)
     const content = () => section(p2pConsoleCard({ peers: [], tpm: counter.snapshot() }), 'console_tpm').elements[0].content
     counter.add(now - 86_400_000, 'old', 8_000_000)
     expect(content()).toBe('**总计**　0 / 0 / 0')
     counter.add(now - 86_399_999, 'day', 1)
-    expect(content()).toBe('**总计**　0 / 0 / ＜0.1\n　· `day` 0 / 0 / ＜0.1')
+    expect(content()).toBe('**总计**　0 / 0 / 1\n　· `day` 0 / 0 / 1')
     counter.add(now - 20 * 60_000, 'hour', 60)
     counter.add(now - 20 * 60_000, 'tied', 60)
     counter.add(now - 70 * 60_000, 'tied', 300)
     counter.add(now, 'active', 10)
     expect(content().split('\n')).toEqual([
-      '**总计**　1 / 2.2 / 0.3',
-      '　· `active` 1 / 0.2 / ＜0.1',
-      '　· `tied` 0 / 1 / 0.3',
-      '　· `hour` 0 / 1 / ＜0.1',
+      '**总计**　10 / 65 / 108',
+      '　· `active` 10 / 10 / 10',
+      '　· `tied` 0 / 60 / 180',
+      '　· `hour` 0 / 60 / 60',
     ])
   })
 

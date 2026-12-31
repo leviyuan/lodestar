@@ -16,7 +16,7 @@ export interface TpmSnapshot {
   partial: boolean
 }
 
-/** 活跃项目只列最近 10 分钟的均值，包含归属于这个会话的子 Agent。 */
+/** 活跃项目只列最近 10 分钟内的活跃分钟均值，包含归属于这个会话的子 Agent。 */
 export interface SessionTpm {
   rate: number
   partial: boolean
@@ -59,33 +59,45 @@ export async function tpmWithin<T>(read: () => Promise<T>, timeoutMs: number): P
   } finally { clearTimeout(timer) }
 }
 
-/** 只收已去重的单次用量。同一模型跨账号、后端合计，先加原始计数，最后才除以完整窗口的分钟数。 */
+/** 键为从快照时刻向前数的分钟序号，只有实际消耗过 Token 的分钟才有记录。 */
+type TokensByMinute = Map<number, number>
+
+function activeRates(usage: TokensByMinute): TpmRates {
+  const rates: TpmRates = [0, 0, 0, 0]
+  for (const [i, minutes] of TPM_MINUTES.entries()) {
+    let tokens = 0, active = 0
+    for (const [minute, count] of usage) {
+      if (minute >= minutes) continue
+      tokens += count
+      active++
+    }
+    if (active) rates[i] = tokens / active
+  }
+  return rates
+}
+
+/** 只收已去重的单次用量。同一模型跨账号、后端合计，按各自有用量的分钟计算均值。 */
 export class TpmCounter {
-  private readonly counts = new Map<string, TpmRates>()
+  private readonly counts = new Map<string, TokensByMinute>()
 
   constructor(readonly asOf: number) {}
 
   add(at: number, model: string, tokens: number): void {
     const age = this.asOf - at
     if (!(age >= 0 && age < TPM_HISTORY_MS) || !Number.isSafeInteger(tokens) || tokens <= 0) return
-    let row = this.counts.get(model)
-    if (!row) this.counts.set(model, row = [0, 0, 0, 0])
-    for (const [i, minutes] of TPM_MINUTES.entries()) {
-      if (age < minutes * 60_000) row[i] += tokens
-    }
+    const minute = Math.floor(age / 60_000)
+    let usage = this.counts.get(model)
+    if (!usage) this.counts.set(model, usage = new Map())
+    usage.set(minute, (usage.get(minute) ?? 0) + tokens)
   }
 
   snapshot(partial = false): TpmSnapshot {
-    const total: TpmRates = [0, 0, 0, 0]
-    const models = Array.from(this.counts, ([model, counts]) => {
-      const rates: TpmRates = [0, 0, 0, 0]
-      for (const [i, minutes] of TPM_MINUTES.entries()) {
-        total[i] += counts[i]
-        rates[i] = counts[i] / minutes
-      }
-      return { model, rates }
+    // 并发时累加所有用量，同一分钟在总计的分母里只算一次。
+    const combined: TokensByMinute = new Map()
+    const models = Array.from(this.counts, ([model, usage]) => {
+      for (const [minute, count] of usage) combined.set(minute, (combined.get(minute) ?? 0) + count)
+      return { model, rates: activeRates(usage) }
     })
-    for (const [i, minutes] of TPM_MINUTES.entries()) total[i] /= minutes
     // 最近正在使用的模型在前，短窗口相同时按较长窗口排序。
     models.sort((a, b) => {
       for (let i = 0; i < TPM_MINUTES.length; i++) {
@@ -93,6 +105,6 @@ export class TpmCounter {
       }
       return a.model.localeCompare(b.model)
     })
-    return { asOf: this.asOf, total, models, partial }
+    return { asOf: this.asOf, total: activeRates(combined), models, partial }
   }
 }

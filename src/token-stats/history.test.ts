@@ -176,7 +176,8 @@ test('group TPM selects native files by complete provider and session identity, 
     group.remember('agy', 'session', 0)
     const result = await group.read()
     expect(result?.partial).toBe(false)
-    expect(result?.total).toEqual([284 / 10, 284 / 60, 284 / 1440, 284 / 10080])
+    // All four backends consumed tokens during the same minute after binding.
+    expect(result?.total).toEqual([284, 284, 284, 284])
     expect(result?.models.map(m => m.model)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-5', 'gemini-4-carbon', 'gpt-5.4', 'deepseek-flash'])
     expect(JSON.stringify(result)).not.toMatch(/own|same-dir|thread|message|pre-fork|chat|foreign/)
     // An empty group filter must never turn into a whole-device query.
@@ -220,7 +221,7 @@ test('one device scan gives each session only its own ten-minute total, includin
   }
   try {
     // The grandchild comes before either ancestor and an ordinary fork is not a child agent.
-    codex('a-grandchild', 300, 'b-child')
+    codex('a-grandchild', 300, 'b-child', {}, 4 * 60_000)
     codex('b-child', 200, 'z-main')
     codex('z-main', 100)
     codex('fork', 700, undefined, { forked_from_id: 'z-main' })
@@ -253,20 +254,21 @@ test('one device scan gives each session only its own ten-minute total, includin
     const [a, b] = await Promise.all([read(running), read(running)])
     expect(scans).toBe(1)
     expect(a?.device).toEqual(b?.device)
-    expect(a?.device.total).toEqual([1704 / 10, 1784 / 60, 1784 / 1440, 1784 / 10080])
+    // The grandchild adds a second active minute. The ten-minute boundary only counts in longer windows.
+    expect(a?.device.total).toEqual([1704 / 2, 1784 / 3, 1784 / 3, 1784 / 3])
     expect(a?.device.partial).toBe(false)
     expect('sessions' in a!.device).toBe(false)
     expect(running.map(s => a?.sessions.get(s))).toEqual([
-      { rate: 9, partial: false }, { rate: 10, partial: false }, { rate: 0, partial: false },
-      { rate: 60, partial: false }, { rate: 7, partial: false }, { rate: 14.4, partial: false }, null,
+      { rate: 90, partial: false }, { rate: 100, partial: false }, { rate: 0, partial: false },
+      { rate: 600 / 2, partial: false }, { rate: 70, partial: false }, { rate: 144, partial: false }, null,
     ])
     // A malformed child only makes its own session partial, and a missing child never becomes zero.
     writeFileSync(join(dir('projects/worktree/subagents'), 'agent-bad.jsonl'), '{"type":"assistant","usage":')
     const next = await read([...running].reverse())
     expect(scans).toBe(2)
     expect(next?.device.partial).toBe(true)
-    expect(next?.sessions.get(running[1])).toEqual({ rate: 10, partial: true })
-    expect(next?.sessions.get(running[3])).toEqual({ rate: 60, partial: false })
+    expect(next?.sessions.get(running[1])).toEqual({ rate: 100, partial: true })
+    expect(next?.sessions.get(running[3])).toEqual({ rate: 600 / 2, partial: false })
   } finally { cleanup() }
 })
 

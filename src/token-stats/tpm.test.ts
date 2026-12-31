@@ -36,7 +36,7 @@ test('a slow scan is shared, returned on the next refresh once, and never reused
   expect((await changed)?.partial).toBe(true)
 })
 
-test('rolling TPM uses the whole window, excludes the left boundary and counts the right endpoint once', () => {
+test('rolling TPM excludes idle minutes and keeps the left boundary open and the right endpoint closed', () => {
   const now = Date.UTC(2026, 10, 1, 6, 2, 37, 123)
   const tpm = new TpmCounter(now)
   expect(tpm.snapshot()).toEqual({ asOf: now, total: [0, 0, 0, 0], models: [], partial: false })
@@ -49,14 +49,46 @@ test('rolling TPM uses the whole window, excludes the left boundary and counts t
   tpm.add(now - 1440 * minute, 'c', 10080)
   tpm.add(now - TPM_HISTORY_MS + 1, 'd', 1)
   const snapshot = tpm.snapshot()
-  expect(snapshot.total).toEqual([15, 210 / 60, 390 / 1440, 10471 / 10080])
+  expect(snapshot.total).toEqual([150 / 2, 210 / 3, 390 / 4, 10471 / 6])
   expect(snapshot.models).toEqual([
-    { model: 'a', rates: [15, 2.5, 150 / 1440, 150 / 10080] },
-    { model: 'b', rates: [0, 1, 240 / 1440, 240 / 10080] },
-    { model: 'c', rates: [0, 0, 0, 1] },
-    { model: 'd', rates: [0, 0, 0, 1 / 10080] },
+    { model: 'a', rates: [75, 75, 75, 75] },
+    { model: 'b', rates: [0, 60, 120, 120] },
+    { model: 'c', rates: [0, 0, 0, 10080] },
+    { model: 'd', rates: [0, 0, 0, 1] },
   ])
   expect(tpm.snapshot()).toEqual(snapshot)
+})
+
+test('each model uses its own active minutes and concurrent usage shares one minute in the total', () => {
+  const now = Date.UTC(2026, 10, 1, 6, 2, 37, 123)
+  const tpm = new TpmCounter(now)
+  // The latest 60 seconds cross a wall-clock minute. Count all three calls but only one minute.
+  tpm.add(now - 8 * minute, 'a', 4000)
+  tpm.add(now - minute + 1, 'a', 1000)
+  tpm.add(now, 'b', 3000)
+  tpm.add(now - 1, 'a', 2000)
+  for (const invalid of [0, -1, NaN, 0.5]) tpm.add(now - 3 * minute, 'a', invalid)
+  expect(tpm.snapshot()).toEqual({
+    asOf: now, partial: false, total: [5000, 5000, 5000, 5000],
+    models: [
+      { model: 'a', rates: [3500, 3500, 3500, 3500] },
+      { model: 'b', rates: [3000, 3000, 3000, 3000] },
+    ],
+  })
+  // Exactly a minute ago starts a distinct interval. A snapshot must not mutate the raw counts.
+  tpm.add(now - minute, 'b', 6000)
+  const snapshot = tpm.snapshot()
+  expect(snapshot.total[0]).toBe(16000 / 3)
+  expect(snapshot.models.map(row => [row.model, row.rates[0]])).toEqual([['b', 4500], ['a', 3500]])
+})
+
+test('a continuously active window retains its original average, including all seven days', () => {
+  const now = Date.now()
+  const tpm = new TpmCounter(now)
+  for (let age = 0; age < TPM_HISTORY_MS; age += minute) tpm.add(now - age, 'busy', 123)
+  const snapshot = tpm.snapshot()
+  expect(snapshot.total).toEqual([123, 123, 123, 123])
+  expect(snapshot.models[0].rates).toEqual(snapshot.total)
 })
 
 test('the read-only TPM worker merges providers, uses a pre-window Codex baseline and settles Claude across files', async () => {
@@ -90,11 +122,11 @@ test('the read-only TPM worker merges providers, uses a pre-window Codex baselin
     const files = readdirSync(dir)
     const result = await scan()
     expect(result).toEqual({
-      asOf, partial: false, total: [5, 70 / 60, 100 / 1440, 100 / 10080],
+      asOf, partial: false, total: [50 / 2, 70 / 3, 100 / 4, 100 / 4],
       models: [
-        { model: 'gpt-5.4', rates: [5, 50 / 60, 50 / 1440, 50 / 10080] },
-        { model: '未收录模型 1', rates: [0, 20 / 60, 20 / 1440, 20 / 10080] },
-        { model: 'claude-opus-5-5', rates: [0, 0, 30 / 1440, 30 / 10080] },
+        { model: 'gpt-5.4', rates: [25, 25, 25, 25] },
+        { model: '未收录模型 1', rates: [0, 20, 20, 20] },
+        { model: 'claude-opus-5-5', rates: [0, 0, 30, 30] },
       ],
     })
     expect(readdirSync(dir)).toEqual(files)
@@ -124,7 +156,7 @@ test('a cached public catalog adds names without splitting direct calls and is n
     const roots = { claude: [dir], codex: [], agy: [], dsh: [] }
     const result = await runScan({ kind: 'tpm', asOf, roots, priceFile })
     expect(Object.fromEntries(result!.models.map(row => [row.model, row.rates[0]])))
-      .toEqual({ 'gpt-5.4': 8, 'vendor/public-name': 4, '未收录模型 1': 8, '未收录模型 2': 4 })
+      .toEqual({ 'gpt-5.4': 80, 'vendor/public-name': 40, '未收录模型 1': 80, '未收录模型 2': 40 })
     expect(JSON.stringify(result)).not.toMatch(/private/i)
     expect(readFileSync(priceFile, 'utf8')).toBe(original)
     expect(readdirSync(dir).sort()).toEqual(['cache.json', 'data.jsonl'])
