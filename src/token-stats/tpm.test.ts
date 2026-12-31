@@ -51,15 +51,38 @@ test('rolling TPM excludes idle minutes and keeps the left boundary open and the
   const snapshot = tpm.snapshot()
   expect(snapshot.total).toEqual([150 / 2, 210 / 3, 390 / 4, 10471 / 6])
   expect(snapshot.models).toEqual([
-    { model: 'a', rates: [75, 75, 75, 75] },
-    { model: 'b', rates: [0, 60, 120, 120] },
-    { model: 'c', rates: [0, 0, 0, 10080] },
-    { model: 'd', rates: [0, 0, 0, 1] },
+    { model: 'a', rates: [150 / 2, 150 / 3, 150 / 4, 150 / 6] },
+    { model: 'b', rates: [0, 60 / 3, 240 / 4, 240 / 6] },
+    { model: 'c', rates: [0, 0, 0, 10080 / 6] },
+    { model: 'd', rates: [0, 0, 0, 1 / 6] },
   ])
+  for (const [i, total] of snapshot.total.entries()) {
+    expect(snapshot.models.reduce((sum, row) => sum + row.rates[i], 0)).toBeCloseTo(total, 10)
+  }
   expect(tpm.snapshot()).toEqual(snapshot)
 })
 
-test('each model uses its own active minutes and concurrent usage shares one minute in the total', () => {
+test('disjoint main and child activity shares the same denominator across models and backends', () => {
+  const now = Date.now()
+  const tpm = new TpmCounter(now)
+  for (let i = 0; i < 5; i++) {
+    tpm.add(now - i * minute, 'main', 1000, 'codex')
+    tpm.add(now - (5 + i) * minute, 'child', 600, 'claude')
+  }
+  expect(tpm.snapshot().total).toEqual([800, 800, 800, 800])
+  expect(tpm.snapshot().models).toEqual([
+    { model: 'main', rates: [500, 500, 500, 500] },
+    { model: 'child', rates: [300, 300, 300, 300] },
+  ])
+  expect(tpm.providerRates('codex')).toEqual([500, 500, 500, 500])
+  expect(tpm.providerRates('claude')).toEqual([300, 300, 300, 300])
+  // A second agent on the same minute contributes tokens, never another minute.
+  tpm.add(now, 'child', 400, 'claude')
+  expect(tpm.snapshot().total[0]).toBe(840)
+  expect(tpm.snapshot().models[1].rates[0]).toBe(340)
+})
+
+test('all models share active minutes, including concurrent usage, excluding idle minutes', () => {
   const now = Date.UTC(2026, 10, 1, 6, 2, 37, 123)
   const tpm = new TpmCounter(now)
   // The latest 60 seconds cross a wall-clock minute. Count all three calls but only one minute.
@@ -72,14 +95,27 @@ test('each model uses its own active minutes and concurrent usage shares one min
     asOf: now, partial: false, total: [5000, 5000, 5000, 5000],
     models: [
       { model: 'a', rates: [3500, 3500, 3500, 3500] },
-      { model: 'b', rates: [3000, 3000, 3000, 3000] },
+      { model: 'b', rates: [1500, 1500, 1500, 1500] },
     ],
   })
   // Exactly a minute ago starts a distinct interval. A snapshot must not mutate the raw counts.
   tpm.add(now - minute, 'b', 6000)
   const snapshot = tpm.snapshot()
   expect(snapshot.total[0]).toBe(16000 / 3)
-  expect(snapshot.models.map(row => [row.model, row.rates[0]])).toEqual([['b', 4500], ['a', 3500]])
+  expect(snapshot.models.map(row => [row.model, row.rates[0]])).toEqual([['b', 9000 / 3], ['a', 7000 / 3]])
+})
+
+test('ranking uses each model’s contribution, even when one call is larger than any other call', () => {
+  const now = Date.now()
+  const tpm = new TpmCounter(now)
+  tpm.add(now, 'burst', 900, 'claude')
+  const before = tpm.snapshot()
+  for (const age of [0, 3, 8]) tpm.add(now - age * minute, 'steady', 400, 'codex')
+  const snapshot = tpm.snapshot()
+  expect(before.models[0].rates[0]).toBe(900)
+  expect(snapshot.models.map(row => [row.model, row.rates[0]])).toEqual([['steady', 400], ['burst', 300]])
+  expect(snapshot.total[0]).toBe(700)
+  expect(tpm.providerRates('claude')[0] + tpm.providerRates('codex')[0]).toBe(snapshot.total[0])
 })
 
 test('a continuously active window retains its original average, including all seven days', () => {
@@ -123,15 +159,25 @@ test('the read-only TPM worker merges providers, uses a pre-window Codex baselin
     const result = await scan()
     expect(result).toEqual({
       asOf, partial: false, total: [50 / 2, 70 / 3, 100 / 4, 100 / 4],
+      providers: [
+        { provider: 'codex', rates: [30 / 2, 30 / 3, 30 / 4, 30 / 4], partial: false },
+        // The settled GPT call and the unpriced call both ran through Claude Code.
+        // The open Claude block contributes exactly once to the longer windows.
+        { provider: 'claude', rates: [20 / 2, 40 / 3, 70 / 4, 70 / 4], partial: false },
+        { provider: 'dsh', rates: null, partial: false },
+        { provider: 'agy', rates: null, partial: false },
+      ],
       models: [
-        { model: 'gpt-5.4', rates: [25, 25, 25, 25] },
-        { model: '未收录模型 1', rates: [0, 20, 20, 20] },
-        { model: 'claude-opus-5-5', rates: [0, 0, 30, 30] },
+        { model: 'gpt-5.4', rates: [50 / 2, 50 / 3, 50 / 4, 50 / 4] },
+        { model: '未收录模型 1', rates: [0, 20 / 3, 20 / 4, 20 / 4] },
+        { model: 'claude-opus-5-5', rates: [0, 0, 30 / 4, 30 / 4] },
       ],
     })
     expect(readdirSync(dir)).toEqual(files)
     writeFileSync(join(dir, 'invalid.jsonl'), '{"type":"assistant","usage":')
-    expect(await scan()).toEqual({ ...result!, partial: true })
+    expect(await scan()).toEqual({ ...result!, partial: true,
+      providers: result!.providers!.map(row => ({ ...row, partial: row.provider === 'claude' })),
+    })
   } finally { rmSync(dir, { recursive: true, force: true }) }
   expect(await scan()).toBeNull()
 })

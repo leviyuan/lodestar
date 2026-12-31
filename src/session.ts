@@ -3584,7 +3584,7 @@ export class Session {
     const { groupTpm } = this.opts
     if (!groupTpm) return
     try {
-      return await tpmWithin(() => groupTpm.read(this.claudeHistoryOptions().configDir), GROUP_TPM_WAIT_MS)
+      return await tpmWithin(() => groupTpm.read(), GROUP_TPM_WAIT_MS)
     } catch (error) {
       logError('session: console TPM read failed', error)
       return null

@@ -210,6 +210,14 @@ export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalo
   if (!sources.some(s => s.found)) return null
   const snapshot = tpm.snapshot(sources.some(s => s.failed || s.skipped))
   if (snapshot.partial && !snapshot.models.length) return null
+  snapshot.providers = AGENT_PROVIDERS.map(provider => {
+    const source = report.sources[provider]
+    const partial = source.failed > 0 || source.skipped > 0
+    const rates = tpm.providerRates(provider)
+    // 本群没绑定过该后端时用量为零。应当读取却找不到历史或只读到坏记录时显示 MISS。
+    const missing = !source.found && (!scope || scope.some(s => s.provider === provider))
+    return { provider, rates: missing || (partial && !rates[3]) ? null : rates, partial }
+  })
   return batch ? { ...snapshot, sessions: batch.results() } : snapshot
 }
 

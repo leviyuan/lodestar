@@ -8098,6 +8098,7 @@ describe('Session usage cache cross-backend isolation', () => {
       read: async () => ({
         asOf: Date.now(), total: [30, 5, 0.2, 0.03], partial: false,
         models: [{ model: 'gpt-5.4', rates: [30, 5, 0.2, 0.03] }],
+        providers: [{ provider: 'codex', rates: [30, 5, 0.2, 0.03], partial: false }],
       }),
     }
     const session = new Session(name, 'chat_group', { groupTpm }) as any
@@ -8122,6 +8123,8 @@ describe('Session usage cache cross-backend isolation', () => {
     const card = JSON.stringify(sentCards.at(-1))
     expect(card).toContain('本群 TPM 10m/1h/1d')
     expect(card).toContain('　· `gpt-5.4` 30 / 5 / 0.2')
+    expect(card).toContain('按后端查看')
+    expect(card).toContain('**Codex**　30 / 5 / 0.2')
     expect(card).not.toMatch(/本机 TPM|console_host|wrong-workspace|ambiguous/)
     groupTpm.read = async () => { throw new Error('private path') }
     await session.showConsole()
@@ -8135,7 +8138,8 @@ describe('Session usage cache cross-backend isolation', () => {
     const session = new Session('console-text', 'chat_id') as any
     session.buildConsoleOpts = async () => ({
       sessionName: 'console-text', status: 'working', provider: 'claude', model: 'm', effort: 'high',
-      tpm: { asOf: Date.now(), total: [1, 2, 3, 4], partial: false, models: [] },
+      tpm: { asOf: Date.now(), total: [1, 2, 3, 4], partial: false, models: [],
+        providers: [{ provider: 'claude', rates: [1, 2, 3, 4], partial: false }] },
       account: { id: 'a', label: 'DeepSeek', usage: { state: 'ok', kind: 'balance', balance: { remaining: 12.34, currency: 'CNY' }, windows: [] } },
     })
     const send = spyOn(feishu, 'sendCard').mockImplementation(async (_chatId, _card, onFailure) => {
@@ -8151,6 +8155,7 @@ describe('Session usage cache cross-backend isolation', () => {
       expect(sentRawTexts[0]).toContain('余额 ¥12.34')
       expect(sentRawTexts[0]).toContain('本群 TPM 10m/1h/1d')
       expect(sentRawTexts[0]).toContain('总计　1 / 2 / 3')
+      expect(sentRawTexts[0]).toContain('按后端\nClaude Code　1 / 2 / 3')
       expect(sentRawTexts[0]).not.toMatch(/1 \/ 2 \/ 3 \/ 4|\| ---|7天/)
       expect(sentRawTexts[0]).toContain('code=230001 message=card rejected log_id=console-log')
     } finally { send.mockRestore() }

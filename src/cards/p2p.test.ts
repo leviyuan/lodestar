@@ -124,10 +124,39 @@ describe('1:1 read-only panel card', () => {
     counter.add(now, 'active', 10)
     expect(content().split('\n')).toEqual([
       '**总计**　10 / 65 / 108',
-      '　· `active` 10 / 10 / 10',
-      '　· `tied` 0 / 60 / 180',
-      '　· `hour` 0 / 60 / 60',
+      '　· `active` 10 / 5 / 2.5',
+      '　· `tied` 0 / 30 / 90',
+      '　· `hour` 0 / 30 / 15',
     ])
+  })
+
+  test('TPM keeps backend details folded, including Claude Code running a third-party model', () => {
+    const card = p2pConsoleCard({
+      peers: [], tpm: {
+        asOf: Date.now(), total: [1200, 600, 600, 750], partial: true,
+        models: [{ model: 'glm-5.3-flash', rates: [1200, 600, 600, 750] }],
+        providers: [
+          { provider: 'codex', rates: [0, 0, 0, 0], partial: false },
+          { provider: 'claude', rates: [1200, 600, 600, 750], partial: true },
+          { provider: 'dsh', rates: null, partial: true },
+          { provider: 'agy', rates: [0, 0, 0, 0], partial: false },
+        ],
+      },
+    })
+    const tpm = section(card, 'console_tpm')
+    expect(tpm.elements[0].content).toContain('`glm-5.3-flash` 1.2K / 600 / 600')
+    expect(tpm.elements[0].content).not.toContain('Claude Code')
+    expect(tpm.elements[1]).toMatchObject({
+      tag: 'collapsible_panel', expanded: false, header: { title: { content: '按后端查看' } },
+      elements: [{ tag: 'markdown', text_size: 'notation', content: [
+        '**Codex**　0 / 0 / 0',
+        '**Claude Code**　1.2K / 600 / 600（部分）',
+        "**DeepSeek Harness**　<font color='red'>MISS</font>",
+        '**Antigravity**　0 / 0 / 0',
+      ].join('\n') }],
+    })
+    expect(JSON.stringify(tpm)).not.toContain('750')
+    expectFooter(card)
   })
 
   test('the TPM list keeps model names literal and a partial-data warning without expanding for other models', () => {

@@ -10,7 +10,7 @@ import type { ProcessUsage } from '../top-processes'
 import type { UsageSnapshot } from '../usage'
 import type { UsageSnapshotUnified, TokenSourceModelCatalogState } from '../token-source'
 import type { AgentProvider } from '../agent-process'
-import { ELEMENTS } from './elements'
+import { ELEMENTS, foldedElement } from './elements'
 import { diagnosticPreview } from './task-content'
 import { inlineCodeSpan } from '../markdown-code'
 import { formatDuration } from './duration'
@@ -270,18 +270,6 @@ function loadLine(cpu: CpuInfo): string {
   const { cores, load1, load5, load15 } = cpu
   if (!(cores > 0) || ![load1, load5, load15].every(n => Number.isFinite(n))) return '**负载**　MISS'
   return `**负载**　${load1.toFixed(2)} / ${load5.toFixed(2)} / ${load15.toFixed(2)} (${cores}核)`
-}
-
-/** 默认折叠的小面板：平时只占一行标题，需要时再展开。 */
-function foldedElement(title: string, content: string): object {
-  return {
-    tag: 'collapsible_panel',
-    expanded: false,
-    header: { title: { tag: 'plain_text', content: title }, background_color: 'grey-50' },
-    border: { color: 'grey-100', corner_radius: '6px' },
-    padding: '6px',
-    elements: [{ tag: 'markdown', text_size: 'notation', content }],
-  }
 }
 
 /** 默认折叠的错误详情：错误文本再长也不挤坏版面。 */

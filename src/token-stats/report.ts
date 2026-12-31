@@ -181,7 +181,7 @@ export class TokenCollector {
     }
     this.archive?.save()
     for (const row of visible.values()) {
-      if (this.tpm) this.tpm.add(this.openTimes.get(row)!, row.model, totalTokens(row))
+      if (this.tpm) this.tpm.add(this.openTimes.get(row)!, row.model, totalTokens(row), row.provider)
       else this.aggregate('claude', row.day, row.model, row.price, row)
     }
     if (this.archive) {
@@ -259,7 +259,7 @@ export class TokenCollector {
     if (this.archive) this.archive.claimDigest(day, key)
     else this.seen.add(key)
     if (this.tpm) {
-      this.tpm.add(event.at, model, total)
+      this.tpm.add(event.at, model, total, provider)
       return
     }
     if (!price && this.archive && typeof event.model === 'string') {

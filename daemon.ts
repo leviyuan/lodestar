@@ -361,7 +361,7 @@ const tempSessionRuntime = createTempSessionRuntime<Session>({
   registry: sessions,
   createSession: (sessionName, chatId) => {
     const session = new Session(sessionName, chatId, {
-      groupTpm: tpmIndex.group(sessionName, chatId, config.codex.env.CODEX_HOME),
+      groupTpm: tpmIndex.group(sessionName, chatId, config.codex.env.CODEX_HOME, claudeHistoryDirs),
       agentCards: agentService.presentation,
       onLifecycleChange: writeCurrentAliveMarker,
       onCreateTempSession: createTempSession,
@@ -493,7 +493,7 @@ const notifyReplies = createNotifyReplyRuntime({
   onWaitingChanged: chatId => sessions.get(chatId)?.refreshPendingAsks(),
   logError,
 })
-// reclaude 的主会话和子 Agent 使用独立原生目录。按需取已确认的绑定，与设备报告共用。
+// 群聊、单聊和统计报告都按需取已确认的目录。切换后端后，先前的 Claude 会话仍在原目录。
 function claudeHistoryDirs(): string[] {
   return [config.claude.env.CLAUDE_CONFIG_DIR, ...listEnabledTokenSourcesByAgent('claude').map(s => s.claudeHistoryDir)]
     .filter((dir): dir is string => !!dir)

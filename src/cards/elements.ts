@@ -27,6 +27,18 @@ export function serializedCardBytes(card: object): number {
   return Buffer.byteLength(JSON.stringify(neutralizeMarkdownImagesInCard(card)))
 }
 
+/** 默认折叠的小面板：平时只占一行标题，需要时再展开。 */
+export function foldedElement(title: string, content: string): object {
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    header: { title: { tag: 'plain_text', content: title }, background_color: 'grey-50' },
+    border: { color: 'grey-100', corner_radius: '6px' },
+    padding: '6px',
+    elements: [{ tag: 'markdown', text_size: 'notation', content }],
+  }
+}
+
 /** Split only between complete list entries so button values stay intact.
  * maxRows also bounds the number of nested components in the final JSON. */
 export function cardPageRows<T>(entries: T[], maxRows: number, render: (rows: T[]) => object): T[][] {

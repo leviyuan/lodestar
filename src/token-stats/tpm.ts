@@ -6,12 +6,15 @@ export const TPM_HISTORY_MS = TPM_MINUTES[3] * 60_000
 export const SESSION_TPM_MS = TPM_MINUTES[0] * 60_000
 export const DEVICE_TPM_WAIT_MS = 4_000
 export const GROUP_TPM_WAIT_MS = 2_000
-export type TpmRates = [number, number, number, number]
+type WindowCounts = [number, number, number, number]
+export type TpmRates = WindowCounts
 
 export interface TpmSnapshot {
   asOf: number
   total: TpmRates
   models: { model: string; rates: TpmRates }[]
+  /** 按原生后端分别汇总。同名模型可跨后端，不能从模型榜推算。 */
+  providers?: { provider: AgentProvider; rates: TpmRates | null; partial: boolean }[]
   /** 有历史读取失败或用量格式异常，仅汇总了可读记录。 */
   partial: boolean
 }
@@ -59,45 +62,55 @@ export async function tpmWithin<T>(read: () => Promise<T>, timeoutMs: number): P
   } finally { clearTimeout(timer) }
 }
 
-/** 键为从快照时刻向前数的分钟序号，只有实际消耗过 Token 的分钟才有记录。 */
-type TokensByMinute = Map<number, number>
-
-function activeRates(usage: TokensByMinute): TpmRates {
-  const rates: TpmRates = [0, 0, 0, 0]
-  for (const [i, minutes] of TPM_MINUTES.entries()) {
-    let tokens = 0, active = 0
-    for (const [minute, count] of usage) {
-      if (minute >= minutes) continue
-      tokens += count
-      active++
-    }
-    if (active) rates[i] = tokens / active
-  }
-  return rates
+function countsFor<K>(rows: Map<K, WindowCounts>, key: K): WindowCounts {
+  let counts = rows.get(key)
+  if (!counts) rows.set(key, counts = [0, 0, 0, 0])
+  return counts
 }
 
-/** 只收已去重的单次用量。同一模型跨账号、后端合计，按各自有用量的分钟计算均值。 */
+/** 一个计数器只对应一个统计范围。总计、模型和后端明细共用该范围内各窗口的活跃分钟数。 */
 export class TpmCounter {
-  private readonly counts = new Map<string, TokensByMinute>()
+  private readonly seenMinutes = new Set<number>()
+  private readonly activeMinutes: WindowCounts = [0, 0, 0, 0]
+  private readonly total: WindowCounts = [0, 0, 0, 0]
+  private readonly byModel = new Map<string, WindowCounts>()
+  private readonly byProvider = new Map<AgentProvider, WindowCounts>()
 
   constructor(readonly asOf: number) {}
 
-  add(at: number, model: string, tokens: number): void {
+  add(at: number, model: string, tokens: number, provider?: AgentProvider): void {
     const age = this.asOf - at
     if (!(age >= 0 && age < TPM_HISTORY_MS) || !Number.isSafeInteger(tokens) || tokens <= 0) return
     const minute = Math.floor(age / 60_000)
-    let usage = this.counts.get(model)
-    if (!usage) this.counts.set(model, usage = new Map())
-    usage.set(minute, (usage.get(minute) ?? 0) + tokens)
+    // asOf 固定，首次遇到该分钟时就能确定它属于哪些窗口。并发请求只累加用量。
+    const first = !this.seenMinutes.has(minute)
+    if (first) this.seenMinutes.add(minute)
+    const modelTokens = countsFor(this.byModel, model)
+    const providerTokens = provider && countsFor(this.byProvider, provider)
+    for (let i = 0; i < TPM_MINUTES.length; i++) {
+      if (minute >= TPM_MINUTES[i]) continue
+      if (first) this.activeMinutes[i]++
+      this.total[i] += tokens
+      modelTokens[i] += tokens
+      if (providerTokens) providerTokens[i] += tokens
+    }
+  }
+
+  private ratesFor(tokens?: WindowCounts): TpmRates {
+    const rates: TpmRates = [0, 0, 0, 0]
+    if (!tokens) return rates
+    for (let i = 0; i < TPM_MINUTES.length; i++) {
+      if (this.activeMinutes[i]) rates[i] = tokens[i] / this.activeMinutes[i]
+    }
+    return rates
+  }
+
+  providerRates(provider: AgentProvider): TpmRates {
+    return this.ratesFor(this.byProvider.get(provider))
   }
 
   snapshot(partial = false): TpmSnapshot {
-    // 并发时累加所有用量，同一分钟在总计的分母里只算一次。
-    const combined: TokensByMinute = new Map()
-    const models = Array.from(this.counts, ([model, usage]) => {
-      for (const [minute, count] of usage) combined.set(minute, (combined.get(minute) ?? 0) + count)
-      return { model, rates: activeRates(usage) }
-    })
+    const models = Array.from(this.byModel, ([model, tokens]) => ({ model, rates: this.ratesFor(tokens) }))
     // 最近正在使用的模型在前，短窗口相同时按较长窗口排序。
     models.sort((a, b) => {
       for (let i = 0; i < TPM_MINUTES.length; i++) {
@@ -105,6 +118,6 @@ export class TpmCounter {
       }
       return a.model.localeCompare(b.model)
     })
-    return { asOf: this.asOf, total: activeRates(combined), models, partial }
+    return { asOf: this.asOf, total: this.ratesFor(this.total), models, partial }
   }
 }

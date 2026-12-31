@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { AGENT_PROVIDERS } from '../agent-process'
 import { takeUnreadableStateNotices } from '../state-store'
 import { GroupTpmIndex, type TpmScope } from './group'
 import type { TpmInput } from './scan'
@@ -19,7 +20,10 @@ test('only recent group bindings survive a reload, without persisting names, pat
   try {
     const index = new GroupTpmIndex(file, scan)
     const main = index.group('private-project', 'private-chat')
-    expect((await main.read())?.total).toEqual([0, 0, 0, 0])
+    const empty = await main.read()
+    expect(empty?.total).toEqual([0, 0, 0, 0])
+    expect(empty?.providers).toEqual(AGENT_PROVIDERS.map(provider =>
+      ({ provider, rates: [0, 0, 0, 0], partial: false })))
     expect(readdirSync(dir)).toEqual([])
     main.remember('codex', 'native-main', now - 1000)
     main.remember('codex', 'native-main', now)

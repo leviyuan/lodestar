@@ -27,7 +27,7 @@ function groupKey(sessionName: string, chatId: string): string {
 
 export interface GroupTpm {
   remember(provider: AgentProvider, sessionId: string, since: number): void
-  read(claudeConfig?: string): Promise<TpmSnapshot | null>
+  read(): Promise<TpmSnapshot | null>
 }
 
 /** 临时群可以和主群共用目录。只按本群确实绑定过的原生会话选文件，不能按 cwd 推算归属。 */
@@ -102,15 +102,23 @@ export class GroupTpmIndex {
     }
   }
 
-  group(sessionName: string, chatId: string, codexHome?: string): GroupTpm {
+  group(sessionName: string, chatId: string, codexHome?: string, claudeHistoryDirs?: () => string[]): GroupTpm {
     const group = groupKey(sessionName, chatId)
     const scan = sharedTpmScan(GROUP_TPM_WAIT_MS, this.scan)
     return {
       remember: (provider, sessionId, since) => this.remember(group, provider, sessionId, since),
-      read: async claudeConfig => {
+      read: async () => {
         const asOf = Date.now()
         const [scope] = this.scopes([group], asOf)
-        if (!scope.length) return this.incomplete ? null : new TpmCounter(asOf).snapshot()
+        if (!scope.length) {
+          if (this.incomplete) return null
+          // 首次 hi 还没有原生会话，四个后端均为零，不发起本机扫描。
+          const empty = new TpmCounter(asOf)
+          const providers = AGENT_PROVIDERS.map(provider => ({ provider, rates: empty.providerRates(provider), partial: false }))
+          return { ...empty.snapshot(), providers }
+        }
+        // 当前模型不决定历史归属。独立目录可能在会话创建之后才就绪，仍按本群绑定筛选文件。
+        const claudeConfig = scope.some(s => s.provider === 'claude') ? claudeHistoryDirs?.() : undefined
         const result = await scan({ kind: 'tpm', scope, asOf, codexHome, claudeConfig, priceFile: TOKEN_STATS_PRICES_FILE })
         return this.sessionResult(result, scope)
       },

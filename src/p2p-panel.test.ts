@@ -1138,6 +1138,25 @@ describe('daemon routing for 1:1 chats', () => {
     })
   })
 
+  test('group TPM, device TPM and the token report share the live Claude directory lookup', () => {
+    const calls = new Map<string, string>()
+    function visit(node: ts.Node): void {
+      if (ts.isCallExpression(node)) {
+        const name = node.expression.getText(source)
+        if (['tpmIndex.group', 'tpmIndex.panelReader', 'deviceScan'].includes(name)) {
+          calls.set(name, node.arguments.at(-1)!.getText(source))
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    expect(Object.fromEntries(calls)).toEqual({
+      'tpmIndex.group': 'claudeHistoryDirs',
+      'tpmIndex.panelReader': 'claudeHistoryDirs',
+      deviceScan: 'claudeHistoryDirs',
+    })
+  })
+
   test('statistics are routed before the Session guard and delivered outside the actor with completion tracking', () => {
     const handler = source.statements.find((statement): statement is ts.FunctionDeclaration =>
       ts.isFunctionDeclaration(statement) && statement.name?.text === 'handleCardAction')
