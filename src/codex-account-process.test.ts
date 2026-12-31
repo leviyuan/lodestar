@@ -85,6 +85,26 @@ describe('Codex account process ownership and recovery', () => {
     expect(seen).toEqual([['sleep_started', { id: 'rest', durationMs: 60_000 }], ['sleep_ended', { id: 'rest' }]])
   })
 
+  test('only the current account reports an in-turn Codex request retry', async () => {
+    const h = harness()
+    await h.proc.initializationPromise()
+    const seen: unknown[] = []
+    h.proc.on('codex_request_retry', notice => seen.push(notice))
+    const first = h.children[0]!
+    const notice = { reason: 'reconnect', progress: '2/5' } as const
+    Object.assign(first, { codexRequestRetry: notice })
+    first.emit('codex_request_retry', notice)
+    expect(h.proc.codexRequestRetry).toEqual(notice)
+    expect(h.proc.turnRetry).toBeNull()
+    first.quota()
+    await flush()
+    expect(h.children).toHaveLength(2)
+    expect(h.proc.codexRequestRetry).toBeNull()
+    first.emit('codex_request_retry', notice)
+    h.children[1]!.emit('codex_request_retry', null)
+    expect(seen).toEqual([notice, null])
+  })
+
   test('an idle wrapper can only release its own native child for login', async () => {
     const h = harness()
     expect(h.proc.canReleaseForLogin('a')).toBe(false)

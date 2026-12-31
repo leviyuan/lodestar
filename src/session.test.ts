@@ -703,6 +703,28 @@ describe('Session in-flight user guidance', () => {
     })
   }
 
+  test('a Codex reconnect updates the existing footer without splitting consecutive steering inputs', async () => {
+    const { session, proc, turn } = running('codex')
+    const ids: string[] = []
+    proc.steerUserText = async (_text: string, _files: string[], id: string) => { ids.push(id); return true }
+    try {
+      for (const text of ['first', 'second']) { await session.onUserMessage(text); await session.steeringSend }
+      proc.emit('user_input_consumed', { inputId: ids[0] })
+      proc.codexRequestRetry = { reason: 'reconnect', progress: '3/5' }
+      proc.emit('codex_request_retry', proc.codexRequestRetry)
+      expect(turn.footerStatusLabel).toBe('⏳ Codex 正在重连 3/5')
+      expect(session.steeringBoundary.collecting).toBe(true)
+      proc.emit('user_input_consumed', { inputId: ids[1] })
+      proc.codexRequestRetry = null
+      proc.emit('codex_request_retry', null)
+      proc.emit('input_batch_end', { itemId: 'next-reasoning' })
+      await waitUntil(() => session.steeringBoundary === null)
+      expect(sentCards).toHaveLength(1)
+      expect((sentCards[0] as any).body.elements[0].header.title.content).toBe('📥 追加 (2) #1')
+      expect(turn.footerStatusLabel).not.toContain('重连')
+    } finally { await session.closeTurnCard('测试收尾') }
+  })
+
   test('stop releases an input batch waiting for Agent activity without creating a card', async () => {
     const { session, proc } = running()
     proc.steerUserText = async () => true
@@ -2292,6 +2314,53 @@ describe('Session assistant rendering', () => {
     })
   }
 
+  test('native Codex retries stay visible across card rotation and give way to progress or host recovery', async () => {
+    const session = new Session('native-retry', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'thread') as any
+    const turn = turnState('card_native_retry')
+    session.wireProc(proc)
+    cardkit.recordCardCreated(turn.cardId, 50)
+    const sendSpy = spyOn(feishu, 'sendCard').mockResolvedValue('om_retry')
+    const retry = (value: unknown) => {
+      proc.codexRequestRetry = value
+      proc.emit('codex_request_retry', value)
+    }
+    try {
+      retry({ reason: 'reconnect', progress: '2/5' })
+      session.currentTurn = turn
+      session.startThinkingFooter(turn)
+      expect(turn.footerStatusLabel).toBe('⏳ Codex 正在重连 2/5')
+      retry({ reason: 'https_fallback', progress: null })
+      expect(turn.footerStatusLabel).toBe('⏳ Codex 已切换到 HTTPS 重试')
+      retry({ reason: 'body_timeout', progress: '1/5' })
+      session.startWritingFooter(turn)
+      session.startWorkingFooter(turn)
+      const status = '⏳ 请求体读取超时 · Codex 重试 1/5'
+      expect(turn.footerStatusLabel).toBe(status)
+      session.maybeMidTurnRotate()
+      await turn.rotating
+      expect(turn.cardId).not.toBe('card_native_retry')
+      expect(turn.footerStatusLabel).toBe(status)
+      await waitUntil(() => calls.some(c => c.method === 'PUT' && c.path.startsWith(`/cards/${turn.cardId}/`)
+        && JSON.stringify(c.body).includes(status)))
+      retry(null)
+      expect(turn.footerStatusLabel).toBe('Thinking...')
+      retry({ reason: 'retry', progress: null })
+      expect(turn.footerStatusLabel).toBe('⏳ Codex 正在重试')
+      proc.codexRequestRetry = null
+      proc.turnRetry = { phase: 'waiting', attempt: 1, delayMs: 5000, reason: 'transient_error', message: 'error' }
+      proc.emit('turn_retry', proc.turnRetry)
+      expect(turn.footerStatusLabel).toBe('⏳ 服务暂时异常 · 5s 后重试 #1')
+      expect(session.currentTurn).toBe(turn)
+    } finally {
+      if (turn.rotating) await turn.rotating
+      sendSpy.mockRestore()
+      session.stopFooterStatus(turn)
+      await cardkit.dispose('card_native_retry')
+      await cardkit.dispose(turn.cardId)
+    }
+  })
+
   test('a resting turn keeps showing when it goes on, through later status changes and a new card, until that rest ends', async () => {
     const session = new Session('resting', 'chat_id') as any
     const proc = new FakeAgentProc('codex', 'resting-thread') as any
@@ -2525,6 +2594,58 @@ describe('Session ordered formula rendering across providers', () => {
 })
 
 describe('Session compact command', () => {
+  test.each(['success', 'interrupted', 'failed', 'unconfirmed'])('Codex manual compact owns retries and a single %s outcome', async outcome => {
+    const session = new Session('compact-codex', 'chat_id') as any
+    const proc = new FakeAgentProc('codex', 'compact-thread') as any
+    session.wireProc(proc)
+    session.status = 'idle'
+    session.initCount = 1
+    const listeners = ['result', 'error', 'turn_started', 'context_compacted', 'codex_request_retry', 'token_usage', 'exit']
+    const originalCounts = listeners.map(name => proc.listenerCount(name))
+    const footers = () => calls.filter(c => c.method === 'PUT' && c.path.endsWith('/elements/footer'))
+      .map(c => JSON.parse(c.body.element).content as string)
+    const id = { threadId: proc.sessionId, turnId: 'manual' }
+    const result = { codexManualCompaction: true, turn_id: id.turnId, subtype: outcome, is_error: outcome === 'failed' }
+    proc.compactThread = async () => {
+      proc.emit('turn_started', { thread_id: id.threadId, turn_id: id.turnId })
+      proc.emit('context_compacted', { ...id, phase: 'start' })
+      proc.codexRequestRetry = { reason: 'reconnect', progress: '2/5' }
+      proc.emit('codex_request_retry', proc.codexRequestRetry)
+    }
+    try {
+      const command = session.runCommand('cm')
+      await waitUntil(() => footers().some(text => text.includes('Codex 正在重连 2/5') && text.includes('stop')))
+      expect(session.manualContextCompactionPending).toBe(true)
+      proc.emit('codex_request_retry', { reason: 'body_timeout', progress: '1/5' })
+      await waitUntil(() => footers().some(text => text.includes('请求体读取超时 · Codex 重试 1/5')))
+      proc.emit('context_compacted', { ...id, phase: 'end', turnId: 'stale' })
+      proc.emit('result', { ...result, turn_id: 'stale' })
+      if (outcome === 'interrupted') {
+        session.cancelManualCompaction(false)
+      } else if (outcome !== 'unconfirmed') {
+        proc.emit('token_usage', { ...id, usage: { total_tokens: 5361 }, contextWindow: 258000 })
+        proc.emit('context_compacted', { ...id, phase: 'end' })
+      }
+      await Promise.resolve()
+      expect(session.manualContextCompactionPending).toBe(true)
+      proc.lastResult.is_error = result.is_error
+      proc.emit('result', { ...result, error: result.is_error ? 'remote upload failed' : undefined })
+      expect(await command).toBe(true)
+      expect(session.manualContextCompactionPending).toBe(false)
+      expect(session.manualContextCompactionDispatched).toBe(false)
+      expect(listeners.map(name => proc.listenerCount(name))).toEqual(originalCounts)
+      const terminal = footers().filter(text => /上下文已压缩|压缩已取消|压缩失败/.test(text))
+      expect(terminal).toHaveLength(1)
+      expect(terminal[0]).toContain(outcome === 'success' ? '✅ 上下文已压缩'
+        : outcome === 'interrupted' ? '🛑 上下文压缩已取消'
+        : outcome === 'failed' ? '❌ 上下文压缩失败: remote upload failed' : '缺少压缩完成确认')
+      if (outcome === 'success') expect(terminal[0]).toContain('🧠 2% (5.4K/258K)')
+      expect(proc.sentTexts).toEqual([])
+      expect(sentRawTexts).toEqual([])
+      expect(sentTexts).toEqual([])
+    } finally { session.dispose() }
+  })
+
   test('clears stale idle pending count before rejecting active turns', async () => {
     class FakeProc extends EventEmitter {
       sessionId = 'thread_stale_pending'

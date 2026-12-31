@@ -10,7 +10,7 @@ import { isUsageNetworkFailure } from './usage-cache'
 
 const CONTINUE_TASK = '上一轮因当前账号额度耗尽而中断，现已切换账号。请基于本会话已有记录继续完成用户尚未完成的任务，保留已完成的修改和工具结果。执行有副作用的操作前先确认现状，不要重复已完成的操作。'
 const FORWARDED_EVENTS = ['error', 'conversation_materialized', 'conversation_materialization_failed',
-  'user_input_consumed', 'input_batch_end', 'sleep_started', 'sleep_ended',
+  'user_input_consumed', 'input_batch_end', 'sleep_started', 'sleep_ended', 'codex_request_retry',
   'token_usage', 'turn_plan_updated', 'plan_delta', 'context_compacted', 'rate_limits_updated',
   'thread_goal_updated', 'thread_goal_cleared', 'assistant_text', 'assistant_block_stop',
   'tool_use', 'tool_result', 'can_use_tool', 'hook_callback', 'model_rerouted', 'bg_task_started', 'bg_task_progress',
@@ -84,6 +84,7 @@ export class CodexAccountProcess extends EventEmitter implements AgentProcess {
   get lastContextWindow() { return this.inner?.lastContextWindow ?? null }
   get lastContextTokens() { return this.inner?.lastContextTokens ?? null }
   get turnRetry() { return this.ownRetry ?? this.inner?.turnRetry ?? null }
+  get codexRequestRetry() { return this.inner?.codexRequestRetry ?? null }
   sourceRevision() { return this.revision }
   /** Only the current native child can be released by stopping this wrapper. */
   canReleaseForLogin(accountId: string): boolean {

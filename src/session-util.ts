@@ -1,3 +1,12 @@
+import type { CodexRequestRetry } from './agent-process'
+
+export function codexRequestRetryLabel(request: CodexRequestRetry): string {
+  const label = request.reason === 'body_timeout' ? '请求体读取超时 · Codex 重试'
+    : request.reason === 'https_fallback' ? 'Codex 已切换到 HTTPS 重试'
+    : request.reason === 'reconnect' ? 'Codex 正在重连' : 'Codex 正在重试'
+  return `⏳ ${label}${request.progress ? ' ' + request.progress : ''}`
+}
+
 export type FooterTimer = {
   setStatus(status: string): void
   stop(): void

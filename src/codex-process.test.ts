@@ -566,6 +566,84 @@ describe('codex model capacity recovery', () => {
 describe('codex transient failure recovery', () => {
   const retryDelays = [5000, 10000, 20000, 40000, 60000, 60000, 60000, 60000, 60000, 60000]
 
+  test('reports only native retries on the active main turn, without starting a host retry', async () => {
+    await withCapacityClock(async clock => {
+      const { proc, calls, events } = capacityHarness()
+      proc.sendUserText('task')
+      await flushCapacityMicrotasks()
+      const main = { threadId: 'capacity-thread', turnId: proc.currentTurnId }
+      const error = { message: 'Reconnecting... 2/5', additionalDetails: 'private upstream details',
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }
+      const retry = { ...main, willRetry: true, error }
+      const notices = () => events.filter(([name]) => name === 'codex_request_retry').map(([, value]) => value)
+      for (const overrides of [{ threadId: 'child' }, { turnId: 'old' }, { turnId: null },
+        { threadId: null }, { willRetry: false }, { willRetry: 'true' }]) {
+        proc.handleNotification('error', { ...retry, ...overrides })
+      }
+      expect(notices()).toEqual([])
+      proc.handleNotification('error', retry)
+      expect(notices()).toEqual([{ reason: 'reconnect', progress: '2/5' }])
+      expect(proc.codexRequestRetry).toEqual(notices()[0])
+      expect(proc.turnRetry).toBeNull()
+      expect(clock.timers.size).toBe(0)
+      expect(calls.map(call => call.method)).toEqual(['turn/start'])
+      expect(events.some(([name]) => name === 'result' || name === 'turn_retry')).toBe(false)
+
+      const started = { ...main, item: { id: 'r', type: 'reasoning' } }
+      proc.handleNotification('item/started', { ...started, threadId: 'child' })
+      proc.handleNotification('item/started', { ...started, turnId: 'stale' })
+      proc.handleNotification('item/started', { ...main, item: { id: 'input', type: 'userMessage' } })
+      proc.handleNotification('thread/tokenUsage/updated', { ...main, tokenUsage: { last: { totalTokens: 12 } } })
+      expect(notices()).toHaveLength(1)
+      const fallback = { threadId: main.threadId, message: 'Falling back from WebSockets to HTTPS transport. private details' }
+      proc.handleNotification('warning', { ...fallback, threadId: 'child' })
+      proc.handleNotification('warning', { ...fallback, turnId: 'earlier' })
+      proc.handleNotification('warning', { message: fallback.message })
+      proc.handleNotification('warning', { ...main, message: 'unrelated warning' })
+      expect(notices()).toHaveLength(1)
+      proc.handleNotification('warning', fallback)
+      expect(notices().at(-1)).toEqual({ reason: 'https_fallback', progress: null })
+      proc.handleNotification('item/started', started)
+      expect(notices().at(-1)).toBeNull()
+      expect(proc.codexRequestRetry).toBeNull()
+      proc.handleNotification('error', { ...retry, error: { message: 'Reconnecting... 1/5',
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 408 } },
+        additionalDetails: REQUEST_TIMEOUT_ERROR.message + ', url: https://example.invalid/private' } })
+      expect(notices().at(-1)).toEqual({ reason: 'body_timeout', progress: '1/5' })
+      proc.handleNotification('item/agentMessage/delta', { ...main, itemId: 'reply', delta: 'resumed' })
+      expect(notices().at(-1)).toBeNull()
+      proc.handleNotification('error', { ...retry, error: { message: 'Reconnecting... 7/5' } })
+      expect(notices().at(-1)?.progress).toBeNull()
+      completeCapacityTurn(proc, null)
+      expect(proc.codexRequestRetry).toBeNull()
+      const count = notices().length
+      proc.handleNotification('error', retry)
+      proc.handleNotification('warning', fallback)
+      expect(notices()).toHaveLength(count)
+      expect(events.filter(([name]) => name === 'result')).toHaveLength(1)
+    })
+  })
+
+  test('a native retry cannot linger after stop or schedule another turn on interrupt', async () => {
+    await withCapacityClock(async clock => {
+      const { proc, calls, events } = capacityHarness()
+      proc.sendUserText('task')
+      await flushCapacityMicrotasks()
+      const message = { threadId: proc.sessionId, turnId: proc.currentTurnId, willRetry: true,
+        error: { message: 'Reconnecting... waiting for network' } }
+      proc.handleNotification('error', message)
+      expect(proc.codexRequestRetry).toEqual({ reason: 'reconnect', progress: null })
+      proc.sendInterrupt()
+      proc.handleNotification('error', message)
+      expect(proc.codexRequestRetry).toBeNull()
+      proc.handleNotification('turn/completed', { threadId: proc.sessionId,
+        turn: { id: message.turnId, status: 'interrupted' } })
+      expect(calls.map(c => c.method)).toEqual(['turn/start', 'turn/interrupt'])
+      expect(events.filter(([name]) => name === 'result')).toHaveLength(1)
+      expect(clock.timers.size).toBe(0)
+    })
+  })
+
   test.each([
     ...[
       { message: STREAM_MESSAGE, codexErrorInfo: 'other' },
@@ -788,6 +866,89 @@ describe('codex transient failure recovery', () => {
         expect(events.filter(([name]) => name === 'result')).toHaveLength(1)
       }
     })
+  })
+
+  test('a manual compact reports native retries without failing the command or resuming an old task', async () => {
+    await withCapacityClock(async clock => {
+      const { proc, calls, events } = capacityHarness(() => ({}))
+      const main = { threadId: proc.sessionId, turnId: 'compact-turn' }
+      await proc.compactThread()
+      proc.handleNotification('turn/completed', { threadId: main.threadId, turn: { id: 'stale', status: 'completed' } })
+      await expect(proc.compactThread()).rejects.toThrow('while a task is active')
+      proc.handleNotification('turn/started', { threadId: main.threadId, turn: { id: main.turnId } })
+      proc.handleNotification('item/started', { ...main, item: { type: 'contextCompaction', id: 'compact-item' } })
+      const retry = { ...main, willRetry: true, error: { message: 'Reconnecting... 2/5',
+        additionalDetails: 'stream disconnected before completion: private detail' } }
+      proc.handleNotification('error', { ...retry, turnId: 'not-this-turn' })
+      proc.handleNotification('error', { ...retry, threadId: 'child' })
+      proc.handleNotification('error', retry)
+      expect(events.filter(([name]) => name === 'codex_request_retry')).toEqual([
+        ['codex_request_retry', { reason: 'reconnect', progress: '2/5' }],
+      ])
+      expect(events.filter(([name]) => name === 'error' || name === 'result' || name === 'turn_retry')).toEqual([])
+      proc.handleNotification('error', { ...retry, error: { message: 'Reconnecting... 1/5',
+        additionalDetails: 'Error running remote compact task: ' + REQUEST_TIMEOUT_ERROR.message } })
+      expect(proc.codexRequestRetry).toEqual({ reason: 'body_timeout', progress: '1/5' })
+      proc.handleNotification('error', { ...main, willRetry: false, error: COMPACT_ERROR })
+      expect(events.filter(([name]) => name === 'error' || name === 'result')).toEqual([])
+      proc.handleNotification('turn/completed', { threadId: main.threadId, turn: { id: main.turnId, status: 'failed' } })
+      expect(events.filter(([name]) => name === 'result')).toEqual([['result', expect.objectContaining({
+        codexManualCompaction: true, is_error: true, error: COMPACT_ERROR.message, checkpoint: null,
+      })]])
+      expect(proc.codexRequestRetry).toBeNull()
+      expect(clock.timers.size).toBe(0)
+      expect(calls.map(c => c.method)).toEqual(['thread/compact/start'])
+    })
+  })
+
+  test('an admitted cm outlives a lost RPC acknowledgement, quota failure never starts a replacement task', async () => {
+    const { proc, events, calls } = capacityHarness(() => {
+      proc.handleNotification('turn/started', { threadId: proc.sessionId, turn: { id: 'native-compact' } })
+      throw new Error('thread/compact/start timed out')
+    })
+    await proc.compactThread()
+    expect(events.some(([name]) => name === 'result')).toBe(false)
+    completeCapacityTurn(proc, { message: 'usage limit exceeded', codexErrorInfo: 'usageLimitExceeded' })
+    const result = events.find(([name]) => name === 'result')?.[1]
+    expect(result).toMatchObject({ is_error: true, codexManualCompaction: true, checkpoint: null })
+    expect(result.codexQuotaFailure).toBeUndefined()
+    expect(calls.map(c => c.method)).toEqual(['thread/compact/start'])
+  })
+
+  test('compaction waiting for initialization cannot be attached to a different turn', async () => {
+    const { proc, calls, events } = capacityHarness()
+    const threadId = proc.sessionId
+    const pending = proc.compactThread()
+    proc.handleNotification('turn/started', { threadId, turn: { id: 'other-turn' } })
+    await expect(pending).rejects.toThrow('while a task is active')
+    completeCapacityTurn(proc, null)
+    const result = events.find(([name]) => name === 'result')?.[1]
+    expect(result.codexManualCompaction).toBeUndefined()
+    expect(result.checkpoint.id).toBe('other-turn')
+    const cancelled = proc.compactThread()
+    proc.sendInterrupt()
+    await expect(cancelled).rejects.toThrow('Compaction canceled')
+    expect(calls).toEqual([])
+    expect(proc.manualCompaction).toBeNull()
+  })
+
+  test('stop between compact acknowledgement and native turn start interrupts that compact only', async () => {
+    const { proc, calls, events } = capacityHarness(() => ({}))
+    const threadId = proc.sessionId
+    await proc.compactThread()
+    proc.sendInterrupt()
+    proc.handleNotification('turn/started', { threadId, turn: { id: 'compact' } })
+    proc.handleNotification('turn/started', { threadId, turn: { id: 'compact' } })
+    proc.handleNotification('error', { threadId, turnId: 'compact', willRetry: true, error: { message: 'Reconnecting... 2/5' } })
+    expect(proc.codexRequestRetry).toBeNull()
+    proc.handleNotification('turn/completed', { threadId, turn: { id: 'compact', status: 'interrupted' } })
+    expect(calls).toEqual([
+      { method: 'thread/compact/start', params: { threadId } },
+      { method: 'turn/interrupt', params: { threadId, turnId: 'compact' } },
+    ])
+    expect(events.filter(([name]) => name === 'result')).toEqual([['result', expect.objectContaining({
+      codexManualCompaction: true, subtype: 'interrupted', checkpoint: null,
+    })]])
   })
 
   test('failed manual compaction cannot resume an already completed task; new input restores automatic recovery', async () => {

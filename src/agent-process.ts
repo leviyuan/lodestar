@@ -82,6 +82,13 @@ export interface AgentTurnRetry {
   reason?: 'capacity' | 'stream_disconnected' | 'compact_connection_failed' | 'transient_error' | 'quota'
 }
 
+/** Codex is retrying a request inside the active turn. This never schedules a new turn. */
+export interface CodexRequestRetry {
+  reason: 'reconnect' | 'https_fallback' | 'body_timeout' | 'retry'
+  /** Only an explicit native counter, e.g. 2/5. The first reconnect can be silent. */
+  progress: string | null
+}
+
 export const CLAUDE_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'default'] as const
 export const CLAUDE_EFFORT: ClaudeReasoningEffort = 'max'
 
@@ -152,6 +159,7 @@ export interface AgentProcess extends EventEmitter {
   lastContextTokens: number | null
   /** Codex-only transient status; absent for other backends. */
   turnRetry?: AgentTurnRetry | null
+  readonly codexRequestRetry?: CodexRequestRetry | null
   /** A managed Codex process can change account only after its native child has exited. */
   sourceRevision?(): string | null
   codexAccountSelectionMode?(): 'automatic' | 'manual' | null
@@ -234,6 +242,7 @@ export type AgentProcessEventMap = {
   }
   turn_started: { turn_id?: string | null; thread_id?: string | null; retry?: boolean }
   turn_retry: AgentTurnRetry
+  codex_request_retry: CodexRequestRetry | null
   /** Native input consumption, continuation, or cancellation failed. `inputId` names the steering input the
    * backend explicitly rejected (Antigravity CLI): it was not delivered and must not wait for consumption. */
   turn_input_error: { error: string; inputId?: string }

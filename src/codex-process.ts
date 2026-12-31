@@ -34,7 +34,7 @@ import {
 import { usageFromTokenUsagePayload } from './codex-usage'
 import { shellCommandDescription } from './cards/shell-command'
 import { isSubagentReadTool, subagentReadInput, subagentReadResult } from './cards/subagent-read'
-import { PERSISTENT_EFFORT, SESSION_INIT_TIMEOUT_MS, type AgentReasoningEffort, type AgentTurnRetry } from './agent-process'
+import { PERSISTENT_EFFORT, SESSION_INIT_TIMEOUT_MS, type AgentReasoningEffort, type AgentTurnRetry, type CodexRequestRetry } from './agent-process'
 import { diagnosticIdLabel } from './session-util'
 import {
   validateConversationLaunch,
@@ -83,6 +83,21 @@ const CODEX_TRANSPORT_ERRORS = new Set([
   'responseStreamDisconnected', 'responseTooManyFailedAttempts',
 ])
 const CODEX_TRANSIENT_HTTP_STATUSES = new Set([408, 500, 502, 503, 504])
+
+function requestBodyTimedOut(value: unknown): boolean {
+  return typeof value === 'string'
+    && /^(?:(?:Codex\s+)?Error running remote compact task:\s*)?unexpected status 408 Request Timeout:\s*\{\s*"detail"\s*:\s*"Request body read timed out"\s*\}/i.test(value.trim())
+}
+
+/** The retry notification can contain a URL and request identifiers in additionalDetails.
+ * Only forward a known category and a validated native counter to the card. */
+function codexRequestRetryStatus(error: { message: string; additionalDetails?: unknown }): CodexRequestRetry {
+  const counter = /^Reconnecting\.\.\. ([1-9]\d{0,5})\/([1-9]\d{0,5})$/.exec(error.message)
+  const progress = counter && Number(counter[1]) <= Number(counter[2]) ? counter[1] + '/' + counter[2] : null
+  const reason = requestBodyTimedOut(error.additionalDetails) || requestBodyTimedOut(error.message) ? 'body_timeout'
+    : error.message.startsWith('Reconnecting...') ? 'reconnect' : 'retry'
+  return { reason, progress }
+}
 
 function codexTurnRetryReason(error: unknown, routingTimedOut = false): CodexTurnRetryReason | null {
   if (!error || typeof error !== 'object') return null
@@ -336,6 +351,8 @@ function parseReasoningEffortOptions(raw: unknown): CodexReasoningEffortOption[]
   return options
 }
 
+type ManualCompaction = { dispatched: boolean; turnId: string | null; interrupted: boolean }
+
 type PendingRequest = {
   resolve: (v: any) => void
   reject: (e: Error) => void
@@ -424,6 +441,8 @@ export class CodexProcess extends EventEmitter {
   private transientRetryCount = 0
   private turnRetryHasStarted = false
   private turnRetryEnabled = true
+  /** thread/compact/start acknowledges before the standalone turn necessarily has an id. */
+  private manualCompaction: ManualCompaction | null = null
   private turnError: { turnId: string; error: any } | null = null
   private routingTimeoutTurnId: string | null = null
   private rolloutFilePath: string | null = null
@@ -470,6 +489,7 @@ export class CodexProcess extends EventEmitter {
   lastContextWindow: number | null = null
   lastContextTokens: number | null = null
   turnRetry: AgentTurnRetry | null = null
+  codexRequestRetry: CodexRequestRetry | null = null
 
   constructor(opts: SpawnOpts) {
     super()
@@ -743,6 +763,17 @@ export class CodexProcess extends EventEmitter {
       // 其余(delta/turn/usage/diff/plan):子 agent 过程噪音,吞掉。
       return
     }
+    // A reconnect can be followed by accounting or queued input before the
+    // request succeeds. Wait for actual main-turn output to clear its status.
+    if (this.codexRequestRetry && this.currentTurnId && params.threadId === this.sessionId
+      && params.turnId === this.currentTurnId && (
+        (method === 'item/started' && params.item?.id && params.item.type && params.item.type !== 'userMessage')
+        || (method === 'item/agentMessage/delta' && typeof params.delta === 'string' && params.delta.length > 0)
+        || method === 'item/plan/delta' || method === 'turn/plan/updated'
+      )) {
+      this.codexRequestRetry = null
+      this.emit('codex_request_retry', null)
+    }
     const compaction = contextCompactionNoticeFromNotification(method, params)
     if (compaction) {
       const notice = this.withSessionId(compaction)
@@ -815,7 +846,7 @@ export class CodexProcess extends EventEmitter {
           if (this.finishedTurnIds?.has(completedTurnId)) {
             return
           }
-          if (this.currentTurnId && this.currentTurnId !== completedTurnId) {
+          if ((this.currentTurnId || this.manualCompaction) && this.currentTurnId !== completedTurnId) {
             // A late terminal notification for the prior turn must never clear
             // or close the newer active turn. Retire only the matching old
             // attempt and remember the id so further duplicates stay inert.
@@ -830,6 +861,7 @@ export class CodexProcess extends EventEmitter {
         } else {
           logUnhandledAppServerEvent('TURN_COMPLETED_MISSING_ID')
         }
+        const manual = this.manualCompaction
         const status = turn.status
         const notifiedError = status === 'failed' && this.turnError && this.turnError.turnId === completedTurnId
           ? this.turnError.error : null
@@ -843,21 +875,25 @@ export class CodexProcess extends EventEmitter {
           : turn.error ?? notifiedError
         this.turnError = null
         const isError = status === 'failed' || !!error
-        const isCheckpointable = status === 'completed' && !isError && !!completedTurnId
+          || (!!manual && (!completedTurnId || (status !== 'completed' && status !== 'interrupted')))
+        const isCheckpointable = !manual && status === 'completed' && !isError && !!completedTurnId
         // Never leave a previous turn's checkpoint visible on a failed,
         // interrupted, or malformed terminal notification.
         this.lastCompletedTurnId = isCheckpointable ? completedTurnId : null
         this.currentTurnId = null
+        this.manualCompaction = null
+        this.codexRequestRetry = null
         this.inputConsumptionOpen = false
         const retryReason = codexTurnRetryReason(error, !!completedTurnId && this.routingTimeoutTurnId === completedTurnId)
         this.routingTimeoutTurnId = null
-        if (status === 'failed' && completedTurnId && retryReason
+        if (!manual && status === 'failed' && completedTurnId && retryReason
           && this.scheduleTurnRetry(error.message, CODEX_TURN_CONTINUATIONS[retryReason], retryReason)) return
         this.cancelTurnRetry()
         this.turnRetryCount = 0
         this.transientRetryCount = 0
         this.turnRetryHasStarted = false
-        const subtype = isError ? (error?.type ?? error?.message ?? 'failed') : 'success'
+        const subtype = manual && status === 'interrupted' ? 'interrupted'
+          : isError ? (error?.type ?? error?.message ?? 'failed') : 'success'
         this.lastResult = {
           cost_usd: null,
           cost_delta_usd: null,
@@ -873,8 +909,9 @@ export class CodexProcess extends EventEmitter {
         this.emit('result', {
           subtype,
           is_error: isError,
+          ...(manual ? { codexManualCompaction: true } : {}),
           ...(isError && typeof error?.message === 'string' ? { error: error.message } : {}),
-          ...(status === 'failed' && completedTurnId && isCodexQuotaError(error)
+          ...(!manual && status === 'failed' && completedTurnId && isCodexQuotaError(error)
             ? { codexQuotaFailure: { accepted: true } } : {}),
           duration_ms: this.lastResult.duration_ms,
           usage: this.lastUsage,
@@ -942,8 +979,19 @@ export class CodexProcess extends EventEmitter {
         this.handleModelRerouted(params)
         return
       }
+      case 'warning': {
+        // This native warning has a thread id but no turn id. Only replace
+        // an already active reconnect, whose WebSocket counter is now stale.
+        if (this.codexRequestRetry && this.currentTurnId && params.threadId === this.sessionId
+          && (params.turnId == null || params.turnId === this.currentTurnId)
+          && typeof params.message === 'string' && params.message.startsWith('Falling back from WebSockets to HTTPS transport.')) {
+          this.codexRequestRetry = { reason: 'https_fallback', progress: null }
+          this.emit('codex_request_retry', this.codexRequestRetry)
+          logDiagnostic('codex-process: falling back to HTTPS')
+        } else logDiagnostic('codex-process: native configuration warning')
+        return
+      }
       case 'configWarning':
-      case 'warning':
       case 'guardianWarning':
       case 'deprecationNotice': {
         logDiagnostic('codex-process: native configuration warning')
@@ -955,7 +1003,13 @@ export class CodexProcess extends EventEmitter {
         if (typeof params.turnId === 'string' && params.threadId === this.sessionId
           && !this.finishedTurnIds?.has(params.turnId)
           && (!this.currentTurnId || this.currentTurnId === params.turnId)) {
-          this.turnError = { turnId: params.turnId, error }
+          if (!this.manualCompaction || params.willRetry !== true) this.turnError = { turnId: params.turnId, error }
+          if (params.willRetry === true && this.alive && !this.expectedExit && this.currentTurnId
+            && (this.turnRetryEnabled || this.manualCompaction?.interrupted === false)
+            && typeof error.message === 'string') {
+            this.codexRequestRetry = codexRequestRetryStatus(error)
+            this.emit('codex_request_retry', this.codexRequestRetry)
+          }
           if (params.willRetry === true && [error.message, error.additionalDetails]
             .some(value => typeof value === 'string' && /^workspace routing discovery timed out$/i.test(value.trim())
               && codexTurnRetryReason({ ...error, message: value,
@@ -963,6 +1017,9 @@ export class CodexProcess extends EventEmitter {
             this.routingTimeoutTurnId = params.turnId
           }
         }
+        // The standalone compact watcher treats process errors as terminal.
+        // Keep native turn diagnostics here until the matching turn/completed.
+        if (this.manualCompaction && typeof params.turnId === 'string') return
         // Even willRetry=false precedes turn/completed. Never start a competing
         // turn here, particularly while app-server is doing its own retries.
         this.emit('error', new Error(error.message ?? error.summary ?? 'codex app-server error'))
@@ -2143,17 +2200,30 @@ export class CodexProcess extends EventEmitter {
 
   async compactThread(): Promise<void> {
     if (!this.readyPromise) throw new Error('codex thread not initialized')
-    await this.readyPromise
-    if (!this.sessionId) throw new Error('codex thread not initialized')
-    if (this.currentTurnId || this.turnRetry || (this.turnStartOwner && !this.turnStartOwner.terminal)) {
-      throw new Error('codex cannot manually compact while a task is active')
+    const hasTask = () => this.currentTurnId || this.turnRetry || (this.turnStartOwner && !this.turnStartOwner.terminal)
+    if (this.manualCompaction || hasTask()) throw new Error('codex cannot manually compact while a task is active')
+    const manual: ManualCompaction = { dispatched: false, turnId: null, interrupted: false }
+    this.manualCompaction = manual
+    try {
+      await this.readyPromise
+      if (manual.interrupted) throw new Error('Compaction canceled.')
+      if (!this.sessionId) throw new Error('codex thread not initialized')
+      if (this.manualCompaction !== manual || hasTask()) throw new Error('codex cannot manually compact while a task is active')
+      // Native request retries are still valid. Host continuations must never
+      // resurrect the last completed task or change account for a manual cm.
+      this.turnRetryEnabled = false
+      manual.dispatched = true
+      await this.request('thread/compact/start', { threadId: this.sessionId })
+    } catch (error) {
+      // A native turn/started already confirmed the request even if its RPC
+      // response was lost. Keep watching that turn instead of unlocking cm.
+      if (manual.turnId) {
+        logError('codex-process: compact acknowledgement failed after turn started', error)
+        return
+      }
+      if (this.manualCompaction === manual) this.manualCompaction = null
+      throw error
     }
-    // Manual compaction has no unfinished user task to continue. A failed cm
-    // must report its own error, never resurrect the last completed task.
-    this.turnRetryEnabled = false
-    await this.request('thread/compact/start', {
-      threadId: this.sessionId,
-    })
   }
 
   private failTurnStart(e: unknown, attempt: TurnStartAttempt): void {
@@ -2222,6 +2292,13 @@ export class CodexProcess extends EventEmitter {
     const changed = this.currentTurnId !== turnId
     this.currentTurnId = turnId
     if (!changed) return
+    // A turn starting during initialization predates thread/compact/start.
+    if (this.manualCompaction && !this.manualCompaction.dispatched) this.manualCompaction = null
+    if (this.manualCompaction) {
+      this.manualCompaction.turnId = turnId
+      if (this.manualCompaction.interrupted) this.interruptTurn(turnId)
+    }
+    this.codexRequestRetry = null
     const retrying = this.turnRetryHasStarted && (this.turnRetryCount ?? 0) > 0
     this.turnRetryHasStarted = true
     if (this.turnRetryTimer && this.turnRetry) {
@@ -2346,6 +2423,7 @@ export class CodexProcess extends EventEmitter {
   sendInterrupt(): void {
     this.inputConsumptionOpen = false
     this.steeringInputs?.clear()
+    if (this.manualCompaction) this.manualCompaction.interrupted = true
     this.turnRetryEnabled = false
     const wasWaiting = !!this.turnRetry && !this.currentTurnId
     this.cancelTurnRetry()
@@ -2376,6 +2454,7 @@ export class CodexProcess extends EventEmitter {
     if (this.turnRetryTimer) clearTimeout(this.turnRetryTimer)
     this.turnRetryTimer = null
     this.turnRetry = null
+    this.codexRequestRetry = null
   }
 
   private scheduleTurnRetry(message: string, inputText: string, reason: CodexTurnRetryReason): boolean {

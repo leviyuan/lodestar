@@ -4,7 +4,7 @@ import {
   type ContextCompactedNotification,
   type TokenUsageUpdated,
 } from './codex-process'
-import type { AgentProcess } from './agent-process'
+import type { AgentProcess, CodexRequestRetry } from './agent-process'
 import { NothingToCompactError } from './agent-process'
 import * as feishu from './feishu'
 import {
@@ -13,7 +13,7 @@ import {
   contextTokensFromUsage,
   rawContextPercentLabel,
 } from './context-window'
-import { diagnosticIdLabel, messageOf } from './session-util'
+import { codexRequestRetryLabel, diagnosticIdLabel, messageOf } from './session-util'
 
 const CONTEXT_USAGE_AFTER_COMPACT_WAIT_MS = 1500
 
@@ -34,13 +34,18 @@ type ManualCompactionUsageWatch = {
   cancel(): void
 }
 
-function watchManualCompaction(proc: AgentProcess): ManualCompactionWatch {
+function watchManualCompaction(proc: AgentProcess, onRetry: (retry: CodexRequestRetry | null) => void): ManualCompactionWatch {
   let settled = false
+  let codexTurnId: string | undefined
+  let codexNotice: ContextCompactedNotification | undefined
   let resolvePromise: (notice: ContextCompactedNotification) => void = () => {}
   let rejectPromise: (e: Error) => void = () => {}
   const threadId = proc.sessionId
   const cleanup = () => {
     proc.off('context_compacted', onCompacted)
+    proc.off('turn_started', onTurnStarted)
+    proc.off('codex_request_retry', onRetry)
+    proc.off('result', onResult)
     proc.off('exit', onExit)
     proc.off('error', onError)
   }
@@ -56,10 +61,29 @@ function watchManualCompaction(proc: AgentProcess): ManualCompactionWatch {
     cleanup()
     rejectPromise(e)
   }
+  const onTurnStarted = (turn: { thread_id?: string; turn_id?: string }) => {
+    if (turn.thread_id === threadId && turn.turn_id) codexTurnId ??= turn.turn_id
+  }
   const onCompacted = (notice: ContextCompactedNotification) => {
     if (notice.phase === 'start') return
     if (notice.threadId && threadId && notice.threadId !== threadId) return
+    if (proc.provider === 'codex') {
+      if (codexTurnId && notice.turnId && notice.turnId !== codexTurnId) return
+      codexNotice = notice
+      return
+    }
     finish(notice)
+  }
+  // The native item and the standalone turn have separate lifecycles. Never
+  // treat a retry, an interrupted turn, or an unconfirmed item as success.
+  const onResult = (result: { codexManualCompaction?: boolean; turn_id?: string; subtype?: string; is_error?: boolean; error?: string }) => {
+    if (!result?.codexManualCompaction || (codexTurnId && result.turn_id && result.turn_id !== codexTurnId)) return
+    if (result.subtype === 'interrupted') return fail(new Error('Codex 上下文压缩被中断'))
+    if (result.is_error) return fail(new Error(result.error || result.subtype || 'Codex 压缩失败'))
+    if (!codexNotice || (codexNotice.turnId && codexNotice.turnId !== result.turn_id)) {
+      return fail(new Error('Codex 回合已结束，缺少压缩完成确认'))
+    }
+    finish({ ...codexNotice, turnId: codexNotice.turnId ?? result.turn_id })
   }
   const onExit = () => fail(new Error(`${proc.provider} process exited before context compaction completed`))
   const onError = (e: unknown) => fail(e instanceof Error ? e : new Error(String(e)))
@@ -73,6 +97,11 @@ function watchManualCompaction(proc: AgentProcess): ManualCompactionWatch {
   promise.catch(() => {})
   // 大上下文压缩不设固定时限；等待完成通知，进程退出或报错时失败。
   proc.on('context_compacted', onCompacted)
+  if (proc.provider === 'codex') {
+    proc.on('turn_started', onTurnStarted)
+    proc.on('codex_request_retry', onRetry)
+    proc.on('result', onResult)
+  }
   proc.once('exit', onExit)
   proc.once('error', onError)
   return {
@@ -223,13 +252,19 @@ export async function runCompactCommand(s: Session): Promise<void> {
     await finishStatus('🛑 上下文压缩已取消')
     return
   }
-  const watch = watchManualCompaction(proc)
+  const showProgress = (retry: CodexRequestRetry | null) => {
+    if (s.manualContextCompactionCancelled) return
+    const label = retry ? codexRequestRetryLabel(retry) : '⏳ 等待 Codex 压缩上下文'
+    s.setStatusCard(statusCard, s.withModel(`${label} · 发 stop 可取消`))
+  }
+  const watch = watchManualCompaction(proc, showProgress)
   const usageWatch = watchManualCompactionUsage(proc, proc.sessionId)
   try {
     s.setStatusCard(statusCard, s.withModel('🧠 发起上下文压缩'))
     s.manualContextCompactionDispatched = true
     await proc.compactThread()
-    s.setStatusCard(statusCard, s.withModel('⏳ 等待压缩完成事件'))
+    if (proc.provider === 'codex') showProgress(proc.codexRequestRetry ?? null)
+    else s.setStatusCard(statusCard, s.withModel('⏳ 等待压缩完成事件'))
     const notice = await watch.promise
     // Antigravity 压缩后的 usage_update 报的是压缩这次调用的用量，不是压缩后的上下文；真实占用要等下一轮的读数，
     // 所以完成状态不附 🧠，也没有可等的用量快照。
@@ -242,7 +277,7 @@ export async function runCompactCommand(s: Session): Promise<void> {
     watch.cancel()
     if (e instanceof NothingToCompactError) {
       await finishStatus(s.withModel(`ⓘ ${e.message}`))
-    } else if (s.manualContextCompactionCancelled && /cancel|interrupt|abort|exited/i.test(messageOf(e))) {
+    } else if (s.manualContextCompactionCancelled && /cancel|interrupt|abort|exited|压缩被中断/i.test(messageOf(e))) {
       // Only an outcome the cancellation produced is shown as cancelled; a backend that
       // ignored the interrupt and then failed for another reason reports that reason.
       await finishStatus('🛑 上下文压缩已取消')

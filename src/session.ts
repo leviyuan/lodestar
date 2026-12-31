@@ -130,6 +130,7 @@ import * as sessionTools from './session-tools'
 import * as sessionAsk from './session-ask'
 import * as sessionPermission from './session-permission'
 import {
+  codexRequestRetryLabel,
   diagnosticIdLabel,
   messageOf,
   type FooterTimer,
@@ -4741,7 +4742,9 @@ export class Session {
           const boundary = this.steeringBoundary
           if (boundary && boundary.proc === p && boundary.epoch === epoch
             && !unbuffered && !(event === 'exit' && (this.stoppingProc === p || this.blockedProc === p))) {
-            if (event === 'user_input_consumed' && boundary.collecting) {
+            // A native reconnect can take minutes between two consecutive
+            // inputs. Update the visible card without ending their batch.
+            if (boundary.collecting && (event === 'user_input_consumed' || event === 'codex_request_retry')) {
               handler(payload, snapshot)
               return
             }
@@ -4983,6 +4986,9 @@ export class Session {
       this.resumePersistenceError = message
       logError('session: checkpoint confirmation failed', error)
       if (firstReport) void feishu.sendTextRaw(this.chatId, `⚠️ ${message}`)
+    })
+    on('codex_request_retry', () => {
+      if (p.provider === 'codex' && this.currentTurn) this.startThinkingFooter(this.currentTurn)
     })
     on('turn_retry', retry => {
       if (this.currentTurn) {
@@ -5297,6 +5303,9 @@ export class Session {
       this.proc?.sendHookResponse(req.request_id, {})
     })
     on('result', (result: any, snapshot) => {
+      // Standalone cm has a dedicated watcher and status card. Its terminal
+      // event is not a user reply, checkpoint, or cardless error notification.
+      if (p.provider === 'codex' && result?.codexManualCompaction) return
       this.unclaimedClaudeInit = false
       this.releaseUnconsumedSteering(p)
       const resumePersistenceError = this.persistResumableSessionId()
@@ -7582,7 +7591,9 @@ export class Session {
   private startFooterStatus(turn: TurnState, status: string): void {
     // 续卡失败时暂停定时刷新；后续真实内容触发重试，成功后恢复。
     if (turn.cardRotationFailed) return
-    // 休眠期间补写正文、换卡都会重设页脚，仍要显示休眠，否则看着像卡住了。
+    // 补写正文、换卡都会重设页脚，保留原生重试和休眠状态。
+    const request = turn.provider === 'codex' ? this.proc?.codexRequestRetry : null
+    if (request) status = codexRequestRetryLabel(request)
     if (turn.sleeping) status = turn.sleeping.status
     const retry = turn.provider === 'codex' ? this.proc?.turnRetry : null
     if (retry) {
