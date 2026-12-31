@@ -219,6 +219,27 @@ describe('delegated Codex final quota refresh', () => {
 })
 
 describe('full delegated Agent runner', () => {
+  test('delegation records the worker and native children for TPM without confusing tool IDs with sessions', async () => {
+    for (const provider of ['codex', 'dsh', 'claude', 'agy']) {
+      const proc = new FakeProcess() as any
+      proc.provider = provider
+      proc.tokenSourceId = provider === 'codex' ? 'relay:worker:codex' : 'glm'
+      const bindings: Array<[string, string, number]> = []
+      const start = Date.now()
+      const handle = collectAgentTurn(proc, 'test', { onUsageSession: (...args) => { bindings.push(args) } }, () => {})
+      proc.emit('init', { session_id: proc.sessionId })
+      proc.emit('bg_task_started', { task_id: 'tool', task_type: 'local_bash', description: 'command' })
+      proc.emit('bg_task_started', { task_id: 'child', task_type: provider === 'codex' ? 'local_agent' : 'agent', description: 'review' })
+      proc.emit('result', { is_error: false })
+      await handle.done
+      expect(proc.listenerCount('bg_task_started')).toBe(0)
+      expect([...new Set(bindings.map(b => b[1]))]).toEqual(
+        provider === 'codex' || provider === 'dsh' ? ['sid-1', 'child'] : ['sid-1'],
+      )
+      expect(bindings.every(([p, , at]) => p === provider && at >= start)).toBe(true)
+    }
+  })
+
   test('failure preserves partial output and the native error', async () => {
     const proc = new FakeProcess() as any
     const handle = collectAgentTurn(proc, 'work', {}, () => {})

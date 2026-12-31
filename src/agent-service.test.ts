@@ -1020,12 +1020,13 @@ describe('AgentService', () => {
 
   test.each(['session', 'project'] as const)('%s workers delegate and resume descendants without a depth limit', async kind => {
     const calls = new Map<string, { opts: Parameters<AgentServiceDeps['startWorker']>[0]; control: ReturnType<typeof controlledHandle> }>()
-    const { service, root } = harness({ startWorker: opts => {
+    const { service } = harness({ startWorker: opts => {
       const control = controlledHandle()
       calls.set(opts.prompt, { opts, control })
       return control.handle
     } })
-    const owner = kind === 'session' ? root : service.projectPrincipal({
+    const remember = () => {}
+    const owner = kind === 'session' ? service.rootPrincipal({ ...session, opts: { groupTpm: { remember } } }) : service.projectPrincipal({
       owner: { kind: 'project', name: session.sessionName, chatId: session.chatId, workDir: session.workDir },
     })
     const request = { description: '继续委派', identityIds: ['agent:a'] }
@@ -1070,7 +1071,10 @@ describe('AgentService', () => {
       expect(followed).toMatchObject({ parentRunId: parent.run.runId, parentKind: 'delegate', depth: 1,
         resumedFromRunId: resumed.runId })
       expect(service.getRun(parent.principal, followed.runId).runId).toBe(followed.runId)
-      for (const { opts } of calls.values()) expect(opts.projectBound).toBe(kind === 'project')
+      for (const { opts } of calls.values()) {
+        expect(opts.projectBound).toBe(kind === 'project')
+        expect(opts.callbacks?.onUsageSession).toBe(kind === 'session' ? remember : undefined)
+      }
 
       await service.cancelRun(owner, parent.run.runId, 'stop nested task tree')
       for (const descendant of descendants.slice(1)) {

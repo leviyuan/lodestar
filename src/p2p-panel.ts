@@ -26,6 +26,7 @@ import { logDiagnostic, logError } from './log'
 import type { ProcessWorkspace } from './process-details'
 import { sanitizeSessionName, stripTempSuffix } from './session-name'
 import type { SysInfo } from './sysinfo'
+import { DEVICE_TPM_WAIT_MS, tpmWithin, type PanelTpm, type TpmSession } from './token-stats/tpm'
 import type { TopProcesses } from './top-processes'
 
 /** 单聊面板读取的运行中会话字段；`Session` 满足这个结构。 */
@@ -33,7 +34,7 @@ export interface P2pPanelSession {
   readonly sessionName: string
   readonly chatId: string
   readonly workDir: string
-  peerSnapshot(): Omit<ConsolePeer, 'workload'>
+  peerSnapshot(): Omit<ConsolePeer, 'workload' | 'tpm'>
   workload(): Promise<SessionWorkload>
 }
 
@@ -48,6 +49,7 @@ export interface P2pPanelDeps {
   /** 会话名（项目名）已保存的群绑定；没有绑定为 null，不按缓存群名猜测。 */
   boundChatIdForSession(sessionName: string): string | null
   readAllAccountUsage(): Promise<AccountUsage[]>
+  readTpm(running: readonly TpmSession[]): Promise<PanelTpm | null>
   readSysInfo(): Promise<SysInfo>
   readProcessDetails(processes: TopProcesses, workspaces: readonly ProcessWorkspace[]): Promise<TopProcesses>
   sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
@@ -306,6 +308,17 @@ async function readHost(deps: P2pPanelDeps): Promise<SysInfo | undefined> {
   }
 }
 
+/** 大量原生历史在独立线程读取。不能因这一项拖过整张卡的期限。 */
+async function readTpm(deps: P2pPanelDeps, running: readonly TpmSession[], deadline: PanelDeadline): Promise<PanelTpm | null> {
+  try {
+    const timeout = Math.min(DEVICE_TPM_WAIT_MS, Math.max(0, (deadline.at - Date.now()) * 0.75))
+    return await tpmWithin(() => deps.readTpm(running), timeout)
+  } catch (error) {
+    logError('p2p-panel: TPM read failed', error)
+    return null
+  }
+}
+
 /** 基础采样可以提前开始，进程归属等可见性确定后再查。补充信息失败不影响已读到的排名。 */
 async function describeHost(
   info: SysInfo | undefined, running: readonly P2pPanelSession[], visible: readonly P2pPanelSession[], deps: P2pPanelDeps,
@@ -340,20 +353,26 @@ export async function buildP2pPanelCard(
   // 主机信息要采样半秒左右，又与读者看得到哪些项目无关：和项目查询同时开始，面板不用为它多等。
   const host = readHost(deps)
   const running = deps.runningSessions()
+  const throughput = readTpm(deps, running, deadline)
   const { sessions, failed } = await visibleSessions(running, requesterOpenId, deps, deadline)
   checkDeadline(deadline)
-  const [workloads, accountUsages, sysinfo] = await Promise.all([
+  const [workloads, accountUsages, sysinfo, tpm] = await Promise.all([
     Promise.all(sessions.map(session => session.workload())),
     readAccountUsage(deps),
     host.then(info => {
       checkDeadline(deadline)
       return describeHost(info, running, sessions, deps)
     }),
+    throughput,
   ])
   checkDeadline(deadline)
   return p2pConsoleCard({
-    peers: sessions.map((session, index) => ({ ...session.peerSnapshot(), workload: workloads[index] })),
+    // 只从本次扫描中取读者可见的会话，隐藏项目、临时群和同名群均不会带出独立读数。
+    peers: sessions.map((session, index) => ({
+      ...session.peerSnapshot(), workload: workloads[index], tpm: tpm?.sessions.get(session) ?? null,
+    })),
     accountUsages,
+    tpm: tpm?.device ?? null,
     sysinfo,
     ...(failed ? { notice: P2P_LOOKUP_FAILED_NOTE } : {}),
     ...(chatId ? { chatId } : {}),

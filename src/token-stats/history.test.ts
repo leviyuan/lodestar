@@ -5,7 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import protobuf from 'protobufjs/minimal.js'
-import { scanHistory, type HistoryRoots } from './history'
+import { historyRoots, scanHistory, type HistoryRoots } from './history'
+import { digest } from './archive'
+import { GroupTpmIndex } from './group'
 import { summarize } from './report'
 import { runScan } from './scan'
 
@@ -22,6 +24,27 @@ function fixture() {
   }
   return { temp, dir, roots, cleanup: () => rmSync(temp, { recursive: true, force: true }) }
 }
+
+test('device scans include separate configured Claude histories once and re-read a changed binding', async () => {
+  const { dir, temp, cleanup } = fixture()
+  try {
+    const shared = dir('shared')
+    const own = dir('separate')
+    const roots = historyRoots(undefined, [shared, shared, own])
+    expect(roots.claude.slice(0, 2)).toEqual([join(shared, 'projects'), join(own, 'projects')])
+    expect(roots.claude.filter(x => x === join(shared, 'projects'))).toHaveLength(1)
+    let configured = [shared, own]
+    const received: unknown[] = []
+    const panel = new GroupTpmIndex(join(temp, 'groups.json'), async input => {
+      received.push(input.claudeConfig)
+      return null
+    }).panelReader(undefined, () => configured)
+    await panel([])
+    configured = [shared]
+    await panel([])
+    expect(received).toEqual([[shared, own], [shared]])
+  } finally { cleanup() }
+})
 
 // 仿照原生 SQLite 的 wire 字段建库。只提供统计所需字段，不依赖真实 agy 或历史文件。
 function blob(fields: Record<number, number | string | Uint8Array>) {
@@ -116,6 +139,134 @@ test('a corrupt file, a malformed usage record and a missing root are visible an
     expect(report.sources.dsh.failed).toBe(1)
     expect(report.sources.agy.failed).toBe(1)
     expect(summarize(report.rows)).toMatchObject({ total: 26, requests: 1, unpriced: 26, usd: null })
+  } finally { cleanup() }
+})
+
+test('group TPM selects native files by complete provider and session identity, even in a shared directory', async () => {
+  const { roots, dir, temp, cleanup } = fixture()
+  const asOf = Date.now()
+  const timestamp = asOf - 30_000
+  const json = (value: unknown) => JSON.stringify(value) + '\n'
+  try {
+    const codex = (tokens: number) => json({ type: 'event_msg', timestamp, payload: {
+      type: 'token_count', info: { model: 'gpt-5.4', last_token_usage: { input_tokens: tokens, output_tokens: 3 } },
+    } })
+    writeFileSync(join(roots.codex[1], 'rollout-2026-12-29T15-52-59-own.jsonl'), codex(27))
+    writeFileSync(join(roots.codex[0], 'rollout-not-own.jsonl'), codex(700))
+    // A Claude transcript copied across a fork still contains messages from before the new binding.
+    const usage = (id: string, at: number) => json({ type: 'assistant', timestamp: at, message: {
+      id, model: 'claude-sonnet-4-6', usage: { input_tokens: 40, output_tokens: 5 },
+    } })
+    writeFileSync(join(roots.claude[0], 'same-dir.jsonl'), usage('pre-fork', asOf - 90_000) + usage('main', timestamp))
+    writeFileSync(join(dir('projects/same-dir/subagents'), 'agent-t.jsonl'), usage('sub', timestamp))
+    writeFileSync(join(roots.claude[0], 'own.jsonl'), usage('wrong-provider', timestamp))
+    writeFileSync(join(roots.claude[0], 'foreign.jsonl'), '{"type":"assistant","usage":')
+    const dsh = json({ type: 'assistant/message', time: timestamp, data: {
+      model: 'deepseek-flash', message: { id: 'dsh-message' }, usage: { inputTokens: 8, cacheReadTokens: 7, outputTokens: 5 },
+    } })
+    writeFileSync(join(dir('dsh/sessions/test/dsh~003Athread'), 'session.v4.jsonl.zstd'), Bun.zstdCompressSync(Buffer.from(dsh)))
+    writeFileSync(join(dir('dsh/sessions/test/other'), 'session.v4.jsonl.zstd'), 'invalid')
+    writeConversation(join(roots.agy[0], 'session.db'), timestamp)
+    writeFileSync(join(roots.agy[0], 'other.db'), 'invalid')
+    const index = new GroupTpmIndex(join(temp, 'groups.json'), input => runScan({ ...input, priceFile: undefined, roots, asOf }))
+    const group = index.group('test', 'chat')
+    group.remember('codex', 'own', 0)
+    group.remember('claude', 'same-dir', asOf - 60_000)
+    group.remember('dsh', 'dsh:thread', 0)
+    group.remember('agy', 'session', 0)
+    const result = await group.read()
+    expect(result?.partial).toBe(false)
+    expect(result?.total).toEqual([284 / 10, 284 / 60, 284 / 1440, 284 / 10080])
+    expect(result?.models.map(m => m.model)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-5', 'gemini-4-carbon', 'gpt-5.4', 'deepseek-flash'])
+    expect(JSON.stringify(result)).not.toMatch(/own|same-dir|thread|message|pre-fork|chat|foreign/)
+    // An empty group filter must never turn into a whole-device query.
+    expect(await runScan({ kind: 'tpm', roots, asOf, scope: [] })).toBeNull()
+    expect(JSON.stringify(result)).not.toContain(digest('codex:own'))
+    const missing = index.group('lost', 'private')
+    missing.remember('claude', 'missing', 0)
+    expect(await missing.read()).toBeNull()
+    group.remember('codex', 'deleted', 0)
+    expect(await group.read()).toEqual({ ...result!, partial: true })
+  } finally { cleanup() }
+})
+
+test('one device scan gives each session only its own ten-minute total, including nested and completed agents', async () => {
+  const { roots, temp, dir, cleanup } = fixture()
+  const asOf = Date.now()
+  const timestamp = asOf - 30_000
+  const line = (entry: object) => JSON.stringify(entry) + '\n'
+  const codex = (id: string, tokens: number, parent?: string, extra = {}, age = 15_000) => {
+    const meta = { id, ...extra, ...(parent ? {
+      parent_thread_id: parent, source: { subagent: { thread_spawn: { parent_thread_id: parent } } },
+    } : {}) }
+    writeFileSync(join(roots.codex[0], `rollout-${id}.jsonl`),
+      line({ type: 'session_meta', payload: meta }) +
+      line({ type: 'event_msg', timestamp: asOf - age, payload: { type: 'token_count', info: {
+        model: 'gpt-5.4', last_token_usage: { input_tokens: tokens - 1, output_tokens: 1 },
+      } } }))
+  }
+  const claude = (id: string, tokens: number, final = true) => line({
+    type: 'assistant', timestamp, requestId: id, message: {
+      id, model: 'claude-sonnet-4-6', stop_reason: final ? 'end_turn' : null,
+      usage: { input_tokens: tokens - 5, output_tokens: 5 },
+    },
+  })
+  const dsh = (id: string, tokens: number, parentSession?: string) => {
+    const header = line({ type: 'session', id, origin: parentSession ? 'subagent' : 'main', parentSession })
+    const usage = line({ type: 'assistant/message', time: timestamp, data: {
+      model: 'deepseek-flash', message: { id }, usage: { inputTokens: tokens - 2, outputTokens: 2 },
+    } })
+    writeFileSync(join(dir('dsh/sessions/test/' + id), 'session.v4.jsonl.zstd'), Bun.zstdCompressSync(Buffer.from(header + usage)))
+  }
+  try {
+    // The grandchild comes before either ancestor and an ordinary fork is not a child agent.
+    codex('a-grandchild', 300, 'b-child')
+    codex('b-child', 200, 'z-main')
+    codex('z-main', 100)
+    codex('fork', 700, undefined, { forked_from_id: 'z-main' })
+    codex('temp', 90, 'z-main') // An explicit binding always wins.
+    codex('expired', 80, 'z-main', {}, 600_000)
+    codex('pending', 40, 'z-main', {}, -1)
+    writeFileSync(join(roots.claude[0], 'worktree.jsonl'), claude('main', 80) + claude('sub', 75, false))
+    writeFileSync(join(dir('projects/worktree/subagents'), 'agent-sub.jsonl'), claude('sub', 20))
+    writeFileSync(join(roots.claude[0], 'copy.jsonl'), claude('sub', 20))
+    dsh('dsh-main', 50)
+    dsh('dsh-child', 20, 'dsh-main')
+    writeConversation(join(roots.agy[0], 'agy-group.db'), timestamp)
+    const running = ['proj*temp', 'proj[wt]', 'new', 'proj', 'other', 'agy', 'lost'].map(sessionName =>
+      ({ sessionName, chatId: 'private-chat-' + sessionName }))
+    const indexFile = join(temp, 'groups.json')
+    const initial = new GroupTpmIndex(indexFile)
+    const bind = (i: number) => initial.group(running[i].sessionName, running[i].chatId)
+    bind(0).remember('codex', 'temp', 0)
+    bind(1).remember('claude', 'worktree', 0)
+    bind(3).remember('codex', 'z-main', 0)
+    bind(4).remember('dsh', 'dsh-main', 0)
+    bind(5).remember('agy', 'agy-group', 0)
+    bind(6).remember('codex', 'missing', 0)
+    let scans = 0
+    const read = new GroupTpmIndex(indexFile, input => {
+      scans++
+      expect(JSON.stringify(input.sessions)).not.toMatch(/private-chat|worktree|z-main|dsh-main|proj/)
+      return runScan({ ...input, roots, asOf, priceFile: undefined })
+    }).panelReader()
+    const [a, b] = await Promise.all([read(running), read(running)])
+    expect(scans).toBe(1)
+    expect(a?.device).toEqual(b?.device)
+    expect(a?.device.total).toEqual([1704 / 10, 1784 / 60, 1784 / 1440, 1784 / 10080])
+    expect(a?.device.partial).toBe(false)
+    expect('sessions' in a!.device).toBe(false)
+    expect(running.map(s => a?.sessions.get(s))).toEqual([
+      { rate: 9, partial: false }, { rate: 10, partial: false }, { rate: 0, partial: false },
+      { rate: 60, partial: false }, { rate: 7, partial: false }, { rate: 14.4, partial: false }, null,
+    ])
+    // A malformed child only makes its own session partial, and a missing child never becomes zero.
+    writeFileSync(join(dir('projects/worktree/subagents'), 'agent-bad.jsonl'), '{"type":"assistant","usage":')
+    const next = await read([...running].reverse())
+    expect(scans).toBe(2)
+    expect(next?.device.partial).toBe(true)
+    expect(next?.sessions.get(running[1])).toEqual({ rate: 10, partial: true })
+    expect(next?.sessions.get(running[3])).toEqual({ rate: 60, partial: false })
   } finally { cleanup() }
 })
 

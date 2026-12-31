@@ -1,4 +1,7 @@
-import { AnswerNotRepresentableError, type AgentProcess, type AgentReasoningEffort, type AgentTurnRetry, type ModelReroutedNotice } from './agent-process'
+import {
+  AnswerNotRepresentableError, type AgentProcess, type AgentProcessEventMap,
+  type AgentReasoningEffort, type AgentTurnRetry, type ModelReroutedNotice,
+} from './agent-process'
 import { assertAgentIdentityIdAllowed, assertAgentSourceAllowed, type AgentIdentity } from './agent-identities'
 import { createAgentProcess } from './agent-launch'
 import { rememberAgentSession } from './agent-session-registry'
@@ -10,6 +13,8 @@ import { getTokenSourceForAccount } from './token-source'
 import { DELEGATED_AGENT_INSTRUCTIONS, PROJECT_AGENT_INSTRUCTIONS } from './agent-skill'
 import { boundCodexAccount } from './codex-accounts'
 import { logError } from './log'
+import type { GroupTpm } from './token-stats/group'
+import { subagentSessionId } from './token-stats/tpm'
 
 export interface AgentWorkerResult {
   output: string
@@ -33,6 +38,7 @@ export interface AgentWorkerCallbacks {
   onNeedsInput?(request: AgentInputRequest): void
   onProgress?(step: AgentStep): void
   onSession?(sessionId: string): void
+  onUsageSession?: GroupTpm['remember']
   onCodexAccount?(accountId: string): void
 }
 
@@ -118,6 +124,14 @@ export function collectAgentTurn(
     rejectDone = reject
   })
 
+  const noteUsage = (id: string): void => {
+    try { callbacks.onUsageSession?.(proc.provider, id, startedAt) }
+    catch (error) { logError('agent-runner: usage binding failed', error) }
+  }
+  const onChildStart = (event: AgentProcessEventMap['bg_task_started']): void => {
+    const id = subagentSessionId(proc.provider, event)
+    if (id && !settled) noteUsage(id)
+  }
   const rememberSession = (sessionId: string | null | undefined): Error | null => {
     if (!sessionId) return null
     try {
@@ -128,6 +142,7 @@ export function collectAgentTurn(
         throw new Error(`native resume returned session ${sessionId}, expected ${expectedSessionId}; refusing to treat it as a resumed conversation`)
       }
       callbacks.onSession?.(sessionId)
+      noteUsage(sessionId)
       return null
     } catch (error) {
       return error instanceof Error ? error : new Error(String(error))
@@ -147,6 +162,7 @@ export function collectAgentTurn(
     proc.off('tool_use', onToolUse)
     proc.off('tool_result', onToolResult)
     proc.off('subagent_step', onSubagentStep)
+    proc.off('bg_task_started', onChildStart)
     proc.off('can_use_tool', onPermission)
     proc.off('hook_callback', onHook)
     proc.off('init', onInit)
@@ -315,6 +331,7 @@ export function collectAgentTurn(
   proc.on('tool_use', onToolUse)
   proc.on('tool_result', onToolResult)
   proc.on('subagent_step', onSubagentStep)
+  proc.on('bg_task_started', onChildStart)
   proc.on('can_use_tool', onPermission)
   proc.on('hook_callback', onHook)
   proc.on('init', onInit)

@@ -112,6 +112,13 @@ function harness(opts: {
     },
     boundChatIdForSession: name => { calls.push('boundChatIdForSession'); return opts.bindings?.[name] ?? null },
     readAllAccountUsage: async () => { calls.push('readAllAccountUsage'); return usage },
+    readTpm: async running => {
+      calls.push('readTpm')
+      return {
+        device: { asOf: Date.now(), total: [0, 0, 0, 0], partial: false, models: [] },
+        sessions: new Map(running.map(session => [session, { rate: 0, partial: false }])),
+      }
+    },
     readSysInfo: async () => { calls.push('readSysInfo'); return sysinfo },
     readProcessDetails: async processes => processes,
     sendCard: opts.sendCard ?? (async (_chatId, card) => { calls.push('sendCard'); cards.push(card); return 'om_card' }),
@@ -326,7 +333,7 @@ describe('1:1 panel builder', () => {
     expect(names(card)).toEqual(byName(['foo', 'foo*x', 'foo[b]', 'foo[b]*x', 'my_proj', 'member-only']))
     // Its temp and wt sessions are rows of the project, so six sessions make three projects.
     expect(rows(card)).toHaveLength(3)
-    expect(rows(card)[0]!.startsWith(`${row('foo', '已运行 2m', 'Codex·工作订阅')}\n　· 🟢 \``)).toBe(true)
+    expect(rows(card)[0]!.startsWith(`${row('foo', '已运行 2m · TPM 0', 'Codex·工作订阅')}\n　· 🟢 \``)).toBe(true)
     expect(rows(card)[0]!.split('\n')).toHaveLength(6)
     expect(card.header.subtitle.content).toBe('3 个项目 · 6 个 Agent 运行中')
     expect(rows(card).find(block => block.includes('member-only'))).toContain('Codex·备用')
@@ -335,7 +342,7 @@ describe('1:1 panel builder', () => {
       ['oc_foo_bar', REQUESTER], ['oc_elsewhere', REQUESTER], ['oc_member_only', REQUESTER],
     ])
     expect(h.calls.filter(call => call === 'listChatOwners')).toHaveLength(1)
-    expect(elementIds(card)).toEqual(['console_projects', 'console_usage', 'console_host', undefined])
+    expect(elementIds(card)).toEqual(['console_projects', 'console_usage', 'console_tpm', 'console_host', undefined])
     expect(JSON.stringify(card)).toContain('GLM Coding Plan')
     expect(JSON.stringify(card)).not.toContain(P2P_LOOKUP_FAILED_NOTE)
   })
@@ -348,7 +355,7 @@ describe('1:1 panel builder', () => {
     })
     const h = harness({ sessions: [session], members: { oc_foo: [REQUESTER] } })
     const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
-    expect(rows(card)).toEqual([row('foo', '已运行 2m', 'Codex·工作订阅 · gpt-5.2-codex/high')])
+    expect(rows(card)).toEqual([row('foo', '已运行 2m · TPM 0', 'Codex·工作订阅 · gpt-5.2-codex/high')])
   })
 
   test('owning a same-named or colliding group reveals nothing (name-spoof regression)', async () => {
@@ -492,6 +499,74 @@ describe('1:1 panel builder', () => {
     expect(body).toContain('**负载**　MISS')
     expect(body).toContain('usage cache unavailable')
   })
+
+  test('session TPM omits the window label across grouping, membership changes and refresh', async () => {
+    const hidden = fakeSession('z', 'oc_hidden')
+    const temp = fakeSession('app*feature', 'oc_child', 'common')
+    const main = fakeSession('app', 'oc_app', 'common')
+    const wt = fakeSession('app[wt]', 'oc_wt', 'common')
+    const members = { oc_child: [REQUESTER], oc_app: [REQUESTER], oc_wt: [REQUESTER], oc_hidden: [SOMEONE_ELSE] }
+    const h = harness({ sessions: [temp, hidden, wt, main], members })
+    let refreshed = false
+    h.deps.readTpm = async () => ({
+      device: { asOf: Date.now(), total: [12500, 3100, 610, 211], models: [], partial: false },
+      sessions: new Map([
+        [main, { rate: 9300, partial: false }], [temp, { rate: 0, partial: false }],
+        [wt, { rate: refreshed ? 24 : 0.01, partial: true }], [hidden, { rate: 749, partial: false }],
+      ]),
+    })
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    const first = h.cards[0]
+    const block = rows(first)[0]
+    expect(block).toBe([
+      row('app', '已运行 2m · TPM 9.3K', 'Codex·common'),
+      "　· 🟢 `[wt]` <font color='grey'>已运行 2m · TPM ＜0.1（部分）</font>",
+      "　· 🟢 `*feature` <font color='grey'>已运行 2m · TPM 0</font>",
+    ].join('\n'))
+    expect(JSON.stringify(first)).not.toContain('749')
+    expect(elementIds(first)).toEqual(['console_projects', 'console_usage', 'console_tpm', 'console_host', undefined])
+    expect(JSON.stringify(first)).toContain('本机 TPM 10m/1h/1d')
+    expect(JSON.stringify(first)).toContain('**总计**　12.5K / 3.1K / 610')
+    refreshed = true
+    members.oc_app.length = 0
+    await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
+    const updated = h.updates[0]![1]
+    expect(rows(updated)[0].split('\n')[0]).toBe('📁 **`app`**')
+    expect(rows(updated)[0]).toContain('TPM 24（部分）')
+    expect(rows(updated)[0]).not.toMatch(/9\.3K|749|3\.1K|10m|1小时|1天|7天/)
+    expect(rows(updated)[0].match(/TPM/g)).toHaveLength(2)
+    expect(JSON.stringify(updated)).toContain('**总计**　12.5K / 3.1K / 610')
+    h.deps.readTpm = async () => null
+    const missed = await buildP2pPanelCard(REQUESTER, h.deps)
+    expect(rows(missed)[0].match(/TPM MISS/g)).toHaveLength(2)
+    expect(rows(missed)[0]).not.toContain('10m')
+  })
+
+  test('a refresh re-reads device TPM even without visible projects and isolates failed or stalled reads', async () => {
+    const h = harness({ sessions: [], deadlineMs: 200 })
+    const tpmText = (card: any) => card.body.elements.find((e: any) => e.element_id === 'console_tpm').elements[0].content
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(tpmText(h.cards[0])).toBe('**总计**　0 / 0 / 0')
+    h.deps.readTpm = async () => ({
+      device: {
+        asOf: Date.now(), partial: false, total: [40, 20, 10, 1],
+        models: [{ model: 'gpt-5.4', rates: [40, 20, 10, 1] }],
+      },
+      sessions: new Map(),
+    })
+    await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
+    expect(tpmText(h.updates[0][1])).toBe('**总计**　40 / 20 / 10\n　· `gpt-5.4` 40 / 20 / 10')
+    for (const read of [async () => { throw new Error('private-path') }, () => new Promise<never>(() => {})]) {
+      h.deps.readTpm = read
+      const outcome = await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
+      expect(outcome).toBe('updated')
+      const card = h.updates.at(-1)![1]
+      expect(tpmText(card)).toContain('MISS')
+      expect(tpmText(card)).not.toContain('0 / 0 / 0')
+      expect(JSON.stringify(card)).not.toContain('private-path')
+      expect(JSON.stringify(card)).toContain('GLM Coding Plan')
+    }
+  })
 })
 
 describe('1:1 reply', () => {
@@ -505,7 +580,7 @@ describe('1:1 reply', () => {
     await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
 
     // Reading the host takes a moment, so it runs beside the lookups instead of after them.
-    expect(h.calls).toEqual(['readSysInfo', 'runningSessions', 'listChatOwners', 'boundChatIdForSession', 'readAllAccountUsage', 'sendCard'])
+    expect(h.calls).toEqual(['readSysInfo', 'runningSessions', 'readTpm', 'listChatOwners', 'boundChatIdForSession', 'readAllAccountUsage', 'sendCard'])
     // The session objects are only read: no start, stop, command or binding call reaches them.
     expect(unexpected).toEqual([])
   })
@@ -531,7 +606,7 @@ describe('1:1 reply', () => {
         const card = h.cards[0]
         expect(rows(card)).toEqual([])
         expect(card.body.elements[0].content).toBe(`${P2P_LOOKUP_FAILED_NOTE}：读取超时`)
-        expect(elementIds(card)).toEqual([undefined, 'console_projects', 'console_usage', 'console_host', undefined])
+        expect(elementIds(card)).toEqual([undefined, 'console_projects', 'console_usage', 'console_tpm', 'console_host', undefined])
         expect(JSON.stringify(card)).not.toContain('工作订阅')
         // Nothing updates this reply later: the quota section names the timeout instead of staying on 加载中…,
         // and the host section shows MISS.
@@ -684,7 +759,7 @@ describe('1:1 refresh', () => {
     expect(await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)).toBe('updated')
 
     expect(h.calls).toEqual([
-      'readSysInfo', 'runningSessions', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'updateCard',
+      'readSysInfo', 'runningSessions', 'readTpm', 'listChatOwners', 'isChatMember', 'isChatMember', 'readAllAccountUsage', 'updateCard',
     ])
     // Visibility follows whoever clicked, exactly as for a message.
     expect(h.memberChecks).toEqual([['oc_foo', REQUESTER], ['oc_bar', REQUESTER]])
@@ -924,6 +999,7 @@ describe('1:1 panel with the Feishu helpers', () => {
       isChatMember: feishu.isChatMember,
       boundChatIdForSession: feishu.boundChatIdForSession,
       readAllAccountUsage: async () => usage,
+      readTpm: async () => null,
       readSysInfo: async () => sysinfo,
       readProcessDetails: async processes => processes,
       sendCard: feishu.sendCard,
@@ -982,8 +1058,8 @@ describe('1:1 panel modules', () => {
   // Only types and pure helpers may be imported, so the panel cannot reach sessions, Feishu or state.
   test.each([
     // `./card-action` only shapes the callback answer (`actionCardResponse`).
-    ['src/p2p-panel.ts', ['./card-action', './cards/p2p', './feishu-errors', './log', './session-name']],
-    ['src/cards/p2p.ts', ['../session-name', './account-usage', './console', './elements', './task-kind']],
+    ['src/p2p-panel.ts', ['./card-action', './cards/p2p', './feishu-errors', './log', './session-name', './token-stats/tpm']],
+    ['src/cards/p2p.ts', ['../session-name', './account-usage', './console', './elements', './task-kind', './tpm']],
   ])('%s imports nothing stateful', (file, allowed) => {
     const text = readFileSync(join(root, file), 'utf8')
     const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
@@ -1049,6 +1125,7 @@ describe('daemon routing for 1:1 chats', () => {
       isChatMember: 'feishu.isChatMember',
       boundChatIdForSession: 'feishu.boundChatIdForSession',
       readAllAccountUsage: 'readAllAccountUsage',
+      readTpm: 'tpmIndex.panelReader(config.codex.env.CODEX_HOME, claudeHistoryDirs)',
       // 硬盘按项目工作目录所在的磁盘（[runtime].projects_root）显示，不是固定的 / 或 $HOME。
       readSysInfo: '() => readSysInfo(config.runtime.projects_root)',
       readProcessDetails: 'readProcessDetails',

@@ -134,16 +134,29 @@ export function publicPriceLookup(models: PublicModel[], fetched: number): Price
   return Object.assign(lookup, { byKey })
 }
 
-export async function loadCatalog(path: string, now: number, fetchPrices = networkFetch): Promise<Catalog> {
-  let cache: Snapshot | undefined
-  const status: CatalogStatus = { failed: false, saveFailed: false }
+function readCache(path: string): Snapshot | undefined {
   try {
     const parsed = cacheSchema.safeParse(JSON.parse(readFileSync(path, 'utf8')))
     if (!parsed.success) throw new Error('价格缓存格式无效')
-    cache = parsed.data
+    return parsed.data
   } catch (error: any) {
     if (error?.code !== 'ENOENT') keepUnreadableState(path, error)
   }
+}
+
+/** 面板只认已缓存的公开模型名，不因刷新面板联网查价或写盘。 */
+export function cachedCatalog(path: string): Catalog | undefined {
+  const cache = readCache(path)
+  if (!cache) return
+  return {
+    status: { fetched: cache.fetched, failed: false, saveFailed: false },
+    lookup: publicPriceLookup(cache.models, cache.fetched),
+  }
+}
+
+export async function loadCatalog(path: string, now: number, fetchPrices = networkFetch): Promise<Catalog> {
+  let cache = readCache(path)
+  const status: CatalogStatus = { failed: false, saveFailed: false }
   if (!cache || now < cache.fetched || now - cache.fetched >= VALID_MS) {
     try {
       // 固定的公开目录 GET，不传凭据或任何来自本机历史的字段。

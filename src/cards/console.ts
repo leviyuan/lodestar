@@ -16,6 +16,8 @@ import { inlineCodeSpan } from '../markdown-code'
 import { formatDuration } from './duration'
 import { codexCreditsSummary, fmtCountdown, fmtResetIn } from './usage'
 import type { AccountUsage } from '../account-usage'
+import type { SessionTpm, TpmSnapshot } from '../token-stats/tpm'
+import { tpmElement } from './tpm'
 import { accountUsageError, accountUsageLines, escapeInlineMarkdown } from './account-usage'
 import { sessionWorkloadLabel, type SessionWorkload } from './task-kind'
 
@@ -39,6 +41,8 @@ export interface ConsolePeer {
   effort?: string
   /** Background processes and subagents still running beside the main turn. */
   workload?: SessionWorkload
+  /** 本会话与其子 Agent 最近 10 分钟的合计速率，null 表示读取失败。 */
+  tpm?: SessionTpm | null
 }
 
 /** 群里 `hi` 只看本项目：状态、Agent 与模型、本群进程实际使用的账号及其额度。
@@ -58,6 +62,8 @@ export interface ConsoleOpts {
   workload?: SessionWorkload
   /** 本群进程实际使用的账号及其额度缓存。缺省表示尚未读取（加载中）；null 表示未启动或账号尚未选定。 */
   account?: AccountUsage | null
+  /** 本群绑定过的会话用量，不含其他群或主机总数。 */
+  tpm?: TpmSnapshot | null
 }
 
 interface StatusCardOpts {
@@ -539,6 +545,7 @@ export function consoleBodyElements(opts: ConsoleOpts, projectElementId?: string
   return [
     consoleProjectElement(opts, projectElementId),
     consoleUsageElement(opts),
+    ...(opts.tpm === undefined ? [] : [tpmElement('本群', opts.tpm)]),
   ]
 }
 

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import protobuf from 'protobufjs/minimal.js'
-import type { TokenCollector } from './report'
+import type { TokenSink } from './report'
 
 // Bun 源码和 Node 发布包均用运行时内建的 SQLite。项目的 @types/node 还没有 node:sqlite。
 interface HistoryStatement {
@@ -54,7 +54,7 @@ function generationModel(bytes: Uint8Array, modelId: number): string | undefined
   return new TextDecoder().decode(data[19])
 }
 
-export async function readAgyHistory(path: string, collector: TokenCollector): Promise<void> {
+export async function readAgyHistory(path: string, collector: TokenSink): Promise<void> {
   const db = await openHistory(path)
   const status = collector.report.sources.agy
   let steps: HistoryStatement | undefined

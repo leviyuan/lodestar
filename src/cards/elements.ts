@@ -83,6 +83,7 @@ export const ELEMENTS = {
   consoleProjects: 'console_projects',
   consoleHost: 'console_host',
   consoleUsage: 'console_usage',
+  consoleTpm: 'console_tpm',
   /** Model command card — one replaceable panel for model → effort
    * multi-step selection inside a single card. */
   modelPanel: 'model_panel',

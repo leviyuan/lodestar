@@ -23,6 +23,7 @@ import { startBackgroundRefresh, stopBackgroundRefresh } from './src/background-
 import { startCodexLiveUsageRefresh, stopCodexLiveUsageRefresh } from './src/codex-live-usage'
 import { codexActivation } from './src/codex-activation'
 import { refreshTokenSourceUsage } from './src/token-source-cache'
+import { listEnabledTokenSourcesByAgent } from './src/token-source'
 import { cancelCompactionOnArrival, pendingSourceCommands } from './src/session-commands'
 import { stopAutoBtw } from './src/session-temp'
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
@@ -107,6 +108,7 @@ import {
 } from './src/p2p-panel'
 import { deliverTokenStats } from './src/token-stats/delivery'
 import { deviceScan } from './src/token-stats/scan'
+import { GroupTpmIndex } from './src/token-stats/group'
 import { readAllAccountUsage } from './src/account-usage'
 import { readProcessDetails } from './src/process-details'
 import { readSysInfo } from './src/sysinfo'
@@ -354,10 +356,12 @@ function writeCurrentAliveMarker(): void {
   sessionRecovery.persist()
 }
 
+const tpmIndex = new GroupTpmIndex()
 const tempSessionRuntime = createTempSessionRuntime<Session>({
   registry: sessions,
   createSession: (sessionName, chatId) => {
     const session = new Session(sessionName, chatId, {
+      groupTpm: tpmIndex.group(sessionName, chatId, config.codex.env.CODEX_HOME),
       agentCards: agentService.presentation,
       onLifecycleChange: writeCurrentAliveMarker,
       onCreateTempSession: createTempSession,
@@ -489,7 +493,12 @@ const notifyReplies = createNotifyReplyRuntime({
   onWaitingChanged: chatId => sessions.get(chatId)?.refreshPendingAsks(),
   logError,
 })
-const scanTokenHistory = deviceScan(config.codex.env.CODEX_HOME, config.claude.env.CLAUDE_CONFIG_DIR)
+// reclaude 的主会话和子 Agent 使用独立原生目录。按需取已确认的绑定，与设备报告共用。
+function claudeHistoryDirs(): string[] {
+  return [config.claude.env.CLAUDE_CONFIG_DIR, ...listEnabledTokenSourcesByAgent('claude').map(s => s.claudeHistoryDir)]
+    .filter((dir): dir is string => !!dir)
+}
+const scanTokenHistory = deviceScan(config.codex.env.CODEX_HOME, claudeHistoryDirs)
 // 单聊只读面板的依赖：只读运行中的会话、群主、已保存的群名绑定与成员关系、额度与主机信息，再发消息或更新面板。
 const p2pPanelDeps: P2pPanelDeps = {
   runningSessions: () => [...Session.all].filter(session => session.isRunning()),
@@ -497,6 +506,7 @@ const p2pPanelDeps: P2pPanelDeps = {
   isChatMember: feishu.isChatMember,
   boundChatIdForSession: feishu.boundChatIdForSession,
   readAllAccountUsage,
+  readTpm: tpmIndex.panelReader(config.codex.env.CODEX_HOME, claudeHistoryDirs),
   // 主机区的硬盘按项目工作目录所在的磁盘显示（[runtime].projects_root），不是固定的 / 或 $HOME。
   readSysInfo: () => readSysInfo(config.runtime.projects_root),
   readProcessDetails,

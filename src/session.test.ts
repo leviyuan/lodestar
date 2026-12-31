@@ -7961,10 +7961,60 @@ describe('Session usage cache cross-backend isolation', () => {
     }
   })
 
+  test('hi uses only this group’s confirmed conversations and keeps the other panels when TPM fails', async () => {
+    const name = 'console-tpm'
+    preferredChatForSession.set(name, 'chat_group')
+    const initial = new Session(name, 'chat_group')
+    const cwd = initial.workDir
+    initial.dispose()
+    resumeRefs.set(name + ':codex', { provider: 'codex', sessionId: 'mine', cwd })
+    resumeRefs.set(name + ':dsh', { provider: 'dsh', sessionId: 'wrong-workspace', cwd: cwd + '-other' })
+    resumeRefs.set(name + ':agy', { provider: 'agy', sessionId: 'ambiguous', cwd })
+    resumeRefs.set('other:agy', { provider: 'agy', sessionId: 'ambiguous', cwd })
+    const bound: Array<[string, string, number]> = []
+    const groupTpm: import('./token-stats/group').GroupTpm = {
+      remember: (...args) => { bound.push(args) },
+      read: async () => ({
+        asOf: Date.now(), total: [30, 5, 0.2, 0.03], partial: false,
+        models: [{ model: 'gpt-5.4', rates: [30, 5, 0.2, 0.03] }],
+      }),
+    }
+    const session = new Session(name, 'chat_group', { groupTpm }) as any
+    expect(bound).toEqual([['codex', 'mine', 0]])
+    const proc = new FakeAgentProc('codex', 'fresh', 'codex-sub')
+    proc.conversationResumable = false
+    const before = Date.now()
+    session.attachProc(proc)
+    session.persistResumableSessionId()
+    expect(bound).toHaveLength(1)
+    proc.conversationResumable = true
+    session.persistResumableSessionId()
+    expect(bound.at(-1)?.slice(0, 2)).toEqual(['codex', 'fresh'])
+    expect(bound.at(-1)![2]).toBeGreaterThanOrEqual(before)
+    proc.emit('bg_task_started', { task_id: 'shell', task_type: 'local_bash', description: 'a command' })
+    proc.emit('bg_task_started', { task_id: 'child', task_type: 'local_agent', description: 'review' })
+    proc.emit('bg_task_settled', { task_id: 'child', status: 'completed' })
+    expect(bound.map(([provider, id]) => [provider, id])).toEqual([
+      ['codex', 'mine'], ['codex', 'fresh'], ['codex', 'child'],
+    ])
+    await session.showConsole()
+    const card = JSON.stringify(sentCards.at(-1))
+    expect(card).toContain('本群 TPM 10m/1h/1d')
+    expect(card).toContain('　· `gpt-5.4` 30 / 5 / 0.2')
+    expect(card).not.toMatch(/本机 TPM|console_host|wrong-workspace|ambiguous/)
+    groupTpm.read = async () => { throw new Error('private path') }
+    await session.showConsole()
+    const failed = JSON.stringify(sentCards.at(-1))
+    expect(failed).toContain('账号额度')
+    expect(failed).toContain('未能读取用量')
+    expect(failed).not.toContain('private path')
+  })
+
   test('hi sends the same project snapshot as text when the console card is rejected', async () => {
     const session = new Session('console-text', 'chat_id') as any
     session.buildConsoleOpts = async () => ({
       sessionName: 'console-text', status: 'working', provider: 'claude', model: 'm', effort: 'high',
+      tpm: { asOf: Date.now(), total: [1, 2, 3, 4], partial: false, models: [] },
       account: { id: 'a', label: 'DeepSeek', usage: { state: 'ok', kind: 'balance', balance: { remaining: 12.34, currency: 'CNY' }, windows: [] } },
     })
     const send = spyOn(feishu, 'sendCard').mockImplementation(async (_chatId, _card, onFailure) => {
@@ -7978,6 +8028,9 @@ describe('Session usage cache cross-backend isolation', () => {
       expect(sentRawTexts[0]).toContain('m/high')
       expect(sentRawTexts[0]).toContain('DeepSeek')
       expect(sentRawTexts[0]).toContain('余额 ¥12.34')
+      expect(sentRawTexts[0]).toContain('本群 TPM 10m/1h/1d')
+      expect(sentRawTexts[0]).toContain('总计　1 / 2 / 3')
+      expect(sentRawTexts[0]).not.toMatch(/1 \/ 2 \/ 3 \/ 4|\| ---|7天/)
       expect(sentRawTexts[0]).toContain('code=230001 message=card rejected log_id=console-log')
     } finally { send.mockRestore() }
   })
@@ -7987,6 +8040,7 @@ describe('Session usage cache cross-backend isolation', () => {
     const balance = (remaining: number) => ({ state: 'ok', kind: 'balance', balance: { remaining, currency: 'CNY' }, windows: [] })
     session.status = 'idle'
     session.buildConsoleOpts = async () => ({ sessionName: 'console-card', status: 'idle', provider: 'claude', model: 'm', effort: 'high',
+      tpm: { asOf: Date.now(), total: [30, 20, 10, 1], partial: false, models: [] },
       account: { id: 'deepseek', label: 'DeepSeek', usage: balance(12.34) } })
     // The refresh after the card lands reads this account again and sees its newer cached balance.
     const reads: string[] = []
@@ -8003,16 +8057,21 @@ describe('Session usage cache cross-backend isolation', () => {
     const rawBefore = sentRawTexts.length
     try {
       await session.replaceStatusCardWithConsole({ cardId: 'status-card', timer: { stop() {}, elapsedSec: () => 3 } }, '✅ Claude 已就绪')
-      for (let tick = 0; tick < 50 && writes.length < 3; tick++) await new Promise(resolve => setTimeout(resolve, 1))
-      expect(writes).toHaveLength(3)
+      for (let tick = 0; tick < 50 && writes.length < 4; tick++) await new Promise(resolve => setTimeout(resolve, 1))
+      expect(writes).toHaveLength(4)
       expect(writes[0]).toEqual(['replace', 'footer', { tag: 'markdown', element_id: 'footer',
         content: '**状态**　🟢 空闲\n**模型**　Claude · `m/high`\n**账号**　DeepSeek' }])
       expect(writes[1][0]).toBe('add')
       expect(writes[1][1]).toMatchObject({ element_id: 'console_usage', elements: [{ content: '余额 ¥12.34' }] })
       expect(writes[1].slice(2)).toEqual(['insert_after', 'footer'])
-      expect(writes[2][0]).toBe('replace')
-      expect(writes[2][1]).toBe('console_usage')
-      expect(writes[2][2].elements[0].content).toBe('余额 ¥10.00')
+      expect(writes[2][0]).toBe('add')
+      expect(writes[2][1].element_id).toBe('console_tpm')
+      expect(writes[2][1].header.title.content).toContain('本群 TPM 10m/1h/1d')
+      expect(writes[2][1].elements[0].content).toBe('**总计**　30 / 20 / 10')
+      expect(writes[2].slice(2)).toEqual(['insert_after', 'console_usage'])
+      expect(writes[3][0]).toBe('replace')
+      expect(writes[3][1]).toBe('console_usage')
+      expect(writes[3][2].elements[0].content).toBe('余额 ¥10.00')
       expect(reads).toEqual(['deepseek'])
       // Nothing about other projects or the host reaches a group card, and no write failed.
       expect(JSON.stringify(writes)).not.toMatch(/console_projects|console_host|活跃项目|主机/)

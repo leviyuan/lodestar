@@ -173,6 +173,7 @@ test('after a rename, a same-named cached group cannot borrow the old project na
       isChatMember: feishu.isChatMember,
       boundChatIdForSession: bound,
       readAllAccountUsage: async () => [],
+      readTpm: async () => null,
       readSysInfo: async () => ({ cpu: null, mem: null, swap: null, processes: { cpu: null, mem: null, errors: [] }, disks: [], services: [], servicesError: null }),
       sendCard: async () => { throw new Error('the builder never sends') },
       sendTextRaw: async () => { throw new Error('the builder never sends') },

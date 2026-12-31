@@ -47,6 +47,7 @@ import {
   type LiveElapsedMode,
 } from './cards/background'
 import {
+  AGENT_PROVIDERS,
   CLAUDE_EFFORT,
   SESSION_INIT_TIMEOUT_MS,
   agentProviderLabel,
@@ -81,6 +82,8 @@ import { enrollClaudeAccount } from './claude-account-selection'
 import { countActiveClaudeSessions } from './session-activity'
 import { codexAccountCard } from './cards/codex-account'
 import { consoleProjectContent, consoleUnifiedUsageContent } from './cards/console'
+import { tpmContent, tpmElement, tpmTitle } from './cards/tpm'
+import { GROUP_TPM_WAIT_MS, subagentSessionId, tpmWithin } from './token-stats/tpm'
 import { accountUsageError } from './cards/account-usage'
 import {
   claudeTranscriptPath,
@@ -624,6 +627,7 @@ export class Session {
    *  不单发群消息(和正常消息流混淆会产生"下条是否还是模型名"的歧义)。 */
   modelCustomPrompt: { sourceId: string, panelId: string, cardMessageId: string } | null = null
   private startedAt: number = 0
+  private procAttachedAt = 0
   private cumStats: CumStats = { tokens: 0, costUsd: 0, turns: 0 }
   private lastTurnDelta: LastTurnDelta | null = null
   private currentTurnUsageBaseline: CodexUsage | null = null
@@ -722,6 +726,15 @@ export class Session {
           throw new Error(`pending Claude fork has inconsistent resume binding for session "${sessionName}"`)
         }
         this.pendingConversationMaterialization = pendingLaunch
+      }
+    }
+    // 首次升级时可以回看各后端已绑定的会话。分叉的父会话、其他群的同目录历史均不推断。
+    if (opts.groupTpm && feishu.boundChatIdForSession(sessionName) === chatId) {
+      for (const provider of AGENT_PROVIDERS) {
+        const ref = feishu.getSessionResumeRef(sessionName, provider)
+        if (ref && ref.cwd === this.workDir && feishu.sessionNamesBoundToConversation(provider, ref.sessionId).length === 1) {
+          opts.groupTpm.remember(provider, ref.sessionId, 0)
+        }
       }
     }
     // Registered last: a constructor that throws above must not leave a half-built
@@ -1980,6 +1993,7 @@ export class Session {
   }
 
   private attachProc(proc: AgentProcess): void {
+    this.procAttachedAt = Date.now()
     this.crashedSessionId = null
     this.announcedReroutes.clear()
     this.submittedSteering.clear()
@@ -3549,7 +3563,7 @@ export class Session {
    * Every project, the host and every account's quota are in the 1:1 panel. */
   async buildConsoleOpts(): Promise<cards.ConsoleOpts> {
     const runtime = this.runtimeModelSelection()
-    const [workload, account] = await Promise.all([this.workload(), this.consoleAccount()])
+    const [workload, account, tpm] = await Promise.all([this.workload(), this.consoleAccount(), this.consoleTpm()])
     return {
       sessionName: this.sessionName,
       status: this.status,
@@ -3561,6 +3575,18 @@ export class Session {
       ...(this.isRunning() && this.startedAt ? { uptimeMs: Date.now() - this.startedAt } : {}),
       workload,
       account,
+      tpm,
+    }
+  }
+
+  private async consoleTpm(): Promise<cards.ConsoleOpts['tpm']> {
+    const { groupTpm } = this.opts
+    if (!groupTpm) return
+    try {
+      return await tpmWithin(() => groupTpm.read(this.claudeHistoryOptions().configDir), GROUP_TPM_WAIT_MS)
+    } catch (error) {
+      logError('session: console TPM read failed', error)
+      return null
     }
   }
 
@@ -3665,7 +3691,12 @@ export class Session {
       cards.consoleUsageElement(consoleOpts),
       { type: 'insert_after', targetElementId: cards.ELEMENTS.footer, onFailure },
     )
-    if (!projectLanded || !usageLanded) {
+    const tpmLanded = consoleOpts.tpm === undefined || (usageLanded && await cardkit.addElementChecked(
+      handle.cardId,
+      tpmElement('本群', consoleOpts.tpm),
+      { type: 'insert_after', targetElementId: cards.ELEMENTS.consoleUsage, onFailure },
+    ))
+    if (!projectLanded || !usageLanded || !tpmLanded) {
       await this.sendConsoleFallback(consoleOpts, cardFailureDetails(failures))
       await this.mutateStaticCard(handle.cardId, 'console structure', async () => {})
       return
@@ -3694,6 +3725,7 @@ export class Session {
     const text = [
       consoleProjectContent(opts),
       opts.account && `📊 账号额度\n${consoleUnifiedUsageContent(usage)}`,
+      opts.tpm !== undefined && `${tpmTitle('本群', opts.tpm)}\n${tpmContent(opts.tpm)}`,
     ].filter(Boolean).join('\n').replace(/<\/?font\b[^>]*>|\*\*|`/g, '')
       .replace(/&#(38|60|62|92|96|42|95|91|93|126);/g, (_, n) => String.fromCharCode(Number(n)))
     await feishu.sendTextRaw(this.chatId, [
@@ -4287,6 +4319,7 @@ export class Session {
       }
       return message
     }
+    this.opts.groupTpm?.remember(proc.provider, sessionId, this.procAttachedAt)
     if (proc.provider === this.selectedProvider) {
       this.lastSessionRef = ref
       this.lastSessionId = sessionId
@@ -5366,6 +5399,8 @@ export class Session {
       }
     })
     on('bg_task_started', (e: BgTaskStartedEvent) => {
+      const child = subagentSessionId(p.provider, e)
+      if (child) this.opts.groupTpm?.remember(p.provider, child, this.procAttachedAt)
       const mayBindAgent = p.provider === 'claude' && !e.parent_task_id
         && (!e.task_type || bgTaskTypeOf(e.task_type, e.subagent_type) === 'subagent')
       let toolUseId = e.tool_use_id

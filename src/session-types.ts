@@ -219,6 +219,8 @@ export interface TurnState {
 export type Status = 'idle' | 'working' | 'awaiting_permission' | 'starting' | 'stopped'
 
 export interface SessionOpts {
+  /** 只在 daemon 中接入本群的原生用量统计。 */
+  groupTpm?: import('./token-stats/group').GroupTpm
   /** Shared with AgentService so native children and background jobs use the same cards. */
   agentCards?: import('./agent-cards').AgentCards
   /** Daemon hook: persist its current alive-session snapshot whenever this

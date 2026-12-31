@@ -1,14 +1,17 @@
 import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import * as zlib from 'node:zlib'
 import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
 import { DSH_HOME_DIR } from '../paths'
 import { readAgyHistory } from './antigravity'
-import { fileStamp, TokenArchive } from './archive'
+import { digest, fileStamp, TokenArchive } from './archive'
+import type { TpmScope } from './group'
 import type { Catalog } from './openrouter'
 import { SessionRecords } from './records'
-import { TokenCollector, type SourceStatus, type TokenReport } from './report'
+import { TokenCollector, type SourceStatus, type TokenReport, type TokenSink } from './report'
+import { SessionTpmBatch, type HistorySession } from './session-tpm'
+import { TpmCounter, type TpmScanResult } from './tpm'
 
 export type HistoryRoots = Record<AgentProvider, string[]>
 export interface ScanProgress {
@@ -18,22 +21,44 @@ export interface ScanProgress {
   reused?: number
 }
 
-export function historyRoots(codexHome?: string, claudeConfig?: string): HistoryRoots {
+export function historyRoots(codexHome?: string, claudeConfig?: string | string[]): HistoryRoots {
   const home = homedir()
+  const claude = Array.isArray(claudeConfig) ? claudeConfig : [claudeConfig]
   const homes = (...paths: (string | undefined)[]) => [...new Set(paths.filter((p): p is string => !!p))]
   // Lodestar 的备注账号共享原生历史。额外配置与设备默认目录并读，在 realpath 后去重。
   return {
     codex: homes(codexHome, process.env.CODEX_HOME, join(home, '.codex'))
       .flatMap(p => [join(p, 'sessions'), join(p, 'archived_sessions')]),
-    claude: homes(claudeConfig, process.env.CLAUDE_CONFIG_DIR, join(home, '.claude')).map(p => join(p, 'projects')),
+    claude: homes(...claude, process.env.CLAUDE_CONFIG_DIR, join(home, '.claude')).map(p => join(p, 'projects')),
     dsh: homes(DSH_HOME_DIR, process.env.DSH_HOME, join(home, '.dsh')).map(p => join(p, 'sessions')),
     agy: [join(home, '.gemini', 'antigravity-cli', 'conversations')],
   }
 }
 
-function historyFiles(roots: string[], provider: AgentProvider, start: number, status: SourceStatus): string[] {
+/** 原生会话的目录和文件名由各后端生成。先按完整标识筛选，再打开文件。 */
+function historyOwner(provider: AgentProvider, path: string): string | undefined {
+  const name = basename(path)
+  switch (provider) {
+    case 'codex': return /^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?(.+)\.jsonl$/.exec(name)?.[1]
+    case 'claude': return basename(dirname(path)) === 'subagents' ? basename(dirname(dirname(path))) : basename(name, '.jsonl')
+    case 'dsh': return basename(dirname(path)).replace(/~([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    case 'agy': return basename(name, '.db')
+  }
+}
+
+interface HistoryFile {
+  path: string
+  since: number
+  owner?: HistorySession
+}
+
+function historyFiles(roots: string[], provider: AgentProvider, start: number, status: SourceStatus,
+  scope?: TpmScope, batch?: SessionTpmBatch): HistoryFile[] {
+  const allowed = scope && new Map(scope.filter(s => s.provider === provider).map(s => [s.id, s.since]))
+  if (allowed?.size === 0) return []
+  const missing = allowed && new Set(allowed.keys())
   const visited = new Set<string>()
-  const files: string[] = []
+  const files: HistoryFile[] = []
   function walk(dir: string): void {
     if (visited.has(dir)) return
     visited.add(dir)
@@ -41,6 +66,7 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
     status.found = true
     for (const e of entries) {
       const path = join(dir, e.name)
+      let owner: HistorySession | undefined
       try {
         if (e.isDirectory()) {
           if (provider !== 'agy') walk(path)
@@ -49,10 +75,33 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
         if (!e.isFile()) continue
         if (provider === 'agy' ? !e.name.endsWith('.db')
           : provider === 'dsh' ? !/\.jsonl(?:\.zstd)?$/.test(e.name) : !e.name.endsWith('.jsonl')) continue
+        let since = 0
+        if (allowed || batch) {
+          const name = historyOwner(provider, path)
+          const id = name ? digest(provider + ':' + name) : ''
+          if (allowed) {
+            const from = allowed.get(id)
+            if (from === undefined) continue
+            missing!.delete(id)
+            since = from
+          } else owner = batch?.file(provider, id)
+        }
         // 只跳过窗口开始前已停止写入的文件；旧会话跨月续接仍按每条请求的日期统计。
-        if (provider !== 'agy' && statSync(path).mtimeMs < start) continue
-        files.push(path)
-      } catch { status.failed++ }
+        if (start && statSync(path).mtimeMs < start) {
+          if (provider !== 'agy') continue
+          // SQLite 可能仅更新了 WAL，主库的 mtime 仍在窗口外。
+          try {
+            if (statSync(path + '-wal').mtimeMs < start) continue
+          } catch (error: any) {
+            if (error?.code === 'ENOENT') continue
+            throw error
+          }
+        }
+        files.push({ path, since, owner })
+      } catch {
+        status.failed++
+        if (owner) owner.partial = true
+      }
     }
   }
   for (const root of roots) {
@@ -60,6 +109,8 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
       if (error?.code !== 'ENOENT') status.failed++
     }
   }
+  // 能找到历史目录不等于本群记录还在。只有文件仍在且已过窗口才可以判定为零。
+  if (missing) status.failed += missing.size
   return files
 }
 
@@ -106,7 +157,7 @@ function* decompress(fd: number, size: number) {
   }
 }
 
-function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collector: TokenCollector): void {
+function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collector: TokenSink): void {
   const parser = new SessionRecords(provider, collector)
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
@@ -146,16 +197,39 @@ export async function scanHistory(
 ): Promise<TokenReport> {
   const archive = archiveDir ? new TokenArchive(archiveDir) : undefined
   const collector = new TokenCollector(asOf, archive, prices)
+  return collectHistory(roots, collector, { archive, progress })
+}
+
+/** 单聊同时统计本机和各会话。每个文件只读一次，归属只影响会话计数，不缩小本机范围。 */
+export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalog, scope?: TpmScope,
+  sessions?: TpmScope[]): Promise<TpmScanResult | null> {
+  const tpm = new TpmCounter(asOf)
+  const batch = sessions?.length ? new SessionTpmBatch(sessions, asOf, prices) : undefined
+  const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices), { scope, batch })
+  const sources = Object.values(report.sources)
+  if (!sources.some(s => s.found)) return null
+  const snapshot = tpm.snapshot(sources.some(s => s.failed || s.skipped))
+  if (snapshot.partial && !snapshot.models.length) return null
+  return batch ? { ...snapshot, sessions: batch.results() } : snapshot
+}
+
+async function collectHistory(
+  roots: HistoryRoots, collector: TokenCollector,
+  { archive, progress, scope, batch }: {
+    archive?: TokenArchive; progress?: (p: ScanProgress) => void; scope?: TpmScope; batch?: SessionTpmBatch
+  },
+): Promise<TokenReport> {
   const jobs = AGENT_PROVIDERS.flatMap(provider =>
-    historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider])
-      .map(path => ({ provider, path })))
+    historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider], scope, batch)
+      .map(file => ({ provider, ...file })))
   let lastUpdate = 0
-  for (const [done, { provider, path }] of jobs.entries()) {
+  for (const [done, { provider, path, since, owner }] of jobs.entries()) {
     if (provider !== jobs[done - 1]?.provider || Date.now() - lastUpdate >= 750) {
       progress?.({ provider, done, total: jobs.length, reused: archive?.status.reused })
       lastUpdate = Date.now()
     }
     const status = collector.report.sources[provider]
+    const errors = status.failed + status.skipped
     try {
       const stamp = archive && fileStamp(path)
       if (stamp && archive!.reuse(stamp, provider)) {
@@ -163,14 +237,16 @@ export async function scanHistory(
         continue
       }
       collector.deferred = false
-      const errors = status.failed + status.skipped
-      if (provider === 'agy') await readAgyHistory(path, collector)
-      else readJsonl(path, provider, collector)
+      collector.fileStart = since
+      const sink = batch && owner ? batch.sink(collector, owner) : collector
+      if (provider === 'agy') await readAgyHistory(path, sink)
+      else readJsonl(path, provider, sink)
       status.files++
       if (stamp && !collector.deferred && status.failed + status.skipped === errors && fileStamp(path) === stamp) {
         archive!.complete(stamp)
       }
     } catch { status.failed++ }
+    if (owner && status.failed + status.skipped !== errors) owner.partial = true
   }
   return collector.finish()
 }

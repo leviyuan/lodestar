@@ -618,6 +618,7 @@ export class AgentService {
               .catch(error => logError('agent-service: input request card update failed', error))
           },
           onProgress: step => this.recordStep(run, worker, step),
+          onUsageSession: run.context!.owner.kind === 'session' ? run.context!.rememberUsage : undefined,
           onCodexAccount: accountId => {
             if (run.cancelled) return
             worker.codexAccountId = accountId

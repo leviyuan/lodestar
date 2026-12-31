@@ -1,5 +1,5 @@
 import type { AgentProvider } from '../agent-process'
-import { totalTokens, type TokenCollector, type TokenEvent, type Tokens } from './report'
+import { totalTokens, type TokenSink, type TokenEvent, type Tokens } from './report'
 
 type RecordValue = Record<string, any>
 type TextProvider = Exclude<AgentProvider, 'agy'>
@@ -93,7 +93,7 @@ export class SessionRecords {
   private previous?: Tokens
   private readonly messages = new Map<string, ClaudeRecord>()
 
-  constructor(private readonly provider: TextProvider, private readonly collector: TokenCollector) {}
+  constructor(private readonly provider: TextProvider, private readonly collector: TokenSink) {}
 
   line(bytes: Buffer): void {
     if (!bytes.length) return
@@ -122,6 +122,11 @@ export class SessionRecords {
     if (!p) return
     if (entry.type === 'session_meta') {
       this.session = id(p.id) ?? id(p.session_id)
+      // 普通 fork 也可能有 forked_from_id，只认原生子代理的父线程字段。
+      const parent = id(p.source?.subagent?.thread_spawn?.parent_thread_id)
+      if (this.session && parent && (p.parent_thread_id == null || p.parent_thread_id === parent)) {
+        this.collector.subagent?.(this.session, parent)
+      }
       this.model = p.model
       if (p.forked_from_id) this.forkedAt = time(p.timestamp ?? entry.timestamp)
       return
@@ -192,7 +197,11 @@ export class SessionRecords {
 
   private dsh(entry: RecordValue): void {
     const d = entry.data
-    if (entry.type === 'session') this.session = id(entry.id)
+    if (entry.type === 'session') {
+      this.session = id(entry.id)
+      const parent = id(entry.parentSession)
+      if (entry.origin === 'subagent' && this.session && parent) this.collector.subagent?.(this.session, parent)
+    }
     if (entry.type === 'request/header') this.model = d?.header?.config?.model
     if (entry.type === 'request/context') this.model = d?.model ?? this.model
     if (entry.type !== 'assistant/message' || !d?.usage) return

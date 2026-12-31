@@ -9,10 +9,12 @@
 import type { AccountUsage } from '../account-usage'
 import { mainSessionName } from '../session-name'
 import type { SysInfo } from '../sysinfo'
+import type { TpmSnapshot } from '../token-stats/tpm'
 import { accountUsageBlock, accountUsageError, escapeInlineMarkdown } from './account-usage'
 import { consoleHostElement, errorDetailsElement, failedServiceCount, fmtUptime, sessionStatusEmoji, type ConsolePeer } from './console'
 import { CARD_JSON_SAFE_BYTES, ELEMENTS, serializedCardBytes } from './elements'
 import { sessionWorkloadLabel } from './task-kind'
+import { sessionTpmLabel, tpmElement } from './tpm'
 
 /** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
 export const P2P_CONSOLE_HINT = '单聊只能查看；在项目群里发 hi / btw 使用。'
@@ -30,6 +32,8 @@ export interface P2pConsoleOpts {
   peers: ConsolePeer[]
   sysinfo?: SysInfo
   accountUsages?: AccountUsage[]
+  /** 设备上最近七天有过用量的公开模型，和「统计」的可见范围一致。 */
+  tpm?: TpmSnapshot | null
   /** 部分项目读取失败等提示，不含 ID。 */
   notice?: string
   /** 两个按钮都绑定发出面板的单聊。 */
@@ -99,7 +103,7 @@ function projectGroups(peers: readonly ConsolePeer[]): ProjectGroup[] {
 /** 圆点只说明主线程的状态；后台进程和子 Agent 仍在跑时写出数量，读不到后台集合时写 MISS。其后接运行时长。 */
 function activityText(peer: ConsolePeer): string {
   const uptime = peer.uptimeMs != null && peer.uptimeMs > 0 ? `已运行 ${fmtUptime(peer.uptimeMs)}` : ''
-  return [sessionWorkloadLabel(peer.workload), uptime].filter(Boolean).join(' · ')
+  return [sessionWorkloadLabel(peer.workload), uptime, sessionTpmLabel(peer.tpm)].filter(Boolean).join(' · ')
 }
 
 /** 实际账号和当前模型写在一起，一眼看到这个会话在用谁、跑哪个模型；两项都不知道时为空。 */
@@ -205,6 +209,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
     ...(failed ? [{ text: `服务失败 ${failed}`, color: 'red' }] : []),
   ]
   const summary = ['Lodestar', subtitle, ...tags.map(tag => tag.text)].filter(Boolean).join(' · ')
+  const tpm = tpmElement('本机', opts.tpm ?? null)
   const card = (projects: object, usage: object, host: object) => ({
     schema: '2.0',
     config: { update_multi: true, summary: { content: summary } },
@@ -221,6 +226,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
         ...(opts.notice ? [md(opts.notice)] : []),
         projects,
         usage,
+        tpm,
         host,
         footerElement(opts.chatId),
       ],

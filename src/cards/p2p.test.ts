@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, P2P_STATS_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
-import { CARD_JSON_SAFE_BYTES, serializedCardBytes } from './elements'
+import { CARD_JSON_SAFE_BYTES, neutralizeMarkdownImagesInCard, serializedCardBytes } from './elements'
+import { TpmCounter } from '../token-stats/tpm'
 import type { SysInfo } from '../sysinfo'
 import type { AccountUsage } from '../account-usage'
 
@@ -78,6 +79,77 @@ function expectFooter(card: any): void {
 }
 
 describe('1:1 read-only panel card', () => {
+  test('TPM mirrors the load and process list, showing the full total and only the top three models above the host', () => {
+    const card = p2pConsoleCard({
+      peers: [], accountUsages, sysinfo,
+      tpm: {
+        asOf: new Date(2026, 11, 31, 9, 5, 7).getTime(), total: [112500, 14500, 5000, 741], partial: false,
+        models: [
+          { model: 'gpt-5.4', rates: [100000, 7000, 1300, 230] },
+          { model: 'claude-opus-5-5', rates: [12500, 3000, 900, 150] },
+          { model: 'glm-5.3-flash', rates: [0, 4500, 1900, 291] },
+          { model: 'fourth', rates: [0, 0, 900, 70] },
+        ],
+      },
+    })
+    const tpm = section(card, 'console_tpm')
+    const host = section(card, 'console_host')
+    expect(ids(card).slice(-3)).toEqual(['console_tpm', 'console_host', undefined])
+    expect(tpm.expanded).toBe(true)
+    expect(tpm.header.title.content).toBe('📈 本机 TPM 10m/1h/1d · 09:05')
+    expect(tpm.header.background_color).toBe(host.header.background_color)
+    expect(tpm.border).toEqual(host.border)
+    expect(tpm.elements[0].text_size).toBe('notation')
+    expect(tpm.elements[0].content.split('\n')).toEqual([
+      '**总计**　113K / 14.5K / 5K',
+      '　· `gpt-5.4` 100K / 7K / 1.3K',
+      '　· `Opus 5.5` 12.5K / 3K / 900',
+      '　· `glm-5.3-flash` 0 / 4.5K / 1.9K',
+    ])
+    expect(JSON.stringify(tpm)).not.toMatch(/fourth|741|7天|7d|\||已省略|分页/)
+    expectFooter(card)
+  })
+
+  test('the TPM ranking uses 10m, then 1h and 1d, keeping even very small rates but excluding older models', () => {
+    const now = Date.now()
+    const counter = new TpmCounter(now)
+    const content = () => section(p2pConsoleCard({ peers: [], tpm: counter.snapshot() }), 'console_tpm').elements[0].content
+    counter.add(now - 86_400_000, 'old', 8_000_000)
+    expect(content()).toBe('**总计**　0 / 0 / 0')
+    counter.add(now - 86_399_999, 'day', 1)
+    expect(content()).toBe('**总计**　0 / 0 / ＜0.1\n　· `day` 0 / 0 / ＜0.1')
+    counter.add(now - 20 * 60_000, 'hour', 60)
+    counter.add(now - 20 * 60_000, 'tied', 60)
+    counter.add(now - 70 * 60_000, 'tied', 300)
+    counter.add(now, 'active', 10)
+    expect(content().split('\n')).toEqual([
+      '**总计**　1 / 2.2 / 0.3',
+      '　· `active` 1 / 0.2 / ＜0.1',
+      '　· `tied` 0 / 1 / 0.3',
+      '　· `hour` 0 / 1 / ＜0.1',
+    ])
+  })
+
+  test('the TPM list keeps model names literal and a partial-data warning without expanding for other models', () => {
+    const card = p2pConsoleCard({
+      peers, accountUsages, sysinfo, chatId: 'oc_test',
+      tpm: {
+        asOf: Date.now(), total: [1_245_000, 0, 0, 0], partial: true,
+        models: Array.from({ length: 500 }, (_, i) => ({ model: 'a`\n<at id=all>_' + i, rates: [2490, 0, 0, 0] })),
+      },
+    })
+    const md = section(neutralizeMarkdownImagesInCard(card), 'console_tpm').elements[0].content
+    expect(md).toContain('`a`&#96;` <\u200bat id=all>_0`')
+    expect(md).not.toContain('<at')
+    expect(md).toContain('**总计**　1.2M / 0 / 0')
+    expect(md.split('\n').filter((line: string) => line.startsWith('　· '))).toHaveLength(3)
+    expect(md).toContain('部分记录缺失')
+    expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
+    expect(interactions(card).callbacks).toEqual([
+      { ...P2P_STATS_ACTION, chat_id: 'oc_test' }, { ...P2P_REFRESH_ACTION, chat_id: 'oc_test' },
+    ])
+  })
+
   test('the panel shows projects with accounts and models, every account quota and the host, without any reader gating', () => {
     const card = p2pConsoleCard({ peers, sysinfo, accountUsages }) as any
     expect(card.header.title.content).toBe('🌟 Lodestar')
@@ -87,7 +159,7 @@ describe('1:1 read-only panel card', () => {
     expect(card.header.text_tag_list).toEqual([{ tag: 'text_tag', text: { tag: 'plain_text', content: '工作中 1' }, color: 'blue' }])
     expect(card.header.template).toBe('blue')
     expect(card.config.summary.content).toBe('Lodestar · 1 个项目 · 3 个 Agent 运行中 · 工作中 1')
-    expect(ids(card)).toEqual(['console_projects', 'console_usage', 'console_host', undefined])
+    expect(ids(card)).toEqual(['console_projects', 'console_usage', 'console_tpm', 'console_host', undefined])
     // Smaller body text and tighter spacing keep the whole overview compact.
     expect(card.body.padding).toBe('8px')
     expect(card.body.vertical_spacing).toBe('8px')
@@ -362,6 +434,7 @@ describe('1:1 read-only panel card', () => {
     }) as any
     expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
     expect(card.header.subtitle.content).toBe('501 个项目 · 503 个 Agent 运行中')
+    expect(ids(card).slice(-3)).toEqual(['console_tpm', 'console_host', undefined])
     expect(JSON.stringify(card)).toContain('部分项目已隐藏')
     expect(JSON.stringify(section(card, 'console_usage'))).toContain('已省略 1 项')
     expect(JSON.stringify(section(card, 'console_usage'))).toContain('DeepSeek')
