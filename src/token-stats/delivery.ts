@@ -13,42 +13,63 @@ export interface StatsDelivery {
   sendTextRaw(chatId: string, text: string): Promise<string | null>
 }
 
+function every(tick: () => void, ms: number) {
+  const timer = setInterval(tick, ms)
+  return () => clearInterval(timer)
+}
+
 /** 在 ACK 后独立完成，不占用聊天的消息队列，也不更新原面板。 */
-export async function deliverTokenStats(chatId: string, scan: Scan, deps: StatsDelivery): Promise<ActionCompletion> {
+export async function deliverTokenStats(
+  chatId: string, scan: Scan, deps: StatsDelivery, schedule = every,
+): Promise<ActionCompletion> {
   const asOf = Date.now()
-  let cardId: string | null = null
+  // undefined 尚未发卡，null 表示发卡失败，后续只发文字回执。
+  let cardId: string | null | undefined
   const text = async (message: string) => {
     try {
       if (!await deps.sendTextRaw(chatId, message)) logDiagnostic('token_stats.receipt_failed')
     } catch (error) { logError('token_stats.receipt_failed', error) }
   }
-  try {
-    cardId = await deps.sendCard(chatId, tokenStatsCard(asOf, { kind: 'start' }))
-  } catch (error) { logError('token_stats.card_failed', error) }
-  if (!cardId) await text('⚠️ 进度卡发送失败，仍在统计本机 Token 消耗。')
-
-  // 飞书繁忙时跳过中间帧，终态排在已发出的更新之后，避免旧进度覆盖最终结果。
+  // 点击已有 ACK。5 秒内完成的任务只发结果，慢任务每次取最新进度。
+  let latest: StatsStage | undefined = { kind: 'start' }
   let writing: Promise<void> | undefined
-  const update = (state: StatsStage) => {
-    if (!cardId || writing) return
-    writing = deps.updateCardFailFast(cardId, tokenStatsCard(asOf, state))
-      .catch(error => logError('token_stats.progress_failed', error))
-      .finally(() => { writing = undefined })
+  let finishing = false
+  const progress = async (state: StatsStage) => {
+    const card = tokenStatsCard(asOf, state)
+    if (cardId === undefined) {
+      try { cardId = await deps.sendCard(chatId, card) } catch (error) {
+        cardId = null
+        logError('token_stats.card_failed', error)
+      }
+      if (!cardId && !finishing) await text('⚠️ 进度卡发送失败，将用文字通知统计结果。')
+    } else if (cardId) {
+      await deps.updateCardFailFast(cardId, card)
+    }
   }
+  const stopProgress = schedule(() => {
+    if (finishing || writing || !latest || cardId === null) return
+    writing = progress(latest).catch(error => logError('token_stats.progress_failed', error))
+      .finally(() => { writing = undefined })
+    latest = undefined
+  }, 5_000)
   const finish = async (state: Extract<StatsStage, { kind: 'done' | 'error' }>) => {
+    finishing = true
+    stopProgress()
     await writing
-    if (cardId) {
-      try {
+    try {
+      if (cardId === undefined) {
+        if (await deps.sendCard(chatId, tokenStatsCard(asOf, state))) return
+      } else if (cardId) {
         await deps.updateCard(cardId, tokenStatsCard(asOf, state))
         return
-      } catch (error) { logError('token_stats.final_card_failed', error) }
-    }
+      }
+    } catch (error) { logError('token_stats.final_card_failed', error) }
     await text(state.kind === 'done' ? `✅ Token 统计完成\n${statsResultText(state.report)}` : `❌ Token 统计失败\n${state.message}`)
   }
 
   let sending = false
   try {
-    const report = await scan(asOf, progress => update({ kind: 'scan', progress }))
+    const report = await scan(asOf, progress => { latest = { kind: 'scan', progress } })
     const sources = Object.values(report.sources)
     if (sources.some(s => s.failed || s.skipped)) logDiagnostic('token_stats.partial_history')
     if (report.archive?.unreadable) logDiagnostic('token_stats.archive_unreadable')
@@ -60,7 +81,7 @@ export async function deliverTokenStats(chatId: string, scan: Scan, deps: StatsD
     const html = renderTokenReport(report)
     const filename = `Lodestar-Tokens-${report.days[0]}_${report.days.at(-1)}.html`
     sending = true
-    update({ kind: 'send' })
+    latest = { kind: 'send' }
     await deps.sendHtmlFile(chatId, filename, html)
     await finish({ kind: 'done', report })
     return 'complete'

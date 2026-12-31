@@ -93,6 +93,8 @@ export const CONTEXT_WINDOW_CACHE_FILE = join(DATA_DIR, 'context-window-cache.js
 /** 按月保存的设备 Token 日汇总与可重建的已扫描文件索引。 */
 export const TOKEN_STATS_DIR = join(DATA_DIR, 'token-stats')
 export const TOKEN_STATS_PRICES_FILE = join(TOKEN_STATS_DIR, 'prices.json')
+/** 尚未收到结束块的 Claude 计量，和已结算的月汇总分开。 */
+export const tokenStatsOpenClaudePath = (dir = TOKEN_STATS_DIR) => join(dir, 'claude-open.json')
 /** Persisted registrations for `/notify` cards that carry interactive
  * buttons. Each entry binds a `notify_id` → caller-supplied loopback
  * callback URL + the original card params (so a click can rebuild the

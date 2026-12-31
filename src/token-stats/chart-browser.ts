@@ -79,7 +79,7 @@ function update(change: FilterChange) {
   const rebuildModels = next.scope !== filters.scope || next.period !== filters.period || next.model !== filters.model
   const focus = document.activeElement as HTMLElement | null
   const wasSelect = focus?.tagName === 'SELECT'
-  const wasPriceOpen = ledger.querySelector('details')?.open
+  const expanded = new Set([...ledger.querySelectorAll('details[open]')].map(item => item.id))
   const previousScroll = ring.querySelector('.slices')?.scrollTop ?? 0
   filters = next
   const view = chartView(data, filters)
@@ -105,8 +105,7 @@ function update(change: FilterChange) {
   document.getElementById('facts')!.innerHTML = facts(data, view)
   document.getElementById('jump')!.textContent = `每${view.detail}明细 ↓`
   ledger.innerHTML = details(view)
-  const prices = ledger.querySelector('details')
-  if (prices && wasPriceOpen) prices.open = true
+  for (const item of ledger.querySelectorAll('details')) item.open = expanded.has(item.id)
   // 点击图例后保留键盘的层级位置，不让焦点在更新 DOM 时掉回页面开头。
   if (focus && !focus.isConnected) {
     const matches = [...root.querySelectorAll<HTMLElement>('button[data-action]')]
@@ -134,6 +133,12 @@ root.addEventListener('change', event => {
   if (el.name === 'category' && kinds.includes(el.value as Kind)) update({ type: 'kind', value: el.value as Kind })
 })
 
+// Tab 也能从图外进入日期按钮，鼠标停在别处时仍以键盘焦点为准。
+plot.addEventListener('focusin', event => {
+  const day = event.target as HTMLElement
+  if (day.matches('.day:focus-visible')) day.closest('.targets')?.classList.add('focus-only')
+})
+
 plot.addEventListener('keydown', event => {
   const days = [...plot.querySelectorAll<HTMLButtonElement>('.day')]
   const index = days.indexOf(event.target as HTMLButtonElement)
@@ -141,14 +146,17 @@ plot.addEventListener('keydown', event => {
   const next = ({ ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: days.length - 1 } as Record<string, number>)[event.key]
   if (next == null) return
   event.preventDefault()
+  days[index].closest('.targets')?.classList.add('focus-only')
   days[Math.max(0, Math.min(days.length - 1, next))].focus({ preventScroll: true })
 })
 
-// 竖向手势仍交给页面滚动，横向拖动可以在小屏窄柱间连续查看日期。
+// 触屏浏览器会把 :hover 留在上一次点按的日期。滑动和方向键只看当前焦点，
+// 鼠标重新进入交互时才恢复悬停。竖向手势仍交给页面滚动。
 function inspect(event: PointerEvent) {
-  if (event.pointerType === 'mouse' || !event.buttons) return
   const area = (event.target as HTMLElement).closest('.targets')
   if (!area) return
+  area.classList.toggle('focus-only', event.pointerType !== 'mouse')
+  if (event.pointerType === 'mouse' || !event.buttons) return
   const rect = area.getBoundingClientRect()
   const days = area.querySelectorAll<HTMLButtonElement>('.day')
   const index = Math.floor((event.clientX - rect.left) * days.length / rect.width)

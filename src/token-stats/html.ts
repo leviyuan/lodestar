@@ -16,7 +16,10 @@ export function chartData(report: TokenReport): ChartData {
   const last = report.days.at(-1)!
   const first = history.reduce((min, row) => row.day < min ? row.day : min, last)
   const span = 1 + Math.round((Date.parse(last) - Date.parse(first)) / 86_400_000)
-  const periods = [{ id: 'recent', label: '近 30 天', days: report.days }]
+  const periods = [
+    { id: 'week', label: '近 7 天', days: report.days.slice(-7) },
+    { id: 'recent', label: '近 30 天', days: report.days },
+  ]
   function extend(length: number, id: string, label: string) {
     periods.push({ id, label, days: reportPeriod(report.asOf, length).days })
   }
@@ -41,7 +44,10 @@ export function chartData(report: TokenReport): ChartData {
     return !source.found || source.failed > 0 || source.skipped > 0
   })
   for (const key of missing) {
-    if (rows.some(r => r.provider === key)) issues.push(`${providers[key]} 历史不完整`)
+    if (!rows.some(r => r.provider === key)) continue
+    const { found, failed, skipped } = report.sources[key]
+    const reasons = [!found && '未找到目录', failed && `读取失败 ${failed} 项`, skipped && `跳过 ${skipped} 条记录`]
+    issues.push(`${providers[key]} 历史不完整（${reasons.filter(Boolean).join('、')}）`)
   }
   return { periods, rows, missing, issues }
 }

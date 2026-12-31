@@ -33,6 +33,21 @@ function harness() {
   return { cards, messages, files, deps }
 }
 
+/** 手动推进刷新时钟，飞书写入可以跨过任意多个周期。 */
+function progressClock() {
+  let callback: (() => void) | undefined
+  const schedule = (tick: () => void, ms: number) => {
+    expect(ms).toBe(5000)
+    callback = tick
+    return () => { callback = undefined }
+  }
+  const tick = async () => {
+    callback?.()
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+  return { schedule, tick, get running() { return !!callback } }
+}
+
 test('offline HTML pre-renders 30 dates and permits only its bundled interactive chart script', () => {
   const at = new Date(2026, 11, 31, 13).getTime()
   const c = history(at)
@@ -74,17 +89,17 @@ test('offline HTML pre-renders 30 dates and permits only its bundled interactive
   expect(empty).not.toMatch(/NaN|Infinity|undefined/)
 })
 
-test('independent progress card completes only after confirmed delivery of one HTML message', async () => {
+test('fast delivery skips progress and sends one result card only after the HTML is confirmed', async () => {
   const { cards, files, messages, deps } = harness()
   const send = deps.sendHtmlFile
   deps.sendHtmlFile = async (...args) => {
-    expect(JSON.stringify(cards)).not.toContain('统计完成')
+    expect(cards).toHaveLength(0)
     await send(...args)
   }
   expect(await deliverTokenStats('p2p', scan, deps)).toBe('complete')
+  expect(cards).toHaveLength(1)
   expect(cards[0].schema).toBe('2.0')
   expect(cards[0].config.update_multi).toBe(true)
-  expect(JSON.stringify(cards[1])).toContain('Codex')
   expect(JSON.stringify(cards.at(-1))).toContain('Token 统计完成')
   expect(JSON.stringify(cards.at(-1))).toContain('1,055 Tokens')
   expect(JSON.stringify(cards.at(-1))).toContain('部分历史 MISS')
@@ -93,6 +108,67 @@ test('independent progress card completes only after confirmed delivery of one H
   expect(files).toHaveLength(1)
   expect(files[0].filename).toMatch(/^Lodestar-Tokens-\d{4}-\d\d-\d\d_\d{4}-\d\d-\d\d\.html$/)
   expect(files[0].html).toContain('<!doctype html>')
+})
+
+test('slow scans show the newest progress every five seconds, including updates received during a write', async () => {
+  const { cards, files, deps } = harness()
+  const clock = progressClock()
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  const update = deps.updateCardFailFast
+  deps.updateCardFailFast = async (...args) => { await pending; await update(...args) }
+  const slow: Scan = async (at, progress) => {
+    progress({ provider: 'codex', done: 0, total: 50 })
+    progress({ provider: 'claude', done: 11, total: 50, reused: 10 })
+    expect(cards).toHaveLength(0)
+    await clock.tick()
+    expect(cards).toHaveLength(1)
+    expect(JSON.stringify(cards[0])).toContain('11 / 50 个文件 · 已复用 10 个')
+    await clock.tick()
+    expect(cards).toHaveLength(1)
+    progress({ provider: 'claude', done: 20, total: 50 })
+    await clock.tick()
+    progress({ provider: 'claude', done: 24, total: 50 })
+    await clock.tick()
+    progress({ provider: 'dsh', done: 35, total: 50 })
+    release()
+    await clock.tick()
+    expect(cards).toHaveLength(2)
+    await clock.tick()
+    expect(cards).toHaveLength(3)
+    expect(JSON.stringify(cards[1])).toContain('20 / 50')
+    expect(JSON.stringify(cards[2])).toContain('35 / 50')
+    return history(at).report
+  }
+  const send = deps.sendHtmlFile
+  deps.sendHtmlFile = async (...args) => {
+    await clock.tick()
+    expect(JSON.stringify(cards.at(-1))).toContain('正在发送 HTML')
+    await send(...args)
+  }
+  expect(await deliverTokenStats('p2p', slow, deps, clock.schedule)).toBe('complete')
+  expect(clock.running).toBe(false)
+  expect(cards).toHaveLength(5)
+  expect(cards.at(-1).header.template).toBe('green')
+  expect(files).toHaveLength(1)
+})
+
+test('a slow start or upload can open the card without file counts, and failure stops all further updates', async () => {
+  for (const phase of ['start', 'upload']) {
+    const { cards, deps } = harness()
+    const clock = progressClock()
+    const run: Scan = async at => {
+      if (phase === 'start') await clock.tick()
+      return history(at).report
+    }
+    deps.sendHtmlFile = async () => { await clock.tick(); throw new Error('upload rejected') }
+    expect(await deliverTokenStats('p2p', run, deps, clock.schedule)).toBe('retry')
+    expect(clock.running).toBe(false)
+    expect(cards).toHaveLength(phase === 'start' ? 3 : 2)
+    expect(JSON.stringify(cards.at(-2))).toContain('正在发送 HTML')
+    expect(JSON.stringify(cards.at(-1))).toContain('upload rejected')
+    expect(JSON.stringify(cards)).not.toMatch(/▰|▱|统计完成/)
+  }
 })
 
 test('failures remain visible without exposing local paths or announcing delivery', async () => {
@@ -113,14 +189,41 @@ test('failures remain visible without exposing local paths or announcing deliver
   }
 })
 
-test('a lost progress card or final patch still yields a single file and a text receipt', async () => {
-  for (const lost of ['first', 'final']) {
+test('a lost result card, progress card or final patch still yields a single file and a text receipt', async () => {
+  for (const lost of ['fast', 'first', 'final']) {
     const { files, deps, messages } = harness()
-    if (lost === 'first') deps.sendCard = async () => null
+    const clock = progressClock()
+    if (lost !== 'final') deps.sendCard = async () => null
     else deps.updateCard = async () => { throw new Error('recalled') }
-    expect(await deliverTokenStats('p2p', scan, deps)).toBe('complete')
+    const run: Scan = async (at, progress) => {
+      if (lost !== 'fast') await clock.tick()
+      return scan(at, progress)
+    }
+    expect(await deliverTokenStats('p2p', run, deps, clock.schedule)).toBe('complete')
+    expect(clock.running).toBe(false)
     expect(files).toHaveLength(1)
     expect(messages.at(-1)).toContain('Token 统计完成')
+  }
+})
+
+test('a late failure to open the progress card only sends the final receipt once delivery has settled', async () => {
+  for (const failed of [false, true]) {
+    const { files, messages, deps } = harness()
+    const clock = progressClock()
+    let finishScan!: () => void, failCard!: () => void
+    const run: Scan = at => new Promise(resolve => { finishScan = () => resolve(history(at).report) })
+    deps.sendCard = () => new Promise(resolve => { failCard = () => resolve(null) })
+    if (failed) deps.sendHtmlFile = async () => { throw new Error('upload rejected') }
+    const pending = deliverTokenStats('p2p', run, deps, clock.schedule)
+    await clock.tick()
+    finishScan()
+    await clock.tick()
+    expect(clock.running).toBe(false)
+    expect(files).toHaveLength(failed ? 0 : 1)
+    failCard()
+    expect(await pending).toBe(failed ? 'retry' : 'complete')
+    expect(messages).toHaveLength(1)
+    expect(messages[0]).toContain(failed ? '统计失败' : '统计完成')
   }
 })
 
@@ -131,11 +234,18 @@ test('admission releases chat while a progress patch is in flight and dedupes cl
   let release!: () => void, started!: () => void
   const pending = new Promise<void>(resolve => { release = resolve })
   const scanning = new Promise<void>(resolve => { started = resolve })
+  const clock = progressClock()
+  const slow: Scan = async (at, progress) => {
+    await clock.tick()
+    progress({ provider: 'codex', done: 1, total: 2 })
+    await clock.tick()
+    return history(at).report
+  }
   const original = deps.updateCardFailFast
   deps.updateCardFailFast = async (...args) => { started(); await pending; await original(...args) }
   const runtime = createCardActionAdmission<{ done: Promise<ActionCompletion> }, string>({
     actor, deduper: new ActionDeduper(), scope: () => 'p2p', afterAck: async () => {},
-    execute: async () => ({ done: deliverTokenStats('p2p', scan, deps) }),
+    execute: async () => ({ done: deliverTokenStats('p2p', slow, deps, clock.schedule) }),
     present: async () => {}, presentExecutionFailure: async () => {}, presentPresentationFailure: async () => {},
     businessSucceeded: () => true, completion: (_, r) => r.done,
     track: work => { tracked.push(work) },

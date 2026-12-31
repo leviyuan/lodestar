@@ -1,6 +1,6 @@
 import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
 import { localDayKey } from '../log'
-import type { TokenArchive } from './archive'
+import { digest, modelKey, type OpenClaude, type TokenArchive } from './archive'
 import type { Catalog, CatalogStatus } from './openrouter'
 import { modelPrice, type Price } from './pricing'
 
@@ -22,6 +22,9 @@ export interface TokenEvent extends Tokens {
   model: unknown
   /** 本地去重键。原文不落盘，不能写入报告或日志。 */
   key?: string
+  /** Claude 复制消息可能丢失请求编号。只有模型、消息和帧 UUID 都相同时才能额外合并。 */
+  frame?: string
+  interim?: boolean
 }
 
 export interface SourceStatus {
@@ -113,6 +116,9 @@ export class TokenCollector {
   readonly start: number
   readonly report: TokenReport
   private readonly seen = new Set<string>()
+  private readonly frames: Set<string>
+  private readonly openClaude: Map<string, OpenClaude>
+  private rebuilding?: Map<string, TokenEvent>
   private readonly groups = new Map<string, UsageRow>()
 
   /** 源文件含截止时间之后的记录时，下次仍需打开。 */
@@ -121,6 +127,9 @@ export class TokenCollector {
   constructor(asOf: number, private readonly archive?: TokenArchive, private readonly catalog?: Catalog) {
     const { start, days } = reportPeriod(asOf)
     this.start = archive ? 0 : start
+    this.frames = archive?.frames ?? new Set()
+    this.openClaude = archive?.openClaude ?? new Map()
+    if (archive?.needsFrameRebuild) this.rebuilding = new Map()
     const sources = Object.fromEntries(AGENT_PROVIDERS.map(id =>
       [id, { found: false, files: 0, failed: 0, skipped: 0 }])) as TokenReport['sources']
     this.report = { days, asOf, zone: Intl.DateTimeFormat().resolvedOptions().timeZone, sources, rows: archive?.rows ?? [] }
@@ -137,8 +146,26 @@ export class TokenCollector {
   }
 
   finish(): TokenReport {
+    // 索引升级或丢失时，先从已入账的请求恢复帧指纹，避免先读到缺请求编号的副本就再次入账。
+    const pending = this.rebuilding
+    this.rebuilding = undefined
+    if (pending) for (const event of pending.values()) this.add('claude', event)
+    // 结束块可能藏在另一文件，或者在下次扫描时才出现。未结算的用量只进入报告视图。
+    const visible = new Map<string, UsageRow>()
+    for (const [key, entry] of this.openClaude) {
+      if (this.accounted(key, entry.frame)) {
+        this.openClaude.delete(key)
+        continue
+      }
+      const id = entry.frame ?? key
+      const old = visible.get(id)
+      if (!old || totalTokens(entry.row) > totalTokens(old)) visible.set(id, entry.row)
+    }
+    this.archive?.save()
+    for (const row of visible.values()) {
+      this.aggregate('claude', row.day, row.model, row.price, row)
+    }
     if (this.archive) {
-      this.archive.save()
       this.report.archive = this.archive.status
       // 未计价条目在磁盘上按请求保留，以便断网后补价；报告中只传按日合并的用量。
       for (const entry of this.archive.unpriced) {
@@ -149,6 +176,10 @@ export class TokenCollector {
       this.report.rows = this.archive.rows.filter(r => r.day >= first && r.day <= this.report.days.at(-1)!)
     }
     return this.report
+  }
+
+  private accounted(key: string, frame?: string): boolean {
+    return (this.archive?.has(key) ?? this.seen.has(key)) || this.frames.has(key) || (!!frame && this.frames.has(frame))
   }
 
   add(provider: AgentProvider, event: TokenEvent): void {
@@ -164,18 +195,38 @@ export class TokenCollector {
     }
     if (!total) return
     const day = localDayKey(new Date(event.at))
-    const identity = provider + ':' + (event.key ?? [event.at, event.input, event.read, event.write, event.output].join(':'))
-    if (this.archive) {
-      if (!this.archive.claim(day, identity)) return
-    } else {
-      if (this.seen.has(identity)) return
-      this.seen.add(identity)
+    const key = digest(provider + ':' + (event.key ?? [event.at, event.input, event.read, event.write, event.output].join(':')))
+    const frame = event.frame ? digest(event.frame) : undefined
+    const interim = provider === 'claude' && event.interim
+    const known = this.accounted(key, frame)
+    if (!interim && frame) {
+      if (!known && this.rebuilding) {
+        const old = this.rebuilding.get(key)
+        if (!old || total > totalTokens(old)) this.rebuilding.set(key, event)
+        return
+      }
+      if (this.frames.has(frame) && !(this.archive?.has(key) ?? this.seen.has(key))) this.frames.add(key)
+      this.frames.add(frame)
     }
+    if (known) return
     const { model, price } = modelPrice(event.model, event.at, total - event.output, this.catalog?.lookup)
     // 部分兼容网关的 thinking_tokens 会超过总输出。只舍弃不可信的子项，不能丢掉整笔请求。
     const n = event.reasoning
     const tokens = n != null && (!Number.isSafeInteger(n) || n < 0 || n > event.output)
       ? { ...event, reasoning: null } : event
+    if (interim) {
+      const old = this.openClaude.get(key)
+      if (!old || total > totalTokens(old.row)) {
+        const { input, read, write, longWrite, output, reasoning } = tokens
+        const unpriced = !price && typeof event.model === 'string'
+          ? { modelKey: modelKey(event.model), minute: Math.floor(event.at / 60000) } : undefined
+        this.openClaude.set(key, { key, frame, unpriced, row: { provider, day, model, price, requests: 1,
+          input, read, write, longWrite, output, reasoning, reasoningReports: reasoning == null ? 0 : 1 } })
+      }
+      return
+    }
+    if (this.archive) this.archive.claimDigest(day, key)
+    else this.seen.add(key)
     if (!price && this.archive && typeof event.model === 'string') {
       this.archive.defer(day, provider, event.model, event.at, tokens)
       return

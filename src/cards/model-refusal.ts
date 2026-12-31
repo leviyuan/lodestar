@@ -1,16 +1,9 @@
 import { diagnosticPreview } from './task-content'
 import type { ModelRefusalNotice } from '../agent-process'
+import { claudeModelDisplayName } from '../claude-model-name'
 import { escapeInlineMarkdown } from './account-usage'
 
-/** `claude-opus-5-5` → `Opus 5.5`；带日期或 `[1m]` 后缀同样处理，认不出的模型 ID 原样返回。 */
-export function claudeModelDisplayName(model: string | null | undefined): string {
-  const id = model?.trim().replace(/^claude:/i, '').replace(/\[1m\]$/i, '')
-  if (!id) return 'MISS'
-  const match = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/i.exec(id)
-  if (!match) return id
-  const family = match[1]!.charAt(0).toUpperCase() + match[1]!.slice(1).toLowerCase()
-  return `${family} ${match[2]}${match[3] ? `.${match[3]}` : ''}`
-}
+export { claudeModelDisplayName }
 
 /** 卡片标题与群列表预览共用的一句话（纯文本）。 */
 export function modelRefusalNoticeTitle(notice: ModelRefusalNotice): string {

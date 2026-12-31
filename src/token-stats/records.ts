@@ -3,6 +3,11 @@ import { totalTokens, type TokenCollector, type TokenEvent, type Tokens } from '
 
 type RecordValue = Record<string, any>
 type TextProvider = Exclude<AgentProvider, 'agy'>
+interface ClaudeRecord extends TokenEvent {
+  final: boolean
+  /** null 表示分步明细不完整，保留顶层用量并在报告中提示。 */
+  extra?: TokenEvent[] | null
+}
 
 function time(value: unknown): number {
   return typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN
@@ -33,6 +38,52 @@ function increment(a: Tokens, b: Tokens): Tokens {
   }
 }
 
+function claudeTokens(u: RecordValue): Tokens {
+  const longWrite = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
+  return {
+    input: u.input_tokens, read: u.cache_read_input_tokens ?? 0,
+    write: u.cache_creation_input_tokens ?? longWrite + (u.cache_creation?.ephemeral_5m_input_tokens ?? 0),
+    longWrite, output: u.output_tokens,
+    reasoning: u.output_tokens_details?.thinking_tokens ?? u.reasoning_output_tokens ?? null,
+  }
+}
+
+// 顶层通常已含所有 message 步骤。只有核对过其余分量后才补独立计费的压缩和顾问调用。
+// 每次调用按自己的模型和输入档位计价，不能把压缩前后的输入相加再套用长上下文费率。
+function separateCalls(event: ClaudeRecord, iterations: unknown): ClaudeRecord['extra'] {
+  if (!Array.isArray(iterations) || !iterations.some(i => i?.type === 'compaction' || i?.type === 'advisor_message')) return
+  const extra: TokenEvent[] = []
+  const fields = ['input', 'read', 'write', 'longWrite', 'output'] as const
+  const main = { input: 0, read: 0, write: 0, longWrite: 0, output: 0 }
+  for (const part of iterations) {
+    if (!part || typeof part !== 'object') return null
+    const tokens = claudeTokens(part)
+    if (fields.some(k => !Number.isSafeInteger(tokens[k]) || tokens[k] < 0) || tokens.longWrite > tokens.write) return null
+    if (part.type === 'message') {
+      for (const k of fields) main[k] += tokens[k]
+    } else if (part.type === 'compaction' || part.type === 'advisor_message') {
+      const model = part.type === 'advisor_message' ? part.model : event.model
+      const index = extra.length
+      extra.push({
+        ...tokens, at: event.at, model,
+        key: JSON.stringify(['iteration', event.key ?? [event.at, event.input, event.read, event.write, event.output], index]),
+        frame: event.frame && JSON.stringify([event.frame, index]),
+      })
+    } else return null
+  }
+  if (fields.every(k => main[k] === event[k])) return extra
+  // 兼容接口可能已经把全部步骤计入顶层，不能在此再加一次。
+  for (const part of extra) for (const k of fields) main[k] += part[k]
+  return fields.every(k => main[k] === event[k]) ? undefined : null
+}
+
+function preferClaudeRecord(next: ClaudeRecord, old: ClaudeRecord): boolean {
+  if (next.final !== old.final) return next.final
+  const difference = totalTokens(next) - totalTokens(old)
+  if (difference !== 0) return difference > 0
+  return (next.extra?.length ?? 0) > (old.extra?.length ?? 0)
+}
+
 /** 每个文件独立维护模型和累计基线。先更新基线，再由 collector 按事件时间过滤跨月文件。 */
 export class SessionRecords {
   private model: unknown
@@ -40,7 +91,7 @@ export class SessionRecords {
   private session?: string
   private forkedAt?: number
   private previous?: Tokens
-  private readonly messages = new Map<string, TokenEvent & { final: boolean }>()
+  private readonly messages = new Map<string, ClaudeRecord>()
 
   constructor(private readonly provider: TextProvider, private readonly collector: TokenCollector) {}
 
@@ -112,26 +163,31 @@ export class SessionRecords {
     const m = entry.message
     const u = m?.usage
     if (!u || m.model === '<synthetic>') return
+    const at = time(entry.timestamp)
+    if (at > this.collector.report.asOf) { this.collector.deferred = true; return }
     const request = id(entry.requestId) ?? id(entry.requestRef)
-    const key = id(m.id) ? `${m.id}:${request ?? ''}` : request ?? id(entry.uuid)
-    const longWrite = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
+    const message = id(m.id), uuid = id(entry.uuid)
+    const key = message ? `${message}:${request ?? ''}` : request ?? uuid
+    const model = m.model ?? entry.requestedModel
     // 某些兼容接口在第一块只给出预估输入，最后一块才分开给出真实输入和缓存。
     // 切勿把尚无任何输出的占位帧标为已入账，后续写入的结束块需要能修正它。
     if (m.stop_reason === null && u.output_tokens === 0) return
-    const event = {
-      final: m.stop_reason != null,
-      key, at: time(entry.timestamp), model: m.model ?? entry.requestedModel,
-      input: u.input_tokens, read: u.cache_read_input_tokens ?? 0,
-      write: u.cache_creation_input_tokens ?? longWrite + (u.cache_creation?.ephemeral_5m_input_tokens ?? 0),
-      longWrite, output: u.output_tokens,
-      reasoning: u.output_tokens_details?.thinking_tokens ?? u.reasoning_output_tokens ?? null,
+    const event: ClaudeRecord = {
+      ...claudeTokens(u), key, at, model, final: m.stop_reason != null,
+      interim: m.stop_reason === null && !!key,
+      frame: message && uuid ? JSON.stringify(['claude-frame', message, uuid, id(model)]) : undefined,
     }
-    if (!key) { this.collector.add('claude', event); return }
+    if (!event.interim) event.extra = separateCalls(event, u.iterations)
+    if (!key) { this.emitClaude(event); return }
     // 同一个 assistant 消息的思考、文字和工具块会重复携带 usage，保留最完整的一次。
     const old = this.messages.get(key)
-    if (!old || (event.final !== old.final ? event.final : totalTokens(event) > totalTokens(old))) {
-      this.messages.set(key, event)
-    }
+    if (!old || preferClaudeRecord(event, old)) this.messages.set(key, event)
+  }
+
+  private emitClaude(event: ClaudeRecord): void {
+    if (event.extra === null) this.collector.report.sources.claude.skipped++
+    this.collector.add('claude', event)
+    for (const part of event.extra ?? []) this.collector.add('claude', part)
   }
 
   private dsh(entry: RecordValue): void {
@@ -151,7 +207,7 @@ export class SessionRecords {
   }
 
   finish(): void {
-    for (const message of this.messages.values()) this.collector.add('claude', message)
+    for (const message of this.messages.values()) this.emitClaude(message)
     this.messages.clear()
   }
 }

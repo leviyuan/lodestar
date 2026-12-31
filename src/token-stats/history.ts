@@ -158,7 +158,7 @@ export async function scanHistory(
     const status = collector.report.sources[provider]
     try {
       const stamp = archive && fileStamp(path)
-      if (stamp && archive!.reuse(stamp)) {
+      if (stamp && archive!.reuse(stamp, provider)) {
         status.files++
         continue
       }

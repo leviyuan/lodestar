@@ -124,6 +124,43 @@ describe('local session usage', () => {
     expect(summarize(c.report.rows)).toMatchObject({ total: 33, requests: 1, reasoning: null })
     expect(c.report.sources.claude.skipped).toBe(0)
   })
+
+  test('Claude counts separate compaction and advisor usage exactly once, including short and long cache writes', () => {
+    const c = new TokenCollector(asOf)
+    const main = { type: 'message', input_tokens: 30, output_tokens: 2000, cache_read_input_tokens: 75 }
+    const advisor = { type: 'advisor_message', model: 'claude-fable-5-2', input_tokens: 2, output_tokens: 1000,
+      cache_read_input_tokens: 300, cache_creation_input_tokens: 20, cache_creation: { ephemeral_1h_input_tokens: 8 } }
+    const compact = { type: 'compaction', input_tokens: 12, output_tokens: 45 }
+    for (const requestId of ['one', undefined]) {
+      const parser = new SessionRecords('claude', c)
+      for (const iterations of [[main], [main, advisor, compact]]) {
+        parser.line(line({ type: 'assistant', timestamp: stamp(today), requestId, uuid: 'copy',
+          message: { id: 'one', model: 'claude-opus-5-6', stop_reason: 'end_turn', usage: { ...main, iterations } } }))
+      }
+      parser.finish()
+    }
+    const opus = c.report.rows.filter(row => row.model === 'claude-opus-5-6')
+    const fable = c.report.rows.filter(row => row.model === 'claude-fable-5-2')
+    expect(summarize(opus).tokens).toEqual({ input: 42, output: 2045, read: 75, write: 0 })
+    expect(summarize(fable)).toMatchObject({ requests: 1, tokens: { input: 2, read: 300, write: 20, output: 1000 } })
+    expect(summarize(fable).usd).toBeCloseTo((2 * 8 + 300 * .2 + 12 * 10 + 8 * 16 + 1000 * 40) / 1e6, 12)
+  })
+
+  test('compaction-only usage survives zero top-level tokens, while inclusive totals and malformed breakdowns are not added twice', () => {
+    const c = new TokenCollector(asOf)
+    const p = new SessionRecords('claude', c)
+    const compact = { type: 'compaction', input_tokens: 500, output_tokens: 15 }
+    const push = (id: string, input_tokens: number, output_tokens: number, iterations: unknown[]) => p.line(line({
+      type: 'assistant', timestamp: stamp(today), message: { id, model: 'claude-fable-5-2', stop_reason: 'end_turn',
+        usage: { input_tokens, output_tokens, iterations } },
+    }))
+    push('only', 0, 0, [compact])
+    push('inclusive', 510, 25, [compact, { type: 'message', input_tokens: 10, output_tokens: 10 }])
+    push('inconsistent', 20, 30, [compact, { type: 'message', input_tokens: -1, output_tokens: 30 }])
+    p.finish()
+    expect(summarize(c.report.rows)).toMatchObject({ requests: 3, tokens: { input: 1030, output: 70 } })
+    expect(c.report.sources.claude.skipped).toBe(1)
+  })
 })
 
 describe('public text API rates', () => {

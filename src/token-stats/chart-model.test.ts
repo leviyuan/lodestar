@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { changeFilter, chartView, initialFilters, kinds, totals, type ChartData, type Filters } from './chart-model'
-import { arcs, details, distribution, geometry, linePaths, modelChoices, renderPage } from './chart-view'
+import { cacheBreakdown, changeFilter, chartView, initialFilters, kinds, modelLabel, totals, type ChartData, type Filters } from './chart-model'
+import { arcs, details, distribution, geometry, linePaths, modelChoices, renderPage, timeline } from './chart-view'
 import { chartData, renderTokenReport } from './html'
 import { SessionRecords } from './records'
 import { summarize, TokenCollector } from './report'
@@ -36,6 +36,113 @@ function variants() {
 }
 
 describe('chart selection and three exclusive usage categories', () => {
+  test('Fable shares use the selected measure and the individual day, while the ring uses weighted period totals', () => {
+    const c = new TokenCollector(now)
+    const fable = 'claude-fable-5-2', opus = 'claude-opus-5-6'
+    const add = (daysAgo: number, model: string, output: number, read: number) => c.add('claude', {
+      at: new Date(2026, 11, 31 - daysAgo, 12).getTime(), model, key: daysAgo + model,
+      input: 0, read, write: 0, longWrite: 0, output, reasoning: null,
+    })
+    add(7, 'claude-opus-5-5', 0, 100_000_000)
+    add(6, fable, 1_000_000, 0)
+    add(6, opus, 2_000_000, 0)
+    add(0, fable, 0, 10_000_000)
+    add(0, opus, 0, 30_000_000)
+    const data = chartData(c.report)
+    const filters: Filters = { ...initialFilters(), scope: 'claude', metric: 'usd' }
+    const month = chartView(data, filters)
+    const week = chartView(data, changeFilter(data, filters, { type: 'period', value: 'week' }))
+    expect(month.buckets).toHaveLength(30)
+    expect(week.buckets).toHaveLength(7)
+    expect(week.period.days[0]).toBe('2026-12-25')
+    expect(week.period.days.at(-1)).toBe('2026-12-31')
+    expect(week.sum.usd).toBe(88)
+    const i = week.labels.findIndex(p => p.key === fable)
+    expect(week.labels[i].color).toBe(month.labels.find(p => p.key === fable)!.color)
+    expect(week.labels[i].label).toBe('Fable 5.2')
+    expect(week.labels.some(p => p.key === 'claude-opus-5-5')).toBe(false)
+    const frame = geometry(week)
+    const share = (bar: number[]) => bar[i] / bar.reduce((a, b) => a + b)
+    expect(share(frame.bars[0])).toBeCloseTo(0.5, 10)
+    expect(share(frame.bars[6])).toBeCloseTo(0.25, 10)
+    expect(frame.shares[i]).toBeCloseTo(100 * 42 / 88, 10)
+    const plot = timeline(week, frame)
+    expect(plot).toMatch(/Fable 5\.2[^$]*\$40\.00<\/b>\s*<small>50\.0%/)
+    expect(plot).toMatch(/Fable 5\.2[^$]*\$2\.00<\/b>\s*<small>25\.0%/)
+    expect(distribution(week, frame)).toContain('47.7%')
+    const tokens = chartView(data, { ...week.filters, metric: 'total' })
+    expect(share(geometry(tokens).bars[0])).toBeCloseTo(1 / 3, 10)
+    const output = chartView(data, { ...week.filters, visible: ['output'] })
+    expect(geometry(output).shares[i]).toBeCloseTo(50, 10)
+    expect(output.buckets[6].sum.usd).toBe(0)
+  })
+
+  test('Claude labels are short throughout the report, and raw model IDs still select the right price and usage', () => {
+    const data = chartData(fixture())
+    const id = 'claude-opus-5-5'
+    const state: Filters = { ...initialFilters(), scope: 'claude' }
+    const view = chartView(data, state)
+    expect(modelLabel('anthropic/claude-opus-5-6')).toBe('anthropic/Opus 5.6')
+    expect(modelLabel('Claude-Fable-5-2')).toBe('Fable 5.2')
+    expect(modelLabel('claude-next')).toBe('next')
+    expect(modelLabel('demo/my-claude-model')).toBe('demo/my-claude-model')
+    expect(modelLabel('glm-5.3')).toBe('glm-5.3')
+    const options = modelChoices(view)
+    expect(options).toContain(`data-value="${id}"`)
+    expect(options).toContain(`<option value="${id}">Opus 5.5</option>`)
+    expect(distribution(view, geometry(view))).toContain('title="Opus 5.5"')
+    const specific = chartView(data, changeFilter(data, state, { type: 'model', value: id }))
+    expect(specific.sum.total).toBe(2240)
+    expect(specific.rows.map(r => r.model)).toEqual([id])
+    expect(details(specific)).toContain('Claude Code　·　Opus 5.5')
+    expect(details(specific)).toContain('<th scope="row">Opus 5.5</th>')
+    expect(details(specific)).toContain('Anthropic ↗')
+    for (const selected of [view, specific, chartView(data, initialFilters())]) {
+      expect(renderPage(data, selected, '').replace(/<[^>]*>/g, '')).not.toMatch(/claude-/i)
+    }
+  })
+
+  test('partial history warnings distinguish read errors from skipped records without naming files', () => {
+    const report = fixture()
+    report.sources.claude = { found: true, files: 20, failed: 1, skipped: 2 }
+    expect(chartData(report).issues).toContain('Claude Code 历史不完整（读取失败 1 项、跳过 2 条记录）')
+  })
+
+  test('cache details split reads and writes before combining tiers, keep backends separate and preserve missing prices', () => {
+    const c = new TokenCollector(now)
+    const add = (key: string, read: number, write: number, longWrite: number) => c.add('claude', {
+      key, model: 'claude-haiku-5-5', at: now, input: 1, read, write, longWrite, output: 10, reasoning: null,
+    })
+    add('short', 1000, 100, 60)
+    add('long', 200000, 1000, 500)
+    c.add('agy', { key: 'other', model: 'claude-haiku-5-5', at: now, input: 0,
+      read: 1, write: 0, longWrite: 0, output: 1, reasoning: null })
+    c.add('claude', { key: 'unpriced', model: 'private-unknown', at: now, input: 0,
+      read: 12, write: 9, longWrite: 0, output: 0, reasoning: null })
+    const data = chartData(c.report)
+    const split = cacheBreakdown(data.rows)
+    expect(split).toHaveLength(3)
+    const h = split[0]
+    expect(h).toMatchObject({ provider: 'claude', model: 'claude-haiku-5-5', hits: 201000, writes: 1100, requests: 2 })
+    expect(h.readUsd).toBeCloseTo((1000 * .01 + 200000 * .05) / 1e6, 12)
+    expect(h.writeUsd).toBeCloseTo((40 * .125 + 60 * .2 + 500 * .625 + 500) / 1e6, 12)
+    expect(h.usd).toBeCloseTo(h.readUsd! + h.writeUsd!, 12)
+    expect(h.hitRate).toBeCloseTo(201000 / (201000 + 1100 + 2), 12)
+    expect(split.at(-1)).toMatchObject({ hits: 12, writes: 9, readUsd: null, writeUsd: null, usd: null })
+    const state: Filters = { ...initialFilters(), scope: 'claude' }
+    const html = details(chartView(data, state))
+    expect(html).toContain('缓存明细')
+    expect(html).toContain('Claude Code · 2 次调用')
+    expect(html).toContain('201,000 Tokens')
+    expect(html).toContain('每次平均')
+    expect(html).not.toContain('Antigravity')
+    expect(html).not.toMatch(/NaN|undefined|private-unknown/)
+    expect(details(chartView(data, { ...state, visible: ['input', 'output'] }))).not.toContain('缓存明细')
+    const cacheOnly = details(chartView(data, { ...state, visible: ['cache'] }))
+    expect(cacheOnly).toContain('缓存明细')
+    expect(cacheOnly).not.toContain('命中率')
+  })
+
   test('Claude unifies every cache component exactly once, with individual original token rates', () => {
     const report = fixture()
     const data = chartData(report)

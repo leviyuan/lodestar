@@ -4,13 +4,16 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { tokenStatsOpenClaudePath } from '../paths'
 import { takeUnreadableStateNotices } from '../state-store'
+import { TokenArchive } from './archive'
 import { scanHistory, type HistoryRoots } from './history'
 import { chartData, renderTokenReport } from './html'
 import { chartView, initialFilters } from './chart-model'
 import { renderPage } from './chart-view'
 import { loadCatalog } from './openrouter'
-import { summarize, type TokenReport } from './report'
+import { SessionRecords } from './records'
+import { summarize, TokenCollector, type TokenReport } from './report'
 import { runScan } from './scan'
 
 const asOf = new Date(2026, 11, 31, 14).getTime()
@@ -34,6 +37,140 @@ function usage(id: string, time: number, n = 10): string {
     message: { model: 'claude-sonnet-4-6', id: 'private-message-' + id, content: 'secret words',
       usage: { input_tokens: n, output_tokens: n } } }) + '\n'
 }
+
+function claudeBlock(output: number, options: {
+  final?: boolean; at?: number; input?: number; request?: string | null; uuid?: string; model?: string
+} = {}): string {
+  const { final = true, at = recent, input = 25, request = 'secret-ref', uuid = 'private-frame' } = options
+  return JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), uuid,
+    requestId: request ?? undefined, message: { id: 'private-msg', model: options.model ?? 'claude-fable-5-2',
+      stop_reason: final ? 'end_turn' : null, usage: { input_tokens: input, output_tokens: output },
+    } }) + '\n'
+}
+
+test('provisional Claude usage survives file cleanup but a later final block replaces it once, even across months', async () => {
+  const { archive, path, scan, cleanup } = layout()
+  try {
+    writeFileSync(path, claudeBlock(1, { final: false, input: 10000, at: old, uuid: 'private-interim' }))
+    expect(total(await scan())).toMatchObject({ requests: 1, total: 10001 })
+    const open = tokenStatsOpenClaudePath(archive)
+    expect(readFileSync(open, 'utf8')).not.toMatch(/private|secret|jsonl/)
+    if (process.platform !== 'win32') expect(statSync(open).mode & 0o777).toBe(0o600)
+    expect((await scan()).archive?.reused).toBe(1)
+    rmSync(path)
+    expect(total(await scan()).total).toBe(10001)
+    const saved = readFileSync(open)
+    writeFileSync(path, claudeBlock(2000))
+    const finished = await scan()
+    expect(total(finished)).toMatchObject({ requests: 1, total: 2025, tokens: { output: 2000 } })
+    expect(finished.earlier).toEqual([])
+    expect(JSON.parse(readFileSync(open, 'utf8')).items).toEqual([])
+    // 崩溃发生在月汇总写成、未完成记录清除之前。
+    writeFileSync(open, saved)
+    rmSync(path)
+    expect(total(await scan())).toEqual(total(finished))
+    expect(total(await scan())).toEqual(total(finished))
+  } finally { cleanup() }
+})
+
+test('Claude settlement is independent of which file is seen first and a future block stays eligible', async () => {
+  for (const reverse of [false, true]) {
+    const { archive, roots, path, scan, cleanup } = layout()
+    try {
+      const copy = join(roots.claude[0], 'copy.jsonl')
+      const start = claudeBlock(1, { final: false, uuid: 'pre' })
+      const end = claudeBlock(2000, { at: asOf })
+      writeFileSync(path, reverse ? start : end)
+      writeFileSync(copy, reverse ? end : start)
+      for (const dir of [undefined, archive]) {
+        const result = await scanHistory(roots, asOf, undefined, dir)
+        expect(total(result)).toMatchObject({ requests: 1, total: 2025 })
+      }
+      expect((await scan()).archive?.reused).toBe(2)
+    } finally { cleanup() }
+  }
+  const { path, scan, cleanup } = layout()
+  try {
+    writeFileSync(path, claudeBlock(1, { final: false }) + claudeBlock(2000, { at: asOf + 1 }))
+    expect(total(await scan()).total).toBe(26)
+    const later = await scan(asOf + 1)
+    expect(later.archive?.reused).toBe(0)
+    expect(total(later).total).toBe(2025)
+  } finally { cleanup() }
+})
+
+test('a copied Claude frame that lost its request id is not rebilled, independent requests keep their usage', async () => {
+  for (const missingFirst of [false, true]) {
+    const { path, archive, roots, scan, cleanup } = layout()
+    try {
+      const a = claudeBlock(50), b = claudeBlock(50, { request: null })
+      writeFileSync(path, missingFirst ? b : a)
+      expect(total(await scan()).total).toBe(75)
+      writeFileSync(join(roots.claude[0], 'copy.jsonl'), missingFirst ? a : b)
+      const next = await scan()
+      expect(next.archive?.reused).toBe(1)
+      expect(total(next)).toMatchObject({ requests: 1, total: 75 })
+      appendFileSync(path, claudeBlock(75, { request: 'another', uuid: 'independent' }))
+      expect(total(await scan())).toMatchObject({ requests: 2, total: 175 })
+      rmSync(join(archive, 'index.json'))
+      expect(total(await scan())).toMatchObject({ requests: 2, total: 175 })
+      const raw = readdirSync(archive).map(k => readFileSync(join(archive, k), 'utf8')).join('')
+      expect(raw).not.toMatch(/secret|private|independent|another|jsonl/)
+    } finally { cleanup() }
+  }
+})
+
+test('a missing or damaged provisional file is rebuilt from the source, keeping unreadable originals private', async () => {
+  const { path, archive, scan, cleanup } = layout()
+  takeUnreadableStateNotices()
+  try {
+    writeFileSync(path, claudeBlock(15, { final: false, model: 'unlisted-secret-model' }))
+    await scan()
+    const open = tokenStatsOpenClaudePath(archive)
+    expect(readFileSync(open, 'utf8')).not.toContain('secret')
+    rmSync(open)
+    expect(total(await scan()).total).toBe(40)
+    const bad = '{"version":1,"items":[{"row":"private"}]}'
+    writeFileSync(open, bad)
+    const recovered = await scan()
+    expect(recovered.archive?.unreadable).toBe(true)
+    expect(total(recovered).total).toBe(40)
+    const saved = readdirSync(archive).find(n => n.startsWith('claude-open.json.unreadable-'))
+    expect(readFileSync(join(archive, saved!), 'utf8')).toBe(bad)
+    const notices = takeUnreadableStateNotices().join('')
+    expect(notices).toContain('Claude 未完成请求用量')
+    expect(notices).not.toContain('private')
+  } finally { cleanup(); takeUnreadableStateNotices() }
+})
+
+test('upgrade preserves settled monthly rates and rebuilds the frame index before accepting a copy without a request id', async () => {
+  const { path, archive, scan, cleanup } = layout()
+  try {
+    writeFileSync(path, claudeBlock(50))
+    await scan()
+    const month = join(archive, '2026-12.json')
+    const old = JSON.parse(readFileSync(month, 'utf8'))
+    old.rows[0].price.output = 19
+    writeFileSync(month, JSON.stringify(old))
+    const indexPath = join(archive, 'index.json')
+    const { files, months } = JSON.parse(readFileSync(indexPath, 'utf8'))
+    writeFileSync(indexPath, JSON.stringify({ version: 1, files, months }))
+
+    // 不依赖操作系统枚举顺序，第一份是索引里没有的副本。
+    const collector = new TokenCollector(asOf, new TokenArchive(archive))
+    for (const text of [claudeBlock(50, { request: null }), claudeBlock(50)]) {
+      const parser = new SessionRecords('claude', collector)
+      parser.line(Buffer.from(text))
+      parser.finish()
+    }
+    const result = collector.finish()
+    expect(result.rows[0].price?.output).toBe(19)
+    expect(total(result)).toMatchObject({ total: 75, requests: 1 })
+    expect(JSON.parse(readFileSync(month, 'utf8'))).toEqual(old)
+    expect(JSON.parse(readFileSync(indexPath, 'utf8')).version).toBe(2)
+    expect(readdirSync(archive).some(n => n.includes('unreadable'))).toBe(false)
+  } finally { cleanup() }
+})
 
 test('unchanged files are skipped, old snapshots survive deletion, and a late day is backfilled once', async () => {
   const { path, archive, scan, cleanup } = layout()

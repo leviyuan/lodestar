@@ -109,19 +109,20 @@ select option{background:var(--panel)}
 .targets{left:var(--axis);right:var(--gutter)}
 .day{appearance:none;display:grid;grid-template-rows:minmax(0,2.2fr) var(--middle) minmax(0,1fr);grid-template-columns:100%;flex:1 1 0;min-width:0;padding:0;margin:0;border:0;background:transparent;position:relative;cursor:crosshair;font:inherit;color:inherit;outline-offset:2px;touch-action:pan-y;-webkit-tap-highlight-color:transparent}
 .day:focus-visible{outline:1.5px solid var(--mint)}
-.day:is(:hover,:focus) .track,.day:is(:hover,:focus):before{background:#d2e5ff10}
+.targets:not(.focus-only) .day:hover,
+.targets:is(.focus-only,:not(:has(.day:hover))) .day:focus{--inspect:block;--highlight:#d2e5ff10}
+.day .track,.day:before{background:var(--highlight,transparent)}
 .day:before{content:"";grid-row:1;border-radius:5px}
 .track{position:relative;width:100%;grid-row:3}
-.marker{position:absolute;left:50%;transform:translate(-50%,50%);background:currentColor;border-radius:50%;width:8px;height:8px;box-shadow:0 0 0 2px var(--panel);opacity:0}
-.day:is(:hover,:focus) .marker{opacity:1}
+.marker{position:absolute;left:50%;transform:translate(-50%,50%);background:currentColor;border-radius:50%;width:8px;height:8px;box-shadow:0 0 0 2px var(--panel)}
 .tick{position:absolute;left:50%;transform:translateX(-50%);top:calc(100% + 11px);font-size:11px;color:var(--muted);white-space:nowrap}
-.tooltip{display:none;white-space:normal;position:absolute;pointer-events:none;top:6px;left:50%;transform:translateX(-50%);width:254px;z-index:3;color:var(--text);border-radius:12px;border:1px solid #454e60;background:#20252ffb;box-shadow:0 10px 24px #04071159;padding:12px 15px;font-size:12px;text-align:left}
+.tooltip{white-space:normal;position:absolute;pointer-events:none;top:6px;left:50%;transform:translateX(-50%);width:254px;z-index:3;color:var(--text);border-radius:12px;border:1px solid #454e60;background:#20252ffb;box-shadow:0 10px 24px #04071159;padding:12px 15px;font-size:12px;text-align:left}
 .left .tooltip{left:-9px;transform:none}.right .tooltip{left:auto;right:-9px;transform:none}
-.day:is(:hover,:focus) .tooltip{display:block;text-align:left}
-.axes:has(.day:is(:hover,:focus)) .peak{visibility:hidden}
-.targets:has(.day:hover) .day:focus:not(:hover) :is(.tooltip,.marker){display:none}
-.tooltip strong{display:block;margin-bottom:7px}
+.tooltip,.marker{display:var(--inspect,none)}
+.axes:has(.day:focus,.targets:not(.focus-only) .day:hover) .peak{visibility:hidden}
+.tooltip strong{display:flex;justify-content:space-between;margin-bottom:7px}
 .tooltip>span{display:flex;align-items:center;line-height:1.7;color:var(--secondary)}
+.tooltip small{flex:none;width:4.6em;text-align:right;font-size:.94em;color:var(--secondary)}
 .tip-key{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-right:8px}.tooltip b{margin-left:auto;white-space:nowrap;color:var(--text);font-weight:560}
 .tip-total{border-top:1px solid #ffffff25;margin-top:7px;padding-top:6px}
 .section-head{justify-content:space-between;gap:10px}
@@ -152,6 +153,19 @@ summary::-webkit-details-marker{display:none}
 summary:after{content:"";margin:-4px 4px 0 auto;width:7px;height:7px;border:solid var(--muted);border-width:0 1.6px 1.6px 0;transform:rotate(45deg)}
 details[open] summary:after{transform:rotate(225deg);margin-top:4px}
 .ledger{padding:0;overflow:hidden;margin-bottom:var(--gap)}
+.cache-note{padding:0 var(--pad) 14px;color:var(--secondary);font-size:12px}
+.cache-list{display:flex;flex-wrap:wrap;gap:1px;background:var(--line);border-top:1px solid var(--line)}
+.cache-model{flex:1 1 320px;padding:16px var(--pad);min-width:0;background:var(--panel)}
+.cache-head{display:flex;align-items:baseline;gap:10px;font-size:15px}
+.cache-head strong{overflow-wrap:anywhere}
+.cache-head b{margin-left:auto;color:var(--text);white-space:nowrap}
+.cache-bar{display:flex;height:5px;overflow:hidden;margin:12px 0 0;border-radius:4px;background:var(--amber)}
+.cache-bar i{background:var(--mint)}
+.cache-parts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin-top:12px}
+.cache-parts>div{display:grid;align-content:start;gap:2px;overflow-wrap:anywhere}
+.cache-parts>div:last-child{text-align:right}
+.cache-parts b{font-size:13px;color:var(--secondary)}
+.cache-parts .dot{width:7px;height:7px;margin-right:5px}
 .scroll{max-height:calc(100svh - 180px);overflow:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
 table{border-collapse:separate;border-spacing:0;width:100%;font-size:13px;text-align:right;white-space:nowrap}
 th{text-align:inherit;font-weight:500}
@@ -197,11 +211,11 @@ th small{margin-left:5px}
   .headline{gap:10px}.headline strong{font-size:27px}
   .headline span{font-size:11px}.headline b{font-size:12px}
   .peak,.guide,.tick{font-size:10px}
-  .tooltip{width:196px;padding:10px;font-size:11px}
+  .tooltip{width:228px;padding:10px;font-size:11px}
   .tooltip .full{display:none}.tooltip .short{display:inline}
   .toggle{display:grid;grid-template-columns:auto 1fr;column-gap:6px;row-gap:4px;font-size:12px}
   .toggle b{margin-left:0;grid-column:1/-1;font-size:15px}.check{width:14px;height:14px}
-  .slice{grid-template-columns:minmax(0,1fr) auto;gap:5px}.slice small{display:none}
+  .slice{grid-template-columns:minmax(0,1fr) auto 44px;gap:5px}.slice small{font-size:11px}
 }
 @media(max-width:815px){
   :root{--middle:65px}
@@ -209,6 +223,7 @@ th small{margin-left:5px}
   .stage{min-height:813px;padding-top:16px}
   header{display:grid;grid-template-columns:1fr auto;row-gap:11px}
   .range{grid-row:2;grid-column:1/-1}
+  .periods:has(button:nth-child(5)) button{padding-inline:5px}
   .toolbar{margin:4px 0 13px}
   .full{display:none}.short{display:inline}
   .charts{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) clamp(175px,22svh,216px)}
@@ -218,7 +233,6 @@ th small{margin-left:5px}
   .ring-label b{font-size:21px}.ring-label span{font-size:11px}
   .slices{align-self:stretch}
   .slice{font-size:13px;grid-template-columns:minmax(0,1fr) auto 55px;min-height:33px}
-  .slice small{display:block}
   .trend{padding-bottom:36px;gap:13px}.axes{margin-top:26px}
   .toggle{display:flex;padding:9px 12px;gap:7px}
   .toggle b{margin-left:auto;font-size:13px}
@@ -230,8 +244,7 @@ th small{margin-left:5px}
 @media(max-width:550px){
   :root{--gap:10px;--pad:14px;--axis:40px;--gutter:9px;--middle:clamp(54px,7svh,74px)}
   main{padding:0 12px}
-  .stage{min-height:718px;padding-top:15px}
-  .stage:has(#models:not(:empty)){min-height:766px}
+  .stage{height:auto;min-height:100vh;min-height:100svh;padding-top:15px}
   header{grid-template-columns:1fr auto;column-gap:4px;row-gap:14px}
   .identity{gap:6px}
   .identity h1{font-size:14px;padding-left:10px;margin-left:4px}
@@ -252,7 +265,7 @@ th small{margin-left:5px}
   #models:has(.model-picker.many) .model-chips button:nth-child(3){display:none}
   .model-picker{padding:8px 9px;font-size:11px}
   #models .model-chips button{max-width:154px}
-  .charts{grid-template-rows:minmax(0,1fr) clamp(177px,22svh,197px)}
+  .charts{--ring-height:clamp(177px,22svh,197px);min-height:calc(316px + var(--gap) + var(--ring-height));grid-template-rows:minmax(0,1fr) var(--ring-height)}
   .trend{padding:13px var(--pad) 33px;gap:14px}
   .categories{gap:7px}
   .toggle{display:grid;padding:8px 9px;gap:4px 5px;font-size:11px;border-radius:9px}
@@ -264,27 +277,32 @@ th small{margin-left:5px}
   .axes{margin-top:25px}
   .bar{width:69%}.bar i:last-of-type{border-radius:2px 2px 0 0}
   .tick{top:calc(100% + 8px)}.guide span{right:calc(100% + 6px)}
-  .tooltip{width:192px;top:-8px;padding:9px 11px}
+  .tooltip{width:min(59vw,228px);top:auto;bottom:calc(100% + 8px);padding:9px 11px}
   .distribution{grid-template-columns:100px minmax(0,1fr);gap:6px 15px;padding-block:12px}
   .ring{width:100%;height:auto;max-height:none}.ring-label{width:65%}
   .ring-label b{font-size:18px;letter-spacing:-.65px}
   .ring-label span{font-size:10px;white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.15;overflow-wrap:anywhere}
-  .slice{font-size:12px;grid-template-columns:minmax(0,1fr) auto;padding:6px;min-height:31px}
-  .slice small{display:none}
+  .slice{font-size:12px;grid-template-columns:minmax(0,1fr) auto 41px;padding:6px;min-height:31px}
   .section-head h2{font-size:15px}.section-head small{font-size:11px}
   .dot{width:7px;height:7px;margin-right:5px}
   .stage-foot{gap:8px;min-height:44px;padding:9px 1px}
-  #facts{gap:4px 10px;font-size:10px}
-  #facts span{white-space:nowrap}
+  #facts{min-width:0;gap:4px 10px;font-size:10px}
+  #facts span:not(.warning){white-space:nowrap}
   #facts b{margin-left:2px}
   .stage-foot a,.details-head a{font-size:11px}
+  .cache-parts small{font-size:11px}
+  .cache-parts b{font-size:12px}
   summary{font-size:13px;padding:14px var(--pad)}
   header:has(.periods button:nth-child(4)) .periods{justify-self:stretch;justify-content:space-between}
   header:has(.periods button:nth-child(4)) .periods button{flex:auto}
+  header:has(.periods button:nth-child(5)) .periods button{padding-inline:3px;font-size:11px}
   header:has(.periods button:nth-child(4)) + .toolbar{flex-wrap:wrap}
   header:has(.periods button:nth-child(4)) + .toolbar .metric{position:static;width:100%;padding:0 0 5px}
   header:has(.periods button:nth-child(4)) + .toolbar .metric button{flex:1;text-align:center}
-  .stage:has(.periods button:nth-child(4)){min-height:813px}
+}
+@media(min-width:381px) and (max-width:550px){
+  #models:has(.model-picker.many) .model-chips.compact button{padding-inline:4px}
+  #models:has(.model-picker.many) .model-chips.compact button:nth-child(3){display:flex}
 }
 @media(max-width:380px){
   :root{--pad:12px;--axis:36px}
@@ -300,9 +318,10 @@ th small{margin-left:5px}
   .guide,.tick{font-size:9px}
   .distribution{grid-template-columns:86px minmax(0,1fr);gap:6px 12px}
   .ring-label b{font-size:14px}.ring-label span{font-size:9px}
-  .slice{font-size:11px}
+  .slice{font-size:11px;grid-template-columns:minmax(0,1fr) auto 36px;gap:4px}
+  .slice small{font-size:10px}
   .toggle{padding:7px}.toggle b{font-size:12px}
-  .tooltip{width:168px;font-size:10px;padding:7px 9px}
+  .tooltip{font-size:10px;padding:7px 9px}
   #facts span:nth-child(2):not(.warning){display:none}
 }
 @media print{

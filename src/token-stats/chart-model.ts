@@ -1,4 +1,5 @@
 import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
+import { claudeModelDisplayName } from '../claude-model-name'
 import type { Price } from './pricing'
 
 export const providers = { codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek Harness', agy: 'Antigravity' }
@@ -61,7 +62,7 @@ export function totals(rows: ChartRow[], visible: readonly Kind[] = kinds) {
   }
   const hitRate = visible.includes('input') && visible.includes('cache') && tokens.input + tokens.cache
     ? hits / (tokens.input + tokens.cache) : null
-  return { tokens, total, usd: priced || !total ? usd : null, unpriced: total - priced, reasoning, requests, hitRate }
+  return { tokens, total, usd: priced || !total ? usd : null, unpriced: total - priced, reasoning, requests, hits, hitRate }
 }
 export type Totals = ReturnType<typeof totals>
 
@@ -90,15 +91,49 @@ function groupBy(rows: ChartRow[], key: (row: ChartRow) => string) {
   return groups
 }
 
+/** 同模型可能跨多个价格档。先按每行的读单价拆分，写入保留短写和长写各自的折算结果。 */
+export function cacheBreakdown(rows: ChartRow[]) {
+  const groups = groupBy(rows, r => JSON.stringify([r.provider, r.model]))
+  return [...groups.values()].map(items => {
+    let read = 0, write = 0
+    const summary = totals(items)
+    for (const r of items) {
+      if (!r.price || !r.costs) continue
+      const hitCost = r.hits * r.price.read / 1e6
+      read += hitCost
+      write += r.costs.cache - hitCost
+    }
+    const missing = items.some(r => r.tokens.cache > 0 && (!r.price || !r.costs))
+    return {
+      provider: items[0].provider, model: items[0].model, requests: summary.requests,
+      hits: summary.hits, writes: summary.tokens.cache - summary.hits, hitRate: summary.hitRate,
+      readUsd: missing ? null : read, writeUsd: missing ? null : write,
+      usd: missing ? null : read + write,
+    }
+  }).filter(item => item.hits + item.writes > 0)
+    .sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1))
+}
+
 const tokenSegments: Segment[] = kinds.map(key => ({ key, label: names[key], short: names[key], color: key }))
 
-/** 按未筛选的 Token 数排一次。切换金额或隐藏缓存时，模型在各图中的颜色不变。 */
-function modelSegments(rows: ChartRow[]): Segment[] {
-  const ordered = [...groupBy(rows, r => r.model)].map(([key, values]) => ({ key, total: totals(values).total }))
+/** 仅缩短模型段，保留 OpenRouter 等目录中的厂商名和筛选使用的原始 ID。 */
+export function modelLabel(model: string): string {
+  const start = model.lastIndexOf('/') + 1
+  const id = model.slice(start)
+  if (!/^claude-./i.test(id)) return model
+  return model.slice(0, start) + claudeModelDisplayName(id).replace(/^claude-/i, '')
+}
+
+/** 选项按当前时段的 Token 数排序，颜色按该后端全部历史固定，换时段也能追踪同一模型。 */
+function modelSegments(rows: ChartRow[], history: ChartRow[]): Segment[] {
+  const rank = (items: ChartRow[]) => [...groupBy(items, r => r.model)]
+    .map(([key, values]) => ({ key, total: totals(values).total }))
     .sort((a, b) => b.total - a.total || a.key.localeCompare(b.key))
-  return ordered.map(({ key }, index) => ({
-    key, label: key, short: key.split('/').at(-1)!, color: 'model-' + index,
-  }))
+  const colors = new Map(rank(history).map(({ key }, index) => [key, 'model-' + index]))
+  return rank(rows).map(({ key }) => {
+    const label = modelLabel(key)
+    return { key, label, short: label.split('/').at(-1)!, color: colors.get(key)! }
+  })
 }
 
 export function periodRows(data: ChartData, days: string[], scope: Scope): ChartRow[] {
@@ -160,7 +195,7 @@ export function chartView(data: ChartData, filters: Filters) {
   const period = data.periods.find(p => p.id === filters.period)!
   const { days } = period
   const backend = periodRows(data, days, scope)
-  const models = scope === 'all' ? [] : modelSegments(backend)
+  const models = scope === 'all' ? [] : modelSegments(backend, data.rows.filter(r => r.provider === scope))
   const rows = model ? backend.filter(row => row.model === model) : backend
   const level = scope === 'all' ? 'scope' : model ? 'kind' : 'model'
   const segments: Segment[] = level === 'scope' ? AGENT_PROVIDERS.map(key => ({

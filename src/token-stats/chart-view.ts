@@ -1,6 +1,6 @@
 import { AGENT_PROVIDERS } from '../agent-process'
 import { PRICE_LINKS } from './pricing'
-import { names, providers, shortNames, totals,
+import { cacheBreakdown, modelLabel, names, providers, shortNames, totals,
   type Bucket, type ChartData, type ChartRow, type ChartView, type Metric, type Slice, type Totals } from './chart-model'
 
 const numbers = new Intl.NumberFormat('en-US')
@@ -117,14 +117,15 @@ function tip(day: Bucket, metric: Metric): string {
   const parts = day.parts.filter(p => p.total).sort((a, b) => (b[metric] ?? 0) - (a[metric] ?? 0))
   const item = (label: string, short: string, key: string, n: number | null) =>
     `<span>${dot(key)}<span class="tip-key"><span class="full">${esc(label)}</span><span class="short">${esc(short)}</span></span>
-      <b>${metric === 'total' ? count(n ?? 0) : amount(n)}</b></span>`
+      <b>${metric === 'total' ? count(n ?? 0) : amount(n)}</b>
+      <small>${n == null ? '—' : pct(n, day.sum[metric] ?? 0)}</small></span>`
   const top = parts.length > 4 ? 3 : parts.length
   const rows = parts.slice(0, top).map(p => item(p.label, p.short, p.color, p[metric]))
   if (parts.length > top) {
     const rest = parts.slice(top).flatMap(p => p[metric] == null ? [] : [p[metric]!])
     rows.push(item('其他模型', '其他', 'muted', rest.length ? rest.reduce((a, n) => a + n, 0) : null))
   }
-  return `<span class="tooltip" aria-hidden="true"><strong>${esc(day.caption)}</strong>${rows.join('')}
+  return `<span class="tooltip" aria-hidden="true"><strong>${esc(day.caption)}${rows.length ? '<small>占比</small>' : ''}</strong>${rows.join('')}
     <span class="tip-total">${count(day.sum.total)}<span class="full">&nbsp;Tokens</span><b>${money(day.sum)}</b></span></span>`
 }
 
@@ -152,7 +153,7 @@ export function timeline(view: ChartView, frame: Geometry): string {
   }).join('')
   const targets = buckets.map((day, i) => {
     const last = buckets.length - 1
-    const step = Math.ceil(buckets.length / 6)
+    const step = buckets.length <= 7 ? 1 : Math.ceil(buckets.length / 6)
     const tick = i === last || (i % step === 0 && last - i >= step * .8)
     const pos = (i + .5) / buckets.length
     const side = pos < .36 ? 'left' : pos > .64 ? 'right' : 'middle'
@@ -237,7 +238,7 @@ export function modelChoices(view: ChartView): string {
   if (view.level === 'scope' || !models.length) return ''
   const top = models.slice(0, 3)
   const selected = models.find(m => m.key === model)
-  // 窄屏在模型过多时只放两个快捷选项，当前项一定可见。
+  // 窄屏可能只放得下两个快捷选项，当前项一定可见。
   if (models.length > 3 && selected && !top.slice(0, 2).includes(selected)) {
     top.splice(1, 2, selected, top[1])
   }
@@ -245,7 +246,7 @@ export function modelChoices(view: ChartView): string {
   const options = models.map(m =>
     `<option value="${esc(m.key)}"${m.key === model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')
   return `${button('model', '', '全部模型', model === null)}
-    <div class="model-chips">${chips}</div>
+    <div class="model-chips${top.every(m => m.label.length <= 9) ? ' compact' : ''}">${chips}</div>
     <label class="model-picker${models.length > top.length ? ' many' : ''}">
       <span class="menu-count">更多<span class="full">模型</span></span>
       <select name="model" aria-label="选择模型">
@@ -273,13 +274,40 @@ function modelTable(view: ChartView): string {
       const rate = k === 'cache' ? `${p.read} / ${p.write}${p.write === p.longWrite ? '' : ' / ' + p.longWrite}` : p[k]
       return `<td>${rate}</td>`
     }).join('')
-    return `<tr><th scope="row">${esc(model)}${p?.tier ? ` <small>${esc(p.tier)}</small>` : ''}</th>
+    return `<tr><th scope="row">${esc(modelLabel(model))}${p?.tier ? ` <small>${esc(p.tier)}</small>` : ''}</th>
     <td>${providers[provider]}</td><td>${count(sum.total)}</td><td class="amount">${money(sum)}</td>
     ${prices}<td>${priceLink(row)} ${lastDate}</td></tr>`
   }).join('')
   const headers = visible.map(k => `<th>${k === 'cache' ? '缓存 · 读 / 短写 / 长写' : names[k]}</th>`).join('')
   return `<div class="scroll"><table><thead><tr><th>模型</th><th>后端</th><th>总 Token</th><th>API 折算</th>
     ${headers}<th>来源与核价日</th></tr></thead><tbody>${body}</tbody></table></div>`
+}
+
+function cacheDetails(view: ChartView): string {
+  if (!view.filters.visible.includes('cache')) return ''
+  const items = cacheBreakdown(view.rows)
+  if (!items.length) return ''
+  const cards = items.map(item => {
+    const { model, provider, requests, hits, writes, readUsd, writeUsd, usd, hitRate } = item
+    const avg = usd == null || !requests ? null : usd / requests
+    const average = avg != null && avg >= .01 && avg < 1 ? '$' + small.format(avg) : amount(avg)
+    const rate = hitRate != null && view.filters.visible.includes('input') ? '命中 ' + pct(hitRate, 1) : ''
+    const bar = usd && readUsd != null
+      ? `<div class="cache-bar"><i style="width:${round(100 * readUsd / usd)}%"></i></div>` : ''
+    return `<div class="cache-model">
+      <div class="cache-head"><strong>${esc(modelLabel(model))}</strong><b>${amount(usd)}</b></div>
+      <small>${providers[provider]} · ${count(requests)} 次调用</small>
+      ${bar}
+      <div class="cache-parts">
+        <div><small>${dot('mint')}读取</small><b>${amount(readUsd)}</b><small title="${count(hits)} Tokens">${compact(hits)}</small></div>
+        <div><small>${dot('amber')}写入</small><b>${amount(writeUsd)}</b><small title="${count(writes)} Tokens">${compact(writes)}</small></div>
+        <div><small>每次平均</small><b>${average}</b><small>${rate}</small></div>
+      </div></div>`
+  }).join('')
+  return `<details class="ledger" id="cache-detail">
+    <summary>${icon('bars')}缓存明细 <small>读写折算 · USD</small></summary>
+    <div class="cache-note">同一段内容每次复用都计入读取量。写入按缓存时长分别计价，金额已包含在「缓存」中。</div>
+    <div class="cache-list">${cards}</div></details>`
 }
 
 export function details(view: ChartView): string {
@@ -293,13 +321,14 @@ export function details(view: ChartView): string {
     ${show(showOutput, `<td>${s.reasoning == null ? (s.requests ? 'MISS' : '—') : count(s.reasoning)}</td>`)}
     ${show(showHits, `<td>${s.hitRate == null ? '—' : pct(s.hitRate, 1)}</td>`)}
     </tr>`).join('')
-  const caption = [scope === 'all' ? '全部后端' : providers[scope], model, visible.map(k => names[k]).join(' / ')].filter(Boolean)
+  const caption = [scope === 'all' ? '全部后端' : providers[scope], model && modelLabel(model), visible.map(k => names[k]).join(' / ')].filter(Boolean)
   return `<div class="details-head"><div><h2>${icon('list')}每${view.detail}明细</h2>
     <small>${caption.map(s => esc(s!)).join('　·　')}</small></div><a href="#overview" aria-label="回到图表">↑ 图表</a></div>
     <div class="ledger"><div class="scroll"><table><thead><tr><th>日期</th><th>总 Token</th><th>API 折算</th>
     ${visible.map(k => `<th>${names[k]}</th>`).join('')}${show(showOutput,'<th>已记录推理</th>')}${show(showHits,'<th>缓存命中率</th>')}
     </tr></thead><tbody>${rows}</tbody></table></div></div>
-    ${view.rows.length ? `<details class="ledger prices"><summary>${icon('price')}模型与单价 <small>USD / 百万 Token</small></summary>
+    ${cacheDetails(view)}
+    ${view.rows.length ? `<details class="ledger prices" id="prices"><summary>${icon('price')}模型与单价 <small>USD / 百万 Token</small></summary>
       ${modelTable(view)}</details>` : ''}`
 }
 
@@ -317,7 +346,7 @@ export function facts(data: ChartData, view: ChartView): string {
   const extra = items.map(s => `<span class="warning">${esc(s)}</span>`).join('')
   const hit = sum.hitRate != null ? `<span>缓存命中率 <b>${pct(sum.hitRate, 1)}</b></span>` : ''
   const reasoning = sum.reasoning != null ? `<span>已记录推理 <b>${count(sum.reasoning)}</b></span>` : ''
-  return `${extra}${hit}${reasoning}<span>请求 <b>${count(sum.requests)}</b></span>`
+  return `${extra}${hit}${reasoning}<span>调用 <b>${count(sum.requests)}</b></span>`
 }
 
 export function renderPage(data: ChartData, view: ChartView, timestamp: string): string {
