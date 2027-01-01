@@ -432,7 +432,7 @@ async function buildPanel(requesterOpenId: string, deps: P2pPanelDeps, deadline:
   })
   const card = render(sessions, tpm, !!pending, false)
   if (!pending) return { kind: 'card', card }
-  // 延迟补写只更新 TPM，不再次采集主机、额度和后台进程。原卡出现过的会话也要重新核对，
+  // 延迟补写只更新 tps，不再次采集主机、额度和后台进程。原卡出现过的会话也要重新核对，
   // 已停止、换群、改名和已不可见的行均不能带回；新项目由下一次显式刷新加入。
   return { kind: 'card', card, pending, repaint: async (result, nextDeadline) => {
     const current = new Set(deps.runningSessions())
@@ -501,7 +501,7 @@ async function composeP2pPanel(deps: P2pPanelDeps,
   return panel
 }
 
-/** 成员查询或主机采样不能让已就绪的 TPM 再等 20 秒。同一次完整构建继续使用原期限，
+/** 成员查询或主机采样不能让已就绪的 tps 再等 20 秒。同一次完整构建继续使用原期限，
  * 不发起第二轮读取。后续只更新这条消息，刷新时同样适用。 */
 async function firstPanel(chatId: string, reader: string, deps: P2pPanelDeps, refresh = false): Promise<ComposedPanel> {
   let reading: TpmRead | undefined
@@ -567,7 +567,7 @@ function followTpm(chatId: string, messageId: string, deps: P2pPanelDeps, first:
         return true
       } catch (error) { logError('p2p-panel: deferred TPM update failed', error) }
     }
-    if (active()) await deps.sendTextRaw(chatId, '⚠️ TPM 自动更新失败，请重新打开单聊面板')
+    if (active()) await deps.sendTextRaw(chatId, '⚠️ tps 自动更新失败，请重新打开单聊面板')
     return false
   }
   const update = async () => {
@@ -610,7 +610,7 @@ export async function replyP2pPanel(
 /** 点刷新那次回调的应答：读完的面板立即换卡并弹「刷新完成」，卡片与提示一起出现；失败原因弹错误提示。 */
 export function p2pRefreshResponse(reply: P2pRefreshReply): object {
   return 'card' in reply
-    ? { toast: reply.updating ? { type: 'info', content: 'TPM 正在更新' } : { type: 'success', content: P2P_REFRESH_DONE_TOAST },
+    ? { toast: reply.updating ? { type: 'info', content: 'tps 正在更新' } : { type: 'success', content: P2P_REFRESH_DONE_TOAST },
       ...actionCardResponse(reply.card) }
     : { toast: { type: 'error', content: reply.error } }
 }

@@ -4,18 +4,20 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rena
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { digest } from './archive'
 import { DeviceTpmWorker } from './device-worker'
 import { scanTpm, type HistoryRoots } from './history'
-import type { TpmInput } from './scan'
+import { runScan, type TpmInput } from './scan'
+import type { TpmScanResult } from './tpm'
 import { TpmMemory } from './tpm-memory'
 
 const now = Date.now() - 60_000
 const pad = JSON.stringify({ type: 'user', text: 'PRIVATE-CONTENT '.repeat(70_000) }) + '\n'
-const line = (id: string, at: number, n: number, interim = false) => JSON.stringify({
+const line = (id: string, at: number, output: number, interim = false) => JSON.stringify({
   type: 'assistant', timestamp: at, requestId: 'private-request-' + id, uuid: 'private-uuid-' + id,
   message: { id, model: 'private-model', stop_reason: interim ? null : 'end_turn',
-    usage: { input_tokens: n - 2, output_tokens: 2, cache_read_input_tokens: 7 } },
+    usage: { input_tokens: 2, output_tokens: output, cache_read_input_tokens: 7 } },
 }) + '\n'
 
 function fixture() {
@@ -31,6 +33,29 @@ function fixture() {
   const input = (asOf = now): TpmInput => ({ kind: 'tpm', asOf, roots, sessions: [scope], cacheDir: cache })
   return { main, child, cache, dir, scope, input, roots, close: () => rmSync(dir, { recursive: true, force: true }) }
 }
+
+test('only a pre-upgrade host gets per-minute values when loading a new worker from disk', async () => {
+  const f = fixture()
+  try {
+    writeFileSync(f.main, JSON.stringify({ type: 'api-request', timestamp: now - 2500, id: 'private-request-one' })
+      + '\n' + line('one', now, 100))
+    const legacy = await new Promise<TpmScanResult>((resolve, reject) => {
+      const worker = new Worker(new URL('./worker.ts', import.meta.url), { workerData: f.input() })
+      let report: TpmScanResult | undefined
+      worker.once('message', response => { report = response.report })
+      worker.once('error', reject)
+      worker.once('exit', code => code || !report ? reject(new Error('no report')) : resolve(report))
+    })
+    expect(legacy.total[0]).toBe(2400)
+    expect(legacy.sessions?.[0]?.rate).toBe(2400)
+    expect(legacy.models[0].rates[0]).toBe(2400)
+    expect(legacy.providers?.find(p => p.provider === 'claude')?.rates?.[0]).toBe(2400)
+    // The cache contains raw durations and counts, never rates scaled by the old caller.
+    const current = await runScan(f.input())
+    expect(current?.total[0]).toBe(40)
+    expect(current?.sessions?.[0]?.rate).toBe(40)
+  } finally { f.close() }
+})
 
 test('device worker recalculates each cutoff on one thread; appends, late children and file resets match full scans', async () => {
   const f = fixture()
@@ -48,11 +73,11 @@ test('device worker recalculates each cutoff on one thread; appends, late childr
     expect((await read(now)).total[0]).toBe(12.5)
     expect((await read(now + 2000)).total[0]).toBe(60)
     appendFileSync(f.child, line('extra', now + 3000, 20))
-    expect((await read(now + 4000)).total[0]).toBe(70)
+    expect((await read(now + 4000)).total[0]).toBe(140 / 3)
     appendFileSync(f.main, line('later', now + 5000, 80))
-    expect((await read(now + 6000)).total[0]).toBe(110)
+    expect((await read(now + 6000)).total[0]).toBe(220 / 4)
     expect((await read(now + 610_000)).total[0]).toBe(0)
-    expect((await read(now - 1)).total[0]).toBe(25)
+    expect((await read(now - 1)).total[0]).toBe(25 / 2)
     writeFileSync(f.main, pad + line('replacement', now, 42))
     await read(now + 5000)
     renameSync(f.main, f.main + '.moved')

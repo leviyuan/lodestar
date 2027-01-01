@@ -15,6 +15,30 @@ function example(asOf: number): TpmScanResult {
   }
 }
 
+test('no per-minute snapshot can supply per-second device or session rates after upgrading', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'panel-output-'))
+  try {
+    const groups = join(dir, 'groups.json')
+    const owner = { sessionName: 'project', chatId: 'chat' }
+    const file = tokenStatsPanelPath(dir)
+    const reader = () => new GroupTpmIndex(groups, async input => example(input.asOf)).panelReader()
+    await reader()([owner])
+    const previous = JSON.parse(readFileSync(file, 'utf8'))
+    for (const prefix of [[], ['output']]) {
+      const source = digest(JSON.stringify([...prefix, undefined, undefined, process.env.CODEX_HOME,
+        process.env.CLAUDE_CONFIG_DIR, process.env.DSH_HOME, process.env.HOME, process.env.USERPROFILE]))
+      writeFileSync(file, JSON.stringify({ ...previous, source }))
+      const panel = reader()
+      expect(panel.cached!([owner])).toBeNull()
+      await panel([owner])
+    }
+    const cached = new GroupTpmIndex(groups).panelReader().cached!([owner])
+    expect(cached?.device.total[0]).toBe(20)
+    expect(cached?.sessions.get(owner)?.rate).toBe(20)
+    expect(readdirSync(dir)).toHaveLength(1) // A valid legacy snapshot needs no unreadable backup.
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('an upgrade warms only an absent snapshot, and a request during warmup shares the worker', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'panel-warm-'))
   try {

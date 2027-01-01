@@ -194,7 +194,7 @@ function footerElement(chatId?: string): object {
 export function p2pTpmPreviewCard(chatId: string, device: TpmSnapshot | null, updating: boolean, failed = false): object {
   return {
     schema: '2.0',
-    config: { update_multi: true, summary: { content: 'Lodestar · 本机 TPM' } },
+    config: { update_multi: true, summary: { content: 'Lodestar · 本机 tps' } },
     header: { title: { tag: 'plain_text', content: '🌟 Lodestar' }, template: 'blue' },
     body: { padding: '8px', vertical_spacing: '8px', elements: [
       tpmElement('本机', device ?? (updating ? 'pending' : null), updating),

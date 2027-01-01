@@ -13,7 +13,7 @@ import type { Catalog } from './openrouter'
 import { SessionRecords } from './records'
 import { TokenCollector, type SourceStatus, type TokenEvent, type TokenReport, type TokenSink } from './report'
 import { SessionTpmBatch, type HistorySession } from './session-tpm'
-import { TPM_HISTORY_MS, TpmCounter, type TpmScanResult } from './tpm'
+import { TPM_HISTORY_MS, TpsCounter, type TpmScanResult } from './tpm'
 import type { TpmMemory } from './tpm-memory'
 import { decompressFrames } from './zstd'
 
@@ -226,7 +226,7 @@ export async function scanHistory(
 /** 单聊同时统计本机和各会话。每个文件只读一次，归属只影响会话计数，不缩小本机范围。 */
 export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalog, scope?: TpmScope,
   sessions?: TpmScope[], cacheDir?: string, probe?: TpmProbe, memory?: TpmMemory): Promise<TpmScanResult | null> {
-  const tpm = new TpmCounter(asOf)
+  const tpm = new TpsCounter(asOf)
   const batch = sessions?.length ? new SessionTpmBatch(sessions, asOf, prices) : undefined
   const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices, scope ? undefined : memory?.keys.fresh()),
     { scope, batch, cacheDir, probe, memory: scope ? undefined : memory })

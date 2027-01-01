@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { P2P_REFRESH_ACTION, P2P_STATS_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
-import { tpmElement } from './tpm'
+import { sessionTpmLabel, tpmContent, tpmElement } from './tpm'
 import { CARD_JSON_SAFE_BYTES, neutralizeMarkdownImagesInCard, serializedCardBytes } from './elements'
-import { TpmCounter } from '../token-stats/tpm'
+import { TpsCounter } from '../token-stats/tpm'
 import type { SysInfo } from '../sysinfo'
 import type { AccountUsage } from '../account-usage'
 
@@ -79,7 +79,29 @@ function expectFooter(card: any): void {
 }
 
 describe('1:1 read-only panel card', () => {
-  test('device TPM shows only the total and top three even when settlement and both detail panels are available', () => {
+  test('tps uses at most three digits and one decimal across sessions, panels and group text', () => {
+    const examples = [
+      [0, '0'], [0.01, '＜0.1'], [0.1, '0.1'], [5.04, '5'], [9.98, '10'],
+      [39.61, '39.6'], [99.94, '99.9'], [99.95, '100'], [100, '100'], [123.5, '124'],
+      [999.49, '999'], [999.5, '1K'], [12_550, '12.6K'], [112_500, '113K'],
+      [999_500, '1M'], [999_500_000, '1G'], [NaN, 'MISS'], [-1, 'MISS'],
+    ] as const
+    for (const [rate, label] of examples) {
+      expect(sessionTpmLabel({ rate, partial: false })).toBe('tps ' + label)
+    }
+    const sample = new TpsCounter(Date.now())
+    const snapshot = sample.snapshot()
+    snapshot.total = [39.61, 45.098, 50.389, 0]
+    snapshot.models.push({ model: 'model', rates: [9.86, 100.49, 150.65, 0] })
+    snapshot.providers = [{ provider: 'codex', rates: [0.02, 99.98, 999.51, 0], partial: false }]
+    const text = tpmContent(snapshot)
+    expect(text).toContain('**总计**　39.6 / 45.1 / 50.4')
+    expect(text).toContain('`model` 9.9 / 100 / 151')
+    expect(text).toContain('**Codex**　＜0.1 / 100 / 1K')
+    expect(snapshot.total).toEqual([39.61, 45.098, 50.389, 0])
+  })
+
+  test('device tps shows only the total and top three even when settlement and both detail panels are available', () => {
     const opts: P2pConsoleOpts = {
       peers: [], accountUsages, sysinfo,
       tpm: {
@@ -100,7 +122,7 @@ describe('1:1 read-only panel card', () => {
     const host = section(card, 'console_host')
     expect(ids(card).slice(-3)).toEqual(['console_tpm', 'console_host', undefined])
     expect(tpm.expanded).toBe(true)
-    expect(tpm.header.title.content).toBe('📈 本机 TPM 10m/1h/1d · 09:05')
+    expect(tpm.header.title.content).toBe('📈 本机 tps 10m/1h/1d · 09:05')
     expect(tpm.header.background_color).toBe(host.header.background_color)
     expect(tpm.border).toEqual(host.border)
     expect(tpm.elements[0].text_size).toBe('notation')
@@ -124,9 +146,9 @@ describe('1:1 read-only panel card', () => {
     expect(group.elements[2].header.title.content).toBe('按后端查看')
   })
 
-  test('the TPM ranking uses active-minute averages for 10m, then 1h and 1d, excluding older models', () => {
+  test('the tps ranking uses per-second output rates for 10m, then 1h and 1d, excluding older models', () => {
     const now = Date.now()
-    const counter = new TpmCounter(now)
+    const counter = new TpsCounter(now)
     const content = () => section(p2pConsoleCard({ peers: [], tpm: counter.snapshot() }), 'console_tpm').elements[0].content
     counter.add(now - 86_400_000, 'old', 8_000_000)
     expect(content()).toBe('**总计**　0 / 0 / 0')
@@ -144,7 +166,7 @@ describe('1:1 read-only panel card', () => {
     ])
   })
 
-  test('only group TPM offers backend details, while the device still warns about missing records', () => {
+  test('only group tps offers backend details, while the device still warns about missing records', () => {
     const opts: P2pConsoleOpts = {
       peers: [], tpm: {
         asOf: Date.now(), total: [1200, 600, 600, 750], partial: true,
@@ -171,14 +193,14 @@ describe('1:1 read-only panel card', () => {
         '**Claude Code**　1.2K / 600 / 600（部分）',
         "**DeepSeek Harness**　<font color='red'>MISS</font>",
         '**Antigravity**　0 / 0 / 0',
-        "<font color='grey'>TPM 计输入和输出。写入归输入，缓存只计命中。</font>",
+        "<font color='grey'>tps = 输出 Token（含推理）÷ 活跃秒数</font>",
       ].join('\n') }],
     })
     expect(JSON.stringify(tpm)).not.toContain('750')
     expectFooter(card)
   })
 
-  test('the TPM list keeps model names literal and a partial-data warning without expanding for other models', () => {
+  test('the tps list keeps model names literal and a partial-data warning without expanding for other models', () => {
     const card = p2pConsoleCard({
       peers, accountUsages, sysinfo, chatId: 'oc_test',
       tpm: {

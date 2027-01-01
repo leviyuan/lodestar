@@ -5,7 +5,7 @@ import { digest } from '../../src/token-stats/archive'
 import { PanelTpmCache } from '../../src/token-stats/panel-cache'
 import type { DeviceTpmWorker } from '../../src/token-stats/device-worker'
 import { sharedTpmScan, type TpmInput } from '../../src/token-stats/scan'
-import { DEVICE_TPM_WAIT_MS, GROUP_TPM_WAIT_MS, tpmWithin, type TpmScanResult } from '../../src/token-stats/tpm'
+import { DEVICE_TPM_WAIT_MS, GROUP_TPM_WAIT_MS, formatTps, tpmWithin, type TpmScanResult } from '../../src/token-stats/tpm'
 import { failure, rounded, summary } from './profile'
 
 export interface Run {
@@ -25,7 +25,7 @@ export interface Run {
   panelMs?: number
   snapshotReadMs?: number
   snapshotAgeMs?: number
-  snapshotTpm?: number[]
+  snapshotTps?: number[]
   sharedInFlight?: boolean
   lateReused?: boolean
   lateRefreshMs?: number
@@ -114,7 +114,7 @@ function runWorker(input: TpmInput, row: Run, installed?: string, device?: Devic
         return
       }
       row.outcome = 'complete'
-      row.result = summary(result)
+      row.result = summary(result, !!installed)
       resolve(result)
     })
   })
@@ -168,14 +168,14 @@ export async function measure(
       row.panel = 'cached'
       row.panelMs = row.snapshotReadMs = Math.round(readMs * 1000) / 1000
       row.snapshotAgeMs = Date.now() - cached.asOf
-      row.snapshotTpm = summary(cached).tpm10m1h1d
-      console.log('  读取上次 TPM 用时 ' + row.panelMs + ' ms  ' + row.snapshotTpm?.join(' / ') + '。后台重算单独计时。')
+      row.snapshotTps = summary(cached).tps10m1h1d
+      console.log('  读取上次 tps 用时 ' + row.panelMs + ' ms  ' + row.snapshotTps?.map(formatTps).join(' / ') + '。后台重算单独计时。')
     } else {
       try {
         const panel = await tpmWithin(() => job, waitMs)
         row.panel = !panel ? 'MISS' : panel.partial ? 'partial' : 'ok'
       } catch (error) {
-        row.panel = (error as Error).message === 'TPM timeout' ? (input.scope || installed ? 'timeout' : 'pending') : 'workerError'
+        row.panel = (error as Error).message === 'tps timeout' ? (input.scope || installed ? 'timeout' : 'pending') : 'workerError'
         row.progressAtLimit = row.progress
       }
       row.panelMs = rounded(performance.now() - start)

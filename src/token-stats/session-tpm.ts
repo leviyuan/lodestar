@@ -2,7 +2,7 @@ import type { AgentProvider } from '../agent-process'
 import type { TpmScope } from './group'
 import type { Catalog } from './openrouter'
 import { TokenCollector, type TokenEvent, type TokenSink } from './report'
-import { SESSION_TPM_MS, TpmCounter, type SessionTpm } from './tpm'
+import { SESSION_TPM_MS, TpsCounter, type SessionTpm } from './tpm'
 
 export interface HistorySession {
   id: string
@@ -43,7 +43,8 @@ export class SessionTpmBatch {
       },
       add: (provider, event) => {
         collector.add(provider, event)
-        if ((this.bound.has(file.id) || file.parent) && event.at > this.asOf - SESSION_TPM_MS && event.at <= this.asOf) {
+        const at = event.endedAt ?? event.at
+        if ((this.bound.has(file.id) || file.parent) && at > this.asOf - SESSION_TPM_MS && at <= this.asOf) {
           file.events.push(event)
         }
       },
@@ -60,7 +61,7 @@ export class SessionTpmBatch {
     }
     return this.scopes.map(scope => {
       const queue = new Map(scope.map(({ id, since }) => [id, since]))
-      const counter = new TpmCounter(this.asOf)
+      const counter = new TpsCounter(this.asOf)
       let collector: TokenCollector | undefined
       let partial = false
       // Map 迭代会继续访问追加的后代，已加入的节点不重复计数，也不会在环内反复访问。

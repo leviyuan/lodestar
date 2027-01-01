@@ -12,10 +12,12 @@ import { TPM_HISTORY_MS } from './tpm'
 const hash = z.string().regex(/^[a-f0-9]{32}$/)
 const count = z.number().int().nonnegative()
 export const eventSchema = z.object({
+  startedAt: count.optional(), endedAt: count.optional(),
   at: count, input: count, read: count, write: count, longWrite: count, output: count, reasoning: count.nullable(),
   model: z.string().max(128).nullable(), catalogKey: hash.optional(),
   keyDigest: hash, frameDigest: hash.optional(), interim: z.literal(true).optional(), adjustmentFrom: count.optional(),
-}).strict().refine(e => e.longWrite <= e.write && (e.reasoning ?? 0) <= e.output)
+}).strict().refine(e => e.longWrite <= e.write && (e.reasoning ?? 0) <= e.output
+  && (e.startedAt === undefined || e.startedAt < (e.endedAt ?? e.at)))
 type CachedEvent = z.infer<typeof eventSchema>
 
 /** 只有 ClaudePrefix 返回的行带 settlementKey（无型号时显式为 null）。它们已去除原始
@@ -55,12 +57,12 @@ export function expireEventCache(dir: string, now: number): void {
 /** 只缓存从原件解析出的用量，不缓存当次筛选、定价、分钟分桶或去重结果。
  * 未收录模型只保存查价指纹。必须逐项构造，不能展开带原始请求标识的事件。 */
 export function redactEvent(provider: AgentProvider, e: TokenEvent): CachedEvent {
-  const { at, input, read, write, longWrite, output, reasoning, adjustmentFrom } = e
+  const { at, startedAt, endedAt, input, read, write, longWrite, output, reasoning, adjustmentFrom } = e
   const direct = modelPrice(e.model, at, input + read + write)
   const raw = typeof e.model === 'string' ? e.model : null
   const catalogKey = e.catalogKey ?? (raw != null && (!direct.price || raw.includes('/')) ? modelKey(raw) : undefined)
   return {
-    at, input, read, write, longWrite, output, adjustmentFrom,
+    at, startedAt, endedAt, input, read, write, longWrite, output, adjustmentFrom,
     reasoning: reasoning != null && Number.isSafeInteger(reasoning) && reasoning >= 0 && reasoning <= output ? reasoning : null,
     model: raw == null ? null : direct.model, catalogKey,
     ...eventDigests(provider, e), ...(e.interim ? { interim: true } : {}),
@@ -80,7 +82,8 @@ export class EventCache {
 
   // 合并读取或线程内命中时，无需为几千个原件逐一生成磁盘缓存路径。
   private get path(): string {
-    return this.target ??= tokenStatsEventPath(this.dir, digest(this.provider + ':' + this.key))
+    // 旧缓存缺少请求时间。切换键后按原件重建，旧文件沿用过期清理，不当成损坏文件。
+    return this.target ??= tokenStatsEventPath(this.dir, digest('timed:' + this.provider + ':' + this.key))
   }
 
   exists(): boolean { return existsSync(this.path) }
@@ -148,7 +151,7 @@ export class EventCache {
 /** 大量 agy 会话往往每个库只有一两次调用。单聊一次载入近期小缓存，仍逐库核对
  * 原件和 WAL 的 stamp。群查询不打开这个文件，日报和群查询的单文件缓存继续可用。 */
 const batchSchema = z.object({
-  kind: z.literal('agy-batch-v1'), files: z.array(fileSchema).max(16_384),
+  kind: z.literal('agy-batch-v2'), files: z.array(fileSchema).max(16_384),
 }).strict().refine(data => data.files.every(item => item.provider === 'agy' && item.events.length <= 64
   && !item.parents.length && !item.adjustments))
 
@@ -160,7 +163,7 @@ export class AgyEventBatch {
   private events = 0
 
   constructor(dir: string, resident?: ReadonlyMap<string, CachedFile>) {
-    this.file = tokenStatsEventPath(dir, digest('agy-batch-v1'))
+    this.file = tokenStatsEventPath(dir, digest('agy-batch-v2'))
     if (resident) { this.previous = resident; return }
     const previous = new Map<string, CachedFile>()
     this.previous = previous
@@ -192,7 +195,7 @@ export class AgyEventBatch {
     if (!this.next.length) return
     if (!this.changed && this.next.length === this.previous.size) return this.previous
     try {
-      writeJsonCacheAtomic(this.file, { kind: 'agy-batch-v1', files: this.next })
+      writeJsonCacheAtomic(this.file, { kind: 'agy-batch-v2', files: this.next })
       return new Map(this.next.map(item => [item.stamp, item]))
     } catch { sink.report.cacheSaveFailed = true }
   }

@@ -29,7 +29,8 @@ export function statsResultText(report: TokenReport): string {
     totals.total ? `总计 ${format(totals.total)} Tokens · API 折算 ${amount}` : '近 30 天未读到用量记录',
     ...(totals.total ? [
       `输入 ${format(input)} · 输出 ${format(output)} · 缓存 ${format(cache)}`,
-      `计入 TPM 的新增用量 ${format(totals.fresh)} Tokens（输入 + 输出）`,
+      `新增用量 ${format(totals.fresh)} Tokens（输入 + 输出）`,
+      'tps 只计输出，已包含推理 Token。',
     ] : []),
     ...(totals.unpriced ? [`其中 ${totals.unpriced.toLocaleString('en-US')} Tokens 未计价`] : []),
     ...(missing.length ? [`部分历史 MISS · ${missing.map(agentProviderLabel).join('、')}`] : []),

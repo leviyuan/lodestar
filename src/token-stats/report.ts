@@ -3,7 +3,7 @@ import { localDayKey } from '../log'
 import { digest, modelKey, type ClaudeBalanceRow, type OpenClaude, type TokenArchive } from './archive'
 import type { Catalog, CatalogStatus } from './openrouter'
 import { modelPrice, type Price } from './pricing'
-import { TPM_HISTORY_MS, TpmCounter } from './tpm'
+import { TPM_HISTORY_MS, TpsCounter } from './tpm'
 import type { TpmClaims } from './tpm-claims'
 
 export const TOKEN_DAYS = 30
@@ -21,6 +21,9 @@ export interface Tokens {
 
 export interface TokenEvent extends Tokens {
   at: number
+  /** 原生请求区间。日报继续使用原计量时刻 at，速率优先使用请求结束时刻。 */
+  startedAt?: number
+  endedAt?: number
   model: unknown
   /** 本地去重键。原文不落盘，不能写入报告或日志。 */
   key?: string
@@ -89,7 +92,7 @@ export function usageCategories(parts: Pick<Tokens, 'input' | 'write' | 'output'
   return { input: parts.input + parts.write, output: parts.output, cache: parts.read }
 }
 
-/** TPM 只计新增输入（含写缓存）和输出。 */
+/** 报告的新增用量包含普通输入、缓存写入和输出。 */
 export function freshTokens(t: Pick<Tokens, 'input' | 'write' | 'output'>): number {
   return t.input + t.write + t.output
 }
@@ -148,7 +151,7 @@ export function eventDigests(provider: AgentProvider, event: TokenEvent) {
   return { keyDigest, frameDigest }
 }
 
-/** 目录价格按读取时的快照匹配。TPM 优先合并原厂同名模型，日报保留实际路由。 */
+/** 目录价格按读取时的快照匹配。tps 优先合并原厂同名模型，日报保留实际路由。 */
 function eventPrice(event: TokenEvent, catalog?: Catalog, tpm = false) {
   const { model, at, catalogKey } = event
   const lookup = (prompt: number) => {
@@ -170,15 +173,15 @@ export type TokenSink = Pick<TokenCollector, 'start' | 'report' | 'deferred' | '
   subagent?(idDigest: string, parentDigest: string): void
 }
 
-/** 日报和 TPM 共用同一套校验、公开模型解析与跨文件去重。 */
+/** 日报和 tps 共用同一套校验、公开模型解析与跨文件去重。 */
 export class TokenCollector {
   readonly start: number
   readonly report: TokenReport
   private readonly seen = new Set<string>()
   private readonly frames: Set<string>
   private readonly openClaude: Map<string, OpenClaude>
-  /** 仅在只读 TPM 扫描中记住候选帧的时刻，不修改按日存储的归档格式。 */
-  private readonly openTimes = new WeakMap<UsageRow, number>()
+  /** 仅在只读 tps 扫描中记住候选帧的时刻，不修改按日存储的归档格式。 */
+  private readonly openTimes = new WeakMap<UsageRow, { at: number; startedAt?: number; since: number }>()
   /** 未公开的模型也分行。指纹只用于本次扫描内合并，同一行不暴露别名。 */
   private readonly unnamed = new Map<string, string>()
   private readonly tpmNames = new Map<string, string>()
@@ -186,17 +189,17 @@ export class TokenCollector {
   private rebuilding?: Map<string, TokenEvent>
   private readonly groups = new Map<string, UsageRow>()
   private readonly archive?: TokenArchive
-  private readonly tpm?: TpmCounter
+  private readonly tpm?: TpsCounter
 
   /** 源文件含截止时间之后的记录时，下次仍需打开。 */
   deferred = false
   /** 仅群面板使用，排除分叉复制的旧用量及本群接手之前的原生记录。 */
   fileStart = 0
 
-  constructor(asOf: number, target?: TokenArchive | TpmCounter, private readonly catalog?: Catalog,
+  constructor(asOf: number, target?: TokenArchive | TpsCounter, private readonly catalog?: Catalog,
     private readonly claims?: TpmClaims) {
     // 日归档和滚动计数是互斥的输出，面板不能占用日归档的请求去重键。
-    if (target instanceof TpmCounter) this.tpm = target
+    if (target instanceof TpsCounter) this.tpm = target
     else this.archive = target
     const { archive } = this
     const { start, days } = reportPeriod(asOf)
@@ -219,7 +222,7 @@ export class TokenCollector {
       row.price?.write, row.price?.longWrite, row.price?.output].join('|')
   }
 
-  /** 逐次明细已经入账。TPM 仍经原有时间与会话过滤，日报把可修正的差额单独保留。 */
+  /** 逐次明细已经入账。tps 仍经原有时间与会话过滤，日报把可修正的差额单独保留。 */
   settleClaude(session: string, members: string[], events: TokenEvent[], sink: TokenSink): void {
     if (!this.archive) {
       for (const event of events) sink.add('claude', event)
@@ -258,8 +261,10 @@ export class TokenCollector {
     }
     this.archive?.save()
     for (const row of visible.values()) {
-      if (this.tpm) this.tpm.add(this.openTimes.get(row)!, row.model, freshTokens(row), row.provider)
-      else this.aggregate('claude', row.day, row.model, row.price, row)
+      if (this.tpm) {
+        const { at, startedAt, since } = this.openTimes.get(row)!
+        this.tpm.add(at, row.model, row.output, row.provider, startedAt, false, since)
+      } else this.aggregate('claude', row.day, row.model, row.price, row)
     }
     if (this.archive) {
       this.report.archive = this.archive.status
@@ -282,7 +287,7 @@ export class TokenCollector {
     return (this.archive?.has(key) ?? this.seen.has(key)) || this.frames.has(key) || (!!frame && this.frames.has(frame))
   }
 
-  /** 同一次 TPM 扫描的公开目录固定，只用型号，不使用价格。日报仍按每次请求的时间和档位核价。 */
+  /** 同一次 tps 扫描的公开目录固定，只用型号，不使用价格。日报仍按每次请求的时间和档位核价。 */
   private tpmModel(event: TokenEvent): string {
     if (typeof event.model !== 'string') return 'MISS'
     const names = event.catalogKey ? this.tpmCatalogNames : this.tpmNames
@@ -300,8 +305,9 @@ export class TokenCollector {
   }
 
   add(provider: AgentProvider, event: TokenEvent): void {
-    if (event.at > this.report.asOf) { this.deferred = true; return }
-    if (event.at < this.start || event.at < this.fileStart) return
+    const at = this.tpm ? event.endedAt ?? event.at : event.at
+    if (event.at > this.report.asOf || at > this.report.asOf) { this.deferred = true; return }
+    if (at < this.start || at < this.fileStart) return
     if (event.adjustmentFrom != null && event.adjustmentFrom < this.fileStart) return
     const total = totalTokens(event)
     if (!Number.isFinite(event.at) || !validTokens(event, total)) {
@@ -324,7 +330,8 @@ export class TokenCollector {
     if (known) return
     if (this.tpm && !interim) {
       if (!this.claims) this.seen.add(key)
-      this.tpm.add(event.at, this.tpmModel(event), freshTokens(event), provider, event.adjustmentFrom != null)
+      if (event.output) this.tpm.add(at, this.tpmModel(event), event.output, provider,
+        event.startedAt, event.adjustmentFrom != null, this.fileStart)
       return
     }
     const day = localDayKey(new Date(event.at))
@@ -342,7 +349,7 @@ export class TokenCollector {
         const row = { provider, day, model, price, requests: 1,
           input, read, write, longWrite, output, reasoning, reasoningReports: reasoning == null ? 0 : 1 }
         this.openClaude.set(key, { key, frame, unpriced, row })
-        if (this.tpm) this.openTimes.set(row, event.at)
+        if (this.tpm) this.openTimes.set(row, { at, startedAt: event.startedAt, since: this.fileStart })
       }
       return
     }

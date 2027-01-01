@@ -2,6 +2,7 @@ import type { AgentProcessEventMap, AgentProvider } from '../agent-process'
 
 /** 按连续时长回看，与时区、自然日和夏令时无关。 */
 export const TPM_MINUTES = [10, 60, 24 * 60, 7 * 24 * 60] as const
+const WINDOWS_MS = TPM_MINUTES.map(minutes => minutes * 60_000)
 export const TPM_HISTORY_MS = TPM_MINUTES[3] * 60_000
 export const SESSION_TPM_MS = TPM_MINUTES[0] * 60_000
 // 已有快照直接读取。没有快照时，历史读取最多占用首屏一秒，给面板其他部分留出时间。
@@ -10,6 +11,19 @@ export const DEVICE_TPM_FRESH_MS = 1_000
 export const GROUP_TPM_WAIT_MS = 2_000
 type WindowCounts = [number, number, number, number]
 export type TpmRates = WindowCounts
+
+/** 仅展示时舍入。每个数最多三位数字，进位到 1000 时改用下一档单位。 */
+export function formatTps(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return 'MISS'
+  if (value === 0) return '0'
+  if (value < 0.1) return '＜0.1'
+  for (const unit of ['', 'K', 'M', 'G', 'T', 'P', 'E']) {
+    const rounded = value < 100 ? Math.round(value * 10) / 10 : Math.round(value)
+    if (rounded < 1000) return rounded + unit
+    value /= 1000
+  }
+  return 'MISS'
+}
 
 export interface TpmSnapshot {
   asOf: number
@@ -24,7 +38,7 @@ export interface TpmSnapshot {
   partial: boolean
 }
 
-/** 活跃项目只列最近 10 分钟内的活跃分钟均值，包含归属于这个会话的子 Agent。 */
+/** 活跃项目只列最近 10 分钟内的每秒输出均值，包含归属于这个会话的子 Agent。 */
 export interface SessionTpm {
   rate: number
   partial: boolean
@@ -61,7 +75,7 @@ export function subagentSessionId(provider: AgentProvider, event: AgentProcessEv
 
 /** 区分面板等不及和 Worker 本身读取失败，只有前者还会有迟到的结果。 */
 export class TpmTimeout extends Error {
-  constructor() { super('TPM timeout') }
+  constructor() { super('tps timeout') }
 }
 
 /** 面板可以先返回。读数超时只影响这一栏，后台扫描仍可供原卡补写或下一次刷新使用。 */
@@ -84,10 +98,10 @@ function countsFor<K>(rows: Map<K, WindowCounts>, key: K): WindowCounts {
   return counts
 }
 
-/** 一个计数器只对应一个统计范围。总计、模型和后端明细共用该范围内各窗口的活跃分钟数。 */
-export class TpmCounter {
-  private readonly seenMinutes = new Set<number>()
-  private readonly activeMinutes: WindowCounts = [0, 0, 0, 0]
+/** 所有速率都用同一统计范围的活跃秒数。请求可能并发、跨窗口或由不同文件乱序上报。 */
+export class TpsCounter {
+  private readonly intervals: [number, number][] = []
+  private measured?: WindowCounts
   private readonly total: WindowCounts = [0, 0, 0, 0]
   private readonly byModel = new Map<string, WindowCounts>()
   private readonly byProvider = new Map<AgentProvider, WindowCounts>()
@@ -95,30 +109,56 @@ export class TpmCounter {
 
   constructor(readonly asOf: number) {}
 
-  add(at: number, model: string, tokens: number, provider?: AgentProvider, adjustment = false): void {
+  add(at: number, model: string, output: number, provider?: AgentProvider,
+    startedAt?: number, adjustment = false, since = 0): void {
     const age = this.asOf - at
-    if (!(age >= 0 && age < TPM_HISTORY_MS) || !Number.isSafeInteger(tokens) || tokens <= 0) return
-    const minute = Math.floor(age / 60_000)
-    if (adjustment && minute < TPM_MINUTES[2]) this.claudeBalance = true
-    // asOf 固定，首次遇到该分钟时就能确定它属于哪些窗口。并发请求只累加用量。
-    const first = !this.seenMinutes.has(minute)
-    if (first) this.seenMinutes.add(minute)
+    if (!(age >= 0 && age < TPM_HISTORY_MS) || !Number.isSafeInteger(output) || output <= 0 || at < since) return
+    // 有起止时间时保留毫秒。只有上报点的历史沿截止时刻向前分秒，同一秒只占一次。
+    const timed = startedAt != null && Number.isSafeInteger(startedAt) && startedAt >= 0 && startedAt < at
+    const end = timed ? at : this.asOf - Math.floor(age / 1000) * 1000
+    const start = timed ? startedAt : end - 1000
+    const from = timed ? Math.max(start, since) : start
+    if (from >= end) return
+    this.intervals.push([from, end])
+    this.measured = undefined
+    if (adjustment && age < WINDOWS_MS[2]) this.claudeBalance = true
     const modelTokens = countsFor(this.byModel, model)
     const providerTokens = provider && countsFor(this.byProvider, provider)
-    for (let i = 0; i < TPM_MINUTES.length; i++) {
-      if (minute >= TPM_MINUTES[i]) continue
-      if (first) this.activeMinutes[i]++
+    for (let i = 0; i < WINDOWS_MS.length; i++) {
+      const left = this.asOf - WINDOWS_MS[i]
+      if (at <= left) continue
+      // 跨过窗口左边界或群接手时间时，输出与时长一起裁剪，避免窗口里只剩几毫秒却记入整笔输出。
+      const overlap = end - Math.max(from, left)
+      const tokens = overlap === end - start ? output : output * (overlap / (end - start))
       this.total[i] += tokens
       modelTokens[i] += tokens
       if (providerTokens) providerTokens[i] += tokens
     }
   }
 
+  /** 按开始时间排序后只累加尚未覆盖的区间。每次快照仅合并一次，所有行共享结果。 */
+  private activeMs(): WindowCounts {
+    if (this.measured) return this.measured
+    const ms: WindowCounts = [0, 0, 0, 0]
+    let through = this.asOf - TPM_HISTORY_MS
+    this.intervals.sort((a, b) => a[0] - b[0])
+    for (const [start, end] of this.intervals) {
+      if (end <= through) continue
+      const left = Math.max(through, start)
+      for (let i = 0; i < WINDOWS_MS.length; i++) {
+        ms[i] += Math.max(0, end - Math.max(left, this.asOf - WINDOWS_MS[i]))
+      }
+      through = end
+    }
+    return this.measured = ms
+  }
+
   private ratesFor(tokens?: WindowCounts): TpmRates {
     const rates: TpmRates = [0, 0, 0, 0]
     if (!tokens) return rates
-    for (let i = 0; i < TPM_MINUTES.length; i++) {
-      if (this.activeMinutes[i]) rates[i] = tokens[i] / this.activeMinutes[i]
+    const ms = this.activeMs()
+    for (let i = 0; i < WINDOWS_MS.length; i++) {
+      if (ms[i]) rates[i] = tokens[i] * 1000 / ms[i]
     }
     return rates
   }

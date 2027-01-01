@@ -7,7 +7,7 @@ export async function buildProbe(out: string) {
   if (!out || !isAbsolute(out) || !out.endsWith('.mjs')) throw new Error('请传入新的 .mjs 文件绝对路径')
   const result = await Bun.build({
     entrypoints: [join(import.meta.dir, 'index.ts')], target: 'node', format: 'esm',
-    banner: '#!/usr/bin/env node\n// 基于 Lodestar ' + version + ' 的 TPM 离线复测。用 Node 运行本文件，发送生成的 JSON 即可。',
+    banner: '#!/usr/bin/env node\n// 基于 Lodestar ' + version + ' 的 tps 离线复测。用 Node 运行本文件，发送生成的 JSON 即可。',
     external: ['bun:sqlite'],
     plugins: [{
       name: 'offline',

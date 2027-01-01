@@ -17,6 +17,10 @@ function time(value: unknown): number {
   return typeof value === 'string' ? Date.parse(value) : typeof value === 'number' ? value : NaN
 }
 
+function before(start: number | undefined, end: number): number | undefined {
+  return start != null && Number.isSafeInteger(start) && start >= 0 && start < end ? start : undefined
+}
+
 function id(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 ? value : undefined
 }
@@ -70,7 +74,7 @@ function separateCalls(event: ClaudeRecord, iterations: unknown): ClaudeRecord['
       const model = part.type === 'advisor_message' ? part.model : event.model
       const index = extra.length
       extra.push({
-        ...tokens, at: event.at, model,
+        ...tokens, at: event.at, startedAt: event.startedAt, model,
         key: JSON.stringify(['iteration', event.key ?? [event.at, event.input, event.read, event.write, event.output], index]),
         frame: event.frame && JSON.stringify([event.frame, index]),
       })
@@ -100,7 +104,11 @@ export class SessionRecords {
   private session?: string
   private forkedAt?: number
   private previous?: Tokens
+  private codexStart?: number
+  private codexEnd?: { start?: number; at: number; total?: number; output?: number }
+  private step?: { turn: unknown; step: unknown; at: number }
   private readonly messages = new Map<string, ClaudeRecord>()
+  private readonly requests = new Map<string, number>()
   private lastClaudeResponse?: number
 
   constructor(private readonly provider: TextProvider, private readonly collector: TokenSink,
@@ -111,6 +119,7 @@ export class SessionRecords {
     const saved = this.prefix?.load(this.settlement)
     if (!saved) return 0
     this.lastClaudeResponse = saved.lastResponse
+    for (const [key, at] of saved.requests) this.requests.set(key, at)
     for (const event of saved.unkeyed) this.emitClaude(event)
     if (saved.end === size) {
       // 没有尾行能替换这些请求，直接提交，不必先复制到合并表再逐条取出。
@@ -122,7 +131,7 @@ export class SessionRecords {
   }
 
   sealClaude(end: number): void {
-    this.prefix?.seal(end, this.messages.values(), this.lastClaudeResponse)
+    this.prefix?.seal(end, this.messages.values(), this.lastClaudeResponse, this.requests)
   }
 
   line(bytes: Buffer, offset = 0): void {
@@ -130,11 +139,18 @@ export class SessionRecords {
     // 视频、工具输出和对话正文可能很长。先在字节中筛选，普通内容无需转为 JS 字符串。
     if (this.provider === 'codex') {
       if (!bytes.includes('"token_count"') && !bytes.includes('"turn_context"')
-        && !bytes.includes('"session_meta"') && !bytes.includes('"model_rerouted"')) return
+        && !bytes.includes('"session_meta"') && !bytes.includes('"model_rerouted"')
+        && !bytes.includes('"token_usage_record"') && !bytes.includes('"task_started"')
+        && !bytes.includes('"task_complete"') && !bytes.includes('"turn_aborted"')
+        && !bytes.includes('"custom_tool_call_output"') && !bytes.includes('"function_call_output"')
+        && !bytes.includes('"custom_tool_call"') && !bytes.includes('"function_call"')
+        && !bytes.includes('"user"')) return
     } else if (this.provider === 'claude') {
       if ((!bytes.includes('"usage"') || !bytes.includes('"assistant"'))
+        && !bytes.includes('"api-request"')
         && !(this.settlement && !this.child && bytes.includes('"cost-state"'))) return
     } else if (!bytes.includes('"assistant/message"') && !bytes.includes('"request/context"')
+      && !bytes.includes('"step/start"') && !bytes.includes('"step/end"')
       && !bytes.includes('"request/header"') && !bytes.includes('"session"')) return
     let entry: RecordValue
     try { entry = JSON.parse(bytes.toString('utf8')) } catch {
@@ -165,9 +181,36 @@ export class SessionRecords {
     if (entry.type === 'turn_context') {
       this.model = p.model ?? this.model
       this.turn = id(p.turn_id)
+      const at = time(entry.timestamp)
+      if (Number.isSafeInteger(at)) this.codexStart = at
+      this.codexEnd = undefined
+      return
+    }
+    // Codex 通常先写生成结束记录，再等待工具并上报 token_count。保留两个边界，
+    // 不能把工具等待算在上次请求上，也不能拿刚返回的时间当上次请求的起点。
+    if (entry.type === 'response_item') {
+      const at = time(entry.timestamp)
+      if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output'
+        || (p.type === 'message' && p.role === 'user')) this.codexStart = at
+      if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+        this.codexEnd = { start: this.codexStart, at }
+      }
+      return
+    }
+    if (entry.type === 'token_usage_record') {
+      const at = time(entry.timestamp)
+      if (Number.isSafeInteger(at) && p.usage) {
+        this.codexEnd = { start: this.codexStart, at,
+          total: p.usage.input_tokens + p.usage.output_tokens, output: p.usage.output_tokens }
+      }
       return
     }
     if (entry.type !== 'event_msg') return
+    if (p.type === 'task_started' || p.type === 'task_complete' || p.type === 'turn_aborted') {
+      this.codexStart = p.type === 'task_started' ? time(entry.timestamp) : undefined
+      this.codexEnd = undefined
+      return
+    }
     if (p.type === 'model_rerouted') this.model = p.to_model ?? p.toModel ?? this.model
     if (p.type !== 'token_count' || !p.info) return
     const at = time(entry.timestamp)
@@ -191,10 +234,27 @@ export class SessionRecords {
     }
     if (this.forkedAt && at < this.forkedAt) return
     if (!usage) { this.collector.report.sources.codex.skipped++; return }
-    this.collector.add('codex', { ...usage, at, model: p.info.model ?? p.model ?? this.model, key })
+    const pending = this.codexEnd
+    this.codexEnd = undefined
+    const paired = pending && pending.at <= at && (pending.total === undefined
+      || (pending.total === totalTokens(usage) && pending.output === usage.output))
+    const endedAt = paired ? pending.at : at
+    const startedAt = before(paired ? pending.start : this.codexStart, endedAt)
+    // 没有回合或工具起点的旧记录可能相隔几天，不能把上次计量直接当作下次请求开始。
+    if (this.codexStart != null && Number.isFinite(this.codexStart)) this.codexStart = Math.max(endedAt, this.codexStart)
+    this.collector.add('codex', { ...usage, at, startedAt, endedAt, model: p.info.model ?? p.model ?? this.model, key })
   }
 
   private claude(entry: RecordValue, offset: number, length: number): void {
+    if (entry.type === 'api-request') {
+      const at = time(entry.timestamp), request = id(entry.id)
+      if (at > this.collector.report.asOf) { this.sealClaude(offset); this.collector.deferred = true; return }
+      if (request && Number.isSafeInteger(at) && at >= 0) {
+        this.requests.set(digest(request), at)
+        if (this.requests.size > 256) this.requests.delete(this.requests.keys().next().value!)
+      }
+      return
+    }
     if (entry.type === 'cost-state' && !this.child) {
       const at = time(entry.timestamp)
       if (at > this.collector.report.asOf) {
@@ -221,22 +281,27 @@ export class SessionRecords {
     // 某些兼容接口在第一块只给出预估输入，最后一块才分开给出真实输入和缓存。
     // 切勿把尚无任何输出的占位帧标为已入账，后续写入的结束块需要能修正它。
     if (m.stop_reason === null && u.output_tokens === 0) return
+    const ref = id(entry.requestRef) ?? request
+    const requestKey = ref && digest(ref)
+    const start = requestKey ? this.requests.get(requestKey) : undefined
+    if (requestKey && start != null) this.requests.delete(requestKey)
     const event: ClaudeRecord = {
-      ...claudeTokens(u), key, at, model, final: m.stop_reason != null,
+      ...claudeTokens(u), key, at, startedAt: before(start, at), model, final: m.stop_reason != null,
       block: Number.isSafeInteger(entry.apiBlockIndex) && entry.apiBlockIndex >= 0 ? entry.apiBlockIndex : undefined,
       interim: m.stop_reason === null && !!key,
       frame: message && uuid ? JSON.stringify(['claude-frame', message, uuid, id(model)]) : undefined,
     }
+    if (this.prefix && key) event.keyDigest = digest('claude:' + key)
+    const idKey = event.keyDigest ?? key
+    const old = idKey ? this.messages.get(idKey) : undefined
+    event.startedAt ??= before(old?.startedAt, at)
     if (!event.interim) event.extra = separateCalls(event, u.iterations)
-    if (!key) {
+    if (!idKey) {
       this.prefix?.unkeyedEvent(event)
       this.emitClaude(event)
       return
     }
     // 同一个 assistant 消息的思考、文字和工具块会重复携带 usage，保留最完整的一次。
-    if (this.prefix) event.keyDigest = digest('claude:' + key)
-    const idKey = event.keyDigest ?? key
-    const old = this.messages.get(idKey)
     if (!old || preferClaudeRecord(event, old)) this.messages.set(idKey, event)
   }
 
@@ -261,12 +326,17 @@ export class SessionRecords {
     }
     if (entry.type === 'request/header') this.model = d?.header?.config?.model
     if (entry.type === 'request/context') this.model = d?.model ?? this.model
+    if (entry.type === 'step/start') this.step = { turn: d?.turn, step: d?.step, at: time(entry.time ?? entry.timestamp) }
+    if (entry.type === 'step/end') this.step = undefined
     if (entry.type !== 'assistant/message' || !d?.usage) return
     const u = d.usage
     const at = time(entry.time ?? entry.timestamp)
+    const start = this.step && this.step.turn === d.turn && this.step.step === d.step ? this.step.at : undefined
+    const startedAt = before(start, at) ?? before(time(d.stream?.[0]?.time), at)
+    this.step = undefined
     const key = id(d.message?.id) ?? (this.session && entry.seq != null ? `${this.session}:${entry.seq}` : undefined)
     this.collector.add('dsh', {
-      key, at, model: d.model ?? d.message?.model ?? this.model, input: u.inputTokens,
+      key, at, startedAt, model: d.model ?? d.message?.model ?? this.model, input: u.inputTokens,
       read: u.cacheReadTokens ?? 0, write: u.cacheWriteTokens ?? 0, longWrite: 0,
       output: u.outputTokens, reasoning: u.reasoningTokens ?? null,
     })

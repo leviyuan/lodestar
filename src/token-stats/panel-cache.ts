@@ -64,8 +64,8 @@ export class PanelTpmCache {
   }
 }
 
-/** 仅用于区分历史来源，不把目录写入缓存。 */
+/** 每分钟的旧均值不包含活跃时长，不能据此还原每秒速率。 */
 export function panelSource(codexHome: string | undefined, claudeConfig: string | string[] | undefined): string {
-  return digest(JSON.stringify([codexHome, claudeConfig, process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR,
+  return digest(JSON.stringify(['output-tps', codexHome, claudeConfig, process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR,
     process.env.DSH_HOME, process.env.HOME, process.env.USERPROFILE]))
 }

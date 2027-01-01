@@ -54,6 +54,13 @@ function generationModel(bytes: Uint8Array, modelId: number): string | undefined
   return new TextDecoder().decode(data[19])
 }
 
+function timestamp(bytes?: Uint8Array): number | undefined {
+  if (!bytes) return
+  const ts = fields(bytes, [1, 2], []).nums
+  const nanos = ts[2] ?? 0
+  if (ts[1] != null && nanos < 1e9) return ts[1] * 1000 + Math.floor(nanos / 1e6)
+}
+
 export async function readAgyHistory(path: string, collector: TokenSink): Promise<void> {
   const db = await openHistory(path)
   const status = collector.report.sources.agy
@@ -68,12 +75,15 @@ export async function readAgyHistory(path: string, collector: TokenSink): Promis
     } catch { status.failed++ }
     for (const { metadata } of steps.iterate()) {
       try {
-        const { data } = fields(metadata, [], [1, 9, 20])
+        const { data } = fields(metadata, [], [1, 7, 9, 20])
         if (!data[9]) continue
-        const ts = fields(data[1], [1, 2], []).nums
-        const at = ts[1] * 1000 + Math.floor((ts[2] ?? 0) / 1e6)
-        if (at > collector.report.asOf) { collector.deferred = true; continue }
-        if (at < collector.start) continue
+        // 步骤的 1 是开始时间，7 是响应完成时间。日报仍按原步骤时刻归属。
+        const at = timestamp(data[1])
+        if (at == null) { status.skipped++; continue }
+        const end = timestamp(data[7])
+        const endedAt = end != null && end > at ? end : undefined
+        if ((endedAt ?? at) > collector.report.asOf) { collector.deferred = true; continue }
+        if ((endedAt ?? at) < collector.start) continue
         const { nums: u, data: ids } = fields(data[9], [1, 2, 3, 4, 5, 9, 10], [7])
         let model = models.get(u[1])
         if (!model && generations && data[20]) {
@@ -87,7 +97,8 @@ export async function readAgyHistory(path: string, collector: TokenSink): Promis
         }
         if (u[2] == null && u[3] == null && u[4] == null && u[5] == null) { status.skipped++; continue }
         collector.add('agy', {
-          at, model, key: ids[7]?.length && ids[7].length <= 128 ? Buffer.from(ids[7]).toString('base64') : undefined,
+          at, startedAt: endedAt != null ? at : undefined, endedAt,
+          model, key: ids[7]?.length && ids[7].length <= 128 ? Buffer.from(ids[7]).toString('base64') : undefined,
           input: u[2] ?? 0, output: u[3] ?? 0, read: u[5] ?? 0, write: u[4] ?? 0, longWrite: 0,
           // 9 = 思考，10 = 可见输出，两者已包含在 3 里。
           reasoning: u[9] ?? (u[10] != null ? 0 : null),

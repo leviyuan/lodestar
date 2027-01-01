@@ -47,15 +47,15 @@ test('device scans include separate configured Claude histories once and re-read
   } finally { cleanup() }
 })
 
-test('group TPM follows the same Claude stores as device statistics after switching backend', async () => {
+test('group tps follows the same Claude stores as device statistics after switching backend', async () => {
   const { dir, temp, cleanup } = fixture()
   const asOf = Date.now()
   const shared = dir('shared'), launcher = dir('launcher')
   const main = dir('shared/projects/project'), own = dir('launcher/projects/project')
-  const line = (id: string, tokens: number, at = asOf - 1000) => JSON.stringify({
+  const line = (id: string, output: number, at = asOf - 1000) => JSON.stringify({
     type: 'assistant', timestamp: at, requestId: id, message: {
       id, model: 'claude-opus-5-5', stop_reason: 'end_turn',
-      usage: { input_tokens: tokens - 5, cache_read_input_tokens: 500, cache_creation_input_tokens: 3, output_tokens: 2 },
+      usage: { input_tokens: 25, cache_read_input_tokens: 500, cache_creation_input_tokens: 3, output_tokens: output },
     },
   }) + '\n'
   try {
@@ -67,7 +67,7 @@ test('group TPM follows the same Claude stores as device statistics after switch
     const codex = dir('codex/sessions')
     writeFileSync(join(codex, 'rollout-current.jsonl'), JSON.stringify({
       type: 'event_msg', timestamp: asOf - 1000, payload: { type: 'token_count', info: {
-        model: 'gpt-5.4', last_token_usage: { input_tokens: 28, output_tokens: 2 },
+        model: 'gpt-5.4', last_token_usage: { input_tokens: 28, output_tokens: 30 },
       } },
     }))
     let dirs = [shared]
@@ -122,16 +122,18 @@ function blob(fields: Record<number, number | string | Uint8Array>) {
   return writer.finish()
 }
 
-function writeConversation(file: string, at: number) {
+function writeConversation(file: string, at: number, durationMs?: number) {
   const db = new Database(file, { create: true })
   try {
     db.exec('PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
     const step = db.prepare('INSERT INTO steps VALUES (?,?)')
     const generation = db.prepare('INSERT INTO gen_metadata VALUES (?,?)')
+    const stamp = (ms: number) => blob({ 1: Math.floor(ms / 1000), 2: (ms % 1000) * 1e6 })
     for (const [i, name] of ['gemini-4-carbon', 'claude-opus-5-5-high'].entries()) {
       const u = blob({ 1: i + 500, 2: 42, 3: 15, 4: 3, 5: 12, 7: 'id-' + i, 9: 8, 10: 7 })
-      const metadata = blob({ 1: blob({ 1: Math.floor(at / 1000) }), 9: u, 20: blob(i === 0 ? {} : { 3: i }) })
-      step.run(i, metadata)
+      const metadata: Record<number, Uint8Array> = { 1: stamp(at), 9: u, 20: blob(i === 0 ? {} : { 3: i }) }
+      if (durationMs) metadata[7] = stamp(at + durationMs)
+      step.run(i, blob(metadata))
       generation.run(i, blob({ 1: blob({ 3: i + 500, 4: u, 19: name }), 3: 'do not report metadata text' }))
     }
     step.run(2, blob({ 1: blob({ 1: Math.floor(at / 1000) }) })) // 普通用户消息，无用量
@@ -143,6 +145,54 @@ function writeConversation(file: string, at: number) {
   rmSync(file + '-wal', { force: true })
   rmSync(file + '-shm', { force: true })
 }
+
+test('all backends share millisecond timing across native reads, cached device, sessions and group scans', async () => {
+  const { roots, dir, cleanup } = fixture()
+  const now = Date.now()
+  const cache = dir('events')
+  const line = (value: object) => JSON.stringify(value) + '\n'
+  const usage = (output: number) => ({ input_tokens: 50_000, cached_input_tokens: 30_000,
+    output_tokens: output, reasoning_output_tokens: 10 })
+  const count = (at: number, output: number) => line({ type: 'event_msg', timestamp: at, payload: {
+    type: 'token_count', info: { model: 'gpt-5.4', last_token_usage: usage(output) },
+  } })
+  try {
+    // Codex generates for 2.5s, waits 10s for a tool, then generates for 0.5s.
+    writeFileSync(join(roots.codex[0], 'rollout-sample.jsonl'),
+      line({ type: 'turn_context', timestamp: now - 13000, payload: { turn_id: 'first' } }) +
+      line({ type: 'token_usage_record', timestamp: now - 10500, payload: { usage: usage(100) } }) +
+      line({ type: 'response_item', timestamp: now - 500, payload: { type: 'custom_tool_call_output' } }) +
+      count(now - 499, 100) + count(now, 20))
+    const claude = (age: number, index: number) => line({
+      type: 'assistant', timestamp: now - age, requestRef: 'req', apiBlockIndex: index,
+      message: { id: 'm', model: 'claude-opus-5-5', stop_reason: 'end_turn',
+        usage: { input_tokens: 1500, output_tokens: 80, cache_creation_input_tokens: 500 } },
+    })
+    writeFileSync(join(roots.claude[0], 'sample.jsonl'),
+      line({ type: 'api-request', id: 'req', timestamp: now - 10000 }) + claude(9000, 0) + claude(8000, 1))
+    writeFileSync(join(dir('dsh/sessions/sample'), 'session.v4.jsonl'),
+      line({ type: 'step/start', time: now - 9000, data: { turn: 1, step: 2 } }) +
+      line({ type: 'assistant/message', time: now - 8500, data: { turn: 1, step: 2, model: 'deepseek-flash',
+        message: { id: 'dsh' }, usage: { inputTokens: 1000, outputTokens: 20, reasoningTokens: 4 } } }))
+    // Two parallel steps (15 tokens each) inside the same Claude interval.
+    writeConversation(join(roots.agy[0], 'sample.db'), now - 10000, 750)
+    const scope = (['codex', 'claude', 'dsh', 'agy'] as const)
+      .map(provider => ({ provider, id: digest(provider + ':sample'), since: 0 }))
+    const sessions = scope.map(binding => [binding])
+    const cold = await scanTpm(roots, now, undefined, undefined, sessions, cache)
+    expect(cold?.partial).toBe(false)
+    expect(cold?.sessions).toEqual(sessions.map(() => ({ rate: 40, partial: false })))
+    expect(cold?.total).toEqual([50, 50, 50, 50]) // 250 tokens / 5s of activity
+    expect(cold?.providers?.map(row => row.rates?.[0])).toEqual([24, 16, 4, 6])
+    expect(await scanTpm(roots, now, undefined, undefined, sessions, cache)).toEqual(cold)
+    const group = await runScan({ kind: 'tpm', asOf: now, scope, roots, cacheDir: cache })
+    expect(group?.total).toEqual(cold!.total)
+    expect(group?.models).toEqual(cold!.models)
+    const report = await scanHistory(roots, now, undefined, undefined, cache)
+    expect(summarize(report.rows).tokens.output).toBe(250)
+    expect(summarize(report.rows).requests).toBe(6)
+  } finally { cleanup() }
+})
 
 test('worker reads device history, including archives, subagents, multi-frame DSH and agy WAL databases without creating sidecars', async () => {
   const { roots, dir, cleanup } = fixture()
@@ -183,13 +233,13 @@ test('worker reads device history, including archives, subagents, multi-frame DS
     expect(agy.map(r => r.model)).toEqual(['gemini-4-carbon', 'claude-opus-5-5'])
     expect(summarize(agy)).toMatchObject({ total: 144, reasoning: 16, tokens: { input: 84, read: 24, write: 6, output: 30 } })
     expect(summarize(result.rows)).toMatchObject({ requests: 6, total: 314, unpriced: 0 })
-    // All events fall in one active minute. Compare to the report after excluding cache hits only.
+    // One active minute. Each backend contributes exactly its reported output, including reasoning once.
     const tpm = await runScan({ kind: 'tpm', roots, asOf })
-    expect(tpm?.total[0]).toBe(265)
-    expect(tpm?.total[0]).toBe(summarize(result.rows).fresh)
+    expect(tpm?.total[0]).toBe(52)
+    expect(tpm?.total[0]).toBe(summarize(result.rows).tokens.output)
     expect(tpm?.providers).toHaveLength(4)
     for (const { provider, rates } of tpm!.providers!) {
-      expect(rates?.[0]).toBe(summarize(result.rows.filter(row => row.provider === provider)).fresh)
+      expect(rates?.[0]).toBe(summarize(result.rows.filter(row => row.provider === provider)).tokens.output)
     }
     expect(JSON.stringify(result)).not.toMatch(/secret|hidden|report metadata|history with space/)
   } finally { cleanup() }
@@ -214,16 +264,16 @@ test('a corrupt file, a malformed usage record and a missing root are visible an
   } finally { cleanup() }
 })
 
-test('group TPM selects native files by complete provider and session identity, even in a shared directory', async () => {
+test('group tps selects native files by complete provider and session identity, even in a shared directory', async () => {
   const { roots, dir, temp, cleanup } = fixture()
   const asOf = Date.now()
   const timestamp = asOf - 30_000
   const json = (value: unknown) => JSON.stringify(value) + '\n'
   try {
-    const codex = (tokens: number) => json({ type: 'event_msg', timestamp, payload: {
-      type: 'token_count', info: { model: 'gpt-5.4', last_token_usage: { input_tokens: tokens, output_tokens: 3 } },
+    const codex = (output: number) => json({ type: 'event_msg', timestamp, payload: {
+      type: 'token_count', info: { model: 'gpt-5.4', last_token_usage: { input_tokens: 27, output_tokens: output } },
     } })
-    writeFileSync(join(roots.codex[1], 'rollout-2026-12-29T15-52-59-own.jsonl'), codex(27))
+    writeFileSync(join(roots.codex[1], 'rollout-2026-12-29T15-52-59-own.jsonl'), codex(3))
     writeFileSync(join(roots.codex[0], 'rollout-not-own.jsonl'), codex(700))
     // A Claude transcript copied across a fork still contains messages from before the new binding.
     const usage = (id: string, at: number) => json({ type: 'assistant', timestamp: at, message: {
@@ -248,16 +298,16 @@ test('group TPM selects native files by complete provider and session identity, 
     group.remember('agy', 'session', 0)
     const result = await group.read()
     expect(result?.partial).toBe(false)
-    // All four backends consumed tokens during the same minute after binding.
-    expect(result?.total).toEqual([253, 253, 253, 253])
+    // All four backends produced output during the same minute after binding.
+    expect(result?.total).toEqual([48, 48, 48, 48])
     // Antigravity's Opus calls belong to agy, not the Claude Code backend.
     expect(result?.providers).toEqual([
-      { provider: 'codex', rates: [30, 30, 30, 30], partial: false },
-      { provider: 'claude', rates: [90, 90, 90, 90], partial: false },
-      { provider: 'dsh', rates: [13, 13, 13, 13], partial: false },
-      { provider: 'agy', rates: [120, 120, 120, 120], partial: false },
+      { provider: 'codex', rates: [3, 3, 3, 3], partial: false },
+      { provider: 'claude', rates: [10, 10, 10, 10], partial: false },
+      { provider: 'dsh', rates: [5, 5, 5, 5], partial: false },
+      { provider: 'agy', rates: [30, 30, 30, 30], partial: false },
     ])
-    expect(result?.models.map(m => m.model)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-5', 'gemini-4-carbon', 'gpt-5.4', 'deepseek-flash'])
+    expect(result?.models.map(m => m.model)).toEqual(['claude-opus-5-5', 'gemini-4-carbon', 'claude-sonnet-4-6', 'deepseek-flash', 'gpt-5.4'])
     expect(JSON.stringify(result)).not.toMatch(/own|same-dir|thread|message|pre-fork|chat|foreign/)
     // An empty group filter must never turn into a whole-device query.
     expect(await runScan({ kind: 'tpm', roots, asOf, scope: [] })).toBeNull()
@@ -277,26 +327,26 @@ test('one device scan gives each session only its own ten-minute total, includin
   const asOf = Date.now()
   const timestamp = asOf - 30_000
   const line = (entry: object) => JSON.stringify(entry) + '\n'
-  const codex = (id: string, tokens: number, parent?: string, extra = {}, age = 15_000) => {
+  const codex = (id: string, output: number, parent?: string, extra = {}, age = 15_000) => {
     const meta = { id, ...extra, ...(parent ? {
       parent_thread_id: parent, source: { subagent: { thread_spawn: { parent_thread_id: parent } } },
     } : {}) }
     writeFileSync(join(roots.codex[0], `rollout-${id}.jsonl`),
       line({ type: 'session_meta', payload: meta }) +
       line({ type: 'event_msg', timestamp: asOf - age, payload: { type: 'token_count', info: {
-        model: 'gpt-5.4', last_token_usage: { input_tokens: tokens - 1, output_tokens: 1 },
+        model: 'gpt-5.4', last_token_usage: { input_tokens: 80, output_tokens: output },
       } } }))
   }
-  const claude = (id: string, tokens: number, final = true) => line({
+  const claude = (id: string, output: number, final = true) => line({
     type: 'assistant', timestamp, requestId: id, message: {
       id, model: 'claude-sonnet-4-6', stop_reason: final ? 'end_turn' : null,
-      usage: { input_tokens: tokens - 5, output_tokens: 5 },
+      usage: { input_tokens: 50, output_tokens: output },
     },
   })
-  const dsh = (id: string, tokens: number, parentSession?: string) => {
+  const dsh = (id: string, output: number, parentSession?: string) => {
     const header = line({ type: 'session', id, origin: parentSession ? 'subagent' : 'main', parentSession })
     const usage = line({ type: 'assistant/message', time: timestamp, data: {
-      model: 'deepseek-flash', message: { id }, usage: { inputTokens: tokens - 2, outputTokens: 2 },
+      model: 'deepseek-flash', message: { id }, usage: { inputTokens: 30, outputTokens: output },
     } })
     writeFileSync(join(dir('dsh/sessions/test/' + id), 'session.v4.jsonl.zstd'), Bun.zstdCompressSync(Buffer.from(header + usage)))
   }
@@ -335,19 +385,19 @@ test('one device scan gives each session only its own ten-minute total, includin
     const [a, b] = await Promise.all([read(running), read(running)])
     expect(scans).toBe(1)
     expect(a?.device).toEqual(b?.device)
-    // The grandchild adds a second active minute. The ten-minute boundary only counts in longer windows.
-    expect(a?.device.total).toEqual([1680 / 2, 1760 / 3, 1760 / 3, 1760 / 3])
+    // Calls at 15s, 30s and 240s occupy three distinct seconds. The ten-minute boundary only counts in longer windows.
+    expect(a?.device.total).toEqual([1590 / 3, 1670 / 4, 1670 / 4, 1670 / 4])
     expect(a?.device.providers).toEqual([
-      { provider: 'codex', rates: [1390 / 2, 1470 / 3, 1470 / 3, 1470 / 3], partial: false },
-      { provider: 'claude', rates: [100 / 2, 100 / 3, 100 / 3, 100 / 3], partial: false },
-      { provider: 'dsh', rates: [70 / 2, 70 / 3, 70 / 3, 70 / 3], partial: false },
-      { provider: 'agy', rates: [120 / 2, 120 / 3, 120 / 3, 120 / 3], partial: false },
+      { provider: 'codex', rates: [1390 / 3, 1470 / 4, 1470 / 4, 1470 / 4], partial: false },
+      { provider: 'claude', rates: [100 / 3, 100 / 4, 100 / 4, 100 / 4], partial: false },
+      { provider: 'dsh', rates: [70 / 3, 70 / 4, 70 / 4, 70 / 4], partial: false },
+      { provider: 'agy', rates: [30 / 3, 30 / 4, 30 / 4, 30 / 4], partial: false },
     ])
     expect(a?.device.partial).toBe(false)
     expect('sessions' in a!.device).toBe(false)
     expect(running.map(s => a?.sessions.get(s))).toEqual([
       { rate: 90, partial: false }, { rate: 100, partial: false }, { rate: 0, partial: false },
-      { rate: 600 / 2, partial: false }, { rate: 70, partial: false }, { rate: 120, partial: false }, null,
+      { rate: 600 / 2, partial: false }, { rate: 70, partial: false }, { rate: 30, partial: false }, null,
     ])
     // A malformed child only makes its own session partial, and a missing child never becomes zero.
     writeFileSync(join(dir('projects/worktree/subagents'), 'agent-bad.jsonl'), '{"type":"assistant","usage":')
@@ -370,9 +420,9 @@ test('device reads many small agy caches in one batch, rechecking every stamp, i
     for (let i = 1; i <= 128; i++) copyFileSync(path('first'), path('private-' + i))
     const device = () => scanTpm(roots, asOf, undefined, undefined, undefined, cache)
     const first = await device()
-    expect(first?.total[0]).toBe(120)
+    expect(first?.total[0]).toBe(30)
     expect(load).toHaveBeenCalledTimes(129)
-    const packed = readdirSync(cache).find(name => JSON.parse(readFileSync(join(cache, name), 'utf8')).kind === 'agy-batch-v1')!
+    const packed = readdirSync(cache).find(name => JSON.parse(readFileSync(join(cache, name), 'utf8')).kind === 'agy-batch-v2')!
     expect(readFileSync(join(cache, packed), 'utf8')).not.toMatch(/\.db|private-|do not report/)
     load.mockClear()
     expect(await device()).toEqual(first)
@@ -382,7 +432,7 @@ test('device reads many small agy caches in one batch, rechecking every stamp, i
     expect(await device()).toEqual(first)
     expect(load).toHaveBeenCalledTimes(1)
     const scope = [{ provider: 'agy' as const, id: digest('agy:first'), since: 0 }]
-    expect((await scanTpm(roots, asOf, undefined, scope, undefined, cache))?.total[0]).toBe(120)
+    expect((await scanTpm(roots, asOf, undefined, scope, undefined, cache))?.total[0]).toBe(30)
     expect(load).toHaveBeenCalledTimes(2)
     rmSync(path('first'))
     expect(await scanTpm(roots, asOf, undefined, scope, undefined, cache)).toBeNull()

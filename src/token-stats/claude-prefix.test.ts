@@ -17,15 +17,15 @@ const id = 'private-native'
 const model = 'private-model'
 const line = (row: object) => JSON.stringify(row) + '\n'
 const padding = line({ type: 'user', text: 'private-content 统计\n'.repeat(60_000) })
-const event = (key: string, at: number, tokens: number, extra = {}) => line({
+const event = (key: string, at: number, output: number, extra = {}) => line({
   type: 'assistant', timestamp: at, sessionId: id, apiBlockIndex: 1,
   requestId: key && 'private-request-' + key, uuid: key && 'private-frame-' + key,
-  message: { model, id: key, stop_reason: 'end_turn', usage: { input_tokens: tokens - 1, output_tokens: 1 } },
+  message: { model, id: key, stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: output } },
   ...extra,
 })
-const checkpoint = (n: number) => line({
+const checkpoint = (output: number) => line({
   type: 'cost-state', sessionId: id, startTime: now - 100_000,
-  modelUsage: { [model + '[1m]']: { inputTokens: n - 2, outputTokens: 2 } },
+  modelUsage: { [model + '[1m]']: { inputTokens: 2, outputTokens: output } },
 })
 
 function setup() {
@@ -42,6 +42,27 @@ function setup() {
   return { roots, dir, main, child, cacheDir, scope, scan, full, close: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
+test('a Claude request keeps its start across an append, an interim block and a delayed terminal block', async () => {
+  const { main, cacheDir, scan, full, close } = setup()
+  try {
+    const begin = line({ type: 'api-request', id: 'private-request-timed', timestamp: now - 2500 })
+    writeFileSync(main, padding + begin)
+    expect((await scan())?.total[0]).toBe(0)
+    appendFileSync(main, event('timed', now, 50, {
+      message: { id: 'timed', model, stop_reason: null, usage: { input_tokens: 10, output_tokens: 50 } },
+    }))
+    expect((await scan())?.total[0]).toBe(20)
+    appendFileSync(main, event('timed', now + 1500, 120, { apiBlockIndex: 2 }))
+    const result = await scan(now + 1500)
+    expect(result?.total[0]).toBe(30)
+    expect(result?.sessions).toEqual([{ rate: 30, partial: false }])
+    expect(result).toEqual(await full(now + 1500))
+    for (const file of readdirSync(cacheDir)) {
+      expect(readFileSync(join(cacheDir, file), 'utf8')).not.toContain('private-request-timed')
+    }
+  } finally { close() }
+})
+
 test('busy Claude sessions retain the complete prefix at the first future event, then replace estimates across that boundary', async () => {
   const { main, child, cacheDir, scan, full, scope, roots, close } = setup()
   const parsed = spyOn(SessionRecords.prototype, 'line')
@@ -54,13 +75,13 @@ test('busy Claude sessions retain the complete prefix at the first future event,
     writeFileSync(child, padding + event('child', now - 100, 40))
     const first = await scan()
     expect(first).toEqual(await full())
-    expect(first?.total[0]).toBe(73)
+    expect(first?.total[0]).toBe(71)
     expect(readdirSync(cacheDir)).toHaveLength(2)
     for (const name of readdirSync(cacheDir)) {
       const file = join(cacheDir, name)
       const content = readFileSync(file, 'utf8')
       expect(content).not.toMatch(/private-|private-content|\.jsonl|统计|agent-private/)
-      expect(JSON.parse(content).kind).toBe('claude-prefix-v1')
+      expect(JSON.parse(content).kind).toBe('claude-prefix-v2')
       if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600)
     }
     parsed.mockClear()
@@ -76,7 +97,7 @@ test('busy Claude sessions retain the complete prefix at the first future event,
     expect(next?.sessions).toEqual([{ rate: 100, partial: false }])
     // A report can reuse the same records. A group's takeover time still filters the prefix.
     const report = await scanHistory(roots, now + 100, undefined, undefined, cacheDir)
-    expect(summarize(report.rows).fresh).toBe(100)
+    expect(summarize(report.rows)).toMatchObject({ fresh: 104, tokens: { input: 4, output: 100 } })
     const read = await runScan({ kind: 'tpm', roots, asOf: now + 100, cacheDir, scope: [{ ...scope[0], since: now }] })
     expect(read?.total[0]).toBe(30)
     expect(await scan(now - 50)).toEqual(await full(now - 50))
@@ -171,12 +192,12 @@ test('a missing settlement model stays unknown after replay and cannot cause an 
     writeFileSync(main, padding + event('unknown', now - 1000, 20, {
       message: { model: ' ', id: 'unknown', usage: { input_tokens: 19, output_tokens: 1 } },
     }))
-    expect((await scan())?.total[0]).toBe(20)
+    expect((await scan())?.total[0]).toBe(1)
     appendFileSync(main, checkpoint(70))
     const actual = await scan()
     expect(actual).toEqual(await full())
     expect(actual?.partial).toBe(true)
-    expect(actual?.total[0]).toBe(20)
+    expect(actual?.total[0]).toBe(1)
   } finally { close() }
 })
 
@@ -190,7 +211,7 @@ test('unchanged groups skip file and settlement parsing but reapply the clock, c
   try {
     const at = now - 599_999
     const state = line({ type: 'cost-state', sessionId: id, startTime: at - 1200,
-      modelUsage: { ['claude:' + model + '[1m]']: { inputTokens: 68, outputTokens: 2 } } })
+      modelUsage: { ['claude:' + model + '[1m]']: { inputTokens: 2, outputTokens: 70 } } })
     writeFileSync(main, padding + event('one', at, 20) + state)
     expect((await read(now))?.total[0]).toBe(70)
     expect(balance).toHaveBeenCalledTimes(1)

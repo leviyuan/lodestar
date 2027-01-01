@@ -334,7 +334,7 @@ describe('1:1 panel builder', () => {
     expect(names(card)).toEqual(byName(['foo', 'foo*x', 'foo[b]', 'foo[b]*x', 'my_proj', 'member-only']))
     // Its temp and wt sessions are rows of the project, so six sessions make three projects.
     expect(rows(card)).toHaveLength(3)
-    expect(rows(card)[0]!.startsWith(`${row('foo', '已运行 2m · TPM 0', 'Codex·工作订阅')}\n　· 🟢 \``)).toBe(true)
+    expect(rows(card)[0]!.startsWith(`${row('foo', '已运行 2m · tps 0', 'Codex·工作订阅')}\n　· 🟢 \``)).toBe(true)
     expect(rows(card)[0]!.split('\n')).toHaveLength(6)
     expect(card.header.subtitle.content).toBe('3 个项目 · 6 个 Agent 运行中')
     expect(rows(card).find(block => block.includes('member-only'))).toContain('Codex·备用')
@@ -356,7 +356,7 @@ describe('1:1 panel builder', () => {
     })
     const h = harness({ sessions: [session], members: { oc_foo: [REQUESTER] } })
     const card = await buildP2pPanelCard(REQUESTER, h.deps) as any
-    expect(rows(card)).toEqual([row('foo', '已运行 2m · TPM 0', 'Codex·工作订阅 · gpt-5.2-codex/high')])
+    expect(rows(card)).toEqual([row('foo', '已运行 2m · tps 0', 'Codex·工作订阅 · gpt-5.2-codex/high')])
   })
 
   test('owning a same-named or colliding group reveals nothing (name-spoof regression)', async () => {
@@ -501,7 +501,7 @@ describe('1:1 panel builder', () => {
     expect(body).toContain('usage cache unavailable')
   })
 
-  test('session TPM omits the window label across grouping, membership changes and refresh', async () => {
+  test('session tps omits the window label across grouping, membership changes and refresh', async () => {
     const hidden = fakeSession('z', 'oc_hidden')
     const temp = fakeSession('app*feature', 'oc_child', 'common')
     const main = fakeSession('app', 'oc_app', 'common')
@@ -520,30 +520,30 @@ describe('1:1 panel builder', () => {
     const first = h.cards[0]
     const block = rows(first)[0]
     expect(block).toBe([
-      row('app', '已运行 2m · TPM 9.3K', 'Codex·common'),
-      "　· 🟢 `[wt]` <font color='grey'>已运行 2m · TPM ＜0.1（部分）</font>",
-      "　· 🟢 `*feature` <font color='grey'>已运行 2m · TPM 0</font>",
+      row('app', '已运行 2m · tps 9.3K', 'Codex·common'),
+      "　· 🟢 `[wt]` <font color='grey'>已运行 2m · tps ＜0.1（部分）</font>",
+      "　· 🟢 `*feature` <font color='grey'>已运行 2m · tps 0</font>",
     ].join('\n'))
     expect(JSON.stringify(first)).not.toContain('749')
     expect(elementIds(first)).toEqual(['console_projects', 'console_usage', 'console_tpm', 'console_host', undefined])
-    expect(JSON.stringify(first)).toContain('本机 TPM 10m/1h/1d')
+    expect(JSON.stringify(first)).toContain('本机 tps 10m/1h/1d')
     expect(JSON.stringify(first)).toContain('**总计**　12.5K / 3.1K / 610')
     refreshed = true
     members.oc_app.length = 0
     await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
     const updated = h.updates[0]![1]
     expect(rows(updated)[0].split('\n')[0]).toBe('📁 **`app`**')
-    expect(rows(updated)[0]).toContain('TPM 24（部分）')
+    expect(rows(updated)[0]).toContain('tps 24（部分）')
     expect(rows(updated)[0]).not.toMatch(/9\.3K|749|3\.1K|10m|1小时|1天|7天/)
-    expect(rows(updated)[0].match(/TPM/g)).toHaveLength(2)
+    expect(rows(updated)[0].match(/tps/g)).toHaveLength(2)
     expect(JSON.stringify(updated)).toContain('**总计**　12.5K / 3.1K / 610')
     h.deps.readTpm = async () => null
     const missed = await buildP2pPanelCard(REQUESTER, h.deps)
-    expect(rows(missed)[0].match(/TPM MISS/g)).toHaveLength(2)
+    expect(rows(missed)[0].match(/tps MISS/g)).toHaveLength(2)
     expect(rows(missed)[0]).not.toContain('10m')
   })
 
-  test('a refresh re-reads device TPM even without visible projects and isolates failed or stalled reads', async () => {
+  test('a refresh re-reads device tps even without visible projects and isolates failed or stalled reads', async () => {
     const h = harness({ sessions: [], deadlineMs: 200 })
     const tpmText = (card: any) => card.body.elements.find((e: any) => e.element_id === 'console_tpm').elements[0].content
     await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
@@ -573,7 +573,7 @@ describe('1:1 panel builder', () => {
   })
 })
 
-describe('slow 1:1 TPM', () => {
+describe('slow 1:1 tps', () => {
   function stall(h: Harness) {
     let resolve!: (t: PanelTpm | null) => void, reject!: (e: Error) => void
     const job = new Promise<PanelTpm | null>((ok, fail) => { resolve = ok; reject = fail })
@@ -597,19 +597,19 @@ describe('slow 1:1 TPM', () => {
     const replies: P2pRefreshReply[] = []
     await refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps, async r => { replies.push(r); return true })
     expect(performance.now() - start).toBeLessThan(500)
-    expect(JSON.stringify(p2pRefreshResponse(replies[0]))).toContain('TPM 正在更新')
+    expect(JSON.stringify(p2pRefreshResponse(replies[0]))).toContain('tps 正在更新')
     for (const card of [h.cards[0], h.updates[0][1]]) {
-      expect(rows(card)[0]).toContain('TPM 33（上次）')
+      expect(rows(card)[0]).toContain('tps 33（上次）')
       expect(JSON.stringify(card)).toContain('上次统计')
       expect(JSON.stringify(card)).toContain('42 / 21 / 7')
-      expect(JSON.stringify(card)).not.toMatch(/hidden|987|TPM 统计中/)
+      expect(JSON.stringify(card)).not.toMatch(/hidden|987|tps 统计中/)
     }
     s.resolve({ device: { ...device, total: [71, 35, 12, 3] }, sessions: new Map([[allowed, { rate: 48, partial: false }]]) })
     await flush()
     expect(h.updates).toHaveLength(2)
     expect(JSON.stringify(h.updates[1][1])).toContain('71 / 35 / 12')
     expect(JSON.stringify(h.updates[1][1])).not.toMatch(/上次统计|正在更新|（上次）/)
-    expect(rows(h.updates[1][1])[0]).toContain('TPM 48')
+    expect(rows(h.updates[1][1])[0]).toContain('tps 48')
   })
 
   test('an exact fresh snapshot does not launch a worker, and changed scopes only reuse the device total', async () => {
@@ -620,11 +620,11 @@ describe('slow 1:1 TPM', () => {
     h.deps.readTpm.cached = () => ({ device: recent, sessions: new Map([[session, { rate: 19, partial: false }]]) })
     await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
     expect(s.reads()).toBe(0)
-    expect(rows(h.cards[0])[0]).toContain('TPM 19')
+    expect(rows(h.cards[0])[0]).toContain('tps 19')
     h.deps.readTpm.cached = () => ({ device: recent, sessions: new Map() })
     await refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps)
     expect(s.reads()).toBe(1)
-    expect(rows(h.updates[0][1])[0]).toContain('TPM 统计中')
+    expect(rows(h.updates[0][1])[0]).toContain('tps 统计中')
     expect(JSON.stringify(h.updates[0][1])).toContain('42 / 21 / 7')
     s.resolve(null)
     await flush()
@@ -656,14 +656,14 @@ describe('slow 1:1 TPM', () => {
     expect(performance.now() - started).toBeLessThan(2_000)
     const preview = JSON.stringify(h.cards[0])
     expect(preview).toContain('42 / 21 / 7')
-    expect(preview).not.toMatch(/private-project|TPM 75|暂无运行中的项目/)
+    expect(preview).not.toMatch(/private-project|tps 75|暂无运行中的项目/)
     expect(refreshValues(h.cards[0])).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
     expect(h.updates).toHaveLength(0)
     release()
     await flush()
     expect(h.updates).toHaveLength(1)
     expect(h.updates[0][0]).toBe('om_card')
-    expect(rows(h.updates[0][1])[0]).toContain('TPM 75')
+    expect(rows(h.updates[0][1])[0]).toContain('tps 75')
     expect(h.calls.filter(x => x === 'listChatOwners')).toHaveLength(1)
     expect(h.calls).not.toContain('readTpm')
   })
@@ -691,7 +691,7 @@ describe('slow 1:1 TPM', () => {
     expect(s.reads()).toBe(1)
     expect(h.updates).toHaveLength(1)
     expect(JSON.stringify(h.updates[0][1])).not.toContain('索引中')
-    expect(rows(h.updates[0][1])[0]).toContain('TPM 75')
+    expect(rows(h.updates[0][1])[0]).toContain('tps 75')
   })
 
   test('a slow worker fills in the sent card once, rechecking the reader and matching sessions by object', async () => {
@@ -703,7 +703,7 @@ describe('slow 1:1 TPM', () => {
     expect(h.cards).toHaveLength(1)
     const tpm = h.cards[0].body.elements.find((element: any) => element.element_id === 'console_tpm')
     expect(tpm.elements.map((element: any) => element.content)).toEqual(["<font color='grey'>索引中</font>"])
-    expect(rows(h.cards[0])[0]).toContain('TPM 统计中')
+    expect(rows(h.cards[0])[0]).toContain('tps 统计中')
     expect(h.updates).toHaveLength(0)
     members.oc_b.length = 0
     s.resolve({ device, sessions: new Map([[b, { rate: 734, partial: false }], [a, { rate: 23, partial: false }]]) })
@@ -715,7 +715,7 @@ describe('slow 1:1 TPM', () => {
     expect(target).toBe('om_card')
     expect(JSON.stringify(card)).toContain('42 / 21 / 7')
     expect(rows(card)).toHaveLength(1)
-    expect(rows(card)[0]).toContain('TPM 23')
+    expect(rows(card)[0]).toContain('tps 23')
     expect(JSON.stringify(card)).not.toMatch(/revoked|734|索引中|统计中/)
     expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
   })
@@ -795,7 +795,7 @@ describe('slow 1:1 TPM', () => {
         h.deps.sendTextRaw = async (_, msg) => { resolve(msg); return 'sent' }
       })
       s.resolve({ device, sessions: new Map() })
-      expect(await text).toBe('⚠️ TPM 自动更新失败，请重新打开单聊面板')
+      expect(await text).toBe('⚠️ tps 自动更新失败，请重新打开单聊面板')
       expect(h.updates).toHaveLength(blocked ? 0 : 1)
       expect(h.cards).toHaveLength(1)
       expect(s.reads()).toBe(1)
@@ -1372,7 +1372,7 @@ describe('daemon routing for 1:1 chats', () => {
     })
   })
 
-  test('group TPM, device TPM and the token report share the live Claude directory lookup', () => {
+  test('group tps, device tps and the token report share the live Claude directory lookup', () => {
     const calls = new Map<string, string>()
     function visit(node: ts.Node): void {
       if (ts.isCallExpression(node)) {

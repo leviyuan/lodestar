@@ -10,7 +10,7 @@ interface Measure {
   message?(message: any): void
 }
 
-/** 仅本机 TPM 的连续查询复用线程。每笔重新发现历史、核对文件并计算到新的截止时刻。
+/** 仅本机 tps 的连续查询复用线程。每笔重新发现历史、核对文件并计算到新的截止时刻。
  * 请求串行，返回时数据库和文件均已关闭。空闲释放，不轮询，不影响宿主退出。 */
 export class DeviceTpmWorker {
   private worker?: Worker
@@ -40,7 +40,7 @@ export class DeviceTpmWorker {
     if (!this.worker) {
       // 线程只通过 postMessage 返回结果。不要 resume 这两个流，Node 会给内部通信端口
       // 再持有引用，导致下面的 unref 无法让空闲进程正常退出。
-      const created = new Worker(this.url, { workerData: { kind: 'device-tpm' }, stdout: true, stderr: true })
+      const created = new Worker(this.url, { workerData: { kind: 'device-tpm', rateUnit: 'tps' }, stdout: true, stderr: true })
       this.worker = created
       this.source = source
       const retired = () => {
@@ -64,7 +64,7 @@ export class DeviceTpmWorker {
         }
         const fail = () => {
           cleanup()
-          reject(new Error('本机 TPM 线程未返回结果'))
+          reject(new Error('本机 tps 线程未返回结果'))
         }
         const receive = (message: any) => {
           measure?.message?.(message)
@@ -76,7 +76,7 @@ export class DeviceTpmWorker {
         }
         const timeout = setTimeout(() => {
           cleanup()
-          reject(new Error('device TPM worker timeout'))
+          reject(new Error('device tps worker timeout'))
         }, measure?.timeoutMs ?? 5 * 60_000)
         worker.on('message', receive)
         worker.once('error', fail)

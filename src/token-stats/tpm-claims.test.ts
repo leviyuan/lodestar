@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { digest } from './archive'
 import { TokenCollector, type TokenEvent } from './report'
-import { TpmCounter, TPM_HISTORY_MS } from './tpm'
+import { TpsCounter, TPM_HISTORY_MS } from './tpm'
 import { TpmKeys } from './tpm-claims'
 
 const now = Date.now()
@@ -20,7 +20,7 @@ test('dense request slots match independent collector sets through alias chains,
     all.push(row(n + 1, 'copy' + n, 'next' + n, false))
   }
   for (const shift of [0, 30_000, 300_000, TPM_HISTORY_MS - 450_000, -10_000]) {
-    const reference = new TpmCounter(now + shift), indexed = new TpmCounter(now + shift)
+    const reference = new TpsCounter(now + shift), indexed = new TpsCounter(now + shift)
     const a = new TokenCollector(reference.asOf, reference)
     const b = new TokenCollector(indexed.asOf, indexed, undefined, keys.fresh())
     for (const event of all.reverse()) {

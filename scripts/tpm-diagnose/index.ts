@@ -8,7 +8,7 @@ import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { version } from '../../package.json'
 import { TOKEN_STATS_PRICES_FILE } from '../../src/paths'
 import { writeStateFileAtomic } from '../../src/state-store'
-import { DEVICE_TPM_WAIT_MS, GROUP_TPM_WAIT_MS } from '../../src/token-stats/tpm'
+import { DEVICE_TPM_WAIT_MS, GROUP_TPM_WAIT_MS, formatTps } from '../../src/token-stats/tpm'
 import type { TpmInput } from '../../src/token-stats/scan'
 import { DeviceTpmWorker } from '../../src/token-stats/device-worker'
 import { TpmMemory } from '../../src/token-stats/tpm-memory'
@@ -22,7 +22,7 @@ function outputFile() {
   const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 17)
   const dirs = [process.cwd(), dirname(fileURLToPath(import.meta.url)), homedir(), tmpdir()]
   for (const dir of new Set(dirs)) {
-    const path = join(dir, 'lodestar-tpm-' + stamp + '.json')
+    const path = join(dir, 'lodestar-tps-' + stamp + '.json')
     try {
       closeSync(openSync(path, 'wx', 0o600))
       return path
@@ -37,7 +37,7 @@ async function main() {
   const verify = !args.length
   if (args.length > 1 || (!verify && args[0] !== '--full')) {
     console.log('用法  node ./' + basename(fileURLToPath(import.meta.url)) +
-      ' [--full]\n默认复测本机 TPM，--full 增测旧版和空缓存。请用运行 Lodestar 的系统账号执行。')
+      ' [--full]\n默认复测本机 tps，--full 增测旧版和空缓存。请用运行 Lodestar 的系统账号执行。')
     return
   }
   const started = performance.now()
@@ -46,7 +46,7 @@ async function main() {
   const runs: Run[] = []
   const scanner = new DeviceTpmWorker(new URL(import.meta.url))
   const report = {
-    probe: 'lodestar-tpm/5', mode: verify ? 'verify' : 'full', baseVersion: version,
+    probe: 'lodestar-tps/6', mode: verify ? 'verify' : 'full', baseVersion: version,
     runtime: { node: process.versions.node, bun: process.versions.bun, platform: process.platform, arch: process.arch,
       cpu: availableParallelism(), ramMiB: Math.round(totalmem() / 1024 / 1024) },
     limitsMs: { group: GROUP_TPM_WAIT_MS, device: DEVICE_TPM_WAIT_MS, total: TOTAL_MS },
@@ -70,7 +70,7 @@ async function main() {
     console.log('  正在测量 ' + report.phase + '，累计 ' + Math.round(report.elapsedMs / 1000) + ' 秒。')
   }, 10_000)
   try {
-    console.log('Lodestar TPM 离线诊断 · 不启动服务，不上传数据，不改原缓存。')
+    console.log('Lodestar tps 离线诊断 · 不启动服务，不上传数据，不改原缓存。')
     if (path) console.log('报告文件 ' + basename(path))
     save()
     report.phase = 'environment'
@@ -120,14 +120,14 @@ async function main() {
     if (verify) {
       const deviceReads = runs.filter(r => r.name.startsWith('device.'))
       const result = deviceReads.at(-1)?.result
-      const rates = result?.tpm10m1h1d
-      console.log('本机 TPM 10m / 1h / 1d  ' + (rates ? rates.join(' / ') : 'MISS')
+      const rates = result?.tps10m1h1d
+      console.log('本机 tps 10m / 1h / 1d  ' + (rates ? rates.map(formatTps).join(' / ') : 'MISS')
         + (result?.status === 'partial' ? '（部分记录缺失）' : ''))
-      const elapsed = (row?: Run) => row?.freshMs == null || !row.result?.tpm10m1h1d ? 'MISS' : row.freshMs + ' ms'
+      const elapsed = (row?: Run) => row?.freshMs == null || !row.result?.tps10m1h1d ? 'MISS' : row.freshMs + ' ms'
       console.log('首次准备并计算  ' + elapsed(deviceReads[0]))
       const checks = deviceReads.slice(1)
       console.log('连续刷新计算新值  ' + (checks.map(elapsed).join(' / ') || 'MISS'))
-      const within = checks.filter(r => r.result?.tpm10m1h1d && (r.freshMs ?? Infinity) <= 2000).length
+      const within = checks.filter(r => r.result?.tps10m1h1d && (r.freshMs ?? Infinity) <= 2000).length
       console.log('2 秒内得到新值  ' + within + ' / ' + HOT_READS + ' 次')
       console.log('读取上次快照（单独计时）  ' + (deviceReads.filter(r => r.snapshotReadMs != null)
         .map(r => r.snapshotReadMs + ' ms').join(' / ') || 'MISS'))

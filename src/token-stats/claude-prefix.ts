@@ -24,8 +24,9 @@ const message = detail.safeExtend({
 const checkpoint = z.tuple([count, count.positive().max(32 * 1024 * 1024), count.nullable()])
 type Checkpoint = z.infer<typeof checkpoint>
 const schema = z.object({
-  kind: z.literal('claude-prefix-v1'), identity: hash, stamp: hash, size: count, end: count.positive(),
+  kind: z.literal('claude-prefix-v2'), identity: hash, stamp: hash, size: count, end: count.positive(),
   sample: hash, asOf: count, lastResponse: count.optional(), checkpoints: z.array(checkpoint),
+  requests: z.array(z.tuple([hash, count])).max(256),
   messages: z.array(message), unkeyed: z.array(message),
 }).strict().refine(s => {
   if (s.end > s.size || (s.lastResponse ?? 0) > s.asOf
@@ -37,7 +38,8 @@ const schema = z.object({
     next = offset + length + 1
     if (next > s.end) return false
   }
-  return s.messages.every(e => e.at <= s.asOf) && s.unkeyed.every(e => e.at <= s.asOf)
+  return s.requests.every(([, at]) => at <= s.asOf)
+    && s.messages.every(e => e.at <= s.asOf) && s.unkeyed.every(e => e.at <= s.asOf)
 })
 export type ClaudePrefixData = z.infer<typeof schema>
 
@@ -82,6 +84,7 @@ function sample(fd: number, size: number): string {
 interface Boundary {
   end: number
   lastResponse?: number
+  requests: [string, number][]
   messages: ClaudeRecord[]
 }
 
@@ -100,7 +103,7 @@ export class ClaudePrefix {
 
   constructor(dir: string, path: string, private readonly fd: number, private readonly sink: TokenSink,
     private readonly observe?: PrefixObserver, private readonly memory?: TpmMemory) {
-    this.key = digest('claude-prefix-v1:' + path)
+    this.key = digest('claude-prefix-v2:' + path)
     this.file = tokenStatsEventPath(dir, this.key)
     this.initial = attributes(fd)
   }
@@ -170,8 +173,8 @@ export class ClaudePrefix {
     if (!this.boundary && this.unkeyed.length <= MAX_ENTRIES) this.unkeyed.push(event)
   }
 
-  seal(end: number, messages: Iterable<ClaudeRecord>, lastResponse?: number) {
-    this.boundary ??= { end, messages: [...messages], lastResponse }
+  seal(end: number, messages: Iterable<ClaudeRecord>, lastResponse: number | undefined, requests: ReadonlyMap<string, number>) {
+    this.boundary ??= { end, messages: [...messages], lastResponse, requests: [...requests] }
   }
 
   save(): void {
@@ -186,7 +189,7 @@ export class ClaudePrefix {
       if (current.identity !== this.initial.identity || current.size < this.initial.size
         || (current.size === this.initial.size ? current.stamp !== this.initial.stamp
           : sample(this.fd, this.initial.size) !== this.guard)) return
-      const data: ClaudePrefixData = { kind: 'claude-prefix-v1', ...this.initial, sample: this.guard, end: b.end,
+      const data: ClaudePrefixData = { kind: 'claude-prefix-v2', ...this.initial, sample: this.guard, end: b.end, requests: b.requests,
         asOf: this.sink.report.asOf, lastResponse: b.lastResponse, checkpoints: this.checkpoints,
         messages: b.messages.map(saveRecord), unkeyed: this.unkeyed.map(saveRecord) }
       if (!schema.safeParse(data).success || Buffer.byteLength(JSON.stringify(data)) > EVENT_CACHE_MAX_BYTES) return

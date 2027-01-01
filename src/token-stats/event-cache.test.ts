@@ -49,7 +49,7 @@ function fixture() {
   return { tmp, primary, sub, path, roots, cacheDir, archiveDir, scope, close: () => rmSync(tmp, { recursive: true, force: true }) }
 }
 
-test('the report warms TPM without Codex, preserving child attribution and advancing each window without reparsing', async () => {
+test('the report warms tps without Codex, preserving child attribution and advancing each window without reparsing', async () => {
   const { primary, sub, path, roots, cacheDir, archiveDir, scope, close } = fixture()
   const zip = (s: string) => Bun.zstdCompressSync(Buffer.from(s))
   const history = spyOn(SessionRecords.prototype, 'line')
@@ -71,17 +71,17 @@ test('the report warms TPM without Codex, preserving child attribution and advan
     }
     const scan = (time: number) => scanTpm(roots, time, undefined, undefined, [scope], cacheDir)
     const first = await scan(asOf)
-    expect(first?.total[0]).toBe(100)
-    expect(first?.sessions).toEqual([{ rate: 50, partial: false }])
+    expect(first?.total[0]).toBe(42 / 2)
+    expect(first?.sessions).toEqual([{ rate: 17, partial: false }])
     expect(tpmContent(first!)).toContain("**Codex**　<font color='grey'>无历史目录</font>")
     expect(JSON.stringify(tpmElement('本机', first!))).not.toContain('MISS')
     const later = await scan(asOf + minute)
-    expect(later?.total).toEqual([150, 100, 100, 100])
-    expect(later?.sessions?.[0]?.rate).toBe(50)
+    expect(later?.total).toEqual([25, 21, 21, 21])
+    expect(later?.sessions?.[0]?.rate).toBe(17)
     expect(history).not.toHaveBeenCalled()
     // Both child events are in minute 1, with the first event exactly on its boundary.
     appendFileSync(sub, zip(message('private-c', asOf - 1, 50)))
-    expect((await scan(asOf + minute))?.sessions?.[0]?.rate).toBe(100)
+    expect((await scan(asOf + minute))?.sessions?.[0]?.rate).toBe(34)
     expect(history).toHaveBeenCalledTimes(4)
     history.mockClear()
     rmSync(sub)
@@ -98,7 +98,7 @@ test('a group can warm a complete file for the next device scan without leaking 
   try {
     writeFileSync(path, claude('private-one', asOf - minute, 'glm-5.3') + claude('private-two', asOf, 'glm-5.3'))
     const partial = await scanTpm(roots, asOf, undefined, [{ ...stamp, since: asOf }], undefined, cacheDir)
-    expect(partial?.total[0]).toBe(100)
+    expect(partial?.total[0]).toBe(8)
     parse.mockClear()
     const report = await scanHistory(roots, asOf, undefined, undefined, cacheDir)
     expect(summarize(report.rows)).toMatchObject({ total: 1100, fresh: 200, requests: 2 })
@@ -109,15 +109,21 @@ test('a group can warm a complete file for the next device scan without leaking 
   } finally { parse.mockRestore(); close() }
 })
 
-test('a cache-only minute does not dilute new work and stream copies do not add additional tokens', async () => {
-  const { roots, primary, cacheDir, close } = fixture()
+test('only output makes a minute active, even when inputs and cache writes are present in a shared cache', async () => {
+  const { roots, primary, scope, cacheDir, close } = fixture()
   try {
     writeFileSync(primary, Bun.zstdCompressSync(Buffer.from(session(main) +
-      message('private-a', asOf, 3000) + message('private-b', asOf - minute, 4000, 0, 0, 0))))
-    const tpm = await runScan({ kind: 'tpm', roots, asOf, cacheDir })
-    expect(tpm?.total).toEqual([50, 50, 50, 50])
+      message('private-a', asOf, 3000) + message('private-b', asOf - minute, 4000, 0, 0, 0) +
+      message('input-only', asOf - 2 * minute, 0, 8000, 0, 0) + message('write-only', asOf - 3 * minute, 0, 0, 0, 5000))))
+    const tpm = await runScan({ kind: 'tpm', roots, asOf, cacheDir, sessions: [scope] })
+    expect(tpm?.total).toEqual([17, 17, 17, 17])
+    expect(tpm?.sessions).toEqual([{ rate: 17, partial: false }])
+    const group = await runScan({ kind: 'tpm', roots, asOf, cacheDir, scope })
+    expect(group?.total).toEqual(tpm!.total)
+    const idle = await runScan({ kind: 'tpm', roots, asOf: asOf - 1, cacheDir, scope })
+    expect(idle).toMatchObject({ total: [0, 0, 0, 0], models: [], partial: false })
     const report = await runScan({ roots, asOf, cacheDir })
-    expect(summarize(report.rows)).toMatchObject({ total: 7050, fresh: 50, requests: 2, reasoning: 5 })
+    expect(summarize(report.rows)).toMatchObject({ total: 20050, fresh: 13050, requests: 4, reasoning: 5 })
   } finally { close() }
 })
 
@@ -148,17 +154,17 @@ test('corrupt caches are backed up, failed writes retain usage and future record
   try {
     writeFileSync(path, claude('private-one', asOf, 'glm-5.3') + claude('private-next', asOf + 10, 'glm-5.3'))
     const scan = (at: number, dir = cacheDir) => scanTpm(roots, at, undefined, undefined, undefined, dir)
-    expect((await scan(asOf))?.total[0]).toBe(100)
-    expect((await scan(asOf + 10))?.total[0]).toBe(200)
+    expect((await scan(asOf))?.total[0]).toBe(8)
+    expect((await scan(asOf + 10))?.total[0]).toBe(16)
     const cached = join(cacheDir, readdirSync(cacheDir)[0])
     const corrupted = 'invalid JSON'
     writeFileSync(cached, corrupted)
-    expect((await scan(asOf + 10))?.total[0]).toBe(200)
+    expect((await scan(asOf + 10))?.total[0]).toBe(16)
     const copy = readdirSync(cacheDir).find(n => n.includes('.unreadable-'))!
     expect(readFileSync(join(cacheDir, copy), 'utf8')).toBe(corrupted)
     const blocked = join(tmp, 'blocked')
     writeFileSync(blocked, 'not a directory')
-    expect(await scan(asOf + 10, blocked)).toMatchObject({ cacheSaveFailed: true, total: [200, 200, 200, 200] })
+    expect(await scan(asOf + 10, blocked)).toMatchObject({ cacheSaveFailed: true, total: [16, 16, 16, 16] })
   } finally { close() }
 })
 

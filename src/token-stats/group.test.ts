@@ -6,7 +6,7 @@ import { AGENT_PROVIDERS } from '../agent-process'
 import { takeUnreadableStateNotices } from '../state-store'
 import { GroupTpmIndex, type TpmScope } from './group'
 import type { TpmInput } from './scan'
-import { TpmCounter, TPM_HISTORY_MS } from './tpm'
+import { TpsCounter, TPM_HISTORY_MS } from './tpm'
 
 test('only recent group bindings survive a reload, without persisting names, paths or raw native IDs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'group-tpm-'))
@@ -15,7 +15,7 @@ test('only recent group bindings survive a reload, without persisting names, pat
   let scope: TpmScope = []
   const scan = async (input: TpmInput) => {
     scope = input.scope!
-    return new TpmCounter(input.asOf).snapshot()
+    return new TpsCounter(input.asOf).snapshot()
   }
   try {
     const index = new GroupTpmIndex(file, scan)
@@ -59,7 +59,7 @@ test('a damaged group index stays intact until a new binding is saved and is nev
   const file = join(dir, 'groups.json')
   try {
     writeFileSync(file, '{"version":1,"bindings":[{}]}')
-    const index = new GroupTpmIndex(file, async input => new TpmCounter(input.asOf).snapshot())
+    const index = new GroupTpmIndex(file, async input => new TpsCounter(input.asOf).snapshot())
     const group = index.group('project', 'chat')
     expect(await group.read()).toBeNull()
     expect(readdirSync(dir)).toEqual(['groups.json'])

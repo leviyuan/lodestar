@@ -37,13 +37,13 @@ test('a damaged or torn frame cannot enter the shared event cache, while earlier
     for (const tail of [next.subarray(0, next.length - 1), Buffer.from('corrupt'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 8])]) {
       writeFileSync(path, Buffer.concat([first, tail]))
       const result = await scanTpm(roots, now, undefined, undefined, undefined, cache)
-      expect(result?.total[0]).toBe(25)
+      expect(result?.total[0]).toBe(5)
       expect(result?.partial).toBe(true)
       expect(readdirSync(cache)).toHaveLength(0)
     }
     writeFileSync(path, Buffer.concat([first, next]))
     const complete = await scanTpm(roots, now, undefined, undefined, undefined, cache)
-    expect(complete?.total[0]).toBe(50)
+    expect(complete?.total[0]).toBe(10)
     expect(complete?.partial).toBe(false)
     expect(readdirSync(cache)).toHaveLength(1)
   } finally { rmSync(tmp, { force: true, recursive: true }) }

@@ -53,10 +53,11 @@ test('equal terminal blocks settle at the last block, without duplicating input,
     const bill = balance(at - 20_000, { [model + '[1m]']: charge(35) })
     writeFileSync(main, response('one', at, 1) + response('one', at - 7000, 0) + bill + bill)
     const first = await scanTpm(roots, now, undefined, scope, undefined, cache)
-    expect(first).toMatchObject({ total: [65, 65, 65, 65], partial: false, claudeBalance: true })
-    expect((await scanTpm(roots, now + 1, undefined, scope, undefined, cache))?.total).toEqual([0, 65, 65, 65])
+    expect(first).toMatchObject({ total: [10, 10, 10, 10], partial: false })
+    expect(first?.claudeBalance).toBeUndefined() // Input-only adjustment
+    expect((await scanTpm(roots, now + 1, undefined, scope, undefined, cache))?.total).toEqual([0, 10, 10, 10])
     const device = await scanTpm(roots, now, undefined, undefined, [scope, [{ ...scope[0], since: at - 500 }]], cache)
-    expect(device?.sessions).toEqual([{ rate: 65, partial: false }, { rate: 60, partial: false }])
+    expect(device?.sessions).toEqual([{ rate: 10, partial: false }, { rate: 10, partial: false }])
     const report = await scanHistory(roots, now, undefined, undefined, cache)
     expect(summarize(report.rows)).toMatchObject({
       total: 565, fresh: 65, tokens: { input: 35, read: 500, write: 20, output: 10 }, reasoning: 7, requests: 1,
@@ -65,17 +66,18 @@ test('equal terminal blocks settle at the last block, without duplicating input,
 })
 
 test('a resumed cumulative snapshot adds only the next difference, at the response time, excluding future blocks', async () => {
-  const { roots, main, cache, close } = fixture()
+  const { roots, main, scope, cache, close } = fixture()
   const now = Date.now(), early = now - 40 * minute
   try {
-    const first = balance(early - 100, { [model]: charge(37) })
-    const second = balance(early - 100, { [model]: charge(72, 2) })
+    const first = balance(early - 100, { [model]: { ...charge(37), outputTokens: 17 } })
+    const second = balance(early - 100, { [model]: { ...charge(72, 2), outputTokens: 32 } })
     writeFileSync(main, response('a', early, 0) + first + first + response('b', now, 0) + second)
     const earlyScan = await scanTpm(roots, now - 1, undefined, undefined, undefined, cache)
-    expect(earlyScan?.total).toEqual([0, 67, 67, 67])
-    const next = await scanTpm(roots, now, undefined, undefined, undefined, cache)
-    expect(next?.total).toEqual([65, 66, 66, 66])
-    expect(summarize((await scanHistory(roots, now)).rows)).toMatchObject({ requests: 2, total: 1132, fresh: 132 })
+    expect(earlyScan?.total).toEqual([0, 17, 17, 17])
+    const next = await scanTpm(roots, now, undefined, undefined, [scope, [{ ...scope[0], since: early + 1 }]], cache)
+    expect(next).toMatchObject({ total: [15, 16, 16, 16], claudeBalance: true })
+    expect(next?.sessions).toEqual([{ rate: 15, partial: false }, { rate: 10, partial: false }])
+    expect(summarize((await scanHistory(roots, now)).rows)).toMatchObject({ requests: 2, total: 1144, fresh: 144 })
   } finally { close() }
 })
 
@@ -90,7 +92,7 @@ test('later detail supersedes the earlier gap and a copied foreign settlement is
     expect(summarize((await scan()).rows)).toMatchObject({ requests: 1, fresh: 120 })
     appendFileSync(main, response('b', now, 0) + state + balance(start, { [model]: charge(10000) }, { sessionId: 'foreign' }))
     expect(summarize((await scan()).rows)).toMatchObject({ requests: 2, fresh: 120 })
-    expect((await scanTpm(roots, now))?.total).toEqual([60, 60, 60, 60])
+    expect((await scanTpm(roots, now))?.total).toEqual([10, 10, 10, 10])
   } finally { close() }
 })
 
@@ -135,7 +137,7 @@ test('Claude settlements survive legacy archive reuse, late children, deleted or
     expect(summarize((await scan()).rows)).toMatchObject({ ...expected, requests: 2 })
     expect((await scan()).archive?.reused).toBe(2)
     const card = await scanTpm(roots, now, undefined, scope, undefined, cache)
-    expect(card?.total[0]).toBe(50)
+    expect(card?.total[0]).toBe(10)
     expect(card?.claudeBalance).toBeUndefined()
     rmSync(child)
     expect(summarize((await scan()).rows)).toMatchObject({ ...expected, requests: 2 })

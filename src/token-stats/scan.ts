@@ -28,7 +28,7 @@ export function runScan(input: ScanInput): Promise<TokenReport>
 export function runScan(input: ScanInput | TpmInput): Promise<TokenReport | TpmScanResult | null> {
   return new Promise((resolve, reject) => {
     const url = new URL(import.meta.url.endsWith('.ts') ? './worker.ts' : './token-stats-worker.js', import.meta.url)
-    const worker = new Worker(url, { workerData: input })
+    const worker = new Worker(url, { workerData: input.kind === 'tpm' ? { ...input, rateUnit: 'tps' } : input })
     let report: TokenReport | TpmScanResult | null | undefined
     const fail = () => reject(new Error('历史统计线程未返回报告'))
     worker.on('message', message => {

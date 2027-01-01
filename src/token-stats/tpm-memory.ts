@@ -3,7 +3,7 @@ import type { ClaudeCheckpoint } from './claude-settlement'
 import type { CachedFile } from './event-cache'
 import { TpmKeys } from './tpm-claims'
 
-/** 仅在本机 TPM Worker 内保留已去标识且校验通过的数据。不能保留原始行、路径、数据库、
+/** 仅在本机 tps Worker 内保留已去标识且校验通过的数据。不能保留原始行、路径、数据库、
  * 计数器或上次按会话筛选的结果。按事件数和文件数双重限额，优先回收最久未访问的项。 */
 type Entry = { kind: 'file'; data: CachedFile }
   | { kind: 'prefix'; data: ClaudePrefixData; prepared?: readonly ClaudeCheckpoint[] }
@@ -37,7 +37,7 @@ export class TpmMemory {
     if (entry.kind === 'file') {
       weight += entry.data.events.length + (entry.data.adjustments?.length ?? 0) + entry.data.parents.length
     } else if (entry.kind === 'prefix') {
-      weight += entry.data.checkpoints.length
+      weight += entry.data.checkpoints.length + entry.data.requests.length
       for (const point of entry.prepared ?? []) weight += point.totals.size
       for (const rows of [entry.data.messages, entry.data.unkeyed]) {
         for (const row of rows) weight += 1 + (row.extra?.length ?? 0)

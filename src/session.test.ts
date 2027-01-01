@@ -8082,7 +8082,7 @@ describe('Session usage cache cross-backend isolation', () => {
     }
   })
 
-  test('hi uses only this group’s confirmed conversations and keeps the other panels when TPM fails', async () => {
+  test('hi uses only this group’s confirmed conversations and keeps the other panels when tps fails', async () => {
     const name = 'console-tpm'
     preferredChatForSession.set(name, 'chat_group')
     const initial = new Session(name, 'chat_group')
@@ -8121,11 +8121,11 @@ describe('Session usage cache cross-backend isolation', () => {
     ])
     await session.showConsole()
     const card = JSON.stringify(sentCards.at(-1))
-    expect(card).toContain('本群 TPM 10m/1h/1d')
+    expect(card).toContain('本群 tps 10m/1h/1d')
     expect(card).toContain('　· `gpt-5.4` 30 / 5 / 0.2')
     expect(card).toContain('按后端查看')
     expect(card).toContain('**Codex**　30 / 5 / 0.2')
-    expect(card).not.toMatch(/本机 TPM|console_host|wrong-workspace|ambiguous/)
+    expect(card).not.toMatch(/本机 tps|console_host|wrong-workspace|ambiguous/)
     groupTpm.read = async () => { throw new Error('private path') }
     await session.showConsole()
     const failed = JSON.stringify(sentCards.at(-1))
@@ -8153,7 +8153,7 @@ describe('Session usage cache cross-backend isolation', () => {
       expect(sentRawTexts[0]).toContain('m/high')
       expect(sentRawTexts[0]).toContain('DeepSeek')
       expect(sentRawTexts[0]).toContain('余额 ¥12.34')
-      expect(sentRawTexts[0]).toContain('本群 TPM 10m/1h/1d')
+      expect(sentRawTexts[0]).toContain('本群 tps 10m/1h/1d')
       expect(sentRawTexts[0]).toContain('总计　1 / 2 / 3')
       expect(sentRawTexts[0]).toContain('按后端\nClaude Code　1 / 2 / 3')
       expect(sentRawTexts[0]).not.toMatch(/1 \/ 2 \/ 3 \/ 4|\| ---|7天/)
@@ -8192,7 +8192,7 @@ describe('Session usage cache cross-backend isolation', () => {
       expect(writes[1].slice(2)).toEqual(['insert_after', 'footer'])
       expect(writes[2][0]).toBe('add')
       expect(writes[2][1].element_id).toBe('console_tpm')
-      expect(writes[2][1].header.title.content).toContain('本群 TPM 10m/1h/1d')
+      expect(writes[2][1].header.title.content).toContain('本群 tps 10m/1h/1d')
       expect(writes[2][1].elements[0].content).toBe('**总计**　30 / 20 / 10')
       expect(writes[2].slice(2)).toEqual(['insert_after', 'console_usage'])
       expect(writes[3][0]).toBe('replace')

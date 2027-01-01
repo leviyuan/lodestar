@@ -219,7 +219,7 @@ describe('delegated Codex final quota refresh', () => {
 })
 
 describe('full delegated Agent runner', () => {
-  test('delegation records the worker and native children for TPM without confusing tool IDs with sessions', async () => {
+  test('delegation records the worker and native children for tps without confusing tool IDs with sessions', async () => {
     for (const provider of ['codex', 'dsh', 'claude', 'agy']) {
       const proc = new FakeProcess() as any
       proc.provider = provider

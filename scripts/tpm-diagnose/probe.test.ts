@@ -11,7 +11,7 @@ const secret = 'PRIVATE-DIAGNOSTIC-FIXTURE'
 const json = (x: unknown) => JSON.stringify(x) + '\n'
 
 /** 从没有 node_modules 的目录，用真实 Node 运行单文件。只提供合成数据。 */
-test('portable TPM probe distinguishes cache outcomes, validates group scope, never modifies real input or exports identifiers', async () => {
+test('portable tps probe distinguishes cache outcomes, validates group scope, never modifies real input or exports identifiers', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tpm-probe-'))
   try {
     function make(name: string) {
@@ -78,7 +78,7 @@ test('portable TPM probe distinguishes cache outcomes, validates group scope, ne
     }
     const { report, rows } = run()
     expect(report.cache).toMatchObject({ copied: 3, expired: 1 })
-    expect(rows['device.current'].result.tpm10m1h1d).toEqual([60, 60, 60])
+    expect(rows['device.current'].result.tps10m1h1d).toEqual([27, 27, 27])
     expect(rows['device.current'].profile.byProvider.codex.cache).toMatchObject({
       hit: 1, changed: 1, absent: 2, saved: 2, futureEvent: 1,
     })
@@ -89,9 +89,9 @@ test('portable TPM probe distinguishes cache outcomes, validates group scope, ne
     expect(rows['device.current.warm'].freshMs).toBeGreaterThanOrEqual(rows['device.current.warm'].reportMs)
     expect(rows['device.cold'].workerReused).toBe(false)
     expect(rows['device.current.warm'].snapshotReadMs).toBeLessThan(1000)
-    expect(rows['device.current.warm'].snapshotTpm).toEqual(rows['device.current'].result.tpm10m1h1d)
+    expect(rows['device.current.warm'].snapshotTps).toEqual(rows['device.current'].result.tps10m1h1d)
     expect(rows['device.cold'].profile.byProvider.codex.cache).toMatchObject({ absent: 4, saved: 3 })
-    expect(rows['group.current'].result.tpm10m1h1d).toEqual([20, 20, 20])
+    expect(rows['group.current'].result.tps10m1h1d).toEqual([9, 9, 9])
     expect(rows['group.current'].sharedInFlight).toBe(true)
     expect(rows['group.current.warm'].profile.byProvider.codex.cache).toEqual({ hit: 1 })
     expect(rows['group.current'].reportMs).toBeLessThanOrEqual(rows['group.current'].exitMs)
@@ -100,7 +100,7 @@ test('portable TPM probe distinguishes cache outcomes, validates group scope, ne
     expect(invalid.report.mode).toBe('verify')
     expect(invalid.rows['device.recheck'].profile.byProvider.codex.cache.hit).toBe(3)
     expect(invalid.rows['device.recheck5'].workerReused).toBe(true)
-    expect(invalid.rows['device.recheck5'].result.tpm10m1h1d).toEqual([60, 60, 60])
+    expect(invalid.rows['device.recheck5'].result.tps10m1h1d).toEqual([27, 27, 27])
     expect(invalid.rows['device.cold']).toBeUndefined()
     expect(invalid.rows['installed.current']).toBeUndefined()
     expect(invalid.report.environment.bindingIndex.state).toBe('invalid')

@@ -25,11 +25,11 @@ export function failure(error: unknown): string {
   return safeCode((error as NodeJS.ErrnoException | null)?.code)
 }
 
-export function summary(result: TpmScanResult | null) {
+export function summary(result: TpmScanResult | null, legacy = false) {
   if (!result) return { status: 'MISS' }
-  const rates = result.total.slice(0, 3).map(n => Math.round(100 * n) / 100)
+  const rates = result.total.slice(0, 3)
   return {
-    status: result.partial ? 'partial' : 'ok', tpm10m1h1d: rates,
+    status: result.partial ? 'partial' : 'ok', tps10m1h1d: legacy ? undefined : rates,
     hasUsage7d: result.total[3] > 0, cacheSaveFailed: !!result.cacheSaveFailed,
     hasMissingSession: result.sessions?.some(x => !x), hasPartialSession: result.sessions?.some(x => x?.partial),
     backends: Object.fromEntries(AGENT_PROVIDERS.map(p => {

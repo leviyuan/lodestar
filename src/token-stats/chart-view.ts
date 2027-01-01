@@ -353,7 +353,7 @@ export function facts(data: ChartData, view: ChartView): string {
   const hit = sum.hitRate != null ? `<span>缓存命中率 <b>${pct(sum.hitRate, 1)}</b></span>` : ''
   const reasoning = sum.reasoning != null ? `<span>已记录推理 <b>${count(sum.reasoning)}</b></span>` : ''
   const fresh = filters.visible.includes('input') && filters.visible.includes('output')
-    ? `<span title="输入含写入，输入加输出计入 TPM">新增 Token <b>${count(sum.tokens.input + sum.tokens.output)}</b></span>` : ''
+    ? `<span title="新增用量是输入与输出之和，输入含缓存写入。tps 只计输出。">新增 Token <b>${count(sum.tokens.input + sum.tokens.output)}</b></span>` : ''
   return `${fresh}${hit}${reasoning}<span>调用 <b>${hasBalance && !sum.requests ? 'MISS' : count(sum.requests)}</b></span>${extra}`
 }
 

@@ -10,7 +10,7 @@ import { DeviceTpmWorker } from './device-worker'
 import { PanelTpmCache, panelSource } from './panel-cache'
 import { runScan, sharedTpmScan, type TpmInput } from './scan'
 import {
-  GROUP_TPM_WAIT_MS, TPM_HISTORY_MS, TpmCounter,
+  GROUP_TPM_WAIT_MS, TPM_HISTORY_MS, TpsCounter,
   type PanelTpm, type PanelTpmReader, type SessionTpm, type TpmScanResult, type TpmSession, type TpmSnapshot,
 } from './tpm'
 
@@ -148,7 +148,7 @@ export class GroupTpmIndex {
         if (!scope.length) {
           if (this.incomplete) return null
           // 首次 hi 还没有原生会话，四个后端均为零，不发起本机扫描。
-          const empty = new TpmCounter(asOf)
+          const empty = new TpsCounter(asOf)
           const providers = AGENT_PROVIDERS.map(provider => ({ provider, rates: empty.providerRates(provider), partial: false }))
           return { ...empty.snapshot(), providers }
         }

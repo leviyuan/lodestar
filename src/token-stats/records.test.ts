@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { modelPrice } from './pricing'
 import { SessionRecords } from './records'
 import { costParts, reportPeriod, summarize, TokenCollector } from './report'
-import { TpmCounter } from './tpm'
+import { TpsCounter } from './tpm'
 
 const asOf = new Date(2026, 11, 31, 14).getTime()
 const today = new Date(2026, 11, 31).getTime()
@@ -11,8 +11,8 @@ const stamp = (time: number) => new Date(time).toISOString()
 const line = (value: unknown) => Buffer.from(JSON.stringify(value))
 
 describe('local session usage', () => {
-  test('Codex counts TTL-only writes exactly once when the next cumulative frame adds their aggregate', () => {
-    const account = (counter?: TpmCounter) => {
+  test('Codex counts TTL-only writes once in the report and only output in tps, including reasoning once', () => {
+    const account = (counter?: TpsCounter) => {
       const c = new TokenCollector(asOf, counter)
       const p = new SessionRecords('codex', c)
       for (const n of [1, 2, 2]) {
@@ -32,9 +32,9 @@ describe('local session usage', () => {
     expect(summarize(report.rows)).toMatchObject({ total: 430, fresh: 150, requests: 2, reasoning: 16,
       tokens: { input: 40, read: 280, write: 80, output: 30 } })
     expect(report.rows[0].longWrite).toBe(20)
-    const tpm = new TpmCounter(asOf)
+    const tpm = new TpsCounter(asOf)
     account(tpm)
-    expect(tpm.snapshot().total).toEqual([150, 150, 150, 150])
+    expect(tpm.snapshot().total).toEqual([30, 30, 30, 30])
   })
 
   test('30 local dates include the current day, across leap years and month boundaries', () => {
