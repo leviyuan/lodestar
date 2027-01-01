@@ -57,7 +57,7 @@ test('the report warms TPM without Codex, preserving child attribution and advan
     writeFileSync(primary, Buffer.concat([zip(session(main)), zip(message('private-a', asOf - 9 * minute, 10000))]))
     writeFileSync(sub, zip(session(child, main) + message('private-b', asOf, 70000)))
     writeFileSync(path, claude('private-cc', asOf, 'claude-opus-5-6'))
-    const report = await runScan({ roots, asOf, archiveDir, cacheDir }, () => {})
+    const report = await runScan({ roots, asOf, archiveDir, cacheDir })
     expect(summarize(report.rows)).toMatchObject({ total: 80650, fresh: 200, requests: 3 })
     expect(statsResultText(report)).toContain('输入 158 · 输出 42 · 缓存 80,450')
     expect(statsResultText(report)).not.toMatch(/普通输入|缓存写入 100|缓存读取 80/)
@@ -87,7 +87,7 @@ test('the report warms TPM without Codex, preserving child attribution and advan
     rmSync(sub)
     expect((await scan(asOf + minute))?.sessions?.[0]?.rate).toBe(0)
     expect(history).not.toHaveBeenCalled()
-    expect((await scanHistory(roots, asOf + minute, undefined, archiveDir, undefined, cacheDir)).archive?.reused).toBe(2)
+    expect((await scanHistory(roots, asOf + minute, archiveDir, undefined, cacheDir)).archive?.reused).toBe(2)
   } finally { history.mockRestore(); close() }
 })
 
@@ -100,7 +100,7 @@ test('a group can warm a complete file for the next device scan without leaking 
     const partial = await scanTpm(roots, asOf, undefined, [{ ...stamp, since: asOf }], undefined, cacheDir)
     expect(partial?.total[0]).toBe(100)
     parse.mockClear()
-    const report = await scanHistory(roots, asOf, undefined, undefined, undefined, cacheDir)
+    const report = await scanHistory(roots, asOf, undefined, undefined, cacheDir)
     expect(summarize(report.rows)).toMatchObject({ total: 1100, fresh: 200, requests: 2 })
     expect(parse).not.toHaveBeenCalled()
     const next = await scanTpm(roots, asOf, undefined, undefined, [[{ ...stamp, since: asOf + 1 }]], cacheDir)
@@ -116,7 +116,7 @@ test('a cache-only minute does not dilute new work and stream copies do not add 
       message('private-a', asOf, 3000) + message('private-b', asOf - minute, 4000, 0, 0, 0))))
     const tpm = await runScan({ kind: 'tpm', roots, asOf, cacheDir })
     expect(tpm?.total).toEqual([50, 50, 50, 50])
-    const report = await runScan({ roots, asOf, cacheDir }, () => {})
+    const report = await runScan({ roots, asOf, cacheDir })
     expect(summarize(report.rows)).toMatchObject({ total: 7050, fresh: 50, requests: 2, reasoning: 5 })
   } finally { close() }
 })
@@ -136,7 +136,7 @@ test('a warm cache re-resolves prices by fingerprint, separates private names, a
     const priced = await runScan({ kind: 'tpm', asOf, roots, cacheDir, priceFile })
     expect(priced?.models.map(r => r.model)).toEqual(['gpt-5.4', 'lab/new-model', '未收录模型 1', '未收录模型 2'])
     expect(priced).toEqual(await runScan({ kind: 'tpm', asOf, roots, priceFile }))
-    const report = await runScan({ roots, asOf, cacheDir, archiveDir, priceFile }, () => {})
+    const report = await runScan({ roots, asOf, cacheDir, archiveDir, priceFile })
     expect(report.rows.some(r => r.model === 'openai/gpt-5.4' && r.price?.source === 'OpenRouter')).toBe(true)
     expect(report.rows.some(r => r.model === 'gpt-5.4' && r.price?.source === '原厂')).toBe(true)
     expect(summarize(report.rows).unpriced).toBe(1100)
@@ -166,11 +166,11 @@ test('an existing monthly archive backfills the shared cache once, retaining unr
   const { roots, path, cacheDir, archiveDir, close } = fixture()
   try {
     writeFileSync(path, claude('private-one', asOf, 'glm-5.3'))
-    await scanHistory(roots, asOf, undefined, archiveDir)
-    const upgraded = await scanHistory(roots, asOf, undefined, archiveDir, undefined, cacheDir)
+    await scanHistory(roots, asOf, archiveDir)
+    const upgraded = await scanHistory(roots, asOf, archiveDir, undefined, cacheDir)
     expect(summarize(upgraded.rows)).toMatchObject({ total: 550, fresh: 100, requests: 1 })
     const cached = join(cacheDir, readdirSync(cacheDir)[0])
-    expect((await scanHistory(roots, asOf, undefined, archiveDir, undefined, cacheDir)).archive?.reused).toBe(1)
+    expect((await scanHistory(roots, asOf, archiveDir, undefined, cacheDir)).archive?.reused).toBe(1)
     const old = new Date(Date.now() - 9 * 86_400_000)
     const backup = cached + '.unreadable-sample'
     writeFileSync(backup, 'backup')
@@ -180,6 +180,6 @@ test('an existing monthly archive backfills the shared cache once, retaining unr
     expect(existsSync(cached)).toBe(false)
     expect(readFileSync(backup, 'utf8')).toBe('backup')
     expect(existsSync(path)).toBe(true)
-    expect(summarize((await scanHistory(roots, asOf, undefined, archiveDir)).rows).total).toBe(550)
+    expect(summarize((await scanHistory(roots, asOf, archiveDir)).rows).total).toBe(550)
   } finally { close() }
 })

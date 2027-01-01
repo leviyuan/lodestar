@@ -1,6 +1,6 @@
 {
   "name": "@leviyuan/lodestar",
-  "version": "0.26.21",
+  "version": "0.26.22",
   "publishConfig": {
     "access": "public"
   },

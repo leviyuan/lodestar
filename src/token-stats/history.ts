@@ -1,26 +1,33 @@
 import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
-import * as zlib from 'node:zlib'
 import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
 import { DSH_HOME_DIR } from '../paths'
 import { readAgyHistory } from './antigravity'
 import { digest, fileStamp, TokenArchive } from './archive'
+import { CLAUDE_PREFIX_MIN_BYTES, ClaudePrefix, type PrefixObserver } from './claude-prefix'
 import { ClaudeSettlement } from './claude-settlement'
-import { EventCache, expireEventCache } from './event-cache'
+import { AgyEventBatch, EventCache, expireEventCache, type CachedFile, type CacheObserver } from './event-cache'
 import type { TpmScope } from './group'
 import type { Catalog } from './openrouter'
 import { SessionRecords } from './records'
 import { TokenCollector, type SourceStatus, type TokenEvent, type TokenReport, type TokenSink } from './report'
 import { SessionTpmBatch, type HistorySession } from './session-tpm'
 import { TPM_HISTORY_MS, TpmCounter, type TpmScanResult } from './tpm'
+import type { TpmMemory } from './tpm-memory'
+import { decompressFrames } from './zstd'
 
 export type HistoryRoots = Record<AgentProvider, string[]>
-export interface ScanProgress {
-  provider: AgentProvider
-  done: number
-  total: number
-  reused?: number
+/** 单文件离线探针的观测点。正常扫描不采样，不回传路径、会话、事件或错误原文。 */
+export interface TpmProbe {
+  phase(name: 'expire' | 'walk' | 'stamp' | 'load' | 'replay' | 'parse' | 'save' | 'finish', provider?: AgentProvider): void
+  candidate(bytes: number, old: boolean): void
+  missingBindings(count: number): void
+  cache: CacheObserver
+  prefix?: PrefixObserver
+  skip(reason: 'futureEvent' | 'sourceErrors' | 'changedDuringRead'): void
+  failure(code: unknown): void
+  sources(status: TokenReport['sources']): void
 }
 
 export function historyRoots(codexHome?: string, claudeConfig?: string | string[]): HistoryRoots {
@@ -53,10 +60,11 @@ interface HistoryFile {
   since: number
   owner?: HistorySession
   older?: boolean
+  size?: number
 }
 
 function historyFiles(roots: string[], provider: AgentProvider, start: number, status: SourceStatus,
-  scope?: TpmScope, batch?: SessionTpmBatch): HistoryFile[] {
+  scope?: TpmScope, batch?: SessionTpmBatch, probe?: TpmProbe): HistoryFile[] {
   const allowed = scope && new Map(scope.filter(s => s.provider === provider).map(s => [s.id, s.since]))
   if (allowed?.size === 0) return []
   const missing = allowed && new Set(allowed.keys())
@@ -90,21 +98,20 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
           } else owner = batch?.file(provider, id)
         }
         // 只跳过窗口开始前已停止写入的文件；旧会话跨月续接仍按每条请求的日期统计。
-        if (start && statSync(path).mtimeMs < start) {
+        const stat = start ? statSync(path) : undefined
+        if (stat) probe?.candidate(stat.size, stat.mtimeMs < start)
+        if (stat && stat.mtimeMs < start) {
           // 近期仍有活动的 Claude 主会话可能包含很早以前的子代理累计用量。
           // 先留下路径，分组后只补读需要核对的文件，过期用量仍不进入窗口。
-          if (provider === 'claude') { files.push({ path, since, owner, older: true }); continue }
+          if (provider === 'claude') { files.push({ path, since, owner, older: true, size: stat.size }); continue }
           if (provider !== 'agy') continue
           // SQLite 可能仅更新了 WAL，主库的 mtime 仍在窗口外。
-          try {
-            if (statSync(path + '-wal').mtimeMs < start) continue
-          } catch (error: any) {
-            if (error?.code === 'ENOENT') continue
-            throw error
-          }
+          const wal = statSync(path + '-wal', { throwIfNoEntry: false })
+          if (!wal || wal.mtimeMs < start) continue
         }
-        files.push({ path, since, owner })
-      } catch {
+        files.push({ path, since, owner, size: stat?.size })
+      } catch (error: any) {
+        probe?.failure(error?.code)
         status.failed++
         if (owner) owner.partial = true
       }
@@ -112,11 +119,17 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
   }
   for (const root of roots) {
     try { walk(realpathSync(root)) } catch (error: any) {
-      if (error?.code !== 'ENOENT') status.failed++
+      if (error?.code !== 'ENOENT') {
+        probe?.failure(error?.code)
+        status.failed++
+      }
     }
   }
   // 能找到历史目录不等于本群记录还在。只有文件仍在且已过窗口才可以判定为零。
-  if (missing) status.failed += missing.size
+  if (missing) {
+    status.failed += missing.size
+    probe?.missingBindings(missing.size)
+  }
   return files
 }
 
@@ -143,96 +156,81 @@ const BLOCK = 512 * 1024
 const MAX_RECORD_BYTES = 32 * 1024 * 1024
 
 /** 固定读取打开时的文件长度，避免追着仍在写入的会话跑。只在统计 Worker 内同步读。 */
-function* blocks(fd: number, size: number) {
-  while (size > 0) {
-    const block = Buffer.allocUnsafe(Math.min(BLOCK, size))
-    const count = readSync(fd, block, 0, block.length, null)
+function* blocks(fd: number, size: number, offset = 0) {
+  while (offset < size) {
+    const block = Buffer.allocUnsafe(Math.min(BLOCK, size - offset))
+    const count = readSync(fd, block, 0, block.length, offset)
     if (!count) throw new Error('history truncated')
-    size -= count
+    offset += count
     yield block.subarray(0, count)
   }
 }
 
-// Node 22.19+ 和 Bun 的 node:zlib 在第一帧末尾就结束。info 返回本帧实际消费的压缩字节数。
-// 当前 @types/node 尚无这个方法。不要按 magic 字节切割，压缩数据本身也可能包含相同字节。
-const { zstdDecompressSync } = zlib as unknown as {
-  zstdDecompressSync(input: Buffer, opts: { info: true; maxOutputLength: number }): {
-    buffer: Buffer; engine: { bytesWritten: number }
-  }
-}
-
-function* decompress(fd: number, size: number) {
-  let tail: Buffer | undefined
-  for (const block of blocks(fd, size)) {
-    size -= block.length
-    let rest = tail?.length ? Buffer.concat([tail, block]) : block
-    while (rest.length) {
-      const { buffer, engine } = zstdDecompressSync(rest, { info: true, maxOutputLength: MAX_RECORD_BYTES })
-      const consumed = engine.bytesWritten
-      if (!consumed || consumed > rest.length) throw new Error('invalid zstd frame')
-      // 输入块可能在一帧中间结束。先保留这一帧，下个块接齐后再提交，避免重复计数。
-      if (consumed === rest.length && size > 0) {
-        if (rest.length > MAX_RECORD_BYTES) throw new Error('oversized zstd frame')
-        break
-      }
-      if (buffer.length) yield buffer
-      rest = rest.subarray(consumed)
-    }
-    tail = rest
-  }
-}
-
 function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collector: TokenSink,
-  settlement?: ClaudeSettlement): void {
-  const parser = new SessionRecords(provider, collector, settlement, basename(dirname(path)) === 'subagents')
+  settlement?: ClaudeSettlement, cacheDir?: string, observe?: PrefixObserver, memory?: TpmMemory): void {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
     const stat = fstatSync(fd)
     if (!stat.isFile()) throw new Error('invalid history file')
-    const chunks = path.endsWith('.zstd') ? decompress(fd, stat.size) : blocks(fd, stat.size)
-    let parts: Buffer[] = []
-    let length = 0
-    for (const chunk of chunks) {
-      let pos = 0
-      while (pos < chunk.length) {
-        const end = chunk.indexOf(10, pos)
-        const piece = chunk.subarray(pos, end < 0 ? chunk.length : end)
-        length += piece.length
-        if (length <= MAX_RECORD_BYTES) {
-          if (end >= 0 && !parts.length) parser.line(piece)
-          else parts.push(piece)
-        }
-        if (end < 0) break
-        if (length > MAX_RECORD_BYTES) collector.report.sources[provider].skipped++
-        else if (parts.length) parser.line(Buffer.concat(parts, length))
-        parts = []
-        length = 0
-        pos = end + 1
+    const status = collector.report.sources[provider]
+    const skipped = status.skipped
+    const prefix = provider === 'claude' && cacheDir && stat.size >= CLAUDE_PREFIX_MIN_BYTES
+      ? new ClaudePrefix(cacheDir, path, fd, collector, observe, memory) : undefined
+    const parser = new SessionRecords(provider, collector, settlement, basename(dirname(path)) === 'subagents', prefix)
+    const offset = prefix ? parser.resumeClaude(stat.size) : 0
+    const bytes = blocks(fd, stat.size, offset)
+    const chunks = path.endsWith('.zstd') ? decompressFrames(bytes, MAX_RECORD_BYTES) : bytes
+    try {
+      readLines(chunks, parser, offset, status)
+    } finally { parser.finish() }
+    if (prefix && skipped === status.skipped && !settlement?.incomplete) prefix.save()
+  } finally { closeSync(fd) }
+}
+
+/** 断点位于最后一个换行符之后。无换行的末行本轮照常解析，但断点不能跨过它。 */
+function readLines(chunks: Iterable<Buffer>, parser: SessionRecords, offset: number, status: SourceStatus): void {
+  let parts: Buffer[] = []
+  let length = 0
+  for (const chunk of chunks) {
+    let pos = 0
+    while (pos < chunk.length) {
+      const end = chunk.indexOf(10, pos)
+      const piece = chunk.subarray(pos, end < 0 ? chunk.length : end)
+      length += piece.length
+      if (length <= MAX_RECORD_BYTES) {
+        if (end >= 0 && !parts.length) parser.line(piece, offset)
+        else parts.push(piece)
       }
+      if (end < 0) break
+      if (length > MAX_RECORD_BYTES) status.skipped++
+      else if (parts.length) parser.line(Buffer.concat(parts, length), offset)
+      offset += length + 1
+      parts = []
+      length = 0
+      pos = end + 1
     }
-    if (length > MAX_RECORD_BYTES) collector.report.sources[provider].skipped++
-    else if (parts.length) parser.line(Buffer.concat(parts, length))
-  } finally {
-    closeSync(fd)
-    parser.finish()
   }
+  parser.sealClaude(offset)
+  if (length > MAX_RECORD_BYTES) status.skipped++
+  else if (parts.length) parser.line(Buffer.concat(parts, length), offset)
 }
 
 export async function scanHistory(
-  roots: HistoryRoots, asOf: number, progress?: (p: ScanProgress) => void, archiveDir?: string, prices?: Catalog,
-  cacheDir?: string,
+  roots: HistoryRoots, asOf: number, archiveDir?: string, prices?: Catalog, cacheDir?: string,
 ): Promise<TokenReport> {
   const archive = archiveDir ? new TokenArchive(archiveDir) : undefined
   const collector = new TokenCollector(asOf, archive, prices)
-  return collectHistory(roots, collector, { archive, progress, cacheDir })
+  return collectHistory(roots, collector, { archive, cacheDir })
 }
 
 /** 单聊同时统计本机和各会话。每个文件只读一次，归属只影响会话计数，不缩小本机范围。 */
 export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalog, scope?: TpmScope,
-  sessions?: TpmScope[], cacheDir?: string): Promise<TpmScanResult | null> {
+  sessions?: TpmScope[], cacheDir?: string, probe?: TpmProbe, memory?: TpmMemory): Promise<TpmScanResult | null> {
   const tpm = new TpmCounter(asOf)
   const batch = sessions?.length ? new SessionTpmBatch(sessions, asOf, prices) : undefined
-  const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices), { scope, batch, cacheDir })
+  const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices, scope ? undefined : memory?.keys.fresh()),
+    { scope, batch, cacheDir, probe, memory: scope ? undefined : memory })
+  probe?.sources(report.sources)
   const sources = Object.values(report.sources)
   if (!sources.some(s => s.found)) return null
   const snapshot = tpm.snapshot(sources.some(s => s.failed || s.skipped))
@@ -251,59 +249,86 @@ export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalo
 
 async function collectHistory(
   roots: HistoryRoots, collector: TokenCollector,
-  { archive, progress, scope, batch, cacheDir }: {
-    archive?: TokenArchive; progress?: (p: ScanProgress) => void; scope?: TpmScope; batch?: SessionTpmBatch; cacheDir?: string
+  { archive, scope, batch, cacheDir, probe, memory }: {
+    archive?: TokenArchive; scope?: TpmScope; batch?: SessionTpmBatch; cacheDir?: string
+    probe?: TpmProbe
+    memory?: TpmMemory
   },
 ): Promise<TokenReport> {
-  if (cacheDir && !scope) expireEventCache(cacheDir, Date.now())
+  if (cacheDir && !scope && (!memory || memory.shouldClean(Date.now()))) {
+    probe?.phase('expire')
+    expireEventCache(cacheDir, Date.now())
+  }
   const jobs = AGENT_PROVIDERS.flatMap(provider => {
-    const files = historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider], scope, batch)
+    probe?.phase('walk', provider)
+    const files = historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider], scope, batch, probe)
     return historyGroups(provider, files).map(group => ({ provider, group }))
   })
-  const total = jobs.reduce((sum, job) => sum + job.group.length, 0)
-  let lastUpdate = 0, done = 0
-  for (const [i, { provider, group }] of jobs.entries()) {
-    if (provider !== jobs[i - 1]?.provider || Date.now() - lastUpdate >= 750) {
-      progress?.({ provider, done, total, reused: archive?.status.reused })
-      lastUpdate = Date.now()
-    }
-    done += group.length
+  const useAgyBatch = cacheDir && !scope && collector.start === collector.report.asOf - TPM_HISTORY_MS
+    && jobs.filter(job => job.provider === 'agy').length >= 128
+  let agyBatch: AgyEventBatch | undefined
+  for (const { provider, group } of jobs) {
     const { since, owner } = group[0]
     const status = collector.report.sources[provider]
     const errors = status.failed + status.skipped
     try {
+      probe?.phase('stamp', provider)
       const stamp = (archive || cacheDir) ? groupStamp(provider, group) : undefined
       const session = provider === 'claude' ? historyOwner(provider, group[0].path) : undefined
+      const perFile = !!memory && !!session && group.some(f => (f.size ?? 0) >= CLAUDE_PREFIX_MIN_BYTES)
       // 长期历史仍由日归档复用。只为面板可能请求的近期原件建立共享事件缓存。
       const recent = collector.report.asOf - TPM_HISTORY_MS
       const cache = cacheDir && stamp && (collector.start === recent || provider === 'agy'
         || group.some(file => statSync(file.path).mtimeMs >= recent))
-        ? new EventCache(cacheDir, provider, session ?? group[0].path, stamp) : undefined
+        ? new EventCache(cacheDir, provider, session ?? group[0].path, stamp, perFile) : undefined
       // 升级前只有日汇总的近期文件需要补建一次事件缓存，才能供下一次 hi 使用。
-      if (stamp && (!cache || cache.exists()) && archive?.reuse(stamp, provider, group.length)) {
+      if (archive && stamp && (!cache || cache.exists()) && archive.reuse(stamp, provider, group.length)) {
         status.files += group.length
         continue
       }
       collector.deferred = false
       collector.fileStart = since
       const sink: TokenSink = batch && owner ? batch.sink(collector, owner) : collector
-      const saved = cache?.load(collector.report.asOf)
+      probe?.phase('load', provider)
+      if (provider === 'agy' && useAgyBatch) agyBatch ??= new AgyEventBatch(cacheDir!, memory?.agy)
+      const packed = provider === 'agy' ? agyBatch : undefined
+      const key = memory && cache && session ? digest('claude:' + session) : undefined
+      const previous = key ? memory?.read(key) : undefined
+      // 已有整组缓存仍可复用。大组进入逐文件续读后，无需在每次追加后再拼一份
+      // 数万条的扁平 JSON。首次或换源时仍检查现有磁盘缓存，以兼容升级和日报预热。
+      const resident = previous && previous.kind === 'file' ? previous.data : undefined
+      let saved: CachedFile | undefined
+      if (resident && resident.stamp === stamp && resident.asOf <= collector.report.asOf) {
+        saved = resident
+        probe?.cache('memoryHit', saved.events.length)
+      } else if (!perFile || !previous) {
+        saved = (stamp && packed?.load(stamp, collector.report.asOf, probe?.cache))
+          || cache?.load(collector.report.asOf, probe?.cache)
+        if (saved && key) memory?.store(key, { kind: 'file', data: saved })
+      }
       let adjustments: TokenEvent[] | undefined
       if (saved) {
+        packed?.retain(saved)
+        probe?.phase('replay', provider)
         for (const [child, parent] of saved.parents) sink.subagent?.(child, parent)
         for (const event of saved.events) sink.add(provider, event)
         adjustments = saved.adjustments
         status.files += group.length
         if (archive) archive.status.reused += group.length
       } else {
+        probe?.phase('parse', provider)
+        if (perFile && key && previous?.kind !== 'indexed') memory?.store(key, { kind: 'indexed' })
         const reader = cache?.capture(sink) ?? sink
-        const settlement = session ? new ClaudeSettlement(session) : undefined
+        const settlement = session ? new ClaudeSettlement(session, perFile) : undefined
         for (const { path } of group) {
           try {
             if (provider === 'agy') await readAgyHistory(path, reader)
-            else readJsonl(path, provider, reader, settlement)
+            else readJsonl(path, provider, reader, settlement, cache ? cacheDir : undefined, probe?.prefix, memory)
             status.files++
-          } catch { status.failed++ }
+          } catch (error: any) {
+            probe?.failure(error?.code)
+            status.failed++
+          }
         }
         if (settlement?.hasCheckpoints) adjustments = settlement.adjustments()
         if (settlement?.incomplete && status.failed + status.skipped === errors) status.skipped++
@@ -312,13 +337,31 @@ async function collectHistory(
         const children = group.filter(f => basename(dirname(f.path)) === 'subagents').map(f => digest(basename(f.path)))
         collector.settleClaude(session, children.sort(), adjustments, sink)
       }
-      if (stamp && (archive || !saved) && !collector.deferred && status.failed + status.skipped === errors
-        && groupStamp(provider, group) === stamp) {
-        archive?.complete(stamp)
-        if (!saved) cache?.save(sink, adjustments)
+      if (stamp && (archive || !saved)) {
+        probe?.phase('save', provider)
+        if (collector.deferred) probe?.skip('futureEvent')
+        else if (status.failed + status.skipped !== errors) probe?.skip('sourceErrors')
+        else if (groupStamp(provider, group) !== stamp) probe?.skip('changedDuringRead')
+        else {
+          archive?.complete(stamp)
+          if (!saved) {
+            const created = cache?.save(sink, adjustments, probe?.cache)
+            packed?.retain(created)
+            if (created && key) memory?.store(key, { kind: 'file', data: created })
+          }
+        }
       }
-    } catch { status.failed++ }
+    } catch (error: any) {
+      probe?.failure(error?.code)
+      status.failed++
+    }
     if (owner && status.failed + status.skipped !== errors) owner.partial = true
   }
+  if (agyBatch) {
+    probe?.phase('save', 'agy')
+    const items = agyBatch.save(collector)
+    if (memory) memory.agy = items
+  }
+  probe?.phase('finish')
   return collector.finish()
 }

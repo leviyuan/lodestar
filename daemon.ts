@@ -108,7 +108,7 @@ import {
 } from './src/p2p-panel'
 import { deliverTokenStats } from './src/token-stats/delivery'
 import { deviceScan } from './src/token-stats/scan'
-import { GroupTpmIndex } from './src/token-stats/group'
+import { GroupTpmIndex, warmPanelTpm } from './src/token-stats/group'
 import { readAllAccountUsage } from './src/account-usage'
 import { readProcessDetails } from './src/process-details'
 import { readSysInfo } from './src/sysinfo'
@@ -1923,6 +1923,10 @@ async function boot(): Promise<void> {
       .catch(error => logError('daemon.notify_reply.recovery_failed', error))
   }
   await revival
+  if (!shutdownRequested) {
+    void warmPanelTpm(p2pPanelDeps.readTpm, p2pPanelDeps.runningSessions())
+      .catch(error => logError('panel TPM: initial snapshot failed', error))
+  }
 }
 
 // All staged-shutdown dependencies now exist; import/initialization failures

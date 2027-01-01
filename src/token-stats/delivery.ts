@@ -1,5 +1,5 @@
 import type { ActionCompletion } from '../card-action-runtime'
-import { statsResultText, tokenStatsCard, type StatsStage } from '../cards/token-stats'
+import { statsResultText, tokenStatsCard, tokenStatsPendingCard, type StatsStage } from '../cards/token-stats'
 import { formatFeishuError, redactMemberIds } from '../feishu-errors'
 import { logDiagnostic, logError } from '../log'
 import { renderTokenReport } from './html'
@@ -13,14 +13,18 @@ export interface StatsDelivery {
   sendTextRaw(chatId: string, text: string): Promise<string | null>
 }
 
-function every(tick: () => void, ms: number) {
-  const timer = setInterval(tick, ms)
-  return () => clearInterval(timer)
+function animate(tick: () => void, delayMs: number, frameMs: number) {
+  let interval: ReturnType<typeof setInterval> | undefined
+  const delay = setTimeout(() => {
+    interval = setInterval(tick, frameMs)
+    tick()
+  }, delayMs)
+  return () => { clearTimeout(delay); clearInterval(interval) }
 }
 
 /** 在 ACK 后独立完成，不占用聊天的消息队列，也不更新原面板。 */
 export async function deliverTokenStats(
-  chatId: string, scan: Scan, deps: StatsDelivery, schedule = every,
+  chatId: string, scan: Scan, deps: StatsDelivery, schedule = animate,
 ): Promise<ActionCompletion> {
   const asOf = Date.now()
   // undefined 尚未发卡，null 表示发卡失败，后续只发文字回执。
@@ -30,31 +34,35 @@ export async function deliverTokenStats(
       if (!await deps.sendTextRaw(chatId, message)) logDiagnostic('token_stats.receipt_failed')
     } catch (error) { logError('token_stats.receipt_failed', error) }
   }
-  // 点击已有 ACK。5 秒内完成的任务只发结果，慢任务每次取最新进度。
-  let latest: StatsStage | undefined = { kind: 'start' }
+  // 短任务只发结果。慢任务原地转动圆圈，写入期间跳帧，不排队。
+  let frame = 0
   let writing: Promise<void> | undefined
   let finishing = false
-  const progress = async (state: StatsStage) => {
-    const card = tokenStatsCard(asOf, state)
+  const draw = async () => {
+    const card = tokenStatsPendingCard(frame++)
     if (cardId === undefined) {
       try { cardId = await deps.sendCard(chatId, card) } catch (error) {
         cardId = null
         logError('token_stats.card_failed', error)
       }
-      if (!cardId && !finishing) await text('⚠️ 进度卡发送失败，将用文字通知统计结果。')
+      if (!cardId) {
+        stopAnimation()
+        if (!finishing) await text('⚠️ 统计卡发送失败')
+      }
     } else if (cardId) {
       await deps.updateCardFailFast(cardId, card)
     }
   }
-  const stopProgress = schedule(() => {
-    if (finishing || writing || !latest || cardId === null) return
-    writing = progress(latest).catch(error => logError('token_stats.progress_failed', error))
-      .finally(() => { writing = undefined })
-    latest = undefined
-  }, 5_000)
-  const finish = async (state: Extract<StatsStage, { kind: 'done' | 'error' }>) => {
+  const stopAnimation = schedule(() => {
+    if (finishing || writing || cardId === null) return
+    writing = draw().catch(error => {
+      stopAnimation()
+      logError('token_stats.progress_failed', error)
+    }).finally(() => { writing = undefined })
+  }, 5_000, 1_000)
+  const finish = async (state: StatsStage) => {
     finishing = true
-    stopProgress()
+    stopAnimation()
     await writing
     try {
       if (cardId === undefined) {
@@ -69,7 +77,7 @@ export async function deliverTokenStats(
 
   let sending = false
   try {
-    const report = await scan(asOf, progress => { latest = { kind: 'scan', progress } })
+    const report = await scan(asOf)
     const sources = Object.values(report.sources)
     if (sources.some(s => s.failed || s.skipped)) logDiagnostic('token_stats.partial_history')
     if (report.archive?.unreadable) logDiagnostic('token_stats.archive_unreadable')
@@ -81,7 +89,6 @@ export async function deliverTokenStats(
     const html = renderTokenReport(report)
     const filename = `Lodestar-Tokens-${report.days[0]}_${report.days.at(-1)}.html`
     sending = true
-    latest = { kind: 'send' }
     await deps.sendHtmlFile(chatId, filename, html)
     await finish({ kind: 'done', report })
     return 'complete'

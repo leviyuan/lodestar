@@ -1,11 +1,12 @@
 import { Database } from 'bun:sqlite'
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import protobuf from 'protobufjs/minimal.js'
-import { historyRoots, scanHistory, type HistoryRoots } from './history'
+import { historyRoots, scanHistory, scanTpm, type HistoryRoots } from './history'
+import { EventCache } from './event-cache'
 import { digest } from './archive'
 import { GroupTpmIndex } from './group'
 import { summarize } from './report'
@@ -172,9 +173,8 @@ test('worker reads device history, including archives, subagents, multi-frame DS
     const dbFile = join(roots.agy[0], 'history with space #1.db')
     writeConversation(dbFile, at)
     const before = readFileSync(dbFile)
-    const progress: string[] = []
-    const result = await runScan({ roots, asOf }, p => progress.push(p.provider))
-    expect([...new Set(progress)]).toEqual(['codex', 'claude', 'dsh', 'agy'])
+    const result = await runScan({ roots, asOf })
+    expect(Object.values(result.sources).every(source => source.files > 0)).toBe(true)
     expect(result.sources.claude.files).toBe(1)
     expect(Object.values(result.sources).every(s => s.found && !s.failed && !s.skipped)).toBe(true)
     expect(readdirSync(roots.agy[0])).toEqual(['history with space #1.db'])
@@ -357,6 +357,39 @@ test('one device scan gives each session only its own ten-minute total, includin
     expect(next?.sessions.get(running[1])).toEqual({ rate: 100, partial: true })
     expect(next?.sessions.get(running[3])).toEqual({ rate: 600 / 2, partial: false })
   } finally { cleanup() }
+})
+
+test('device reads many small agy caches in one batch, rechecking every stamp, ignoring deleted files and isolating groups', async () => {
+  const { roots, dir, cleanup } = fixture()
+  const asOf = Date.now()
+  const path = (name: string) => join(roots.agy[0], name + '.db')
+  const cache = dir('events')
+  const load = spyOn(EventCache.prototype, 'load')
+  try {
+    writeConversation(path('first'), asOf - 1_000)
+    for (let i = 1; i <= 128; i++) copyFileSync(path('first'), path('private-' + i))
+    const device = () => scanTpm(roots, asOf, undefined, undefined, undefined, cache)
+    const first = await device()
+    expect(first?.total[0]).toBe(120)
+    expect(load).toHaveBeenCalledTimes(129)
+    const packed = readdirSync(cache).find(name => JSON.parse(readFileSync(join(cache, name), 'utf8')).kind === 'agy-batch-v1')!
+    expect(readFileSync(join(cache, packed), 'utf8')).not.toMatch(/\.db|private-|do not report/)
+    load.mockClear()
+    expect(await device()).toEqual(first)
+    expect(load).not.toHaveBeenCalled()
+    const earlier = new Date(asOf - 30_000)
+    utimesSync(path('first'), earlier, earlier)
+    expect(await device()).toEqual(first)
+    expect(load).toHaveBeenCalledTimes(1)
+    const scope = [{ provider: 'agy' as const, id: digest('agy:first'), since: 0 }]
+    expect((await scanTpm(roots, asOf, undefined, scope, undefined, cache))?.total[0]).toBe(120)
+    expect(load).toHaveBeenCalledTimes(2)
+    rmSync(path('first'))
+    expect(await scanTpm(roots, asOf, undefined, scope, undefined, cache)).toBeNull()
+    writeFileSync(join(cache, packed), 'bad json')
+    expect(await device()).toEqual(first)
+    expect(readdirSync(cache).some(name => name.startsWith(packed + '.unreadable-'))).toBe(true)
+  } finally { load.mockRestore(); cleanup() }
 })
 
 test('a completed scan releases agy statements immediately, even without worker shutdown or garbage collection', async () => {

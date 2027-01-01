@@ -1,8 +1,10 @@
-import { totalTokens, type TokenEvent, type Tokens } from './report'
+import { digest } from './archive'
+import { modelPrice } from './pricing'
+import { eventDigests, totalTokens, validTokens, type TokenEvent, type Tokens } from './report'
 
 const fields = ['input', 'read', 'write', 'output'] as const
-type Usage = Tokens & { model: string }
-interface Checkpoint {
+type Usage = Tokens & { model: string; catalogKey?: string }
+export interface ClaudeCheckpoint {
   at: number
   start: number
   through: number
@@ -19,6 +21,13 @@ function modelName(model: unknown): string {
   return typeof model === 'string' ? model.trim().toLowerCase().replace(/^claude:/, '').replace(/\[1m\]$/, '') : ''
 }
 
+/** 前缀缓存不保存原生型号，和原件用同一套规范化规则比较。 */
+export function settlementKey(event: TokenEvent): string | undefined {
+  if (event.settlementKey !== undefined) return event.settlementKey ?? undefined
+  const name = modelName(event.model)
+  return name ? digest(name) : undefined
+}
+
 function empty(model: string): Usage {
   return { model, input: 0, read: 0, write: 0, longWrite: 0, output: 0, reasoning: null }
 }
@@ -32,14 +41,10 @@ function accumulate(rows: Map<string, Usage>, model: string, usage: Tokens): voi
   rows.set(model, row)
 }
 
-function valid(u: Tokens): boolean {
-  return fields.every(k => Number.isSafeInteger(u[k]) && u[k] >= 0) && Number.isSafeInteger(totalTokens(u))
-    && Number.isSafeInteger(u.longWrite) && u.longWrite >= 0 && u.longWrite <= u.write
-}
-
 /** 逐分量核对。不同来源若对缓存的拆分不一致，不能只取正差，造成一次输入算两遍。 */
 function difference(total: Usage, known: Usage): Usage | undefined {
   const rest = empty(total.model)
+  if (total.catalogKey) rest.catalogKey = total.catalogKey
   for (const k of fields) {
     rest[k] = total[k] - known[k]
     if (rest[k] < 0) return
@@ -55,24 +60,31 @@ function difference(total: Usage, known: Usage): Usage | undefined {
 /** Claude 的 cost-state 是主会话连同子代理的累计值。一个原生会话的所有文件都读完，
  * 才能判断还有哪些用量没有出现在 assistant 明细里。只在 Worker 内保留原生标识。 */
 export class ClaudeSettlement {
-  private readonly checkpoints: Checkpoint[] = []
+  private readonly checkpoints: ClaudeCheckpoint[] = []
+  private readonly names = new Map<string, { id: string; model: string; catalogKey?: string }>()
   private readonly details = new Map<string, { event: TokenEvent; child: boolean }>()
   private readonly frames = new Set<string>()
   private uncertain = false
 
-  constructor(private readonly session: string) {}
+  constructor(private readonly session: string, readonly indexed = false) {}
 
   detail(event: TokenEvent, child: boolean): void {
-    if (!valid(event) || !Number.isFinite(event.at)) { this.uncertain = true; return }
-    const key = event.key ?? [event.at, event.input, event.read, event.write, event.output].join(':')
+    if (!validTokens(event) || !Number.isFinite(event.at)) { this.uncertain = true; return }
+    const { keyDigest: key, frameDigest: frame } = eventDigests('claude', event)
     const old = this.details.get(key)?.event
     if (old && (!old.interim || event.interim && totalTokens(event) <= totalTokens(old))) return
-    if (event.frame && this.frames.has(event.frame)) return
-    if (!event.interim && event.frame) this.frames.add(event.frame)
+    if (frame && this.frames.has(frame)) return
+    if (!event.interim && frame) this.frames.add(frame)
     this.details.set(key, { event, child })
   }
 
-  checkpoint(entry: Record<string, any>, lastResponse: number | undefined, asOf: number): void {
+  /** 仅单聊 Worker 复用解析过的检查点。型号按原生名称的指纹对应，显示只用公开名。
+   * 原件会话标识在第一次解析时已经核对，不交给跨次读取的内存索引。 */
+  restore(checkpoints: readonly ClaudeCheckpoint[]): void {
+    for (const point of checkpoints) this.checkpoints.push(point)
+  }
+
+  checkpoint(entry: Record<string, any>, lastResponse: number | undefined, asOf: number): ClaudeCheckpoint | undefined {
     // fork 可能带着父会话的结算记录，不能交给新的会话再补一遍。
     if (entry.sessionId !== this.session || !entry.modelUsage || typeof entry.modelUsage !== 'object') return
     const start = entry.startTime
@@ -92,14 +104,28 @@ export class ClaudeSettlement {
         longWrite, output: u.outputTokens,
         reasoning: u.thinkingTokens ?? u.reasoningOutputTokens ?? null,
       }
-      if (!valid(usage)) { this.uncertain = true; return }
-      accumulate(totals, model, usage)
+      if (!validTokens(usage)) { this.uncertain = true; return }
+      if (this.indexed) {
+        let name = this.names.get(model)
+        if (!name) {
+          const id = digest(model)
+          const direct = modelPrice(model, at, usage.input + usage.read + usage.write)
+          name = { id, model: direct.model, catalogKey: !direct.price || model.includes('/') ? id : undefined }
+          this.names.set(model, name)
+        }
+        accumulate(totals, name.id, usage)
+        const row = totals.get(name.id)!
+        row.model = name.model
+        row.catalogKey = name.catalogKey
+      } else accumulate(totals, model, usage)
     }
     if (!totals.size) return
     // 主线程最后一条回复之后子代理仍可能在跑。时长只用于扩大核对范围，不新增活跃分钟。
     const end = start + entry.totalDuration
     const through = Number.isSafeInteger(end) ? Math.max(at, end) : at
-    this.checkpoints.push({ start, at, through, totals })
+    const point = { start, at, through, totals }
+    this.checkpoints.push(point)
+    return this.indexed ? point : undefined
   }
 
   get hasCheckpoints(): boolean { return this.checkpoints.length > 0 }
@@ -118,8 +144,8 @@ export class ClaudeSettlement {
     const consume = (rows: TokenEvent[], until: number, pos: number) => {
       while (pos < rows.length && rows[pos].at <= until) {
         const event = rows[pos++]
-        const model = modelName(event.model)
-        if (!model) this.uncertain = true
+        const model = settlementKey(event)
+        if (!model) { this.uncertain = true; continue }
         if (event.interim) pending.add(model)
         accumulate(observed, model, event)
       }
@@ -131,8 +157,9 @@ export class ClaudeSettlement {
       childPos = consume(children, through, childPos)
       if (this.uncertain) return []
       for (const [model, total] of totals) {
-        if (pending.has(model)) continue
-        const gap = difference(total, observed.get(model) ?? empty(model))
+        const key = this.indexed ? model : digest(model)
+        if (pending.has(key)) continue
+        const gap = difference(total, observed.get(key) ?? empty(model))
         if (!gap) continue
         const history = gaps.get(model) ?? []
         history.push({ at, from: Math.max(start, previous), amount: gap })

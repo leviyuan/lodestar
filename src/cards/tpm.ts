@@ -21,10 +21,11 @@ function averages([tenMinutes, hour, day]: TpmRates): string {
   return [tenMinutes, hour, day].map(rate).join(' / ')
 }
 
-export function sessionTpmLabel(tpm: SessionTpm | null | undefined): string {
+export function sessionTpmLabel(tpm: (SessionTpm & { previous?: boolean }) | 'pending' | null | undefined): string {
   if (tpm === undefined) return ''
+  if (tpm === 'pending') return 'TPM 统计中'
   if (tpm === null) return 'TPM MISS'
-  return `TPM ${rate(tpm.rate)}${tpm.partial ? '（部分）' : ''}`
+  return `TPM ${rate(tpm.rate)}${tpm.previous ? '（上次）' : ''}${tpm.partial ? '（部分）' : ''}`
 }
 
 export function tpmTitle(scope: Scope, snapshot: TpmSnapshot | null): string {
@@ -37,7 +38,8 @@ function modelLine({ model, rates }: TpmSnapshot['models'][number]): string {
 }
 
 /** 快照已按短窗口优先排序。单聊只展示总计和前三名，群聊保留展开明细。 */
-function tpmSections(scope: Scope, snapshot: TpmSnapshot | null) {
+function tpmSections(scope: Scope, snapshot: TpmSnapshot | 'pending' | null) {
+  if (snapshot === 'pending') return { summary: "<font color='grey'>索引中</font>" }
   if (!snapshot) return { summary: "**总计**　<font color='red'>MISS</font> · 未能读取用量" }
   const models = snapshot.models.filter(({ rates }) => rates[0] > 0 || rates[1] > 0 || rates[2] > 0)
   const lines = [`**总计**　${averages(snapshot.total)}`, ...models.slice(0, 3).map(modelLine)]
@@ -79,14 +81,20 @@ export function tpmContent(snapshot: TpmSnapshot | null): string {
   return [summary, more && `**${more.title}**\n${more.content}`, details && `**按后端**\n${details}`].filter(Boolean).join('\n')
 }
 
-export function tpmElement(scope: Scope, snapshot: TpmSnapshot | null): object {
+export function tpmElement(scope: Scope, snapshot: TpmSnapshot | 'pending' | null, updating = false): object {
   const { summary, more, details } = tpmSections(scope, snapshot)
+  let note = ''
+  if (updating && snapshot && snapshot !== 'pending') {
+    const date = new Date(snapshot.asOf)
+    const day = [date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, '0')).join('-')
+    note = `<font color='grey'>上次统计 ${day} ${date.toTimeString().slice(0, 8)} · 正在更新</font>\n`
+  }
   return {
     tag: 'collapsible_panel', element_id: ELEMENTS.consoleTpm, expanded: true,
-    header: { title: { tag: 'plain_text', content: tpmTitle(scope, snapshot) }, background_color: 'grey-50' },
+    header: { title: { tag: 'plain_text', content: tpmTitle(scope, note || snapshot === 'pending' ? null : snapshot) }, background_color: 'grey-50' },
     border: { color: 'grey-100', corner_radius: '8px' }, padding: '6px', vertical_spacing: '4px',
     elements: [
-      { tag: 'markdown', text_size: 'notation', content: summary },
+      { tag: 'markdown', text_size: 'notation', content: note + summary },
       ...(more ? [foldedElement(more.title, more.content)] : []),
       ...(details ? [foldedElement('按后端查看', details + "\n<font color='grey'>TPM 计输入和输出。写入归输入，缓存只计命中。</font>")] : []),
     ],

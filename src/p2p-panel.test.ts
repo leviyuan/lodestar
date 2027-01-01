@@ -13,6 +13,7 @@ import { FeishuRequestError } from './feishu-retry'
 import { readProcessDetails } from './process-details'
 import { mainSessionName, sanitizeSessionName } from './session-name'
 import type { SysInfo } from './sysinfo'
+import type { PanelTpm } from './token-stats/tpm'
 
 const feishu = await import('./feishu')
 const {
@@ -556,15 +557,248 @@ describe('1:1 panel builder', () => {
     })
     await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
     expect(tpmText(h.updates[0][1])).toBe('**总计**　40 / 20 / 10\n　· `gpt-5.4` 40 / 20 / 10')
-    for (const read of [async () => { throw new Error('private-path') }, () => new Promise<never>(() => {})]) {
+    for (const [read, expected] of [
+      [async () => { throw new Error('private-path') }, 'MISS'],
+      [() => new Promise<never>(() => {}), '索引中'],
+    ] as const) {
       h.deps.readTpm = read
       const outcome = await refreshP2pPanel('oc_p2p', 'om_panel', REQUESTER, h.deps)
       expect(outcome).toBe('updated')
       const card = h.updates.at(-1)![1]
-      expect(tpmText(card)).toContain('MISS')
+      expect(tpmText(card)).toContain(expected)
       expect(tpmText(card)).not.toContain('0 / 0 / 0')
       expect(JSON.stringify(card)).not.toContain('private-path')
       expect(JSON.stringify(card)).toContain('GLM Coding Plan')
+    }
+  })
+})
+
+describe('slow 1:1 TPM', () => {
+  function stall(h: Harness) {
+    let resolve!: (t: PanelTpm | null) => void, reject!: (e: Error) => void
+    const job = new Promise<PanelTpm | null>((ok, fail) => { resolve = ok; reject = fail })
+    let reads = 0
+    h.deps.readTpm = () => { reads++; return job }
+    return { resolve, reject, reads: () => reads }
+  }
+  const device = { asOf: 1_800_000_000_000, total: [42, 21, 7, 1] as [number, number, number, number], partial: true, models: [] }
+  const flush = () => new Promise(resolve => setTimeout(resolve, 15))
+
+  test('cached numbers go on the first card and the refresh ACK immediately, without waiting on a blocked rescan', async () => {
+    const allowed = fakeSession('current', 'oc_a'), hidden = fakeSession('hidden', 'oc_b')
+    const h = harness({ sessions: [allowed, hidden], members: { oc_a: [REQUESTER] } })
+    const s = stall(h)
+    const prior = { ...device, asOf: Date.now() - 30_000, partial: false }
+    h.deps.readTpm.cached = () => ({ device: prior, sessions: new Map([
+      [allowed, { rate: 33, partial: false }], [hidden, { rate: 987, partial: false }],
+    ]) })
+    const start = performance.now()
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    const replies: P2pRefreshReply[] = []
+    await refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps, async r => { replies.push(r); return true })
+    expect(performance.now() - start).toBeLessThan(500)
+    expect(JSON.stringify(p2pRefreshResponse(replies[0]))).toContain('TPM 正在更新')
+    for (const card of [h.cards[0], h.updates[0][1]]) {
+      expect(rows(card)[0]).toContain('TPM 33（上次）')
+      expect(JSON.stringify(card)).toContain('上次统计')
+      expect(JSON.stringify(card)).toContain('42 / 21 / 7')
+      expect(JSON.stringify(card)).not.toMatch(/hidden|987|TPM 统计中/)
+    }
+    s.resolve({ device: { ...device, total: [71, 35, 12, 3] }, sessions: new Map([[allowed, { rate: 48, partial: false }]]) })
+    await flush()
+    expect(h.updates).toHaveLength(2)
+    expect(JSON.stringify(h.updates[1][1])).toContain('71 / 35 / 12')
+    expect(JSON.stringify(h.updates[1][1])).not.toMatch(/上次统计|正在更新|（上次）/)
+    expect(rows(h.updates[1][1])[0]).toContain('TPM 48')
+  })
+
+  test('an exact fresh snapshot does not launch a worker, and changed scopes only reuse the device total', async () => {
+    const session = fakeSession('project', 'oc_a')
+    const h = harness({ sessions: [session], members: { oc_a: [REQUESTER] } })
+    const s = stall(h)
+    const recent = { ...device, asOf: Date.now(), partial: false }
+    h.deps.readTpm.cached = () => ({ device: recent, sessions: new Map([[session, { rate: 19, partial: false }]]) })
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(s.reads()).toBe(0)
+    expect(rows(h.cards[0])[0]).toContain('TPM 19')
+    h.deps.readTpm.cached = () => ({ device: recent, sessions: new Map() })
+    await refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps)
+    expect(s.reads()).toBe(1)
+    expect(rows(h.updates[0][1])[0]).toContain('TPM 统计中')
+    expect(JSON.stringify(h.updates[0][1])).toContain('42 / 21 / 7')
+    s.resolve(null)
+    await flush()
+    expect(JSON.stringify(h.updates.at(-1))).toContain('未能读取用量')
+  })
+
+  test('a manual refresh always checks for new usage even when the last panel is less than a second old', async () => {
+    const h = harness({ sessions: [] })
+    const s = stall(h)
+    h.deps.readTpm.cached = () => ({ device: { ...device, partial: false, asOf: Date.now() }, sessions: new Map() })
+    await refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps)
+    expect(s.reads()).toBe(1)
+    expect(JSON.stringify(h.updates[0][1])).toContain('上次统计')
+    s.resolve({ device: { ...device, total: [93, 34, 25, 6] }, sessions: new Map() })
+    await flush()
+    expect(JSON.stringify(h.updates[1][1])).toContain('93 / 34 / 25')
+    expect(JSON.stringify(h.updates[1][1])).not.toContain('上次统计')
+  })
+
+  test('a cached total is sent within two seconds even while membership is blocked, without leaking projects', async () => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const session = fakeSession('private-project', 'oc_a')
+    const h = harness({ sessions: [session], members: { oc_a: [REQUESTER] }, ownersGate: gate })
+    h.deps.readTpm.cached = () => ({ device: { ...device, partial: false, asOf: Date.now() },
+      sessions: new Map([[session, { rate: 75, partial: false }]]) })
+    const started = performance.now()
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(performance.now() - started).toBeLessThan(2_000)
+    const preview = JSON.stringify(h.cards[0])
+    expect(preview).toContain('42 / 21 / 7')
+    expect(preview).not.toMatch(/private-project|TPM 75|暂无运行中的项目/)
+    expect(refreshValues(h.cards[0])).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    expect(h.updates).toHaveLength(0)
+    release()
+    await flush()
+    expect(h.updates).toHaveLength(1)
+    expect(h.updates[0][0]).toBe('om_card')
+    expect(rows(h.updates[0][1])[0]).toContain('TPM 75')
+    expect(h.calls.filter(x => x === 'listChatOwners')).toHaveLength(1)
+    expect(h.calls).not.toContain('readTpm')
+  })
+
+  test('first indexing has a short pending label even when membership is also slow', async () => {
+    let release!: () => void
+    const ownersGate = new Promise<void>(resolve => { release = resolve })
+    const session = fakeSession('private-project', 'oc_a')
+    const h = harness({ sessions: [session], members: { oc_a: [REQUESTER] }, ownersGate, deadlineMs: 3_000 })
+    const s = stall(h)
+    try {
+      const start = performance.now()
+      await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+      expect(performance.now() - start).toBeLessThan(2_000)
+      expect(h.cards).toHaveLength(1)
+      const preview = JSON.stringify(h.cards[0])
+      expect(preview).toContain('索引中')
+      expect(preview).not.toMatch(/private-project|自动更新|正在读取|加载中|MISS/)
+      expect(refreshValues(h.cards[0])).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+    } finally {
+      s.resolve({ device, sessions: new Map([[session, { rate: 75, partial: false }]]) })
+      release()
+    }
+    await flush()
+    expect(s.reads()).toBe(1)
+    expect(h.updates).toHaveLength(1)
+    expect(JSON.stringify(h.updates[0][1])).not.toContain('索引中')
+    expect(rows(h.updates[0][1])[0]).toContain('TPM 75')
+  })
+
+  test('a slow worker fills in the sent card once, rechecking the reader and matching sessions by object', async () => {
+    const a = fakeSession('allowed', 'oc_a'), b = fakeSession('revoked', 'oc_b')
+    const members = { oc_a: [REQUESTER], oc_b: [REQUESTER] }
+    const h = harness({ sessions: [a, b], members, deadlineMs: 80 })
+    const s = stall(h)
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    expect(h.cards).toHaveLength(1)
+    const tpm = h.cards[0].body.elements.find((element: any) => element.element_id === 'console_tpm')
+    expect(tpm.elements.map((element: any) => element.content)).toEqual(["<font color='grey'>索引中</font>"])
+    expect(rows(h.cards[0])[0]).toContain('TPM 统计中')
+    expect(h.updates).toHaveLength(0)
+    members.oc_b.length = 0
+    s.resolve({ device, sessions: new Map([[b, { rate: 734, partial: false }], [a, { rate: 23, partial: false }]]) })
+    await flush()
+    expect(s.reads()).toBe(1)
+    expect(h.cards).toHaveLength(1)
+    expect(h.updates).toHaveLength(1)
+    const [target, card] = h.updates[0]
+    expect(target).toBe('om_card')
+    expect(JSON.stringify(card)).toContain('42 / 21 / 7')
+    expect(rows(card)).toHaveLength(1)
+    expect(rows(card)[0]).toContain('TPM 23')
+    expect(JSON.stringify(card)).not.toMatch(/revoked|734|索引中|统计中/)
+    expect(refreshValues(card)).toEqual([{ kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' }])
+  })
+
+  test('a newer successful refresh supersedes a slow reading, even if its worker resolves much later', async () => {
+    const h = harness({ sessions: [], deadlineMs: 80 })
+    const normal = h.deps.readTpm
+    const s = stall(h)
+    await refreshP2pPanel('oc_p2p', 'om_old', REQUESTER, h.deps)
+    expect(JSON.stringify(h.updates[0][1])).toContain('索引中')
+    h.deps.readTpm = normal
+    await refreshP2pPanel('oc_p2p', 'om_old', REQUESTER, h.deps)
+    s.resolve({ device, sessions: new Map() })
+    await flush()
+    expect(h.updates).toHaveLength(2)
+    expect(JSON.stringify(h.updates.at(-1))).toContain('0 / 0 / 0')
+  })
+
+  test('an in-flight automatic update cannot overwrite a later explicit refresh', async () => {
+    const h = harness({ sessions: [], deadlineMs: 80 })
+    const normal = h.deps.readTpm, patch = h.deps.updateCard
+    const s = stall(h)
+    let start!: () => void, release!: () => void
+    const writing = new Promise<void>(resolve => { start = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    h.deps.updateCard = async (id, card) => {
+      if (JSON.stringify(card).includes('42 / 21 / 7')) { start(); await gate }
+      await patch(id, card)
+    }
+    await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+    s.resolve({ device, sessions: new Map() })
+    await writing
+    h.deps.readTpm = normal
+    const refresh = refreshP2pPanel('oc_p2p', 'om_card', REQUESTER, h.deps)
+    await flush()
+    expect(h.updates).toHaveLength(0)
+    release()
+    await refresh
+    expect(h.updates).toHaveLength(2)
+    expect(JSON.stringify(h.updates[1])).toContain('0 / 0 / 0')
+  })
+
+  test('only the delivered replacement receives a late result; worker failure ends the placeholder with MISS', async () => {
+    const h = harness({ sessions: [], deadlineMs: 80, updateError: new Error('old card') })
+    const s = stall(h)
+    expect(await refreshP2pPanel('oc_p2p', 'om_old', REQUESTER, h.deps)).toBe('sent')
+    h.deps.updateCard = async (id, card) => { h.updates.push([id, card]) }
+    s.reject(new Error('private text'))
+    await flush()
+    expect(h.updates.map(([id]) => id)).toEqual(['om_old', 'om_card'])
+    expect(JSON.stringify(h.updates[1])).toContain('未能读取用量')
+    expect(JSON.stringify(h.updates[1])).not.toMatch(/自动更新|private text/)
+    expect(s.reads()).toBe(1)
+  })
+
+  test('there is no follow-up when the whole panel expired or the first message failed', async () => {
+    for (const sendFailed of [true, false]) {
+      const h = harness({ sessions: [fakeSession('a', 'oc_a')], deadlineMs: 80,
+        ...(sendFailed ? { sendCard: async () => null } : { ownersGate: new Promise<never>(() => {}) }) })
+      const s = stall(h)
+      await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+      s.resolve({ device, sessions: new Map() })
+      await flush()
+      expect(h.updates).toHaveLength(0)
+      expect(s.reads()).toBe(1)
+    }
+  })
+
+  test('if a late permission recheck stalls or the patch fails, keep the original card and disclose no new data', async () => {
+    for (const blocked of [true, false]) {
+      const h = harness({ sessions: [fakeSession('visible', 'oc_a')], members: { oc_a: [REQUESTER] },
+        deadlineMs: 80, updateError: new Error('private upstream failure') })
+      const s = stall(h)
+      await replyP2pPanel('oc_p2p', REQUESTER, h.deps)
+      if (blocked) h.deps.listChatOwners = () => new Promise<never>(() => {})
+      const text = new Promise<string>(resolve => {
+        h.deps.sendTextRaw = async (_, msg) => { resolve(msg); return 'sent' }
+      })
+      s.resolve({ device, sessions: new Map() })
+      expect(await text).toBe('⚠️ TPM 自动更新失败，请重新打开单聊面板')
+      expect(h.updates).toHaveLength(blocked ? 0 : 1)
+      expect(h.cards).toHaveLength(1)
+      expect(s.reads()).toBe(1)
     }
   })
 })

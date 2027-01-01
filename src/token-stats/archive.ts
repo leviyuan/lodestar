@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, type BigIntStats } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { AGENT_PROVIDERS } from '../agent-process'
@@ -61,15 +61,12 @@ export function modelKey(model: string): string {
 }
 
 export function fileStamp(path: string): string {
-  const stamp = (file: string) => {
-    const s = statSync(file, { bigint: true })
-    return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')
-  }
-  let value = path + ':' + stamp(path)
+  const stamp = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':')
+  let value = path + ':' + stamp(statSync(path, { bigint: true }))
   if (path.endsWith('.db')) {
-    try { value += ':' + stamp(path + '-wal') } catch (error: any) {
-      if (error?.code !== 'ENOENT') throw error
-    }
+    // 已关闭的库通常没有 WAL。避免为每份正常缺失的旁文件构造异常，权限等错误仍上抛。
+    const wal = statSync(path + '-wal', { bigint: true, throwIfNoEntry: false })
+    if (wal) value += ':' + stamp(wal)
   }
   return digest(value)
 }

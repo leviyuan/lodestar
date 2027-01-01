@@ -1,11 +1,12 @@
 import type { AgentProvider } from '../agent-process'
 import { digest } from './archive'
+import type { ClaudePrefix } from './claude-prefix'
 import type { ClaudeSettlement } from './claude-settlement'
 import { totalTokens, type TokenSink, type TokenEvent, type Tokens } from './report'
 
 type RecordValue = Record<string, any>
 type TextProvider = Exclude<AgentProvider, 'agy'>
-interface ClaudeRecord extends TokenEvent {
+export interface ClaudeRecord extends TokenEvent {
   final: boolean
   block?: number
   /** null 表示分步明细不完整，保留顶层用量并在报告中提示。 */
@@ -103,9 +104,28 @@ export class SessionRecords {
   private lastClaudeResponse?: number
 
   constructor(private readonly provider: TextProvider, private readonly collector: TokenSink,
-    private readonly settlement?: ClaudeSettlement, private readonly child = false) {}
+    private readonly settlement?: ClaudeSettlement, private readonly child = false, private readonly prefix?: ClaudePrefix) {}
 
-  line(bytes: Buffer): void {
+  /** 断点里的请求先回到合并表。尾部新到的终态、相同用量的更晚块仍可替换旧记录。 */
+  resumeClaude(size: number): number {
+    const saved = this.prefix?.load(this.settlement)
+    if (!saved) return 0
+    this.lastClaudeResponse = saved.lastResponse
+    for (const event of saved.unkeyed) this.emitClaude(event)
+    if (saved.end === size) {
+      // 没有尾行能替换这些请求，直接提交，不必先复制到合并表再逐条取出。
+      for (const event of saved.messages) this.emitClaude(event)
+    } else {
+      for (const event of saved.messages) this.messages.set(event.keyDigest, event)
+    }
+    return saved.end
+  }
+
+  sealClaude(end: number): void {
+    this.prefix?.seal(end, this.messages.values(), this.lastClaudeResponse)
+  }
+
+  line(bytes: Buffer, offset = 0): void {
     if (!bytes.length) return
     // 视频、工具输出和对话正文可能很长。先在字节中筛选，普通内容无需转为 JS 字符串。
     if (this.provider === 'codex') {
@@ -123,7 +143,7 @@ export class SessionRecords {
     }
     switch (this.provider) {
       case 'codex': this.codex(entry); break
-      case 'claude': this.claude(entry); break
+      case 'claude': this.claude(entry, offset, bytes.length); break
       case 'dsh': this.dsh(entry); break
     }
   }
@@ -174,11 +194,15 @@ export class SessionRecords {
     this.collector.add('codex', { ...usage, at, model: p.info.model ?? p.model ?? this.model, key })
   }
 
-  private claude(entry: RecordValue): void {
+  private claude(entry: RecordValue, offset: number, length: number): void {
     if (entry.type === 'cost-state' && !this.child) {
       const at = time(entry.timestamp)
-      if (at > this.collector.report.asOf) this.collector.deferred = true
-      this.settlement?.checkpoint(entry, this.lastClaudeResponse, this.collector.report.asOf)
+      if (at > this.collector.report.asOf) {
+        this.sealClaude(offset)
+        this.collector.deferred = true
+      }
+      const point = this.settlement?.checkpoint(entry, this.lastClaudeResponse, this.collector.report.asOf)
+      this.prefix?.checkpoint(offset, length, this.lastClaudeResponse, point)
       return
     }
     if (entry.type !== 'assistant') return
@@ -187,6 +211,7 @@ export class SessionRecords {
     if (!u || m.model === '<synthetic>') return
     const at = time(entry.timestamp)
     // 不用截止时间以后的回复结算本次快照，也不能把后面的累计用量归给前一条旧回复。
+    if (at > this.collector.report.asOf) this.sealClaude(offset)
     if (Number.isFinite(at)) this.lastClaudeResponse = Math.max(this.lastClaudeResponse ?? 0, at)
     if (at > this.collector.report.asOf) { this.collector.deferred = true; return }
     const request = id(entry.requestId) ?? id(entry.requestRef)
@@ -203,10 +228,16 @@ export class SessionRecords {
       frame: message && uuid ? JSON.stringify(['claude-frame', message, uuid, id(model)]) : undefined,
     }
     if (!event.interim) event.extra = separateCalls(event, u.iterations)
-    if (!key) { this.emitClaude(event); return }
+    if (!key) {
+      this.prefix?.unkeyedEvent(event)
+      this.emitClaude(event)
+      return
+    }
     // 同一个 assistant 消息的思考、文字和工具块会重复携带 usage，保留最完整的一次。
-    const old = this.messages.get(key)
-    if (!old || preferClaudeRecord(event, old)) this.messages.set(key, event)
+    if (this.prefix) event.keyDigest = digest('claude:' + key)
+    const idKey = event.keyDigest ?? key
+    const old = this.messages.get(idKey)
+    if (!old || preferClaudeRecord(event, old)) this.messages.set(idKey, event)
   }
 
   private emitClaude(event: ClaudeRecord): void {

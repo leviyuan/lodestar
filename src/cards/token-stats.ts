@@ -1,13 +1,22 @@
 import { AGENT_PROVIDERS, agentProviderLabel } from '../agent-process'
-import type { ScanProgress } from '../token-stats/history'
 import { reportPeriod, summarize, usageCategories, type TokenReport } from '../token-stats/report'
 
 export type StatsStage =
-  | { kind: 'start' }
-  | { kind: 'scan'; progress: ScanProgress }
-  | { kind: 'send' }
   | { kind: 'done'; report: TokenReport }
   | { kind: 'error'; message: string }
+
+const spinner = ['◐', '◓', '◑', '◒']
+
+export function tokenStatsPendingCard(frame: number): object {
+  const label = 'Token 统计中'
+  return {
+    schema: '2.0',
+    config: { update_multi: true, summary: { content: label } },
+    body: { elements: [
+      { tag: 'div', text: { tag: 'plain_text', content: `${spinner[frame % spinner.length]} ${label}` } },
+    ] },
+  }
+}
 
 export function statsResultText(report: TokenReport): string {
   const totals = summarize(report.rows)
@@ -37,26 +46,13 @@ export function statsResultText(report: TokenReport): string {
 
 export function tokenStatsCard(asOf: number, stage: StatsStage): object {
   const days = stage.kind === 'done' ? stage.report.days : reportPeriod(asOf).days
-  const title = stage.kind === 'done' ? '✅ Token 统计完成' : stage.kind === 'error' ? '❌ Token 统计失败' : '📊 正在统计 Token 消耗'
-  let text: string
-  switch (stage.kind) {
-    case 'start': text = '正在核对公开 API 定价，读取本机历史汇总…'; break
-    case 'scan': {
-      const { provider, done, total, reused } = stage.progress
-      const n = Math.floor(10 * done / total)
-      text = `正在检查 ${agentProviderLabel(provider)} 历史会话\n${'▰'.repeat(n)}${'▱'.repeat(10 - n)}　${done} / ${total} 个文件`
-        + (reused ? ` · 已复用 ${reused} 个` : '')
-      break
-    }
-    case 'send': text = '用量与 API 价格已汇总，正在发送 HTML 报告…'; break
-    case 'done': text = statsResultText(stage.report); break
-    case 'error': text = stage.message; break
-  }
+  const title = stage.kind === 'done' ? '✅ Token 统计完成' : '❌ Token 统计失败'
+  const text = stage.kind === 'done' ? statsResultText(stage.report) : stage.message
   return {
     schema: '2.0',
     config: { update_multi: true, summary: { content: title } },
     header: {
-      template: stage.kind === 'done' ? 'green' : stage.kind === 'error' ? 'red' : 'blue',
+      template: stage.kind === 'done' ? 'green' : 'red',
       title: { tag: 'plain_text', content: title },
       subtitle: { tag: 'plain_text', content: `本机近 30 天 · ${days[0]} 至 ${days.at(-1)}` },
     },

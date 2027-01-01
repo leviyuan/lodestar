@@ -14,10 +14,7 @@ function history(asOf: number) {
   return c
 }
 
-const scan: Scan = async (asOf, progress) => {
-  progress({ provider: 'codex', done: 0, total: 1 })
-  return history(asOf).report
-}
+const scan: Scan = async asOf => history(asOf).report
 
 function harness() {
   const cards: any[] = []
@@ -36,8 +33,9 @@ function harness() {
 /** 手动推进刷新时钟，飞书写入可以跨过任意多个周期。 */
 function progressClock() {
   let callback: (() => void) | undefined
-  const schedule = (tick: () => void, ms: number) => {
-    expect(ms).toBe(5000)
+  const schedule = (tick: () => void, delay: number, interval: number) => {
+    expect(delay).toBe(5000)
+    expect(interval).toBe(1000)
     callback = tick
     return () => { callback = undefined }
   }
@@ -113,47 +111,70 @@ test('fast delivery skips progress and sends one result card only after the HTML
   expect(files[0].html).toContain('<!doctype html>')
 })
 
-test('slow scans show the newest progress every five seconds, including updates received during a write', async () => {
+test('slow scans rotate one compact indicator through upload, skipping frames while a write is pending', async () => {
   const { cards, files, deps } = harness()
   const clock = progressClock()
   let release!: () => void
   const pending = new Promise<void>(resolve => { release = resolve })
   const update = deps.updateCardFailFast
-  deps.updateCardFailFast = async (...args) => { await pending; await update(...args) }
-  const slow: Scan = async (at, progress) => {
-    progress({ provider: 'codex', done: 0, total: 50 })
-    progress({ provider: 'claude', done: 11, total: 50, reused: 10 })
+  let writes = 0
+  deps.updateCardFailFast = async (...args) => { writes++; await pending; await update(...args) }
+  const slow: Scan = async at => {
     expect(cards).toHaveLength(0)
     await clock.tick()
     expect(cards).toHaveLength(1)
-    expect(JSON.stringify(cards[0])).toContain('11 / 50 个文件 · 已复用 10 个')
     await clock.tick()
+    await clock.tick()
+    await clock.tick()
+    expect(writes).toBe(1)
     expect(cards).toHaveLength(1)
-    progress({ provider: 'claude', done: 20, total: 50 })
-    await clock.tick()
-    progress({ provider: 'claude', done: 24, total: 50 })
-    await clock.tick()
-    progress({ provider: 'dsh', done: 35, total: 50 })
     release()
     await clock.tick()
     expect(cards).toHaveLength(2)
     await clock.tick()
-    expect(cards).toHaveLength(3)
-    expect(JSON.stringify(cards[1])).toContain('20 / 50')
-    expect(JSON.stringify(cards[2])).toContain('35 / 50')
     return history(at).report
   }
   const send = deps.sendHtmlFile
   deps.sendHtmlFile = async (...args) => {
     await clock.tick()
-    expect(JSON.stringify(cards.at(-1))).toContain('正在发送 HTML')
+    await clock.tick()
+    expect(cards.map(card => card.body.elements[0].text.content)).toEqual(
+      ['◐', '◓', '◑', '◒', '◐'].map(frame => frame + ' Token 统计中'))
+    for (const card of cards) {
+      expect(card.header).toBeUndefined()
+      expect(card.config).toEqual({ update_multi: true, summary: { content: 'Token 统计中' } })
+      expect(card.body.elements).toHaveLength(1)
+      expect(JSON.stringify(card)).not.toMatch(/▰|▱|历史|复用|文件|发送|HTML|[0-9]+ 天|%/)
+    }
     await send(...args)
   }
   expect(await deliverTokenStats('p2p', slow, deps, clock.schedule)).toBe('complete')
   expect(clock.running).toBe(false)
-  expect(cards).toHaveLength(5)
+  await clock.tick()
+  expect(cards).toHaveLength(6)
+  expect(cards.at(-1).header.template).toBe('green')
+  expect(JSON.stringify(cards.at(-1))).not.toContain('统计中')
+  expect(files).toHaveLength(1)
+})
+
+test('a rejected animation update stops further ticks but still closes the original card', async () => {
+  const { cards, files, deps, messages } = harness()
+  const clock = progressClock()
+  let attempts = 0
+  deps.updateCardFailFast = async () => { attempts++; throw new Error('unavailable') }
+  const slow: Scan = async at => {
+    await clock.tick()
+    await clock.tick()
+    expect(clock.running).toBe(false)
+    await clock.tick()
+    return history(at).report
+  }
+  expect(await deliverTokenStats('p2p', slow, deps, clock.schedule)).toBe('complete')
+  expect(attempts).toBe(1)
+  expect(cards).toHaveLength(2)
   expect(cards.at(-1).header.template).toBe('green')
   expect(files).toHaveLength(1)
+  expect(messages).toHaveLength(0)
 })
 
 test('a slow start or upload can open the card without file counts, and failure stops all further updates', async () => {
@@ -168,7 +189,8 @@ test('a slow start or upload can open the card without file counts, and failure 
     expect(await deliverTokenStats('p2p', run, deps, clock.schedule)).toBe('retry')
     expect(clock.running).toBe(false)
     expect(cards).toHaveLength(phase === 'start' ? 3 : 2)
-    expect(JSON.stringify(cards.at(-2))).toContain('正在发送 HTML')
+    expect(JSON.stringify(cards.at(-2))).toContain('Token 统计中')
+    expect(JSON.stringify(cards.at(-1))).not.toContain('统计中')
     expect(JSON.stringify(cards.at(-1))).toContain('upload rejected')
     expect(JSON.stringify(cards)).not.toMatch(/▰|▱|统计完成/)
   }
@@ -198,9 +220,9 @@ test('a lost result card, progress card or final patch still yields a single fil
     const clock = progressClock()
     if (lost !== 'final') deps.sendCard = async () => null
     else deps.updateCard = async () => { throw new Error('recalled') }
-    const run: Scan = async (at, progress) => {
+    const run: Scan = async at => {
       if (lost !== 'fast') await clock.tick()
-      return scan(at, progress)
+      return scan(at)
     }
     expect(await deliverTokenStats('p2p', run, deps, clock.schedule)).toBe('complete')
     expect(clock.running).toBe(false)
@@ -238,9 +260,8 @@ test('admission releases chat while a progress patch is in flight and dedupes cl
   const pending = new Promise<void>(resolve => { release = resolve })
   const scanning = new Promise<void>(resolve => { started = resolve })
   const clock = progressClock()
-  const slow: Scan = async (at, progress) => {
+  const slow: Scan = async at => {
     await clock.tick()
-    progress({ provider: 'codex', done: 1, total: 2 })
     await clock.tick()
     return history(at).report
   }

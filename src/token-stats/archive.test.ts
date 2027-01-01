@@ -28,7 +28,7 @@ function layout() {
   mkdirSync(claude)
   const path = join(claude, 'private-session.jsonl')
   const roots: HistoryRoots = { claude: [claude], codex: [], agy: [], dsh: [] }
-  const scan = (time = asOf) => scanHistory(roots, time, undefined, archive)
+  const scan = (time = asOf) => scanHistory(roots, time, archive)
   return { dir, path, archive, roots, scan, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
@@ -83,7 +83,7 @@ test('Claude settlement is independent of which file is seen first and a future 
       writeFileSync(path, reverse ? start : end)
       writeFileSync(copy, reverse ? end : start)
       for (const dir of [undefined, archive]) {
-        const result = await scanHistory(roots, asOf, undefined, dir)
+        const result = await scanHistory(roots, asOf, dir)
         expect(total(result)).toMatchObject({ requests: 1, total: 2025 })
       }
       expect((await scan()).archive?.reused).toBe(2)
@@ -252,7 +252,7 @@ test('corrupt monthly state is kept aside, recovered from originals, and the Wor
     await scan()
     const corrupt = '{"private":"broken state"'
     writeFileSync(join(archive, '2025-10.json'), corrupt)
-    const result = await runScan({ roots, asOf, archiveDir: archive }, () => {})
+    const result = await runScan({ roots, asOf, archiveDir: archive })
     expect(result.archive?.unreadable).toBe(true)
     expect(total(result).total).toBe(40)
     const notices = takeUnreadableStateNotices()
@@ -290,7 +290,7 @@ test('a later catalog can price offline usage at the original per-request tiers 
     const model = 'lab/future'
     writeFileSync(path, (usage('one', recent, 25) + usage('two', recent, 150)).replaceAll('claude-sonnet-4-6', model))
     const offline = await loadCatalog(priceFile, asOf, async () => { throw new Error('network') })
-    const unpriced = await scanHistory(roots, asOf, undefined, archive, offline)
+    const unpriced = await scanHistory(roots, asOf, archive, offline)
     expect(total(unpriced)).toMatchObject({ requests: 2, total: 350, unpriced: 350, usd: null })
     expect(unpriced.rows).toHaveLength(1)
     expect(JSON.stringify(unpriced)).not.toMatch(/future|modelKey|minute/)
@@ -301,12 +301,12 @@ test('a later catalog can price offline usage at the original per-request tiers 
       id: model, pricing: { prompt: '0.000001', completion: '0.000002',
         overrides: [{ min_prompt_tokens: 100, prompt: '0.000005', completion: '0.000007' }] },
     }] }))
-    const priced = await scanHistory(roots, asOf, undefined, archive, online)
+    const priced = await scanHistory(roots, asOf, archive, online)
     expect(total(priced)).toMatchObject({ requests: 2, total: 350, unpriced: 0 })
     expect(total(priced).usd).toBeCloseTo((3 * 25 + 12 * 150) / 1e6, 12)
     expect(priced.rows).toHaveLength(2)
     expect(JSON.parse(readFileSync(month, 'utf8')).pending).toEqual([])
-    const reread = await scanHistory(roots, asOf, undefined, archive, offline)
+    const reread = await scanHistory(roots, asOf, archive, offline)
     expect(total(reread)).toEqual(total(priced))
   } finally { cleanup() }
 })

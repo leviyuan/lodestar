@@ -92,8 +92,12 @@ export const AGENT_RUNTIMES_DIR = join(DATA_DIR, 'agent-runtimes')
 export const CONTEXT_WINDOW_CACHE_FILE = join(DATA_DIR, 'context-window-cache.json')
 /** 按月保存的设备 Token 日汇总与可重建的已扫描文件索引。 */
 export const TOKEN_STATS_DIR = join(DATA_DIR, 'token-stats')
+/** 最近一次单聊读数。只有公开型号、速率和校验当前范围的指纹。 */
+export const tokenStatsPanelPath = (dir = TOKEN_STATS_DIR) => join(dir, 'panel-v1.json')
 /** 统计报告和 TPM 共用的去标识化逐文件用量缓存，目录内无原文。 */
 export const TOKEN_STATS_EVENTS_DIR = join(TOKEN_STATS_DIR, 'events-v1')
+/** 原件事件与 Claude 解析断点共用清理规则，文件名只含各自命名空间的指纹。 */
+export const tokenStatsEventPath = (dir: string, key: string) => join(dir, key + '.json')
 export const TOKEN_STATS_PRICES_FILE = join(TOKEN_STATS_DIR, 'prices.json')
 /** 群面板的七天原生会话归属，仅保留匹配用的指纹、后端和时间。 */
 export const TOKEN_STATS_GROUPS_FILE = join(TOKEN_STATS_DIR, 'groups.json')

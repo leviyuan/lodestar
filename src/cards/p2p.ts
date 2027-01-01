@@ -31,7 +31,8 @@ export interface P2pConsoleOpts {
   sysinfo?: SysInfo
   accountUsages?: AccountUsage[]
   /** 设备上最近七天有过用量的公开模型，和「统计」的可见范围一致。 */
-  tpm?: TpmSnapshot | null
+  tpm?: TpmSnapshot | 'pending' | null
+  updatingTpm?: boolean
   /** 部分项目读取失败等提示，不含 ID。 */
   notice?: string
   /** 两个按钮都绑定发出面板的单聊。 */
@@ -189,6 +190,20 @@ function footerElement(chatId?: string): object {
   }
 }
 
+/** 其他读取较慢时先发本机读数或索引状态。可见性确认前，不能包含任何项目、进程或会话行。 */
+export function p2pTpmPreviewCard(chatId: string, device: TpmSnapshot | null, updating: boolean, failed = false): object {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, summary: { content: 'Lodestar · 本机 TPM' } },
+    header: { title: { tag: 'plain_text', content: '🌟 Lodestar' }, template: 'blue' },
+    body: { padding: '8px', vertical_spacing: '8px', elements: [
+      tpmElement('本机', device ?? (updating ? 'pending' : null), updating),
+      ...(failed ? [md(grey('其他信息读取失败'))] : device ? [md(grey('加载中…'))] : []),
+      footerElement(chatId),
+    ] },
+  }
+}
+
 /** 单聊（1:1）只读面板。账号与当前模型写在各会话自己的行里。 */
 export function p2pConsoleCard(opts: P2pConsoleOpts): object {
   const count = (status: ConsolePeer['status']) => opts.peers.filter(peer => peer.status === status).length
@@ -206,7 +221,7 @@ export function p2pConsoleCard(opts: P2pConsoleOpts): object {
     ...(failed ? [{ text: `服务失败 ${failed}`, color: 'red' }] : []),
   ]
   const summary = ['Lodestar', subtitle, ...tags.map(tag => tag.text)].filter(Boolean).join(' · ')
-  const tpm = tpmElement('本机', opts.tpm ?? null)
+  const tpm = tpmElement('本机', opts.tpm ?? null, opts.updatingTpm)
   const card = (projects: object, usage: object, host: object) => ({
     schema: '2.0',
     config: { update_multi: true, summary: { content: summary } },

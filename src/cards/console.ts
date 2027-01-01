@@ -42,7 +42,7 @@ export interface ConsolePeer {
   /** Background processes and subagents still running beside the main turn. */
   workload?: SessionWorkload
   /** 本会话与其子 Agent 最近 10 分钟的合计速率，null 表示读取失败。 */
-  tpm?: SessionTpm | null
+  tpm?: (SessionTpm & { previous?: boolean }) | 'pending' | null
 }
 
 /** 群里 `hi` 只看本项目：状态、Agent 与模型、本群进程实际使用的账号及其额度。

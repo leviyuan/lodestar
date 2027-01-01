@@ -57,7 +57,7 @@ test('equal terminal blocks settle at the last block, without duplicating input,
     expect((await scanTpm(roots, now + 1, undefined, scope, undefined, cache))?.total).toEqual([0, 65, 65, 65])
     const device = await scanTpm(roots, now, undefined, undefined, [scope, [{ ...scope[0], since: at - 500 }]], cache)
     expect(device?.sessions).toEqual([{ rate: 65, partial: false }, { rate: 60, partial: false }])
-    const report = await scanHistory(roots, now, undefined, undefined, undefined, cache)
+    const report = await scanHistory(roots, now, undefined, undefined, cache)
     expect(summarize(report.rows)).toMatchObject({
       total: 565, fresh: 65, tokens: { input: 35, read: 500, write: 20, output: 10 }, reasoning: 7, requests: 1,
     })
@@ -82,7 +82,7 @@ test('a resumed cumulative snapshot adds only the next difference, at the respon
 test('later detail supersedes the earlier gap and a copied foreign settlement is ignored', async () => {
   const { roots, main, archive, cache, close } = fixture()
   const now = Date.now()
-  const scan = () => scanHistory(roots, now, undefined, archive, undefined, cache)
+  const scan = () => scanHistory(roots, now, archive, undefined, cache)
   try {
     const start = now - 2 * minute
     const state = balance(start, { [model]: charge(60, 2) })
@@ -97,12 +97,12 @@ test('later detail supersedes the earlier gap and a copied foreign settlement is
 test('Claude settlements survive legacy archive reuse, late children, deleted originals and torn cache files', async () => {
   const { roots, main, children, archive, cache, scope, close } = fixture()
   const now = Date.now()
-  const scan = () => scanHistory(roots, now, undefined, archive, undefined, cache)
+  const scan = () => scanHistory(roots, now, archive, undefined, cache)
   const combined = { [model]: charge(30), [other]: charge(10) }
   takeUnreadableStateNotices()
   try {
     writeFileSync(main, response('first', now, 0))
-    await scanHistory(roots, now, undefined, archive)
+    await scanHistory(roots, now, archive)
     appendFileSync(main, balance(now - 3 * minute, combined))
     const index = join(archive, 'index.json')
     const old = JSON.parse(readFileSync(index, 'utf8'))
@@ -153,7 +153,7 @@ test('a discrepancy cannot reclassify input as a second cache read or force a wh
       [other]: charge(200000),
     }))
     for (const dir of [undefined, archive]) {
-      const r = await scanHistory(roots, now, undefined, dir, undefined, cache)
+      const r = await scanHistory(roots, now, dir, undefined, cache)
       expect(summarize(r.rows.filter(row => row.model === model)).total).toBe(560)
       expect(summarize(r.rows.filter(row => row.model === other)).unpriced).toBe(200530)
     }

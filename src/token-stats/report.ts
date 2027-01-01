@@ -4,6 +4,7 @@ import { digest, modelKey, type ClaudeBalanceRow, type OpenClaude, type TokenArc
 import type { Catalog, CatalogStatus } from './openrouter'
 import { modelPrice, type Price } from './pricing'
 import { TPM_HISTORY_MS, TpmCounter } from './tpm'
+import type { TpmClaims } from './tpm-claims'
 
 export const TOKEN_DAYS = 30
 export const TOKEN_KINDS = ['input', 'read', 'write', 'output'] as const
@@ -29,6 +30,8 @@ export interface TokenEvent extends Tokens {
   keyDigest?: string
   frameDigest?: string
   catalogKey?: string
+  /** 仅 Claude 增量读取需要，结算按原生型号对齐，不能拿合并后的展示名作键。 */
+  settlementKey?: string | null
   interim?: boolean
   /** 仅用于 Claude 结算差额。归属区间跨过本群接手时间时不将整笔差额计入本群。 */
   adjustmentFrom?: number
@@ -93,6 +96,14 @@ export function freshTokens(t: Pick<Tokens, 'input' | 'write' | 'output'>): numb
 
 export function totalTokens(t: Pick<Tokens, 'input' | 'read' | 'write' | 'output'>): number {
   return freshTokens(t) + t.read
+}
+
+function validCount(n: number) { return Number.isSafeInteger(n) && n >= 0 }
+
+/** 结算与统计共用，避免在每一条回放事件上反复分配数组。 */
+export function validTokens(t: Tokens, total = totalTokens(t)): boolean {
+  return Number.isSafeInteger(total) && validCount(t.input) && validCount(t.read) && validCount(t.write)
+    && validCount(t.longWrite) && t.longWrite <= t.write && validCount(t.output)
 }
 
 /** 同一档位的请求可先合计再计价。每个分量均用原始个数，显示前不舍入。 */
@@ -170,6 +181,8 @@ export class TokenCollector {
   private readonly openTimes = new WeakMap<UsageRow, number>()
   /** 未公开的模型也分行。指纹只用于本次扫描内合并，同一行不暴露别名。 */
   private readonly unnamed = new Map<string, string>()
+  private readonly tpmNames = new Map<string, string>()
+  private readonly tpmCatalogNames = new Map<string, string>()
   private rebuilding?: Map<string, TokenEvent>
   private readonly groups = new Map<string, UsageRow>()
   private readonly archive?: TokenArchive
@@ -180,7 +193,8 @@ export class TokenCollector {
   /** 仅群面板使用，排除分叉复制的旧用量及本群接手之前的原生记录。 */
   fileStart = 0
 
-  constructor(asOf: number, target?: TokenArchive | TpmCounter, private readonly catalog?: Catalog) {
+  constructor(asOf: number, target?: TokenArchive | TpmCounter, private readonly catalog?: Catalog,
+    private readonly claims?: TpmClaims) {
     // 日归档和滚动计数是互斥的输出，面板不能占用日归档的请求去重键。
     if (target instanceof TpmCounter) this.tpm = target
     else this.archive = target
@@ -264,7 +278,25 @@ export class TokenCollector {
   }
 
   private accounted(key: string, frame?: string): boolean {
+    if (this.claims) return this.claims.has(key, frame)
     return (this.archive?.has(key) ?? this.seen.has(key)) || this.frames.has(key) || (!!frame && this.frames.has(frame))
+  }
+
+  /** 同一次 TPM 扫描的公开目录固定，只用型号，不使用价格。日报仍按每次请求的时间和档位核价。 */
+  private tpmModel(event: TokenEvent): string {
+    if (typeof event.model !== 'string') return 'MISS'
+    const names = event.catalogKey ? this.tpmCatalogNames : this.tpmNames
+    const key = event.catalogKey ?? event.model
+    const known = names.get(key)
+    if (known !== undefined) return known
+    let { model } = eventPrice(event, this.catalog, true)
+    if (model === '未收录模型') {
+      const id = event.catalogKey ?? modelKey(event.model)
+      model = this.unnamed.get(id) ?? `未收录模型 ${this.unnamed.size + 1}`
+      this.unnamed.set(id, model)
+    }
+    if (key.length <= 512 && names.size < 2048) names.set(key, model)
+    return model
   }
 
   add(provider: AgentProvider, event: TokenEvent): void {
@@ -272,19 +304,15 @@ export class TokenCollector {
     if (event.at < this.start || event.at < this.fileStart) return
     if (event.adjustmentFrom != null && event.adjustmentFrom < this.fileStart) return
     const total = totalTokens(event)
-    if (!Number.isFinite(event.at) || !Number.isSafeInteger(total)
-      || [event.input, event.read, event.write, event.longWrite, event.output]
-        .some(v => !Number.isSafeInteger(v) || v < 0)
-      || event.longWrite > event.write) {
+    if (!Number.isFinite(event.at) || !validTokens(event, total)) {
       this.report.sources[provider].skipped++
       return
     }
     if (!total) return
-    const day = localDayKey(new Date(event.at))
     const { keyDigest: key, frameDigest: frame } = eventDigests(provider, event)
     const interim = provider === 'claude' && event.interim
-    const known = this.accounted(key, frame)
-    if (!interim && frame) {
+    const known = this.claims ? this.claims.claim(event, key, frame, !!interim) : this.accounted(key, frame)
+    if (!this.claims && !interim && frame) {
       if (!known && this.rebuilding) {
         const old = this.rebuilding.get(key)
         if (!old || total > totalTokens(old)) this.rebuilding.set(key, event)
@@ -294,14 +322,13 @@ export class TokenCollector {
       this.frames.add(frame)
     }
     if (known) return
-    const quote = eventPrice(event, this.catalog, !!this.tpm)
-    const { price } = quote
-    let model = quote.model
-    if (this.tpm && model === '未收录模型' && typeof event.model === 'string') {
-      const id = event.catalogKey ?? modelKey(event.model)
-      model = this.unnamed.get(id) ?? `未收录模型 ${this.unnamed.size + 1}`
-      this.unnamed.set(id, model)
+    if (this.tpm && !interim) {
+      if (!this.claims) this.seen.add(key)
+      this.tpm.add(event.at, this.tpmModel(event), freshTokens(event), provider, event.adjustmentFrom != null)
+      return
     }
+    const day = localDayKey(new Date(event.at))
+    const { model, price } = this.tpm ? { model: this.tpmModel(event), price: null } : eventPrice(event, this.catalog)
     // 部分兼容网关的 thinking_tokens 会超过总输出。只舍弃不可信的子项，不能丢掉整笔请求。
     const n = event.reasoning
     const tokens = n != null && (!Number.isSafeInteger(n) || n < 0 || n > event.output)
@@ -310,7 +337,7 @@ export class TokenCollector {
       const old = this.openClaude.get(key)
       if (!old || total > totalTokens(old.row)) {
         const { input, read, write, longWrite, output, reasoning } = tokens
-        const unpriced = !price && typeof event.model === 'string'
+        const unpriced = !this.tpm && !price && typeof event.model === 'string'
           ? { modelKey: event.catalogKey ?? modelKey(event.model), minute: Math.floor(event.at / 60000) } : undefined
         const row = { provider, day, model, price, requests: 1,
           input, read, write, longWrite, output, reasoning, reasoningReports: reasoning == null ? 0 : 1 }
@@ -321,10 +348,6 @@ export class TokenCollector {
     }
     if (this.archive) this.archive.claimDigest(day, key)
     else this.seen.add(key)
-    if (this.tpm) {
-      this.tpm.add(event.at, model, freshTokens(event), provider, event.adjustmentFrom != null)
-      return
-    }
     if (!price && this.archive && typeof event.model === 'string') {
       this.archive.defer(day, provider, event.catalogKey ?? modelKey(event.model), event.at, tokens)
       return

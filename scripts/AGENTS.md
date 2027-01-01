@@ -4,6 +4,7 @@
 
 | 脚本 | 副作用 |
 | --- | --- |
+| `tpm-diagnose/build.ts /绝对路径/lodestar-tpm.mjs` | 构建自包含的离线探针。在故障机器上用服务账号运行 `node ./lodestar-tpm.mjs`。只读历史、群绑定、配置中的历史目录、公开价格缓存和近七天日志尾部的固定 TPM 事件。用私有临时副本分开测旧快照读取和新值计算，包含断点续读、线程复用、超时后的实际完成和连续刷新。`--full` 另测旧版和空缓存。只写脱敏 JSON 和临时副本，不查在线账号、不发消息、不控制 daemon。群取最近登记和绑定最多的两个样本，单聊用有效绑定模拟会话集合。详情见同目录 README |
 | `codex-reset-monitor/monitor.py` | 独立定时读取公开重置公告、调用已配置 GLM 分类并通过本机 `/notify` 推送；`--dry-run` 仅读取和比较，不写状态、不调用模型、不通知，`--check-source` 只读来源；服务配置和迁移基线均留在本机，详见同目录 README |
 | `smoke.ts`、`test-all.ts` | 在真实群发送文本、卡片、reaction 和文件，自行创建 Session |
 | `test-inject.ts` | 向 debug context 指定的群发送可见消息，再注入正在运行的 daemon |

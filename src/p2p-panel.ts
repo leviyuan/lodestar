@@ -18,7 +18,7 @@
 import type { AccountUsage } from './account-usage'
 import { actionCardResponse } from './card-action'
 import type { ConsolePeer } from './cards/console'
-import { p2pConsoleCard } from './cards/p2p'
+import { p2pConsoleCard, p2pTpmPreviewCard } from './cards/p2p'
 import type { SessionWorkload } from './cards/task-kind'
 import type { ChatOwner } from './feishu'
 import { feishuErrorDetails, formatFeishuError, redactMemberIds } from './feishu-errors'
@@ -26,7 +26,7 @@ import { logDiagnostic, logError } from './log'
 import type { ProcessWorkspace } from './process-details'
 import { sanitizeSessionName, stripTempSuffix } from './session-name'
 import type { SysInfo } from './sysinfo'
-import { DEVICE_TPM_WAIT_MS, tpmWithin, type PanelTpm, type TpmSession } from './token-stats/tpm'
+import { DEVICE_TPM_FRESH_MS, DEVICE_TPM_WAIT_MS, TpmTimeout, tpmWithin, type PanelTpm, type PanelTpmReader, type TpmSession } from './token-stats/tpm'
 import type { TopProcesses } from './top-processes'
 
 /** 单聊面板读取的运行中会话字段；`Session` 满足这个结构。 */
@@ -49,7 +49,7 @@ export interface P2pPanelDeps {
   /** 会话名（项目名）已保存的群绑定；没有绑定为 null，不按缓存群名猜测。 */
   boundChatIdForSession(sessionName: string): string | null
   readAllAccountUsage(): Promise<AccountUsage[]>
-  readTpm(running: readonly TpmSession[]): Promise<PanelTpm | null>
+  readTpm: PanelTpmReader
   readSysInfo(): Promise<SysInfo>
   readProcessDetails(processes: TopProcesses, workspaces: readonly ProcessWorkspace[]): Promise<TopProcesses>
   sendCard(chatId: string, card: object, onFailure?: (error: unknown) => void): Promise<string | null>
@@ -67,7 +67,7 @@ export interface P2pPanelDeps {
 export type P2pRefreshOutcome = 'updated' | 'sent' | 'failed'
 
 /** 点刷新那次回调的应答还开着时交给它的结果：读完的面板（随应答换卡、弹成功提示），或生成失败的原因（弹错误提示）。 */
-export type P2pRefreshReply = { readonly card: object } | { readonly error: string }
+export type P2pRefreshReply = { readonly card: object; readonly updating?: true } | { readonly error: string }
 /** 把结果放进点刷新那次回调的应答。兑现 true：已作为应答交出（之后才能 patch 原卡）；
  * 兑现 false：应答已按期限发出，照常原地更新或发文字。 */
 export type P2pRefreshAnswer = (reply: P2pRefreshReply) => Promise<boolean>
@@ -308,14 +308,48 @@ async function readHost(deps: P2pPanelDeps): Promise<SysInfo | undefined> {
   }
 }
 
-/** 大量原生历史在独立线程读取。不能因这一项拖过整张卡的期限。 */
-async function readTpm(deps: P2pPanelDeps, running: readonly TpmSession[], deadline: PanelDeadline): Promise<PanelTpm | null> {
+interface TpmRead {
+  value: PanelTpm | null
+  pending?: Promise<PanelTpm | null>
+}
+
+function waitingForTpm(value: PanelTpm | null, job: Promise<PanelTpm | null>): TpmRead {
+  const reading: TpmRead = { value }
+  // 其他信息还没读完时，若这次扫描已经结束，首张卡直接使用新结果。
+  reading.pending = job.catch(error => {
+    logError('p2p-panel: deferred TPM read failed', error)
+    return null
+  }).then(result => {
+    reading.value = result
+    reading.pending = undefined
+    return result
+  })
+  return reading
+}
+
+/** 原生历史可能需要几十秒。先交出面板，保留同一笔读取，不能在补写时再开一次扫描。 */
+async function readTpm(deps: P2pPanelDeps, running: readonly TpmSession[], deadline: PanelDeadline,
+  refresh: boolean): Promise<TpmRead> {
+  let job: Promise<PanelTpm | null> | undefined
+  let cached: PanelTpm | null = null
+  try { cached = deps.readTpm.cached?.(running) ?? null }
+  catch (error) { logError('p2p-panel: TPM snapshot unavailable', error) }
+  if (!refresh && cached && cached.sessions.size === running.length && !cached.device.partial &&
+    Date.now() - cached.device.asOf <= DEVICE_TPM_FRESH_MS) return { value: cached }
   try {
     const timeout = Math.min(DEVICE_TPM_WAIT_MS, Math.max(0, (deadline.at - Date.now()) * 0.75))
-    return await tpmWithin(() => deps.readTpm(running), timeout)
+    const scan = deps.readTpm(running)
+    if (cached) return waitingForTpm(cached, scan)
+    job = scan
+    const value = await tpmWithin(() => scan, timeout)
+    return { value }
   } catch (error) {
+    if (job && error instanceof TpmTimeout) {
+      logDiagnostic('p2p-panel: TPM still running')
+      return waitingForTpm(null, job)
+    }
     logError('p2p-panel: TPM read failed', error)
-    return null
+    return { value: null }
   }
 }
 
@@ -350,13 +384,27 @@ export async function buildP2pPanelCard(
   deadline: PanelDeadline = openDeadline(deps),
   chatId?: string,
 ): Promise<object> {
+  return (await buildPanel(requesterOpenId, deps, deadline, chatId)).card
+}
+
+interface ReadyPanel {
+  readonly kind: 'card'
+  readonly card: object
+  readonly pending?: Promise<PanelTpm | null>
+  readonly remaining?: Promise<ReadyPanel>
+  readonly repaint?: (result: PanelTpm | null, deadline: PanelDeadline) => Promise<ReadyPanel>
+}
+
+async function buildPanel(requesterOpenId: string, deps: P2pPanelDeps, deadline: PanelDeadline,
+  chatId?: string, preview?: (reading: TpmRead) => void, refresh = false): Promise<ReadyPanel> {
   // 主机信息要采样半秒左右，又与读者看得到哪些项目无关：和项目查询同时开始，面板不用为它多等。
   const host = readHost(deps)
   const running = deps.runningSessions()
-  const throughput = readTpm(deps, running, deadline)
+  const throughput = readTpm(deps, running, deadline, refresh)
+  if (preview) void throughput.then(preview)
   const { sessions, failed } = await visibleSessions(running, requesterOpenId, deps, deadline)
   checkDeadline(deadline)
-  const [workloads, accountUsages, sysinfo, tpm] = await Promise.all([
+  const [workloads, accountUsages, sysinfo, { value: tpm, pending }] = await Promise.all([
     Promise.all(sessions.map(session => session.workload())),
     readAccountUsage(deps),
     host.then(info => {
@@ -366,22 +414,45 @@ export async function buildP2pPanelCard(
     throughput,
   ])
   checkDeadline(deadline)
-  return p2pConsoleCard({
-    // 只从本次扫描中取读者可见的会话，隐藏项目、临时群和同名群均不会带出独立读数。
-    peers: sessions.map((session, index) => ({
-      ...session.peerSnapshot(), workload: workloads[index], tpm: tpm?.sessions.get(session) ?? null,
-    })),
+  const rows = new Map(sessions.map((session, index) => [session, {
+    chatId: session.chatId, name: session.sessionName, peer: { ...session.peerSnapshot(), workload: workloads[index] },
+  }]))
+  const render = (visible: P2pPanelSession[], result: PanelTpm | null, updating: boolean, hidden: boolean) => p2pConsoleCard({
+    peers: visible.map(session => {
+      const reading = result?.sessions.get(session)
+      return { ...rows.get(session)!.peer, tpm: updating ? reading ? { ...reading, previous: true } : 'pending' : reading ?? null }
+    }),
     accountUsages,
-    tpm: tpm?.device ?? null,
-    sysinfo,
-    ...(failed ? { notice: P2P_LOOKUP_FAILED_NOTE } : {}),
+    tpm: result?.device ?? (updating ? 'pending' : null),
+    updatingTpm: updating && !!result,
+    // 可见性发生变化后，旧的进程说明可能包含已不可见的项目名。
+    sysinfo: visible.length === sessions.length ? sysinfo : withoutProcessDetails(sysinfo),
+    ...(failed || hidden ? { notice: P2P_LOOKUP_FAILED_NOTE } : {}),
     ...(chatId ? { chatId } : {}),
   })
+  const card = render(sessions, tpm, !!pending, false)
+  if (!pending) return { kind: 'card', card }
+  // 延迟补写只更新 TPM，不再次采集主机、额度和后台进程。原卡出现过的会话也要重新核对，
+  // 已停止、换群、改名和已不可见的行均不能带回；新项目由下一次显式刷新加入。
+  return { kind: 'card', card, pending, repaint: async (result, nextDeadline) => {
+    const current = new Set(deps.runningSessions())
+    const eligible = sessions.filter(s => current.has(s) && s.chatId === rows.get(s)!.chatId && s.sessionName === rows.get(s)!.name)
+    const visible = await visibleSessions(eligible, requesterOpenId, deps, nextDeadline)
+    checkDeadline(nextDeadline)
+    return { kind: 'card', card: render(visible.sessions, result, false, visible.failed) }
+  } }
+}
+
+function withoutProcessDetails(info?: SysInfo): SysInfo | undefined {
+  if (!info) return
+  const { cpu, mem } = info.processes
+  const strip = (rows: TopProcesses['cpu']) => rows?.map(row => ({ ...row, detail: undefined })) ?? null
+  return { ...info, processes: { ...info.processes, cpu: strip(cpu), mem: strip(mem) } }
 }
 
 /** 一次面板生成的结果：读完的面板（可含部分查询失败的提示）、整张超时，或生成失败及要发给发起人的说明。 */
 type ComposedPanel =
-  | { readonly kind: 'card'; readonly card: object }
+  | ReadyPanel
   | { readonly kind: 'timeout' }
   | { readonly kind: 'failed'; readonly text: string }
 
@@ -394,7 +465,8 @@ function timedOutPanelCard(chatId: string): object {
  * 按期限生成一张要发给发起人的面板。整张面板超过期限就中止仍在进行的构建：它不再发起读取，
  * 迟到的结果和错误都丢弃。生成失败时得到要发给发起人的文字说明（原因已脱敏）。
  */
-async function composeP2pPanel(chatId: string, requesterOpenId: string, deps: P2pPanelDeps): Promise<ComposedPanel> {
+async function composeP2pPanel(deps: P2pPanelDeps,
+  build: (deadline: PanelDeadline) => Promise<ReadyPanel>): Promise<ComposedPanel> {
   const deadlineMs = deps.deadlineMs ?? P2P_PANEL_DEADLINE_MS
   const controller = new AbortController()
   const deadline: PanelDeadline = { at: Date.now() + deadlineMs, signal: controller.signal }
@@ -405,10 +477,10 @@ async function composeP2pPanel(chatId: string, requesterOpenId: string, deps: P2
       resolve(null)
     }, deadlineMs)
   })
-  let card: object | null = null
+  let panel: ReadyPanel | null = null
   let buildFailure: { error: unknown } | null = null
   try {
-    card = await Promise.race([buildP2pPanelCard(requesterOpenId, deps, deadline, chatId), expired])
+    panel = await Promise.race([build(deadline), expired])
   } catch (error) {
     // 期限到了才失败的构建按超时处理；其余是真实的生成失败。
     if (!controller.signal.aborted) buildFailure = { error }
@@ -422,15 +494,38 @@ async function composeP2pPanel(chatId: string, requesterOpenId: string, deps: P2
     const { error } = buildFailure
     return { kind: 'failed', text: `❌ 面板生成失败：${redactMemberIds(error instanceof Error ? error.message : String(error))}` }
   }
-  if (card === null) {
+  if (panel === null) {
     logDiagnostic('p2p-panel: build timed out')
     return { kind: 'timeout' }
   }
-  return { kind: 'card', card }
+  return panel
 }
 
-/** 发一张新面板。卡片发不出去时改发纯文本，附飞书诊断并去掉成员 ID。返回卡片是否发出。 */
-async function sendPanelCard(chatId: string, card: object, deps: P2pPanelDeps): Promise<boolean> {
+/** 成员查询或主机采样不能让已就绪的 TPM 再等 20 秒。同一次完整构建继续使用原期限，
+ * 不发起第二轮读取。后续只更新这条消息，刷新时同样适用。 */
+async function firstPanel(chatId: string, reader: string, deps: P2pPanelDeps, refresh = false): Promise<ComposedPanel> {
+  let reading: TpmRead | undefined
+  const full = composeP2pPanel(deps, deadline => buildPanel(reader, deps, deadline, chatId, result => { reading = result }, refresh))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const ready = await Promise.race([full, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), DEVICE_TPM_WAIT_MS)
+    })])
+    if (ready) return ready
+    if (!reading?.value && !reading?.pending) return full
+    const initial = reading
+    return {
+      kind: 'card', card: p2pTpmPreviewCard(chatId, initial.value?.device ?? null, !!initial.pending),
+      remaining: full.then(panel => panel.kind === 'card' ? panel : {
+        kind: 'card', card: p2pTpmPreviewCard(chatId, initial.value?.device ?? null, !!initial.pending, true),
+        pending: initial.pending,
+      }),
+    }
+  } finally { clearTimeout(timer) }
+}
+
+/** 发一张新面板。卡片发不出去时改发纯文本，附飞书诊断并去掉成员 ID。 */
+async function sendPanelCard(chatId: string, card: object, deps: P2pPanelDeps): Promise<string | null> {
   let failure: unknown
   let messageId: string | null = null
   try {
@@ -438,9 +533,60 @@ async function sendPanelCard(chatId: string, card: object, deps: P2pPanelDeps): 
   } catch (error) {
     failure = error
   }
-  if (messageId) return true
+  if (messageId) return messageId
   await deps.sendTextRaw(chatId, redactMemberIds(`❌ 面板发送失败\n${formatFeishuError(failure)}`))
-  return false
+  return null
+}
+
+interface LateUpdate { writing?: Promise<void> }
+const lateUpdates = new WeakMap<P2pPanelDeps, Map<string, LateUpdate>>()
+const TPM_FOLLOWUP_WAIT_MS = 5 * 60_000
+
+/** 同一张卡若被手动刷新，丢弃旧的计算。已经在途的旧 patch 必须先落定，新卡最后写。 */
+function supersedeLateUpdate(deps: P2pPanelDeps, messageId: string): Promise<void> | undefined {
+  const updates = lateUpdates.get(deps)
+  const previous = updates?.get(messageId)
+  updates?.delete(messageId)
+  return previous?.writing
+}
+
+/** 仅补写成功发出的卡。先接上其余信息，再按需要接上原扫描的最终数值，每种最多一次。 */
+function followTpm(chatId: string, messageId: string, deps: P2pPanelDeps, first: ReadyPanel): void {
+  if (!first.pending && !first.remaining) return
+  const updates = lateUpdates.get(deps) ?? new Map<string, LateUpdate>()
+  lateUpdates.set(deps, updates)
+  const current: LateUpdate = {}
+  updates.set(messageId, current)
+  const active = () => updates.get(messageId) === current
+  const patch = async (panel: ComposedPanel) => {
+    if (!active()) return
+    if (panel.kind === 'card') {
+      try {
+        current.writing = deps.updateCard(messageId, panel.card)
+        await current.writing
+        return true
+      } catch (error) { logError('p2p-panel: deferred TPM update failed', error) }
+    }
+    if (active()) await deps.sendTextRaw(chatId, '⚠️ TPM 自动更新失败，请重新打开单聊面板')
+    return false
+  }
+  const update = async () => {
+    const full = first.remaining ? await first.remaining : first
+    if (first.remaining && !await patch(full)) return
+    const pending = full.pending
+    if (!pending || !active()) return
+    const value = await tpmWithin(() => pending, TPM_FOLLOWUP_WAIT_MS, true).catch(error => {
+      logError('p2p-panel: deferred TPM read failed', error)
+      return null
+    })
+    if (!active()) return
+    const repaint = full.repaint
+    if (repaint) await patch(await composeP2pPanel(deps, deadline => repaint(value, deadline)))
+    else await patch({ kind: 'card', card: p2pTpmPreviewCard(chatId, value?.device ?? null, false, true) })
+  }
+  void update().catch(error => logError('p2p-panel: deferred panel failed', error)).finally(() => {
+    if (active()) updates.delete(messageId)
+  })
 }
 
 /**
@@ -452,18 +598,20 @@ export async function replyP2pPanel(
   requesterOpenId: string,
   deps: P2pPanelDeps,
 ): Promise<void> {
-  const panel = await composeP2pPanel(chatId, requesterOpenId, deps)
+  const panel = await firstPanel(chatId, requesterOpenId, deps)
   if (panel.kind === 'failed') {
     await deps.sendTextRaw(chatId, panel.text)
     return
   }
-  await sendPanelCard(chatId, panel.kind === 'card' ? panel.card : timedOutPanelCard(chatId), deps)
+  const id = await sendPanelCard(chatId, panel.kind === 'card' ? panel.card : timedOutPanelCard(chatId), deps)
+  if (id && panel.kind === 'card') followTpm(chatId, id, deps, panel)
 }
 
 /** 点刷新那次回调的应答：读完的面板立即换卡并弹「刷新完成」，卡片与提示一起出现；失败原因弹错误提示。 */
 export function p2pRefreshResponse(reply: P2pRefreshReply): object {
   return 'card' in reply
-    ? { toast: { type: 'success', content: P2P_REFRESH_DONE_TOAST }, ...actionCardResponse(reply.card) }
+    ? { toast: reply.updating ? { type: 'info', content: 'TPM 正在更新' } : { type: 'success', content: P2P_REFRESH_DONE_TOAST },
+      ...actionCardResponse(reply.card) }
     : { toast: { type: 'error', content: reply.error } }
 }
 
@@ -483,21 +631,28 @@ export async function refreshP2pPanel(
   deps: P2pPanelDeps,
   answer: P2pRefreshAnswer = async () => false,
 ): Promise<P2pRefreshOutcome> {
-  const panel = await composeP2pPanel(chatId, requesterOpenId, deps)
+  const panel = await firstPanel(chatId, requesterOpenId, deps, true)
   if (panel.kind === 'failed' && await answer({ error: panel.text })) return 'failed'
   if (panel.kind !== 'card') {
     await deps.sendTextRaw(chatId, panel.kind === 'failed' ? panel.text : P2P_REFRESH_TIMEOUT_TEXT)
     return 'failed'
   }
-  await answer({ card: panel.card })
+  const earlier = supersedeLateUpdate(deps, messageId)
+  await answer(panel.pending || panel.remaining ? { card: panel.card, updating: true } : { card: panel.card })
   // daemon 的 admission 已拒绝缺 message_id 的回调；这里只防直接调用时拿空 ID 去更新。
   if (messageId) {
     try {
+      // 旧写入的故障由原任务处理，不能阻止本次刷新写入。
+      if (earlier) await earlier.catch(() => {})
       await deps.updateCard(messageId, panel.card)
+      followTpm(chatId, messageId, deps, panel)
       return 'updated'
     } catch (error) {
       logError('p2p-panel: refresh update failed', error)
     }
   }
-  return await sendPanelCard(chatId, panel.card, deps) ? 'sent' : 'failed'
+  const id = await sendPanelCard(chatId, panel.card, deps)
+  if (!id) return 'failed'
+  followTpm(chatId, id, deps, panel)
+  return 'sent'
 }

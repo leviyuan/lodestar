@@ -4,8 +4,9 @@ import type { AgentProcessEventMap, AgentProvider } from '../agent-process'
 export const TPM_MINUTES = [10, 60, 24 * 60, 7 * 24 * 60] as const
 export const TPM_HISTORY_MS = TPM_MINUTES[3] * 60_000
 export const SESSION_TPM_MS = TPM_MINUTES[0] * 60_000
-// 冷扫描仍受整张单聊卡 20 秒期限约束，慢刷新按原有协议先回 ACK。
-export const DEVICE_TPM_WAIT_MS = 12_000
+// 已有快照直接读取。没有快照时，历史读取最多占用首屏一秒，给面板其他部分留出时间。
+export const DEVICE_TPM_WAIT_MS = 1_000
+export const DEVICE_TPM_FRESH_MS = 1_000
 export const GROUP_TPM_WAIT_MS = 2_000
 type WindowCounts = [number, number, number, number]
 export type TpmRates = WindowCounts
@@ -44,6 +45,11 @@ export interface PanelTpm {
   sessions: ReadonlyMap<TpmSession, SessionTpm | null>
 }
 
+export interface PanelTpmReader {
+  (running: readonly TpmSession[]): Promise<PanelTpm | null>
+  cached?(running: readonly TpmSession[]): PanelTpm | null
+}
+
 /** Codex 和 DSH 的原生子任务 ID 就是各自的历史会话 ID。Claude 子记录随父目录读取，
  * agy 的 task_id 是工具调用 ID，不能当成会话 ID。 */
 export function subagentSessionId(provider: AgentProvider, event: AgentProcessEventMap['bg_task_started']): string | null {
@@ -53,14 +59,20 @@ export function subagentSessionId(provider: AgentProvider, event: AgentProcessEv
   return null
 }
 
-/** 面板可以先返回。读数超时只影响这一栏，后台扫描仍可供下一次刷新使用。 */
-export async function tpmWithin<T>(read: () => Promise<T>, timeoutMs: number): Promise<T> {
+/** 区分面板等不及和 Worker 本身读取失败，只有前者还会有迟到的结果。 */
+export class TpmTimeout extends Error {
+  constructor() { super('TPM timeout') }
+}
+
+/** 面板可以先返回。读数超时只影响这一栏，后台扫描仍可供原卡补写或下一次刷新使用。 */
+export async function tpmWithin<T>(read: () => Promise<T>, timeoutMs: number, background = false): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
       read(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('TPM timeout')), timeoutMs)
+        timer = setTimeout(() => reject(new TpmTimeout()), timeoutMs)
+        if (background) timer.unref()
       }),
     ])
   } finally { clearTimeout(timer) }
