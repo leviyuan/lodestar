@@ -715,9 +715,9 @@ export function backgroundTaskSummary(t: BgTaskEntry): string {
   return `${status} · ${shortLabel(description, 40)}`
 }
 
-function detailButton(text: string, detailId: string, more = false): object {
+function detailButton(text: string, detailId: string, compact = false) {
   return {
-    tag: 'button', ...(more ? { type: 'primary_text', size: 'tiny' } : { size: 'small' }),
+    tag: 'button', ...(compact ? { type: 'primary_text', size: 'tiny' } : { size: 'small' }),
     text: { tag: 'plain_text', content: text },
     behaviors: [{ type: 'callback', value: { kind: 'background_detail', detail_id: detailId } }],
   }
@@ -866,11 +866,11 @@ export function backgroundTasksPanel(items: readonly BackgroundRow[], now: numbe
   return backgroundTaskPage(items, now, undefined, transferred).panel
 }
 
-/** 全部移交时，旧卡只留一行，不留下空的折叠面板。 */
-export function backgroundTransferNote(moved: TransferredTasks) {
+/** 全部移交时只留一行数字，点开仍可查到这一批运行后来的结果。 */
+export function backgroundTransferNote(moved: TransferredTasks, detailId: string) {
   return {
-    tag: 'markdown', element_id: ELEMENTS.backgroundTasks, text_size: 'notation',
-    content: transferLabel(moved),
+    ...detailButton(transferLabel(moved), detailId, true),
+    element_id: ELEMENTS.backgroundTasks,
   }
 }
 

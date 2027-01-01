@@ -298,11 +298,12 @@ interface MainCardOpts {
    *                     (banner `📨 接续上一张`,无 panel,turn 号跟旧卡
    *                     相同)
    *   'user_steering'  — 同一任务收到补充消息后续卡，顶部显示补充内容
-   *   'bg_task_resume' — 后台任务结算后 SDK 自发的恢复轮(无用户消息,
-   *                     banner `🔁 后台任务完成`,无 panel)
+   *   'bg_task_resume' — 后台汇报或其他自主消息触发的恢复轮，无输入面板
    *   'scheduled_wakeup' — Claude SDK Cron 定时唤醒轮
    *                        (banner `⏰ 定时任务触发`,无 prompt panel) */
   kind?: 'user_message' | 'user_steering' | 'card_full' | 'bg_task_resume' | 'scheduled_wakeup'
+  /** Claude 也会因中途消息开恢复卡，只有收到可核对的完成通知才写「完成」。 */
+  backgroundCompleted?: boolean
   /** 本卡对应的用户输入；追加续卡只显示本批补充消息。
    * 空数组 / undefined 时不渲染 userInput panel。 */
   userInputs?: string[]
@@ -326,7 +327,9 @@ export function mainConversationCard(opts: MainCardOpts) {
   const banner = opts.kind === 'card_full'
     ? [{ tag: 'markdown', content: `📨 接续上一张（同一轮 ${providerLabel}，前卡写满或写入受限）` }]
     : opts.kind === 'bg_task_resume'
-      ? [{ tag: 'markdown', content: `🔁 后台任务完成，${providerLabel} 继续处理结果 #${opts.turn}` }]
+      ? [{ tag: 'markdown', content: opts.provider === 'claude' && !opts.backgroundCompleted
+          ? `🔁 ${providerLabel} 继续处理后台消息 #${opts.turn}`
+          : `🔁 后台任务完成，${providerLabel} 继续处理结果 #${opts.turn}` }]
       : opts.kind === 'scheduled_wakeup'
         ? [{ tag: 'markdown', content: `⏰ 定时任务触发，${providerLabel} 正在执行巡检 #${opts.turn}` }]
       : []

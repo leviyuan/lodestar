@@ -189,6 +189,15 @@ export class SessionBackground {
     }
   }
 
+  /** Freeze membership by run. The detail records continue receiving results
+   * even after the main card that supplied the button has been released. */
+  private rememberList(ids: string[]): string {
+    const id = token()
+    this.more.set(id, ids)
+    if (this.more.size > HISTORY_LIMIT) this.more.delete(this.more.keys().next().value!)
+    return id
+  }
+
   private panel(rows: Row[], now: number, owner: { moreId?: string }, moved?: TransferredTasks) {
     if (rows.length <= ROWS_PER_PAGE) return backgroundTaskPage(rows, now, undefined, moved)
     return backgroundTaskPage(rows, now, {
@@ -198,10 +207,8 @@ export class SessionBackground {
         // must stay paired with that exact page, including during retries.
         const old = owner.moreId && this.more.get(owner.moreId)
         if (old && old.length === remaining.length && old.every((id, i) => remaining[i] === id)) return owner.moreId!
-        const id = owner.moreId = token()
-        this.more.set(id, remaining)
-        if (this.more.size > HISTORY_LIMIT) this.more.delete(this.more.keys().next().value!)
-        return id
+        owner.moreId = this.rememberList(remaining)
+        return owner.moreId
       },
     }, moved)
   }
@@ -369,7 +376,7 @@ export class SessionBackground {
     page.handoff = undefined
     const panel = finished.length
       ? this.panel(finished, Date.now(), from, moved).panel
-      : cards.backgroundTransferNote(moved)
+      : cards.backgroundTransferNote(moved, this.rememberList(from.rows.map(row => row.detailId)))
     try {
       return await this.retire(from, panel, true)
     } finally {

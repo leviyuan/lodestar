@@ -7240,7 +7240,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     })
 
     try {
-      session.bgResumePending = true
+      session.bgResumePending = 'completed'
       proc.emit('init', { session_id: 'claude-session-1' })
       await waitFor(() => openCalls === 1 && session.openingTurn)
 
@@ -7283,7 +7283,7 @@ describe('Session SDK-initiated bg-task resume turns', () => {
     const proc = new FakeAgentProc('claude', 'claude-session-1')
     session.proc = proc
     session.selectedProvider = 'codex' // 与 proc.provider 不一致 → 视为 idle mismatched
-    session.bgResumePending = true
+    session.bgResumePending = 'completed'
 
     await session.stopIdleMismatchedProcess()
 
@@ -8570,6 +8570,210 @@ describe('Session background tasks after the main card footer', () => {
     expect(text).toBe(`⏳ 后台线程 ${group(background, moved?.[0])}　🤖 子代理 ${group(subagents, moved?.[1])}`)
   }
 
+  test('a Claude progress message with eleven live children does not claim completion and the transfer still opens those runs', async () => {
+    const { session, proc, launch, finish } = setup('bg_progress_only')
+    session.selectedProvider = 'claude'
+    for (let i = 0; i < 11; i++) launch(`worker-${i}`, 'local_agent')
+    await session.closeTurnCard()
+    const original = latest('bg_progress_only')
+    const childId = detailId(original, 3)
+    proc.emit('init', { session_id: proc.sessionId })
+    proc.emit('assistant_text', { text: '还在复测', parentToolUseId: null })
+    await waitUntil(() => !!session.currentTurn)
+    await session.backgroundSync
+    expect(JSON.stringify(sentCards.at(-1))).not.toContain('后台任务完成')
+    expect(JSON.stringify(sentCards.at(-1))).toContain('Claude 继续处理后台消息')
+    const next = session.currentTurn.cardId
+    expectTaskCounts(latest(next), [0, 0, 0], [11, 0, 0])
+    const transfer = latest('bg_progress_only')
+    expect(transfer.text.content).toBe('↪ ⏳0　🤖11')
+    const action = transfer.behaviors[0].value
+    expect(action).toEqual({ kind: 'background_detail', detail_id: expect.any(String) })
+    expect(JSON.stringify(transfer)).not.toContain('worker-')
+    finish('worker-3', '首次复测通过')
+    launch('worker-3', 'local_agent')
+    launch('unrelated')
+    await session.backgroundSync
+    await session.showBackgroundTaskDetail(action.detail_id)
+    const list = (sentCards.at(-1) as any).body.elements[0]
+    expectTaskCounts(list, [0, 0, 0], [10, 1, 0])
+    expect(list.expanded).toBe(true)
+    expect(detailId(list, 10)).toBe(childId)
+    await session.showBackgroundTaskDetail(childId)
+    expect(JSON.stringify(sentCards.at(-1))).toContain('首次复测通过')
+    await session.stop('测试结束', { announce: false })
+  })
+
+  test('Claude reports while the previous card closes: the finished agent and command keep their buttons, eleven live agents move', async () => {
+    const session = new Session('bg_sdk_handoff', 'chat_id') as any
+    const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
+    session.selectedProvider = 'claude'
+    session.wireProc(proc)
+    const send = (message: object) => proc.handleMessage({ session_id: 'replay', ...message })
+    const system = (subtype: string, fields = {}) => send({ type: 'system', subtype, ...fields })
+    const oldId = 'bg_sdk_handoff'
+    session.currentTurn = { ...turnState(oldId), provider: 'claude' }
+    cardkit.recordCardCreated(oldId, 1)
+    system('init')
+    const workers = Array.from({ length: 12 }, (_, i) => ({
+      task_id: `child-${i}`, task_type: 'local_agent', description: `子任务 ${i}`, is_backgrounded: true,
+    }))
+    system('task_started', workers[0])
+    system('task_started', { task_id: 'build', task_type: 'local_bash', description: '构建', is_backgrounded: true })
+    for (const worker of workers.slice(1)) system('task_started', worker)
+    await session.backgroundSync
+    const original = latest(oldId)
+    const ids = [detailId(original), detailId(original, 1)]
+    send({ type: 'result', subtype: 'success', usage: { input_tokens: 1, output_tokens: 2 } })
+    for (const task_id of ['child-0', 'build']) {
+      system('task_updated', { task_id, patch: { status: 'completed', end_time: Date.now() } })
+      system('task_notification', { task_id, status: 'completed', summary: `完成报告 ${task_id}` })
+    }
+    system('background_tasks_changed', { tasks: workers.slice(1) })
+    system('init')
+    await waitUntil(() => !!session.currentTurn && !session.openingTurn)
+    await session.backgroundSync
+    await waitUntil(() => !session.turnCloseInflight.size)
+    expect(JSON.stringify(sentCards.at(-1))).toContain('后台任务完成')
+    const retired = latest(oldId)
+    expectTaskCounts(retired, [0, 1, 0], [0, 1, 0], [0, 11])
+    expect(retired.elements).toHaveLength(2)
+    const next = latest(session.currentTurn.cardId)
+    expectTaskCounts(next, [0, 0, 0], [11, 0, 0])
+    expect(next.elements).toHaveLength(11)
+    for (const [i, name] of ['child-0', 'build'].entries()) {
+      expect(detailId(retired, i)).toBe(ids[i])
+      expect(JSON.stringify(next)).not.toContain(ids[i])
+      await session.showBackgroundTaskDetail(ids[i])
+      expect(JSON.stringify(sentCards.at(-1))).toContain(`完成报告 ${name}`)
+    }
+    system('background_tasks_changed', { tasks: [] })
+    await session.closeTurnCard()
+    expect(latest(oldId)).toEqual(retired)
+  })
+
+  test.each(['missing start', 'foreground start'] as const)('Claude keeps a shell confirmed by its background receipt on the old card (%s)', async mode => {
+    const { session, proc, launch, finish } = setup('bg_shell_receipt')
+    session.selectedProvider = 'claude'
+    launch('still-running', 'local_agent')
+    proc.emit('tool_use', { id: 'shell-launch', name: 'Bash', parentToolUseId: null,
+      input: { command: '# desc: 运行检查\necho checked' } })
+    if (mode === 'foreground start') proc.emit('bg_task_started', {
+      task_id: 'job', tool_use_id: 'shell-launch', task_type: 'local_bash', description: '运行检查', is_backgrounded: false,
+    })
+    proc.emit('tool_result', { tool_use_id: 'shell-launch', parentToolUseId: null, is_error: false,
+      content: '已转入后台', structured: { backgroundTaskId: 'job' } })
+    await session.closeTurnCard()
+    const original = latest('bg_shell_receipt')
+    expectTaskCounts(original, [1, 0, 0], [1, 0, 0])
+    const id = detailId(original, 1)
+    finish('job', '检查通过')
+    proc.emit('init', { session_id: proc.sessionId })
+    await waitUntil(() => !!session.currentTurn)
+    await session.backgroundSync
+    const old = latest('bg_shell_receipt')
+    expectTaskCounts(old, [0, 1, 0], [0, 0, 0], [0, 1])
+    expect(detailId(old)).toBe(id)
+    expect(JSON.stringify(old)).toContain('运行检查')
+    expect(JSON.stringify(sentCards.at(-1))).toContain('后台任务完成')
+    expectTaskCounts(latest(session.currentTurn.cardId), [0, 0, 0], [1, 0, 0])
+    await session.showBackgroundTaskDetail(id)
+    expect(JSON.stringify(sentCards.at(-1))).toContain('检查通过')
+    expect(JSON.stringify(sentCards.at(-1))).toContain('echo checked')
+    await session.stop('测试结束', { announce: false })
+  })
+
+  test.each([false, true])('a completed Claude Agent receipt wins over an asynchronous launch request (native start %p)', async started => {
+    const { session, proc, launch, open } = setup('bg_agent_receipt')
+    launch('busy', 'local_agent')
+    proc.emit('tool_use', { id: 'agent-launch', name: 'Agent', parentToolUseId: null,
+      input: { description: '核对结果', run_in_background: true } })
+    await session.backgroundSync
+    const id = detailId(latest('bg_agent_receipt'), 1)
+    if (started) proc.emit('bg_task_started', { task_id: 'worker', task_type: 'local_agent', tool_use_id: 'agent-launch',
+      description: '核对结果', is_backgrounded: true })
+    proc.emit('tool_result', { tool_use_id: 'agent-launch', parentToolUseId: null, is_error: false, content: '返回',
+      structured: { status: 'completed', agentId: 'worker', content: [{ type: 'text', text: '核对通过' }] } })
+    proc.emit('result', {})
+    const next = await open()
+    await session.backgroundSync
+    const old = latest('bg_agent_receipt')
+    expectTaskCounts(old, [0, 0, 0], [0, 1, 0], [0, 1])
+    expect(detailId(old)).toBe(id)
+    expectTaskCounts(latest(next.cardId), [0, 0, 0], [1, 0, 0])
+    await session.showBackgroundTaskDetail(id)
+    expect((sentCards.at(-1) as any).body.elements[1].content).toContain('**结果**\n核对通过')
+    await session.stop('测试结束', { announce: false })
+  })
+
+  test('a late background receipt keeps the earlier shell result without promoting a foreground neighbour', async () => {
+    const { session, proc, launch, open } = setup('bg_shell_early_end')
+    launch('active', 'local_agent')
+    for (const id of ['fast', 'foreground']) {
+      proc.emit('tool_use', { id, name: 'Bash', parentToolUseId: null, input: { command: 'echo ok', description: id } })
+      proc.emit('bg_task_started', { task_id: 'job-' + id, tool_use_id: id, task_type: 'local_bash',
+        description: id, is_backgrounded: false })
+      proc.emit('bg_task_settled', { task_id: 'job-' + id, status: 'completed', summary: '已结束 ' + id })
+    }
+    proc.emit('tool_result', { tool_use_id: 'foreground', content: 'ok', is_error: false, parentToolUseId: null })
+    proc.emit('tool_result', { tool_use_id: 'fast', content: 'launch', is_error: false, parentToolUseId: null,
+      structured: { backgroundTaskId: 'job-fast' } })
+    await session.closeTurnCard()
+    const next = await open()
+    await session.backgroundSync
+    const old = latest('bg_shell_early_end')
+    expectTaskCounts(old, [0, 1, 0], [0, 0, 0], [0, 1])
+    expectTaskCounts(latest(next.cardId), [0, 0, 0], [1, 0, 0])
+    await session.showBackgroundTaskDetail(detailId(old))
+    expect(JSON.stringify(sentCards.at(-1))).toContain('已结束 fast')
+    expect(JSON.stringify(sentCards.at(-1))).not.toContain('foreground')
+    await session.stop('测试结束', { announce: false })
+  })
+
+  test('a failed or unmatched notification can wake Claude without claiming a successful handoff', async () => {
+    const { session, proc, launch, finish } = setup('bg_mixed_notifications')
+    session.selectedProvider = 'claude'
+    launch('failed', 'local_agent')
+    launch('completed')
+    launch('running')
+    await session.closeTurnCard()
+    proc.emit('bg_task_settled', { task_id: 'failed', status: 'failed', summary: '检查出错' })
+    finish('completed')
+    proc.emit('init', { session_id: proc.sessionId })
+    await waitUntil(() => !!session.currentTurn)
+    await session.backgroundSync
+    expectTaskCounts(latest('bg_mixed_notifications'), [0, 1, 0], [0, 0, 1], [1, 0])
+    expect(JSON.stringify(sentCards.at(-1))).toContain('Claude 继续处理后台消息')
+    await session.closeTurnCard()
+    finish('untracked')
+    proc.emit('init', { session_id: proc.sessionId })
+    await waitUntil(() => !!session.currentTurn)
+    await session.backgroundSync
+    expect(JSON.stringify(sentCards.at(-1))).toContain('Claude 继续处理后台消息')
+    expectTaskCounts(latest(session.currentTurn.cardId), [1, 0, 0], [0, 0, 0])
+    await session.stop('测试结束', { announce: false })
+  })
+
+  test('a waiting child stays live and its private shell receipt does not create a main background task', async () => {
+    const { session, proc, finish, open } = setup('bg_receipt_wait')
+    proc.emit('tool_use', { id: 'agent', name: 'Agent', parentToolUseId: null, input: { description: '验收' } })
+    proc.emit('bg_task_started', { task_id: 'child', task_type: 'local_agent', description: '验收',
+      tool_use_id: 'agent', is_backgrounded: true })
+    proc.emit('tool_use', { id: 'inner', name: 'Bash', parentToolUseId: 'agent', input: { command: 'echo nested' } })
+    proc.emit('tool_result', { tool_use_id: 'inner', parentToolUseId: 'agent', is_error: false,
+      content: 'launch', structured: { backgroundTaskId: 'inner-job' } })
+    proc.emit('bg_task_updated', { task_id: 'child', patch: { status: 'running', waiting: true } })
+    proc.emit('tool_result', { tool_use_id: 'agent', parentToolUseId: null, is_error: false,
+      content: '等命令完成', structured: { agentId: 'child', status: 'completed' } })
+    await session.closeTurnCard()
+    const next = await open()
+    await session.backgroundSync
+    expectTaskCounts(latest(next.cardId), [0, 0, 0], [1, 0, 0])
+    expect(session.backgroundTasks).toMatchObject([{ id: 'child', status: 'running', waiting: true }])
+    finish('child')
+    await session.closeTurnCard()
+  })
+
   test('the summary is inserted once after the clock, while tools, plans and replies stay above it', async () => {
     const { session, proc, launch, finish } = setup('bg_after_footer')
     try {
@@ -8843,6 +9047,11 @@ describe('Session background tasks after the main card footer', () => {
     tool('D', 'echo early-receipt')
     proc.emit('tool_result', { tool_use_id: 'D', content: 'launch', is_error: false,
       parentToolUseId: null, structured: { backgroundTaskId: 'four' } })
+    // Only D has been confirmed in the background. Its later start must
+    // fill in this same row, even when the other commands are promoted.
+    await session.backgroundSync
+    const first = latest('bg_script')
+    expectTaskCounts(first, [1, 0, 0], [0, 0, 0])
     start('four')
     for (const id of ['one', 'two', 'three', 'four']) {
       proc.emit('bg_task_updated', { task_id: id, patch: { is_backgrounded: true } })
@@ -8851,8 +9060,10 @@ describe('Session background tasks after the main card footer', () => {
       parentToolUseId: null, structured: { backgroundTaskId: 'three' } })
     await session.backgroundSync
     const panel = latest('bg_script')
+    expectTaskCounts(panel, [4, 0, 0], [0, 0, 0])
+    expect(detailId(panel)).toBe(detailId(first))
     expect(JSON.stringify(panel)).not.toContain('echo')
-    for (const [index, command] of ['echo first\n  echo second', 'echo other', 'echo receipt', 'echo early-receipt'].entries()) {
+    for (const [index, command] of ['echo early-receipt', 'echo first\n  echo second', 'echo other', 'echo receipt'].entries()) {
       await session.showBackgroundTaskDetail(detailId(panel, index))
       const body = (sentCards.at(-1) as any).body.elements[1].content
       expect(body).toContain('执行脚本')
@@ -9493,7 +9704,7 @@ describe('Session background tasks after the main card footer', () => {
     expect(panelWrites(turn.cardId)[0]!.body).toMatchObject({ type: 'insert_after', target_element_id: 'footer' })
     expect(detailId(latest(turn.cardId))).toBe(old)
     expect(latest('bg_rotate')).toMatchObject({
-      tag: 'markdown', element_id: 'background_tasks', content: '↪ ⏳1　🤖0',
+      tag: 'button', element_id: 'background_tasks', text: { content: '↪ ⏳1　🤖0' },
     })
     expect(JSON.stringify(latest('bg_rotate'))).not.toContain('详情')
     finish('running')
@@ -9524,7 +9735,7 @@ describe('Session background tasks after the main card footer', () => {
     proc.emit('bg_task_updated', { task_id: 'child', patch: { model: 'sonnet' } })
     await session.backgroundSync
     expect(detailId(latest(next.cardId))).toBe(detailId(original))
-    expect(latest('bg_handoff_retry').content).toBe('↪ ⏳0　🤖1')
+    expect(latest('bg_handoff_retry').text.content).toBe('↪ ⏳0　🤖1')
     expect(cardkit.isDisposed('bg_handoff_retry')).toBe(true)
     finish('child')
     await session.closeTurnCard()
@@ -9553,7 +9764,7 @@ describe('Session background tasks after the main card footer', () => {
     expect(attempts).toBe(2)
     expect(session.backgroundPanel.retiring.size).toBe(0)
     if (mode !== 'rejected') {
-      expect(latest(cardId).content).toBe('↪ ⏳0　🤖1')
+      expect(latest(cardId).text.content).toBe('↪ ⏳0　🤖1')
       expect(cardkit.isDisposed(cardId)).toBe(true)
     } else await cardkit.dispose(cardId)
     finish('worker')
@@ -9587,7 +9798,7 @@ describe('Session background tasks after the main card footer', () => {
     await closing
     await waitUntil(() => cardkit.isDisposed(cardId))
     expect(attempts).toBe(2)
-    expect(latest(cardId).content).toBe('↪ ⏳0　🤖1')
+    expect(latest(cardId).text.content).toBe('↪ ⏳0　🤖1')
     finish('child')
     await session.backgroundSync
     expectTaskCounts(latest(next.cardId), [0, 0, 0], [0, 1, 0])
@@ -14476,7 +14687,7 @@ describe('Session phone notifications', () => {
 
       // Custom async subagent finishes -> SDK starts bg_task_resume turn -> the tagged final report pushes.
       proc.emit('bg_task_settled', { task_id: 'a_worker_1', tool_use_id: 'tu_agent_1', status: 'completed', summary: '野猪怪完成' })
-      expect(session.bgResumePending).toBe(true)
+      expect(session.bgResumePending).toBe('completed')
       proc.emit('init', { session_id: 'claude-session-1' })
       await waitUntil(() => session.currentTurn !== null)
       const resumeMsgId = session.currentTurn.messageId
