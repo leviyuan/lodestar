@@ -1772,6 +1772,23 @@ describe('Claude user dialog bridge', () => {
 })
 
 describe('Claude token accounting', () => {
+  test('SDK cache creation can be split by TTL, while the aggregate and thinking are never added twice', () => {
+    const proc = new ClaudeAgentProcess({ workDir: '/tmp', effort: 'high' }) as any
+    proc.handleMessage({
+      type: 'result', subtype: 'success', uuid: 'example', session_id: 'example', is_error: false,
+      duration_ms: 100, num_turns: 1,
+      usage: { input_tokens: 50, cache_read_input_tokens: 200, output_tokens: 40,
+        cache_creation: { ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 20 },
+        output_tokens_details: { thinking_tokens: 7 } },
+      modelUsage: { model: { inputTokens: 50, cacheReadInputTokens: 200, outputTokens: 40, thinkingTokens: 7,
+        cacheCreationInputTokens: 50, cacheCreationEphemeral5mInputTokens: 30, cacheCreationEphemeral1hInputTokens: 20 } },
+    })
+    const expected = { input_tokens: 50, cache_read_input_tokens: 200, output_tokens: 40,
+      cache_creation_input_tokens: 50, reasoning_output_tokens: 7, total_tokens: 340 }
+    expect(proc.lastResult.usage).toMatchObject(expected)
+    expect(proc.lastTotalUsage).toMatchObject(expected)
+  })
+
   test('accumulates per-result usage when modelUsage totals are absent', () => {
     const proc = new ClaudeAgentProcess({
       workDir: '/tmp',

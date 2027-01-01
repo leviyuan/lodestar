@@ -1,4 +1,5 @@
 import type { CodexUsage } from './codex-process'
+import type { AgentProvider } from './agent-process'
 
 function objectOrNull(v: unknown): Record<string, unknown> | null {
   return v != null && typeof v === 'object' ? v as Record<string, unknown> : null
@@ -16,6 +17,21 @@ function nestedNumber(obj: Record<string, unknown> | null, key: string): number 
   return obj ? numberOrUndefined(obj[key]) : undefined
 }
 
+/** 缓存写入总数优先，缺失时才用各存活时长的分项补齐。 */
+export function cacheWriteTokens(obj: Record<string, unknown>): number | undefined {
+  const input = objectOrNull(obj.inputTokensDetails ?? obj.input_tokens_details)
+  const total = numberOrUndefined(obj.cacheCreationInputTokens ?? obj.cache_creation_input_tokens ??
+    obj.cacheWriteInputTokens ?? obj.cache_write_input_tokens ?? input?.cacheWriteTokens ?? input?.cache_write_tokens)
+  if (total !== undefined) return total
+  const split = objectOrNull(obj.cache_creation ?? obj.cacheCreation ?? obj.cache_write_input_tokens_details ??
+    input?.cacheWriteTokensDetails ?? input?.cache_write_tokens_details)
+  const short = numberOrUndefined(obj.cacheCreationEphemeral5mInputTokens ?? split?.ephemeral_5m_input_tokens ??
+    split?.ephemeral5mInputTokens ?? split?.ttl_30m_tokens ?? split?.ttl30mTokens)
+  const long = numberOrUndefined(obj.cacheCreationEphemeral1hInputTokens ?? split?.ephemeral_1h_input_tokens ??
+    split?.ephemeral1hInputTokens ?? split?.ttl_12h_tokens ?? split?.ttl12hTokens)
+  return short == null && long == null ? undefined : (short ?? 0) + (long ?? 0)
+}
+
 export function usageFromTokenUsagePayload(raw: unknown): CodexUsage | null {
   const obj = objectOrNull(raw)
   if (!obj) return null
@@ -27,13 +43,11 @@ export function usageFromTokenUsagePayload(raw: unknown): CodexUsage | null {
     output_tokens: numberOrUndefined(obj.outputTokens ?? obj.output_tokens),
     reasoning_output_tokens: numberOrUndefined(
       obj.reasoningOutputTokens ??
-      obj.reasoning_output_tokens ??
+      obj.reasoning_output_tokens ?? obj.thinkingTokens ??
       nestedNumber(outputDetails, 'reasoningTokens') ??
-      nestedNumber(outputDetails, 'reasoning_tokens'),
+      nestedNumber(outputDetails, 'reasoning_tokens') ?? nestedNumber(outputDetails, 'thinking_tokens'),
     ),
-    cache_creation_input_tokens: numberOrUndefined(
-      obj.cacheCreationInputTokens ?? obj.cache_creation_input_tokens,
-    ),
+    cache_creation_input_tokens: cacheWriteTokens(obj),
     cache_read_input_tokens: numberOrUndefined(
       obj.cachedInputTokens ??
       obj.cached_input_tokens ??
@@ -67,15 +81,22 @@ export function diffUsageTotals(
   return anyUsageValue(usage) ? usage : null
 }
 
-export function effectiveTurnTokens(usage: CodexUsage | null | undefined): number | null {
-  if (!usage) return null
-  const hasEffectiveBreakdown = typeof usage.input_tokens === 'number'
-    || typeof usage.cache_creation_input_tokens === 'number'
-    || typeof usage.output_tokens === 'number'
-  if (hasEffectiveBreakdown) {
-    return (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.output_tokens ?? 0)
+/** Codex 输入包含缓存读写，只减读取。其余原生后端把普通输入和写入分开上报。 */
+export function freshTurnInput(usage: CodexUsage | null | undefined, provider: AgentProvider): number | undefined {
+  const input = numberOrUndefined(usage?.input_tokens)
+  if (provider === 'codex') {
+    return input === undefined ? undefined : Math.max(0, input - (numberOrUndefined(usage?.cache_read_input_tokens) ?? 0))
   }
-  return typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)
-    ? usage.total_tokens
-    : null
+  const write = numberOrUndefined(usage?.cache_creation_input_tokens)
+  return input === undefined && write === undefined ? undefined : (input ?? 0) + (write ?? 0)
+}
+
+export function effectiveTurnTokens(usage: CodexUsage | null | undefined, provider: AgentProvider = 'codex'): number | null {
+  if (!usage) return null
+  const input = freshTurnInput(usage, provider)
+  const output = numberOrUndefined(usage.output_tokens)
+  if (input != null && output != null) return input + output
+  const total = numberOrUndefined(usage.total_tokens)
+  if (total != null) return Math.max(0, total - (numberOrUndefined(usage.cache_read_input_tokens) ?? 0))
+  return input ?? output ?? null
 }

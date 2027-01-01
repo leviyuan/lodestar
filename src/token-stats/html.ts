@@ -3,14 +3,14 @@ import { localDayKey } from '../log'
 import { AGENT_PROVIDERS } from '../agent-process'
 import { chartBundle } from './chart-bundle' with { type: 'macro' }
 import { chartView, initialFilters, providers, type ChartData } from './chart-model'
-import { costParts, reportPeriod, type TokenReport } from './report'
+import { costParts, reportPeriod, usageCategories, type TokenReport } from './report'
 import { renderPage, escapeText } from './chart-view'
 import { reportStyle } from './html-style'
 
 const script = chartBundle()
 const scriptHash = createHash('sha256').update(script).digest('base64')
 
-/** 缓存命中、短写、长写按各自原价计算。历史归档继续保存原始分量，展示层只给出一项缓存。 */
+/** 归档保留原始计价分量，导出的数量和金额统一按输入、输出、缓存命中展示。 */
 export function chartData(report: TokenReport): ChartData {
   const history = [...report.earlier ?? [], ...report.rows]
   const last = report.days.at(-1)!
@@ -27,17 +27,17 @@ export function chartData(report: TokenReport): ChartData {
   if (span > 365) extend(365, 'year', '近一年')
   if (span > 30) extend(span, 'history', '全部历史')
   const rows = history.map(row => {
-    const { day, provider, model, input, read, write, output, reasoning, requests, price } = row
-    const c = costParts(row)
-    return { day, provider, model, tokens: { input, output, cache: read + write },
-      costs: c ? { input: c.input, output: c.output, cache: c.read + c.write } : null,
-      price, hits: read, requests, reasoning }
+    const { day, provider, model, reasoning, requests, price } = row
+    const costs = costParts(row)
+    return { day, provider, model, tokens: usageCategories(row),
+      costs: costs && usageCategories(costs), price, requests, reasoning }
   })
   const issues: string[] = []
   if (report.catalog?.failed) issues.push(report.catalog.fetched
     ? `OpenRouter 更新失败 · 缓存 ${localDayKey(new Date(report.catalog.fetched))}` : 'OpenRouter 单价 MISS')
   if (report.catalog?.saveFailed) issues.push('单价缓存写入失败')
   if (report.archive?.saveFailed) issues.push('归档写入失败')
+  if (report.cacheSaveFailed) issues.push('用量缓存写入失败')
   if (report.archive?.unreadable) issues.push('历史归档不完整')
   const missing = AGENT_PROVIDERS.filter(key => {
     const source = report.sources[key]
@@ -49,7 +49,11 @@ export function chartData(report: TokenReport): ChartData {
     const reasons = [!found && '未找到目录', failed && `读取失败 ${failed} 项`, skipped && `跳过 ${skipped} 条记录`]
     issues.push(`${providers[key]} 历史不完整（${reasons.filter(Boolean).join('、')}）`)
   }
-  return { periods, rows, missing, issues }
+  const absent = missing.filter(key => {
+    const s = report.sources[key]
+    return !s.found && !s.failed && !s.skipped && !rows.some(r => r.provider === key)
+  })
+  return { periods, rows, missing, absent, issues }
 }
 
 /** 以不可执行数据嵌入已汇总的快照，标签字符不能提前闭合 template 或改变 DOM。 */

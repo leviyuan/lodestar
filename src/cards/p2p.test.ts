@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { P2P_CONSOLE_HINT, P2P_REFRESH_ACTION, P2P_STATS_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
+import { P2P_REFRESH_ACTION, P2P_STATS_ACTION, p2pConsoleCard, type P2pConsoleOpts } from './p2p'
+import { tpmElement } from './tpm'
 import { CARD_JSON_SAFE_BYTES, neutralizeMarkdownImagesInCard, serializedCardBytes } from './elements'
 import { TpmCounter } from '../token-stats/tpm'
 import type { SysInfo } from '../sysinfo'
@@ -58,14 +59,13 @@ function interactions(card: any): { buttons: any[]; callbacks: unknown[] } {
   return { buttons, callbacks }
 }
 
-/** The last row: the 1:1 hint on the left, stats and refresh on the right, all vertically centred. */
+/** The two actions share the entire last row. */
 function expectFooter(card: any): void {
   const footer = card.body.elements.at(-1)
   expect(footer.tag).toBe('column_set')
-  expect(footer.columns).toHaveLength(3)
-  const [hint, stats, action] = footer.columns
-  expect(hint).toMatchObject({ tag: 'column', width: 'weighted', weight: 2, vertical_align: 'center' })
-  expect(hint.elements).toEqual([{ tag: 'markdown', text_size: 'notation', content: P2P_CONSOLE_HINT }])
+  expect(footer.columns).toHaveLength(2)
+  expect(JSON.stringify(card)).not.toContain('单聊只能查看')
+  const [stats, action] = footer.columns
   expect(stats).toMatchObject({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center' })
   expect(stats.elements).toEqual([{
     tag: 'button', text: { tag: 'plain_text', content: '统计' }, type: 'default', width: 'fill',
@@ -79,19 +79,23 @@ function expectFooter(card: any): void {
 }
 
 describe('1:1 read-only panel card', () => {
-  test('TPM mirrors the load and process list, showing the full total and only the top three models above the host', () => {
-    const card = p2pConsoleCard({
+  test('device TPM shows only the total and top three even when settlement and both detail panels are available', () => {
+    const opts: P2pConsoleOpts = {
       peers: [], accountUsages, sysinfo,
       tpm: {
         asOf: new Date(2026, 11, 31, 9, 5, 7).getTime(), total: [112500, 14500, 5000, 741], partial: false,
+        claudeBalance: true,
+        providers: [{ provider: 'claude', rates: [12500, 3000, 1800, 220], partial: false }],
         models: [
           { model: 'gpt-5.4', rates: [100000, 7000, 1300, 230] },
           { model: 'claude-opus-5-5', rates: [12500, 3000, 900, 150] },
           { model: 'glm-5.3-flash', rates: [0, 4500, 1900, 291] },
-          { model: 'fourth', rates: [0, 0, 900, 70] },
+          { model: 'claude-haiku-5-5', rates: [0, 0, 900, 70] },
+          { model: 'old-model', rates: [0, 0, 0, 123] },
         ],
       },
-    })
+    }
+    const card = p2pConsoleCard(opts)
     const tpm = section(card, 'console_tpm')
     const host = section(card, 'console_host')
     expect(ids(card).slice(-3)).toEqual(['console_tpm', 'console_host', undefined])
@@ -106,8 +110,18 @@ describe('1:1 read-only panel card', () => {
       '　· `Opus 5.5` 12.5K / 3K / 900',
       '　· `glm-5.3-flash` 0 / 4.5K / 1.9K',
     ])
-    expect(JSON.stringify(tpm)).not.toMatch(/fourth|741|7天|7d|\||已省略|分页/)
+    expect(tpm.elements).toHaveLength(1)
+    expect(JSON.stringify(card)).not.toMatch(/未逐笔列出|其余模型|按后端查看|Haiku/)
+    expect(JSON.stringify(tpm)).not.toMatch(/old-model|741|7天|7d|\||已省略|分页/)
     expectFooter(card)
+
+    const group = tpmElement('本群', opts.tpm!) as any
+    expect(group.elements[0].content).toContain('未逐笔列出的结算用量')
+    expect(group.elements[1]).toMatchObject({
+      tag: 'collapsible_panel', expanded: false, header: { title: { content: '其余模型 (1)' } },
+      elements: [{ content: '　· `Haiku 5.5` 0 / 0 / 900' }],
+    })
+    expect(group.elements[2].header.title.content).toBe('按后端查看')
   })
 
   test('the TPM ranking uses active-minute averages for 10m, then 1h and 1d, excluding older models', () => {
@@ -130,8 +144,8 @@ describe('1:1 read-only panel card', () => {
     ])
   })
 
-  test('TPM keeps backend details folded, including Claude Code running a third-party model', () => {
-    const card = p2pConsoleCard({
+  test('only group TPM offers backend details, while the device still warns about missing records', () => {
+    const opts: P2pConsoleOpts = {
       peers: [], tpm: {
         asOf: Date.now(), total: [1200, 600, 600, 750], partial: true,
         models: [{ model: 'glm-5.3-flash', rates: [1200, 600, 600, 750] }],
@@ -142,17 +156,22 @@ describe('1:1 read-only panel card', () => {
           { provider: 'agy', rates: [0, 0, 0, 0], partial: false },
         ],
       },
-    })
+    }
+    const card = p2pConsoleCard(opts)
     const tpm = section(card, 'console_tpm')
     expect(tpm.elements[0].content).toContain('`glm-5.3-flash` 1.2K / 600 / 600')
     expect(tpm.elements[0].content).not.toContain('Claude Code')
-    expect(tpm.elements[1]).toMatchObject({
+    expect(tpm.elements[0].content).toContain('部分记录缺失')
+    expect(tpm.elements).toHaveLength(1)
+    const group = tpmElement('本群', opts.tpm!) as any
+    expect(group.elements[1]).toMatchObject({
       tag: 'collapsible_panel', expanded: false, header: { title: { content: '按后端查看' } },
       elements: [{ tag: 'markdown', text_size: 'notation', content: [
         '**Codex**　0 / 0 / 0',
         '**Claude Code**　1.2K / 600 / 600（部分）',
         "**DeepSeek Harness**　<font color='red'>MISS</font>",
         '**Antigravity**　0 / 0 / 0',
+        "<font color='grey'>TPM 计输入和输出。写入归输入，缓存只计命中。</font>",
       ].join('\n') }],
     })
     expect(JSON.stringify(tpm)).not.toContain('750')
@@ -173,6 +192,8 @@ describe('1:1 read-only panel card', () => {
     expect(md).toContain('**总计**　1.2M / 0 / 0')
     expect(md.split('\n').filter((line: string) => line.startsWith('　· '))).toHaveLength(3)
     expect(md).toContain('部分记录缺失')
+    expect(section(card, 'console_tpm').elements).toHaveLength(1)
+    expect(md).not.toContain('已省略')
     expect(serializedCardBytes(card)).toBeLessThanOrEqual(CARD_JSON_SAFE_BYTES)
     expect(interactions(card).callbacks).toEqual([
       { ...P2P_STATS_ACTION, chat_id: 'oc_test' }, { ...P2P_REFRESH_ACTION, chat_id: 'oc_test' },
@@ -296,7 +317,7 @@ describe('1:1 read-only panel card', () => {
   test('the panel never carries a refresh result, and its refresh is bound to the 1:1 chat it is sent to', () => {
     const bound = p2pConsoleCard({ peers, sysinfo, accountUsages, chatId: 'oc_p2p' }) as any
     expect(JSON.stringify(bound)).not.toContain('刷新完成')
-    expect(bound.body.elements.at(-1).columns).toHaveLength(3)
+    expect(bound.body.elements.at(-1).columns).toHaveLength(2)
     expect(interactions(bound).callbacks).toEqual([
       { kind: 'p2p_token_stats', chat_id: 'oc_p2p' }, { kind: 'p2p_panel_refresh', chat_id: 'oc_p2p' },
     ])

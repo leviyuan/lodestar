@@ -1,10 +1,13 @@
 import type { AgentProvider } from '../agent-process'
+import { digest } from './archive'
+import type { ClaudeSettlement } from './claude-settlement'
 import { totalTokens, type TokenSink, type TokenEvent, type Tokens } from './report'
 
 type RecordValue = Record<string, any>
 type TextProvider = Exclude<AgentProvider, 'agy'>
 interface ClaudeRecord extends TokenEvent {
   final: boolean
+  block?: number
   /** null 表示分步明细不完整，保留顶层用量并在报告中提示。 */
   extra?: TokenEvent[] | null
 }
@@ -19,9 +22,10 @@ function id(value: unknown): string | undefined {
 
 function codexTokens(u: RecordValue): Tokens {
   const read = u.cached_input_tokens ?? u.input_tokens_details?.cached_tokens ?? 0
-  const write = u.cache_write_input_tokens ?? u.input_tokens_details?.cache_write_tokens ?? 0
-  const longWrite = u.cache_write_input_tokens_details?.ttl_12h_tokens
-    ?? u.input_tokens_details?.cache_write_tokens_details?.ttl_12h_tokens ?? 0
+  const split = u.cache_write_input_tokens_details ?? u.input_tokens_details?.cache_write_tokens_details
+  const longWrite = split?.ttl_12h_tokens ?? 0
+  const write = u.cache_write_input_tokens ?? u.input_tokens_details?.cache_write_tokens
+    ?? longWrite + (split?.ttl_30m_tokens ?? 0)
   return {
     input: Number.isSafeInteger(u.input_tokens) ? u.input_tokens - read - write : NaN,
     read, write, longWrite,
@@ -81,7 +85,11 @@ function preferClaudeRecord(next: ClaudeRecord, old: ClaudeRecord): boolean {
   if (next.final !== old.final) return next.final
   const difference = totalTokens(next) - totalTokens(old)
   if (difference !== 0) return difference > 0
-  return (next.extra?.length ?? 0) > (old.extra?.length ?? 0)
+  const extra = (next.extra?.length ?? 0) - (old.extra?.length ?? 0)
+  if (extra !== 0) return extra > 0
+  // Claude 在同一个请求的思考、文字、工具块上可重复写入完全相同的终态用量。
+  // 此时按原生块序选最后一条，避免提前退出时间窗口。复制同一块不推进时间。
+  return next.final && next.block != null && old.block != null && next.block > old.block
 }
 
 /** 每个文件独立维护模型和累计基线。先更新基线，再由 collector 按事件时间过滤跨月文件。 */
@@ -92,8 +100,10 @@ export class SessionRecords {
   private forkedAt?: number
   private previous?: Tokens
   private readonly messages = new Map<string, ClaudeRecord>()
+  private lastClaudeResponse?: number
 
-  constructor(private readonly provider: TextProvider, private readonly collector: TokenSink) {}
+  constructor(private readonly provider: TextProvider, private readonly collector: TokenSink,
+    private readonly settlement?: ClaudeSettlement, private readonly child = false) {}
 
   line(bytes: Buffer): void {
     if (!bytes.length) return
@@ -102,7 +112,8 @@ export class SessionRecords {
       if (!bytes.includes('"token_count"') && !bytes.includes('"turn_context"')
         && !bytes.includes('"session_meta"') && !bytes.includes('"model_rerouted"')) return
     } else if (this.provider === 'claude') {
-      if (!bytes.includes('"usage"') || !bytes.includes('"assistant"')) return
+      if ((!bytes.includes('"usage"') || !bytes.includes('"assistant"'))
+        && !(this.settlement && !this.child && bytes.includes('"cost-state"'))) return
     } else if (!bytes.includes('"assistant/message"') && !bytes.includes('"request/context"')
       && !bytes.includes('"request/header"') && !bytes.includes('"session"')) return
     let entry: RecordValue
@@ -125,7 +136,7 @@ export class SessionRecords {
       // 普通 fork 也可能有 forked_from_id，只认原生子代理的父线程字段。
       const parent = id(p.source?.subagent?.thread_spawn?.parent_thread_id)
       if (this.session && parent && (p.parent_thread_id == null || p.parent_thread_id === parent)) {
-        this.collector.subagent?.(this.session, parent)
+        this.collector.subagent?.(digest('codex:' + this.session), digest('codex:' + parent))
       }
       this.model = p.model
       if (p.forked_from_id) this.forkedAt = time(p.timestamp ?? entry.timestamp)
@@ -164,11 +175,19 @@ export class SessionRecords {
   }
 
   private claude(entry: RecordValue): void {
+    if (entry.type === 'cost-state' && !this.child) {
+      const at = time(entry.timestamp)
+      if (at > this.collector.report.asOf) this.collector.deferred = true
+      this.settlement?.checkpoint(entry, this.lastClaudeResponse, this.collector.report.asOf)
+      return
+    }
     if (entry.type !== 'assistant') return
     const m = entry.message
     const u = m?.usage
     if (!u || m.model === '<synthetic>') return
     const at = time(entry.timestamp)
+    // 不用截止时间以后的回复结算本次快照，也不能把后面的累计用量归给前一条旧回复。
+    if (Number.isFinite(at)) this.lastClaudeResponse = Math.max(this.lastClaudeResponse ?? 0, at)
     if (at > this.collector.report.asOf) { this.collector.deferred = true; return }
     const request = id(entry.requestId) ?? id(entry.requestRef)
     const message = id(m.id), uuid = id(entry.uuid)
@@ -179,6 +198,7 @@ export class SessionRecords {
     if (m.stop_reason === null && u.output_tokens === 0) return
     const event: ClaudeRecord = {
       ...claudeTokens(u), key, at, model, final: m.stop_reason != null,
+      block: Number.isSafeInteger(entry.apiBlockIndex) && entry.apiBlockIndex >= 0 ? entry.apiBlockIndex : undefined,
       interim: m.stop_reason === null && !!key,
       frame: message && uuid ? JSON.stringify(['claude-frame', message, uuid, id(model)]) : undefined,
     }
@@ -191,8 +211,12 @@ export class SessionRecords {
 
   private emitClaude(event: ClaudeRecord): void {
     if (event.extra === null) this.collector.report.sources.claude.skipped++
+    this.settlement?.detail(event, this.child)
     this.collector.add('claude', event)
-    for (const part of event.extra ?? []) this.collector.add('claude', part)
+    for (const part of event.extra ?? []) {
+      this.settlement?.detail(part, this.child)
+      this.collector.add('claude', part)
+    }
   }
 
   private dsh(entry: RecordValue): void {
@@ -200,7 +224,9 @@ export class SessionRecords {
     if (entry.type === 'session') {
       this.session = id(entry.id)
       const parent = id(entry.parentSession)
-      if (entry.origin === 'subagent' && this.session && parent) this.collector.subagent?.(this.session, parent)
+      if (entry.origin === 'subagent' && this.session && parent) {
+        this.collector.subagent?.(digest('dsh:' + this.session), digest('dsh:' + parent))
+      }
     }
     if (entry.type === 'request/header') this.model = d?.header?.config?.model
     if (entry.type === 'request/context') this.model = d?.model ?? this.model

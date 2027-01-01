@@ -15,7 +15,8 @@ const pct = (n: number, d: number) => !d ? '—' : n > 0 && n < d / 1000 ? '&lt;
   : n < d && n > d * 0.999 ? '&gt;99.9%' : `${(100 * n / d).toFixed(1)}%`
 export const escapeText = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 const esc = escapeText
-const money = (v: Totals) => v.requests ? amount(v.usd) : '—'
+const hasUsage = (v: Totals) => v.requests > 0 || v.total > 0
+const money = (v: Totals) => hasUsage(v) ? amount(v.usd) : '—'
 const metricName = (metric: Metric) => metric === 'total' ? 'Token 用量' : 'API 折算'
 export const metricValue = (metric: Metric, n: number | null) => n == null ? 'MISS' : metric === 'total' ? compact(n) : amount(n)
 const round = (n: number) => Number(n.toFixed(4))
@@ -132,11 +133,11 @@ function tip(day: Bucket, metric: Metric): string {
 function headline(view: ChartView, metric: Metric, type: 'bars' | 'line') {
   const { sum, period } = view
   const n = sum[metric]
-  const avg = n == null || !sum.requests ? '—' : metric === 'total'
+  const avg = n == null || !hasUsage(sum) ? '—' : metric === 'total'
     ? compact(Math.round(n / period.days.length)) : amount(n / period.days.length)
   const exact = metric === 'total' ? `${count(sum.total)} Tokens` : money(sum)
   return `<div class="headline ${type}"><h3>${icon(type)}${metricName(metric)}</h3>
-    <strong data-number="${metric}" title="${exact}">${sum.requests ? metricValue(metric, n) : '—'}</strong>
+    <strong data-number="${metric}" title="${exact}">${hasUsage(sum) ? metricValue(metric, n) : '—'}</strong>
     <span>日均 <b>${avg}</b></span></div>`
 }
 
@@ -185,11 +186,13 @@ function sliceLabel(p: Slice, view: ChartView): string {
   const { level, filters: { metric, visible } } = view
   const n = p[metric]
   const disabled = level === 'kind' && !visible.some(kind => kind === p.key)
-  const display = p.missing || n == null ? 'MISS' : disabled ? '—' : metricValue(metric, n)
+  const display = p.absent ? '无记录' : p.missing || n == null ? 'MISS' : disabled ? '—' : metricValue(metric, n)
   const share = p.missing || disabled || n == null ? '—' : pct(n, view.sum[metric] ?? 0)
+  const label = level === 'scope' && p.label !== p.short
+    ? `<span class="full">${esc(p.label)}</span><span class="short">${esc(p.short)}</span>` : esc(p.label)
   return `<button type="button" class="slice${disabled ? ' muted' : ''}" data-action="${level}" data-value="${esc(p.key)}"
     title="${esc(p.label)}"${level === 'kind' ? ` aria-pressed="${!disabled}"` : ''}>
-    <span>${dot(p.color)}<span class="slice-name">${esc(p.label)}</span></span><b>${display}</b><small>${share}</small></button>`
+    <span>${dot(p.color)}<span class="slice-name">${label}</span></span><b>${display}</b><small>${share}</small></button>`
 }
 
 export function distribution(view: ChartView, frame: Geometry): string {
@@ -271,42 +274,43 @@ function modelTable(view: ChartView): string {
     const { price: p, model, sum, provider, lastDate } = row
     const prices = visible.map(k => {
       if (!p) return '<td>MISS</td>'
-      const rate = k === 'cache' ? `${p.read} / ${p.write}${p.write === p.longWrite ? '' : ' / ' + p.longWrite}` : p[k]
-      return `<td>${rate}</td>`
+      if (k === 'input' && (p.input !== p.write || p.write !== p.longWrite)) {
+        const write = p.write === p.longWrite ? `写入 ${p.write}` : `短写 ${p.write} · 长写 ${p.longWrite}`
+        return `<td>${p.input} <small>${write}</small></td>`
+      }
+      return `<td>${k === 'cache' ? p.read : p[k]}</td>`
     }).join('')
     return `<tr><th scope="row">${esc(modelLabel(model))}${p?.tier ? ` <small>${esc(p.tier)}</small>` : ''}</th>
     <td>${providers[provider]}</td><td>${count(sum.total)}</td><td class="amount">${money(sum)}</td>
     ${prices}<td>${priceLink(row)} ${lastDate}</td></tr>`
   }).join('')
-  const headers = visible.map(k => `<th>${k === 'cache' ? '缓存 · 读 / 短写 / 长写' : names[k]}</th>`).join('')
+  const headers = visible.map(k => `<th>${names[k]}</th>`).join('')
   return `<div class="scroll"><table><thead><tr><th>模型</th><th>后端</th><th>总 Token</th><th>API 折算</th>
     ${headers}<th>来源与核价日</th></tr></thead><tbody>${body}</tbody></table></div>`
 }
 
 function cacheDetails(view: ChartView): string {
-  if (!view.filters.visible.includes('cache')) return ''
-  const items = cacheBreakdown(view.rows)
+  const { visible } = view.filters
+  const items = cacheBreakdown(view.rows, visible)
   if (!items.length) return ''
   const cards = items.map(item => {
-    const { model, provider, requests, hits, writes, readUsd, writeUsd, usd, hitRate } = item
-    const avg = usd == null || !requests ? null : usd / requests
+    const { model, provider, requests, hits, usd, hitRate } = item
+    const avg = usd == null || !requests || item.incompleteRequests ? null : usd / requests
     const average = avg != null && avg >= .01 && avg < 1 ? '$' + small.format(avg) : amount(avg)
-    const rate = hitRate != null && view.filters.visible.includes('input') ? '命中 ' + pct(hitRate, 1) : ''
-    const bar = usd && readUsd != null
-      ? `<div class="cache-bar"><i style="width:${round(100 * readUsd / usd)}%"></i></div>` : ''
+    const bar = hitRate == null ? '' : `<div class="cache-bar"><i style="width:${round(100 * hitRate)}%"></i></div>`
     return `<div class="cache-model">
       <div class="cache-head"><strong>${esc(modelLabel(model))}</strong><b>${amount(usd)}</b></div>
-      <small>${providers[provider]} · ${count(requests)} 次调用</small>
+      <small>${providers[provider]} · ${item.incompleteRequests ? '调用次数 MISS' : `${count(requests)} 次调用`}</small>
       ${bar}
       <div class="cache-parts">
-        <div><small>${dot('mint')}读取</small><b>${amount(readUsd)}</b><small title="${count(hits)} Tokens">${compact(hits)}</small></div>
-        <div><small>${dot('amber')}写入</small><b>${amount(writeUsd)}</b><small title="${count(writes)} Tokens">${compact(writes)}</small></div>
-        <div><small>每次平均</small><b>${average}</b><small>${rate}</small></div>
+        <div><small>缓存命中</small><b title="${count(hits)} Tokens">${compact(hits)}</b></div>
+        ${hitRate == null ? '' : `<div><small>命中率</small><b>${pct(hitRate, 1)}</b></div>`}
+        <div><small>每次平均</small><b>${average}</b></div>
       </div></div>`
   }).join('')
   return `<details class="ledger" id="cache-detail">
-    <summary>${icon('bars')}缓存明细 <small>读写折算 · USD</small></summary>
-    <div class="cache-note">同一段内容每次复用都计入读取量。写入按缓存时长分别计价，金额已包含在「缓存」中。</div>
+    <summary>${icon('bars')}缓存明细 <small>命中折算 · USD</small></summary>
+    <div class="cache-note">缓存只计命中的读取量。写入已计入输入。${visible.includes('input') ? '命中率 = 缓存 ÷（输入 + 缓存）。' : ''}</div>
     <div class="cache-list">${cards}</div></details>`
 }
 
@@ -318,7 +322,7 @@ export function details(view: ChartView): string {
   const rows = [...view.ledger].reverse().map(({ caption, sum: s }) => `<tr>
     <th scope="row">${esc(caption)}</th><td>${count(s.total)}</td><td class="amount">${money(s)}</td>
     ${visible.map(k => `<td>${count(s.tokens[k])}</td>`).join('')}
-    ${show(showOutput, `<td>${s.reasoning == null ? (s.requests ? 'MISS' : '—') : count(s.reasoning)}</td>`)}
+    ${show(showOutput, `<td>${s.reasoning == null ? (hasUsage(s) ? 'MISS' : '—') : count(s.reasoning)}</td>`)}
     ${show(showHits, `<td>${s.hitRate == null ? '—' : pct(s.hitRate, 1)}</td>`)}
     </tr>`).join('')
   const caption = [scope === 'all' ? '全部后端' : providers[scope], model && modelLabel(model), visible.map(k => names[k]).join(' / ')].filter(Boolean)
@@ -340,13 +344,17 @@ export function bounds(view: ChartView): string {
 export function facts(data: ChartData, view: ChartView): string {
   const { sum, filters } = view
   const items = [...data.issues]
-  if (!sum.requests) items.push('暂无用量')
+  const hasBalance = view.rows.some(row => row.requests === 0)
+  if (!view.rows.length) items.push('暂无用量')
   else if (!filters.visible.length) items.push('未选类别')
+  if (hasBalance) items.push('含结算差额，调用次数只计有明细的请求')
   if (sum.unpriced) items.push(`未计价 ${count(sum.unpriced)} Tokens`)
   const extra = items.map(s => `<span class="warning">${esc(s)}</span>`).join('')
   const hit = sum.hitRate != null ? `<span>缓存命中率 <b>${pct(sum.hitRate, 1)}</b></span>` : ''
   const reasoning = sum.reasoning != null ? `<span>已记录推理 <b>${count(sum.reasoning)}</b></span>` : ''
-  return `${extra}${hit}${reasoning}<span>调用 <b>${count(sum.requests)}</b></span>`
+  const fresh = filters.visible.includes('input') && filters.visible.includes('output')
+    ? `<span title="输入含写入，输入加输出计入 TPM">新增 Token <b>${count(sum.tokens.input + sum.tokens.output)}</b></span>` : ''
+  return `${fresh}${hit}${reasoning}<span>调用 <b>${hasBalance && !sum.requests ? 'MISS' : count(sum.requests)}</b></span>${extra}`
 }
 
 export function renderPage(data: ChartData, view: ChartView, timestamp: string): string {

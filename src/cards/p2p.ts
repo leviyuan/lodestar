@@ -16,8 +16,6 @@ import { CARD_JSON_SAFE_BYTES, ELEMENTS, serializedCardBytes } from './elements'
 import { sessionWorkloadLabel } from './task-kind'
 import { sessionTpmLabel, tpmElement } from './tpm'
 
-/** 单聊面板结尾的说明：单聊不做任何项目操作（旁边的刷新只重读这张面板）。 */
-export const P2P_CONSOLE_HINT = '单聊只能查看；在项目群里发 hi / btw 使用。'
 /** 结尾两个按钮的回调值。kind 是协议：daemon 按它分流、admission 白名单里有它，改名须同步分发与测试。
  * 面板发出时另带 `chat_id`（发出面板的单聊），daemon 只在这个单聊里执行。 */
 export const P2P_REFRESH_ACTION = { kind: 'p2p_panel_refresh' } as const
@@ -173,7 +171,7 @@ function textTag(content: string, color: string): object {
   return { tag: 'text_tag', text: { tag: 'plain_text', content }, color }
 }
 
-/** 单聊说明、统计、刷新在同一行。操作结果留给独立进度卡或刷新 toast。 */
+/** 统计和刷新等宽并排。操作结果留给独立进度卡或刷新 toast。 */
 function footerElement(chatId?: string): object {
   const button = (content: string, action: { kind: string }) => ({
     tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
@@ -185,7 +183,6 @@ function footerElement(chatId?: string): object {
   return {
     tag: 'column_set',
     columns: [
-      { tag: 'column', width: 'weighted', weight: 2, vertical_align: 'center', elements: [md(P2P_CONSOLE_HINT)] },
       button('统计', P2P_STATS_ACTION),
       button('刷新', P2P_REFRESH_ACTION),
     ],

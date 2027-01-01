@@ -92,11 +92,15 @@ export const AGENT_RUNTIMES_DIR = join(DATA_DIR, 'agent-runtimes')
 export const CONTEXT_WINDOW_CACHE_FILE = join(DATA_DIR, 'context-window-cache.json')
 /** 按月保存的设备 Token 日汇总与可重建的已扫描文件索引。 */
 export const TOKEN_STATS_DIR = join(DATA_DIR, 'token-stats')
+/** 统计报告和 TPM 共用的去标识化逐文件用量缓存，目录内无原文。 */
+export const TOKEN_STATS_EVENTS_DIR = join(TOKEN_STATS_DIR, 'events-v1')
 export const TOKEN_STATS_PRICES_FILE = join(TOKEN_STATS_DIR, 'prices.json')
 /** 群面板的七天原生会话归属，仅保留匹配用的指纹、后端和时间。 */
 export const TOKEN_STATS_GROUPS_FILE = join(TOKEN_STATS_DIR, 'groups.json')
 /** 尚未收到结束块的 Claude 计量，和已结算的月汇总分开。 */
 export const tokenStatsOpenClaudePath = (dir = TOKEN_STATS_DIR) => join(dir, 'claude-open.json')
+/** Claude 累计结算中没有逐次明细的部分，子代理明细到齐后可按会话替换。 */
+export const tokenStatsClaudeBalancesPath = (dir = TOKEN_STATS_DIR) => join(dir, 'claude-balances.json')
 /** Persisted registrations for `/notify` cards that carry interactive
  * buttons. Each entry binds a `notify_id` → caller-supplied loopback
  * callback URL + the original card params (so a click can rebuild the

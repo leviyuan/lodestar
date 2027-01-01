@@ -119,19 +119,20 @@ registerTokenSourceFactory({
             if (accountId === DEFAULT_CODEX_ACCOUNT && e?.accountConfirmed === true) {
               confirmedDefaultRevision = revision
             }
+            const noEstablishedDefault = accountId === DEFAULT_CODEX_ACCOUNT
+              && confirmedDefaultRevision !== revision
+              && !codexAccounts.hasSavedLogin(accountId)
+              && peekSuccessfulUsage(accountId) === null
             if (e?.code === 'CODEX_AUTH_MISSING') {
               if (accountId === DEFAULT_CODEX_ACCOUNT && confirmedDefaultRevision === revision) confirmedDefaultRevision = null
               ts.enabled = false
-              logError('codex model catalog authentication missing', e)
+              // 受管运行时可随 update 安装。原生探测确认未配置订阅是正常状态，尚未请求模型目录。
+              if (!noEstablishedDefault) logError('codex model catalog authentication missing', e)
             } else {
               // Default account starts optimistically enabled so native `account/read` can discover OS keyring auth.
               // If the probe failed before confirming a ChatGPT account on a device with no local subscription `auth.json`,
               // no prior confirmed login for this revision, and no prior quota snapshot, mark disabled so
               // unconfigured devices never display `Codex·默认　MISS`.
-              const noEstablishedDefault = accountId === DEFAULT_CODEX_ACCOUNT
-                && confirmedDefaultRevision !== revision
-                && !codexAccounts.hasSavedLogin(accountId)
-                && peekSuccessfulUsage(accountId) === null
               if (noEstablishedDefault && e?.accountConfirmed !== true) {
                 ts.enabled = false
                 logError('codex model catalog probe failed', e)

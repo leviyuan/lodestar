@@ -5743,7 +5743,7 @@ export class Session {
     // cache_read_input_tokens —— 那是把整段已缓存上下文又复读一遍的计费量,
     // 每轮几乎等于全窗口,计进来会让累计虚高一个量级。这里的 usage 是
     // 整个 turn 的绝对总量差值,不是最后一次模型请求的快照。
-    const tokens = effectiveTurnTokens(u)
+    const tokens = effectiveTurnTokens(u, this.proc?.provider ?? this.selectedProvider)
     // Claude subscription/router cost fields are not reliable enough to show
     // as billing. Keep Claude turns token-only even if the SDK sends dollars.
     const costUsd = this.proc?.provider === 'claude' ? 0 : r.cost_delta_usd ?? 0

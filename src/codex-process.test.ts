@@ -2476,9 +2476,23 @@ describe('codex token usage helpers', () => {
       cache_creation_input_tokens: undefined,
       cache_read_input_tokens: 1600,
     })
-    expect(effectiveTurnTokens(usage)).toBe(6000)
+    expect(effectiveTurnTokens(usage, 'codex')).toBe(4400)
+    expect(effectiveTurnTokens({ total_tokens: 6000, cache_read_input_tokens: 1600 }, 'codex')).toBe(4400)
     expect(effectiveTurnTokens({ total_tokens: 1234 })).toBe(1234)
     expect(effectiveTurnTokens(null)).toBeNull()
+  })
+
+  test('counts cache writes in fresh input once across the four native formats', () => {
+    const codex = usageFromTokenUsagePayload({
+      inputTokens: 1000, inputTokensDetails: { cachedTokens: 800, cacheWriteTokens: 150 },
+      outputTokens: 30, reasoningOutputTokens: 20,
+    })
+    expect(codex?.cache_creation_input_tokens).toBe(150)
+    expect(effectiveTurnTokens(codex, 'codex')).toBe(230)
+    for (const provider of ['claude', 'dsh', 'agy'] as const) {
+      expect(effectiveTurnTokens({ input_tokens: 50, cache_read_input_tokens: 800, cache_creation_input_tokens: 150,
+        output_tokens: 30, reasoning_output_tokens: 20 }, provider)).toBe(230)
+    }
   })
 
   test('clamps negative deltas and treats missing totals as unknown', () => {

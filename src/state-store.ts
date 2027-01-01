@@ -25,23 +25,24 @@ function ensureParent(filePath: string): void {
  *
  * Direct writeFileSync(path, ...) truncates the live file before writing; a
  * crash or full disk can therefore destroy the previous valid snapshot. This
- * helper writes and fsyncs a sibling temporary file, renames it over the live
- * path, then best-effort fsyncs the directory entry.
+ * helper writes a sibling temporary file and renames it over the live path.
+ * Durable state also syncs the file before rename and the directory afterwards.
  */
-function writeFileAtomicWithMode(filePath: string, content: string | Uint8Array, mode: number, createParent = true): void {
+function writeFileAtomicWithMode(filePath: string, content: string | Uint8Array, mode: number,
+  createParent = true, kind: 'state' | 'cache' = 'state'): void {
   if (createParent) ensureParent(filePath)
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
   let fd: number | null = null
   try {
     fd = openSync(tempPath, 'wx', mode)
     writeFileSync(fd, content)
-    fsyncSync(fd)
+    if (kind === 'state') fsyncSync(fd)
     closeSync(fd)
     fd = null
     renameSync(tempPath, filePath)
     try { chmodSync(filePath, mode) } catch {}
 
-    if (process.platform !== 'win32') {
+    if (kind === 'state' && process.platform !== 'win32') {
       let dirFd: number | null = null
       try {
         dirFd = openSync(dirname(filePath), 'r')
@@ -116,7 +117,7 @@ export function forwardUnreadableStateNotices(notices: string[]): void {
   }
 }
 
-export function writeJsonStateAtomic(filePath: string, value: unknown): void {
+function preserveUnreadableState(filePath: string): void {
   const kept = unreadable.get(filePath)
   if (kept) {
     // 留不下原件就不写，由调用方报告保存失败。
@@ -124,5 +125,16 @@ export function writeJsonStateAtomic(filePath: string, value: unknown): void {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     unreadable.delete(filePath)
   }
+}
+
+export function writeJsonStateAtomic(filePath: string, value: unknown): void {
+  preserveUnreadableState(filePath)
   writeStateFileAtomic(filePath, JSON.stringify(value, null, 2) + '\n')
+}
+
+/** 仅用于能从原件完整重建的缓存。保留私有权限、损坏留底和原子替换，
+ * 由系统批量落盘，避免初次读取大量历史时为每个缓存文件同步冲刷两次磁盘。 */
+export function writeJsonCacheAtomic(filePath: string, value: unknown): void {
+  preserveUnreadableState(filePath)
+  writeFileAtomicWithMode(filePath, JSON.stringify(value) + '\n', PRIVATE_FILE_MODE, true, 'cache')
 }

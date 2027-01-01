@@ -1,6 +1,6 @@
 import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
 import { localDayKey } from '../log'
-import { digest, modelKey, type OpenClaude, type TokenArchive } from './archive'
+import { digest, modelKey, type ClaudeBalanceRow, type OpenClaude, type TokenArchive } from './archive'
 import type { Catalog, CatalogStatus } from './openrouter'
 import { modelPrice, type Price } from './pricing'
 import { TPM_HISTORY_MS, TpmCounter } from './tpm'
@@ -25,7 +25,13 @@ export interface TokenEvent extends Tokens {
   key?: string
   /** Claude 复制消息可能丢失请求编号。只有模型、消息和帧 UUID 都相同时才能额外合并。 */
   frame?: string
+  /** 缓存回放只带不可逆指纹，不能对指纹再次做摘要。 */
+  keyDigest?: string
+  frameDigest?: string
+  catalogKey?: string
   interim?: boolean
+  /** 仅用于 Claude 结算差额。归属区间跨过本群接手时间时不将整笔差额计入本群。 */
+  adjustmentFrom?: number
 }
 
 export interface SourceStatus {
@@ -52,6 +58,7 @@ export interface TokenReport {
   rows: UsageRow[]
   earlier?: UsageRow[]
   archive?: ArchiveStatus
+  cacheSaveFailed?: boolean
   catalog?: CatalogStatus
 }
 
@@ -74,8 +81,18 @@ export function reportPeriod(asOf: number, length = TOKEN_DAYS) {
   return { start, days }
 }
 
+/** 卡片与报告共用三项口径。金额先按原费率逐项计算，再与数量一样归类。 */
+export function usageCategories(parts: Pick<Tokens, 'input' | 'write' | 'output' | 'read'>) {
+  return { input: parts.input + parts.write, output: parts.output, cache: parts.read }
+}
+
+/** TPM 只计新增输入（含写缓存）和输出。 */
+export function freshTokens(t: Pick<Tokens, 'input' | 'write' | 'output'>): number {
+  return t.input + t.write + t.output
+}
+
 export function totalTokens(t: Pick<Tokens, 'input' | 'read' | 'write' | 'output'>): number {
-  return t.input + t.read + t.write + t.output
+  return freshTokens(t) + t.read
 }
 
 /** 同一档位的请求可先合计再计价。每个分量均用原始个数，显示前不舍入。 */
@@ -107,14 +124,39 @@ export function summarize(rows: UsageRow[]) {
   }
   const total = totalTokens(tokens)
   const usd = total > unpriced ? costs.input + costs.read + costs.write + costs.output : null
-  return { tokens, costs, total, unpriced, usd, requests, reasoningReports, reasoning: reasoningReports ? reasoning : null }
+  return { tokens, costs, total, fresh: freshTokens(tokens), unpriced, usd, requests, reasoningReports,
+    reasoning: reasoningReports || reasoning > 0 ? reasoning : null }
 }
 
 export type Totals = ReturnType<typeof summarize>
 
+export function eventDigests(provider: AgentProvider, event: TokenEvent) {
+  const keyDigest = event.keyDigest ?? digest(provider + ':' +
+    (event.key ?? [event.at, event.input, event.read, event.write, event.output].join(':')))
+  const frameDigest = event.frameDigest ?? (event.frame ? digest(event.frame) : undefined)
+  return { keyDigest, frameDigest }
+}
+
+/** 目录价格按读取时的快照匹配。TPM 优先合并原厂同名模型，日报保留实际路由。 */
+function eventPrice(event: TokenEvent, catalog?: Catalog, tpm = false) {
+  const { model, at, catalogKey } = event
+  const lookup = (prompt: number) => {
+    const direct = modelPrice(model, at, prompt)
+    if (!catalog || tpm && direct.price) return direct
+    if (catalogKey) return catalog.byKey?.(catalogKey, at, prompt) ?? direct
+    return modelPrice(model, at, prompt, catalog.lookup)
+  }
+  const quote = lookup(event.input + event.read + event.write)
+  // 结算差额可能包含多次调用，不能拿累计输入给每一笔套长上下文档。
+  if (event.adjustmentFrom != null && quote.price && quote.price.tier !== lookup(0).price?.tier) {
+    return { model: quote.model, price: null }
+  }
+  return quote
+}
+
 /** 原生解析只提交单笔记录，是否同时投给本机与会话计数器由扫描器决定。 */
 export type TokenSink = Pick<TokenCollector, 'start' | 'report' | 'deferred' | 'add'> & {
-  subagent?(id: string, parent: string): void
+  subagent?(idDigest: string, parentDigest: string): void
 }
 
 /** 日报和 TPM 共用同一套校验、公开模型解析与跨文件去重。 */
@@ -163,6 +205,27 @@ export class TokenCollector {
       row.price?.write, row.price?.longWrite, row.price?.output].join('|')
   }
 
+  /** 逐次明细已经入账。TPM 仍经原有时间与会话过滤，日报把可修正的差额单独保留。 */
+  settleClaude(session: string, members: string[], events: TokenEvent[], sink: TokenSink): void {
+    if (!this.archive) {
+      for (const event of events) sink.add('claude', event)
+      return
+    }
+    if (events.some(event => event.at > this.report.asOf)) {
+      this.deferred = true
+      return
+    }
+    const rows: ClaudeBalanceRow[] = events.map(event => {
+      const { at, model, input, read, write, longWrite, output, reasoning } = event
+      const quote = eventPrice(event, this.catalog)
+      const unpriced = quote.model === '未收录模型' && typeof model === 'string'
+        ? { modelKey: event.catalogKey ?? modelKey(model), minute: Math.floor(at / 60000) } : undefined
+      return { provider: 'claude', day: localDayKey(new Date(at)), ...quote, unpriced,
+        input, read, write, longWrite, output, reasoning }
+    })
+    this.archive.replaceClaudeBalance(digest('claude:' + session), members, rows)
+  }
+
   finish(): TokenReport {
     // 索引升级或丢失时，先从已入账的请求恢复帧指纹，避免先读到缺请求编号的副本就再次入账。
     const pending = this.rebuilding
@@ -181,11 +244,14 @@ export class TokenCollector {
     }
     this.archive?.save()
     for (const row of visible.values()) {
-      if (this.tpm) this.tpm.add(this.openTimes.get(row)!, row.model, totalTokens(row), row.provider)
+      if (this.tpm) this.tpm.add(this.openTimes.get(row)!, row.model, freshTokens(row), row.provider)
       else this.aggregate('claude', row.day, row.model, row.price, row)
     }
     if (this.archive) {
       this.report.archive = this.archive.status
+      for (const row of this.archive.claudeBalanceRows()) {
+        this.aggregate('claude', row.day, row.model, row.price, row, true)
+      }
       // 未计价条目在磁盘上按请求保留，以便断网后补价；报告中只传按日合并的用量。
       for (const entry of this.archive.unpriced) {
         this.aggregate(entry.provider, entry.day, '未收录模型', null, entry)
@@ -204,6 +270,7 @@ export class TokenCollector {
   add(provider: AgentProvider, event: TokenEvent): void {
     if (event.at > this.report.asOf) { this.deferred = true; return }
     if (event.at < this.start || event.at < this.fileStart) return
+    if (event.adjustmentFrom != null && event.adjustmentFrom < this.fileStart) return
     const total = totalTokens(event)
     if (!Number.isFinite(event.at) || !Number.isSafeInteger(total)
       || [event.input, event.read, event.write, event.longWrite, event.output]
@@ -214,8 +281,7 @@ export class TokenCollector {
     }
     if (!total) return
     const day = localDayKey(new Date(event.at))
-    const key = digest(provider + ':' + (event.key ?? [event.at, event.input, event.read, event.write, event.output].join(':')))
-    const frame = event.frame ? digest(event.frame) : undefined
+    const { keyDigest: key, frameDigest: frame } = eventDigests(provider, event)
     const interim = provider === 'claude' && event.interim
     const known = this.accounted(key, frame)
     if (!interim && frame) {
@@ -228,14 +294,11 @@ export class TokenCollector {
       this.frames.add(frame)
     }
     if (known) return
-    // 日报按实际来源计价。TPM 先匹配已知的原厂型号，让带厂商前缀的同款模型与直连合并。
-    const prompt = total - event.output
-    const direct = this.tpm && this.catalog ? modelPrice(event.model, event.at, prompt) : null
-    const quote = direct?.price ? direct : modelPrice(event.model, event.at, prompt, this.catalog?.lookup)
+    const quote = eventPrice(event, this.catalog, !!this.tpm)
     const { price } = quote
     let model = quote.model
     if (this.tpm && model === '未收录模型' && typeof event.model === 'string') {
-      const id = modelKey(event.model)
+      const id = event.catalogKey ?? modelKey(event.model)
       model = this.unnamed.get(id) ?? `未收录模型 ${this.unnamed.size + 1}`
       this.unnamed.set(id, model)
     }
@@ -248,7 +311,7 @@ export class TokenCollector {
       if (!old || total > totalTokens(old.row)) {
         const { input, read, write, longWrite, output, reasoning } = tokens
         const unpriced = !price && typeof event.model === 'string'
-          ? { modelKey: modelKey(event.model), minute: Math.floor(event.at / 60000) } : undefined
+          ? { modelKey: event.catalogKey ?? modelKey(event.model), minute: Math.floor(event.at / 60000) } : undefined
         const row = { provider, day, model, price, requests: 1,
           input, read, write, longWrite, output, reasoning, reasoningReports: reasoning == null ? 0 : 1 }
         this.openClaude.set(key, { key, frame, unpriced, row })
@@ -259,18 +322,18 @@ export class TokenCollector {
     if (this.archive) this.archive.claimDigest(day, key)
     else this.seen.add(key)
     if (this.tpm) {
-      this.tpm.add(event.at, model, total, provider)
+      this.tpm.add(event.at, model, freshTokens(event), provider, event.adjustmentFrom != null)
       return
     }
     if (!price && this.archive && typeof event.model === 'string') {
-      this.archive.defer(day, provider, event.model, event.at, tokens)
+      this.archive.defer(day, provider, event.catalogKey ?? modelKey(event.model), event.at, tokens)
       return
     }
-    this.aggregate(provider, day, model, price, tokens)
+    this.aggregate(provider, day, model, price, tokens, event.adjustmentFrom != null)
   }
 
-  private aggregate(provider: AgentProvider, day: string, model: string, price: Price | null, event: Tokens): void {
-    const key = this.rowKey({ provider, day, model, price })
+  private aggregate(provider: AgentProvider, day: string, model: string, price: Price | null, event: Tokens, adjustment = false): void {
+    const key = this.rowKey({ provider, day, model, price }) + (adjustment ? '|balance' : '')
     let row = this.groups.get(key)
     if (!row) {
       row = { provider, day, model, price, input: 0, read: 0, write: 0, output: 0, longWrite: 0,
@@ -280,10 +343,10 @@ export class TokenCollector {
     }
     for (const k of TOKEN_KINDS) row[k] += event[k]
     row.longWrite += event.longWrite
-    row.requests++
+    if (!adjustment) row.requests++
     if (event.reasoning != null) {
       row.reasoning = (row.reasoning ?? 0) + event.reasoning
-      row.reasoningReports++
+      if (!adjustment) row.reasoningReports++
     }
   }
 }

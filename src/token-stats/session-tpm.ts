@@ -1,5 +1,4 @@
 import type { AgentProvider } from '../agent-process'
-import { digest } from './archive'
 import type { TpmScope } from './group'
 import type { Catalog } from './openrouter'
 import { TokenCollector, type TokenEvent, type TokenSink } from './report'
@@ -34,10 +33,11 @@ export class SessionTpmBatch {
 
   sink(collector: TokenCollector, file: HistorySession): TokenSink {
     return {
-      report: collector.report, start: collector.start, deferred: false,
-      subagent: (id, parent) => {
-        if (this.bound.has(file.id) || digest(file.provider + ':' + id) !== file.id) return
-        const key = digest(file.provider + ':' + parent)
+      report: collector.report, start: collector.start,
+      get deferred() { return collector.deferred },
+      set deferred(value) { collector.deferred = value },
+      subagent: (id, key) => {
+        if (this.bound.has(file.id) || id !== file.id) return
         // 同一原生 ID 对应两个不同父会话时不能猜测。
         file.parent = file.parent === undefined || file.parent === key ? key : null
       },

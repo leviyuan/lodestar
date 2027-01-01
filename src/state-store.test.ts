@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
-  keepUnreadableState, takeUnreadableStateNotices, writeExecutableFileAtomic, writeJsonStateAtomic, writeStateFileAtomic,
+  keepUnreadableState, takeUnreadableStateNotices, writeExecutableFileAtomic, writeJsonCacheAtomic, writeJsonStateAtomic,
+  writeStateFileAtomic,
 } from './state-store'
 
 const roots: string[] = []
@@ -64,6 +65,17 @@ describe('atomic state store', () => {
       return file
     }
     const kept = (file: string) => readdirSync(dirname(file)).filter(name => name.startsWith('map.json.unreadable-'))
+    test('rebuildable cache writes retain privacy, atomic replacement and damaged originals', () => {
+      const file = damaged('broken')
+      keepUnreadableState(file, new Error('invalid cache'))
+      writeJsonCacheAtomic(file, { version: 1 })
+      writeJsonCacheAtomic(file, { version: 2 })
+      expect(kept(file)).toHaveLength(1)
+      expect(readFileSync(join(dirname(file), kept(file)[0]), 'utf8')).toBe('broken')
+      expect(readFileSync(file, 'utf8')).toBe('{"version":2}\n')
+      expect(readdirSync(dirname(file))).toHaveLength(2)
+      if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600)
+    })
     // 同一进程里别的测试文件也会读坏掉的状态文件，留下的说明不算在这里。
     beforeEach(() => { takeUnreadableStateNotices() })
 

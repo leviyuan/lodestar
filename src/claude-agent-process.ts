@@ -47,7 +47,7 @@ import type {
   CodexUsage,
   SpawnOpts,
 } from './codex-process'
-import { usageFromTokenUsagePayload } from './codex-usage'
+import { cacheWriteTokens, usageFromTokenUsagePayload } from './codex-usage'
 import { bgTaskTypeOf } from './cards/background'
 import { observeContextWindow } from './context-window-observe'
 import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-session-lease'
@@ -363,14 +363,12 @@ function totalUsageFromModelUsage(modelUsage: any): { usage: CodexUsage | null; 
     usage.input_tokens = (usage.input_tokens ?? 0) + numberField(item.inputTokens ?? item.input_tokens)
     usage.output_tokens = (usage.output_tokens ?? 0) + numberField(item.outputTokens ?? item.output_tokens)
     usage.reasoning_output_tokens = (usage.reasoning_output_tokens ?? 0) + numberField(
-      item.reasoningOutputTokens ?? item.reasoning_output_tokens,
+      item.reasoningOutputTokens ?? item.reasoning_output_tokens ?? item.thinkingTokens,
     )
     usage.cache_read_input_tokens = (usage.cache_read_input_tokens ?? 0) + numberField(
       item.cacheReadInputTokens ?? item.cache_read_input_tokens,
     )
-    usage.cache_creation_input_tokens = (usage.cache_creation_input_tokens ?? 0) + numberField(
-      item.cacheCreationInputTokens ?? item.cache_creation_input_tokens,
-    )
+    usage.cache_creation_input_tokens = (usage.cache_creation_input_tokens ?? 0) + (cacheWriteTokens(item) ?? 0)
     const ctx = numberField(item.contextWindow ?? item.context_window)
     if (ctx > 0) contextWindow = Math.max(contextWindow ?? 0, ctx)
   }

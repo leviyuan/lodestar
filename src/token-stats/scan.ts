@@ -13,6 +13,7 @@ export interface ScanInput {
   claudeConfig?: string | string[]
   roots?: HistoryRoots
   archiveDir?: string
+  cacheDir?: string
   priceFile?: string
 }
 export type TpmInput = Omit<ScanInput, 'kind' | 'archiveDir'> & { kind: 'tpm' } & (
@@ -53,7 +54,7 @@ export function sharedTpmScan(waitMs: number, scan: (input: TpmInput) => Promise
   let pending: Promise<TpmScanResult | null> | undefined
   let late: { result: TpmScanResult; until: number } | undefined
   return (input: TpmInput): Promise<TpmScanResult | null> => {
-    const key = JSON.stringify([input.scope, input.sessions, input.codexHome, input.claudeConfig, input.roots, input.priceFile])
+    const key = JSON.stringify([input.scope, input.sessions, input.codexHome, input.claudeConfig, input.roots, input.priceFile, input.cacheDir])
     if (scopeKey !== key) {
       scopeKey = key
       pending = undefined

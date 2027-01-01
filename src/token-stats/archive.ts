@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { AGENT_PROVIDERS } from '../agent-process'
-import { tokenStatsOpenClaudePath } from '../paths'
+import { tokenStatsClaudeBalancesPath, tokenStatsOpenClaudePath } from '../paths'
 import { keepUnreadableState, writeJsonStateAtomic } from '../state-store'
 import type { PriceLookup } from './pricing'
 import type { ArchiveStatus, Tokens, UsageRow } from './report'
@@ -15,12 +15,13 @@ const counts = z.object({
   input: count, read: count, write: count, longWrite: count, output: count,
   reasoning: count.nullable(),
 })
-const rowSchema = counts.extend({
+const priced = counts.extend({
   model: z.string().regex(/^(?:[a-z0-9~._:+\/-]{1,128}|MISS|未收录模型)$/),
-  reasoningReports: count, requests: count.positive(),
   price: z.object({ input: cost, read: cost, write: cost, longWrite: cost, output: cost, tier: z.string().max(20),
     source: z.enum(['原厂', 'OpenRouter']), date: z.iso.date() }).nullable(),
-}).strict().refine(row => row.reasoningReports <= row.requests && row.longWrite <= row.write && (row.reasoning ?? 0) <= row.output)
+})
+const rowSchema = priced.extend({ reasoningReports: count, requests: count.positive() }).strict()
+  .refine(row => row.reasoningReports <= row.requests && row.longWrite <= row.write && (row.reasoning ?? 0) <= row.output)
 const hash = z.string().regex(/^[\da-f]{32}$/)
 const digestList = z.array(hash)
 // 未定价时不能先把长短上下文合成一条。仅保留查价所需的模型指纹、分钟和用量，补价即并入日汇总。
@@ -30,7 +31,8 @@ const monthSchema = z.object({ version: z.literal(1), rows: z.array(rowSchema), 
   pending: z.array(pendingSchema).default([]) }).strict()
 const indexSchema = z.discriminatedUnion('version', [
   z.object({ version: z.literal(1), files: digestList, months: digestList }).strict(),
-  z.object({ version: z.literal(2), files: digestList, months: digestList, frames: digestList, open: hash.optional() }).strict(),
+  z.object({ version: z.literal(2), files: digestList, months: digestList, frames: digestList,
+    open: hash.optional(), balances: hash.optional() }).strict(),
 ])
 // 每个未完成请求只保留一份用量。未定价的请求沿用按模型指纹和分钟补价的规则。
 const openSchema = z.object({ version: z.literal(1), items: z.array(z.object({
@@ -38,6 +40,16 @@ const openSchema = z.object({ version: z.literal(1), items: z.array(z.object({
   unpriced: z.object({ modelKey: hash, minute: count }).strict().optional(),
 }).strict().refine(x => x.row.provider === 'claude' && x.row.requests === 1)) }).strict()
 export type OpenClaude = z.infer<typeof openSchema>['items'][number]
+
+// 累计值没有逐次请求编号。不能把差额塞进月文件的永久请求集合，也不能据此猜测请求数。
+const balanceRow = priced.extend({ provider: z.literal('claude'),
+  unpriced: z.object({ modelKey: hash, minute: count }).strict().optional(),
+}).strict().refine(row => row.longWrite <= row.write && (row.reasoning ?? 0) <= row.output)
+const balanceSchema = z.object({ version: z.literal(1), items: z.array(z.object({
+  key: hash, members: digestList, rows: z.array(balanceRow),
+}).strict()) }).strict()
+type ClaudeBalance = z.infer<typeof balanceSchema>['items'][number]
+export type ClaudeBalanceRow = ClaudeBalance['rows'][number]
 
 /** 用于本地查重，不保存会话标识、路径、消息内容，也不能输出到日志或报告。 */
 export function digest(value: string): string {
@@ -75,6 +87,7 @@ export class TokenArchive {
   readonly status: ArchiveStatus = { reused: 0, unreadable: false, saveFailed: false }
   readonly frames = new Set<string>()
   readonly openClaude = new Map<string, OpenClaude>()
+  private readonly balances = new Map<string, ClaudeBalance>()
   private readonly keys = new Map<string, string[]>()
   private readonly seen = new Set<string>()
   private readonly changed = new Set<string>()
@@ -83,6 +96,9 @@ export class TokenArchive {
   private pending: Pending[] = []
   private readonly indexPath: string
   private readonly openPath: string
+  private readonly balancesPath: string
+  private balancesStamp?: string
+  private balancesChanged = false
   private previousOpen = '[]'
   private openStamp?: string
   private indexValid = false
@@ -91,6 +107,7 @@ export class TokenArchive {
   constructor(private readonly dir: string) {
     this.indexPath = join(dir, 'index.json')
     this.openPath = tokenStatsOpenClaudePath(dir)
+    this.balancesPath = tokenStatsClaudeBalancesPath(dir)
     let entries: string[]
     try { entries = readdirSync(dir) } catch (error: any) {
       if (error?.code !== 'ENOENT') {
@@ -135,12 +152,26 @@ export class TokenArchive {
       }
     }
     try {
+      const parsed = balanceSchema.safeParse(JSON.parse(readFileSync(this.balancesPath, 'utf8')))
+      if (!parsed.success) throw new Error('Claude 结算记录格式不符')
+      const { items } = parsed.data
+      if (new Set(items.map(item => item.key)).size !== items.length) throw new Error('Claude 结算记录重复')
+      this.balancesStamp = fileStamp(this.balancesPath)
+      for (const item of items) this.balances.set(item.key, item)
+    } catch (error: any) {
+      if (error?.code !== 'ENOENT') {
+        keepUnreadableState(this.balancesPath, error, 'Claude 结算差额')
+        this.status.unreadable = true
+        this.balancesChanged = true
+      }
+    }
+    try {
       const index = indexSchema.safeParse(JSON.parse(readFileSync(this.indexPath, 'utf8')))
       if (!index.success) throw new Error('统计索引格式不符')
       if (this.status.unreadable || !sameSet(months, index.data.months)) return
       // 旧索引没有消息帧指纹。升级时只重读 Claude，其他后端可以继续复用。
       if (index.data.version === 2) {
-        if (index.data.open !== this.openStamp) return
+        if (index.data.open !== this.openStamp || index.data.balances !== this.balancesStamp) return
         for (const frame of index.data.frames) this.frames.add(frame)
         this.indexValid = true
       }
@@ -150,23 +181,52 @@ export class TokenArchive {
     }
   }
 
-  reuse(stamp: string, provider: UsageRow['provider']): boolean {
+  reuse(stamp: string, provider: UsageRow['provider'], files = 1): boolean {
     if ((!this.indexValid && provider === 'claude') || !this.files.has(stamp)) return false
     this.complete(stamp)
-    this.status.reused++
+    this.status.reused += files
     return true
   }
 
   complete(stamp: string): void { this.current.add(stamp) }
 
-  defer(day: string, provider: UsageRow['provider'], model: string, at: number, tokens: Tokens): void {
+  /** 已记入月汇总的子代理明细在原件删除后仍然有效。缺少原件时保留上次差额，
+   * 避免主文件的累计值再补进一整份已归档的子代理用量。 */
+  replaceClaudeBalance(key: string, members: string[], rows: ClaudeBalanceRow[]): void {
+    const old = this.balances.get(key)
+    if (old && old.members.some(id => !members.includes(id))) return
+    if (!members.length && !rows.length) {
+      if (this.balances.delete(key)) this.balancesChanged = true
+      return
+    }
+    const next = { key, members, rows }
+    if (old && JSON.stringify(old) === JSON.stringify(next)) return
+    this.balances.set(key, next)
+    this.balancesChanged = true
+  }
+
+  *claudeBalanceRows(): Iterable<ClaudeBalanceRow> {
+    for (const balance of this.balances.values()) yield* balance.rows
+  }
+
+  defer(day: string, provider: UsageRow['provider'], key: string, at: number, tokens: Tokens): void {
     const { input, read, write, longWrite, output, reasoning } = tokens
-    this.pending.push({ day, provider, modelKey: modelKey(model), minute: Math.floor(at / 60000),
+    this.pending.push({ day, provider, modelKey: key, minute: Math.floor(at / 60000),
       input, read, write, longWrite, output, reasoning })
   }
 
   reprice(lookup: PriceLookup | undefined, add: (entry: Pending, resolved: NonNullable<ReturnType<PriceLookup>>) => void): void {
     if (!lookup) return
+    for (const row of this.claudeBalanceRows()) {
+      if (!row.unpriced || row.price) continue
+      const { modelKey, minute } = row.unpriced
+      const rate = lookup(modelKey, minute * 60000, row.input + row.read + row.write)
+      if (!rate) continue
+      row.model = rate.model
+      row.price = rate.price.tier === lookup(modelKey, minute * 60000, 0)?.price.tier ? rate.price : null
+      delete row.unpriced
+      this.balancesChanged = true
+    }
     for (const item of this.openClaude.values()) {
       if (!item.unpriced || item.row.price) continue
       const { modelKey, minute } = item.unpriced
@@ -206,7 +266,7 @@ export class TokenArchive {
     if (!this.available) { this.status.saveFailed = true; return }
     const open = [...this.openClaude.values()]
     const openChanged = this.previousOpen !== JSON.stringify(open)
-    if (!openChanged && this.indexValid && !this.changed.size && sameSet(this.current, [...this.files])) return
+    if (!openChanged && !this.balancesChanged && this.indexValid && !this.changed.size && sameSet(this.current, [...this.files])) return
     try {
       for (const month of this.changed) {
         const rows = this.rows.filter(row => row.day.startsWith(month + '-'))
@@ -218,9 +278,14 @@ export class TokenArchive {
         writeJsonStateAtomic(this.openPath, { version: 1, items: open })
         this.openStamp = fileStamp(this.openPath)
       }
+      if (this.balancesChanged) {
+        writeJsonStateAtomic(this.balancesPath, { version: 1, items: [...this.balances.values()] })
+        this.balancesStamp = fileStamp(this.balancesPath)
+      }
       const months = [...this.keys.keys()].map(month => fileStamp(join(this.dir, month + '.json')))
       writeJsonStateAtomic(this.indexPath, {
-        version: 2, files: [...this.current], months, frames: [...this.frames], open: this.openStamp,
+        version: 2, files: [...this.current], months, frames: [...this.frames],
+        open: this.openStamp, balances: this.balancesStamp,
       })
     } catch {
       this.status.saveFailed = true

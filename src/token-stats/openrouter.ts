@@ -148,9 +148,10 @@ function readCache(path: string): Snapshot | undefined {
 export function cachedCatalog(path: string): Catalog | undefined {
   const cache = readCache(path)
   if (!cache) return
+  const lookup = publicPriceLookup(cache.models, cache.fetched)
   return {
     status: { fetched: cache.fetched, failed: false, saveFailed: false },
-    lookup: publicPriceLookup(cache.models, cache.fetched),
+    lookup, byKey: lookup.byKey,
   }
 }
 

@@ -79,6 +79,9 @@ export async function fetchCodexModels(accountId = 'default'): Promise<TokenSour
     app = new AppServerOnce({ accountId })
     await app.initialize('lodestar-models')
     const account = await requestCodexControlWithRetry(() => app!.request('account/read', { refreshToken: false }), '账号查询')
+    if (account?.account !== null && (typeof account?.account?.type !== 'string' || !account.account.type.trim())) {
+      throw new Error('Codex account/read 返回的账号状态无效')
+    }
     observeCodexAccountEmail(accountId, account?.account, revision)
     // An expired login that can no longer be refreshed also reads as "no account", but it is still saved on this device.
     if (account?.account === null && codexAccounts.hasSavedLogin(accountId)) {

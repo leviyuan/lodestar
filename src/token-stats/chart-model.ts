@@ -12,7 +12,7 @@ export type Metric = 'total' | 'usd'
 export type Interval = '日' | '周' | '月' | '年'
 type Quantities = Record<Kind, number>
 
-/** 发送给页面的最小数据。缓存读写已分别计价，只在本层合并。 */
+/** 输入含写入，缓存仅为命中读取。每个 Token 和对应金额只归入一项。 */
 export interface ChartRow {
   provider: AgentProvider
   day: string
@@ -20,7 +20,6 @@ export interface ChartRow {
   tokens: Quantities
   costs: Quantities | null
   price: Price | null
-  hits: number
   requests: number
   reasoning: number | null
 }
@@ -28,6 +27,7 @@ export interface ChartData {
   periods: { id: string; label: string; days: string[] }[]
   rows: ChartRow[]
   missing: AgentProvider[]
+  absent?: AgentProvider[]
   issues: string[]
 }
 
@@ -44,12 +44,11 @@ export function initialFilters(): Filters {
 }
 
 export function totals(rows: ChartRow[], visible: readonly Kind[] = kinds) {
-  let total = 0, priced = 0, usd = 0, requests = 0, hits = 0
+  let total = 0, priced = 0, usd = 0, requests = 0
   let reasoning: number | null = null
   const tokens = { input: 0, output: 0, cache: 0 }
   for (const row of rows) {
     requests += row.requests
-    hits += row.hits
     if (row.reasoning != null && visible.includes('output')) reasoning = (reasoning ?? 0) + row.reasoning
     for (const k of visible) {
       tokens[k] += row.tokens[k]
@@ -60,9 +59,10 @@ export function totals(rows: ChartRow[], visible: readonly Kind[] = kinds) {
       }
     }
   }
-  const hitRate = visible.includes('input') && visible.includes('cache') && tokens.input + tokens.cache
-    ? hits / (tokens.input + tokens.cache) : null
-  return { tokens, total, usd: priced || !total ? usd : null, unpriced: total - priced, reasoning, requests, hits, hitRate }
+  const prompt = tokens.input + tokens.cache
+  const hitRate = visible.includes('input') && visible.includes('cache') && prompt
+    ? tokens.cache / prompt : null
+  return { tokens, total, usd: priced || !total ? usd : null, unpriced: total - priced, reasoning, requests, hitRate }
 }
 export type Totals = ReturnType<typeof totals>
 
@@ -72,6 +72,7 @@ export interface Segment {
   short: string
   color: string
   missing?: boolean
+  absent?: boolean
 }
 export type Slice = Segment & Pick<Totals, 'total' | 'usd'>
 export interface Bucket {
@@ -91,26 +92,19 @@ function groupBy(rows: ChartRow[], key: (row: ChartRow) => string) {
   return groups
 }
 
-/** 同模型可能跨多个价格档。先按每行的读单价拆分，写入保留短写和长写各自的折算结果。 */
-export function cacheBreakdown(rows: ChartRow[]) {
+/** 只汇总缓存命中。缓存写入的费用已经计入输入。 */
+export function cacheBreakdown(rows: ChartRow[], visible: readonly Kind[] = kinds) {
+  if (!visible.includes('cache')) return []
   const groups = groupBy(rows, r => JSON.stringify([r.provider, r.model]))
   return [...groups.values()].map(items => {
-    let read = 0, write = 0
-    const summary = totals(items)
-    for (const r of items) {
-      if (!r.price || !r.costs) continue
-      const hitCost = r.hits * r.price.read / 1e6
-      read += hitCost
-      write += r.costs.cache - hitCost
-    }
-    const missing = items.some(r => r.tokens.cache > 0 && (!r.price || !r.costs))
+    const summary = totals(items, visible)
+    const cache = totals(items, ['cache'])
     return {
       provider: items[0].provider, model: items[0].model, requests: summary.requests,
-      hits: summary.hits, writes: summary.tokens.cache - summary.hits, hitRate: summary.hitRate,
-      readUsd: missing ? null : read, writeUsd: missing ? null : write,
-      usd: missing ? null : read + write,
+      incompleteRequests: items.some(r => r.requests === 0),
+      hits: cache.total, hitRate: summary.hitRate, usd: cache.unpriced ? null : cache.usd,
     }
-  }).filter(item => item.hits + item.writes > 0)
+  }).filter(item => item.hits > 0)
     .sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1))
 }
 
@@ -201,6 +195,7 @@ export function chartView(data: ChartData, filters: Filters) {
   const segments: Segment[] = level === 'scope' ? AGENT_PROVIDERS.map(key => ({
     key, label: providers[key], short: shortNames[key], color: key,
     missing: data.missing.includes(key) && !rows.some(row => row.provider === key),
+    absent: data.absent?.includes(key),
   })) : level === 'model' ? models : tokenSegments
   function split(items: ChartRow[]): Slice[] {
     const groups = level === 'kind' ? null : groupBy(items, r => level === 'scope' ? r.provider : r.model)

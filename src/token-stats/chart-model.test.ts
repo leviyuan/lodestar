@@ -4,6 +4,9 @@ import { arcs, details, distribution, geometry, linePaths, modelChoices, renderP
 import { chartData, renderTokenReport } from './html'
 import { SessionRecords } from './records'
 import { summarize, TokenCollector } from './report'
+import { AGENT_PROVIDERS } from '../agent-process'
+import { effectiveTurnTokens, freshTurnInput } from '../codex-usage'
+import { statsResultText } from '../cards/token-stats'
 
 const now = new Date(2026, 11, 31, 14).getTime()
 
@@ -32,10 +35,29 @@ function fixture() {
 }
 
 function variants() {
-  return Array.from({ length: 8 }, (_, bits) => kinds.filter((_, i) => (bits & (1 << i)) !== 0))
+  return Array.from({ length: 1 << kinds.length }, (_, bits) => kinds.filter((_, i) => (bits & (1 << i)) !== 0))
 }
 
 describe('chart selection and three exclusive usage categories', () => {
+  test('all four backends put writes in input and reads in cache throughout the UI', () => {
+    for (const provider of AGENT_PROVIDERS) {
+      const usage = { input_tokens: provider === 'codex' ? 1000 : 50, cache_creation_input_tokens: 150,
+        cache_read_input_tokens: 800, output_tokens: 30, reasoning_output_tokens: 20 }
+      const collector = new TokenCollector(now)
+      collector.add(provider, { at: now, model: 'claude-opus-5-5', input: 50, write: 150, longWrite: 50,
+        read: 800, output: 30, reasoning: 20 })
+      const report = collector.finish()
+      const data = chartData(report)
+      const view = chartView(data, { ...initialFilters(), scope: provider })
+      expect(view.sum.tokens).toEqual({ input: 200, output: 30, cache: 800 })
+      expect(view.sum.total).toBe(1030)
+      expect(freshTurnInput(usage, provider)).toBe(view.sum.tokens.input)
+      expect(effectiveTurnTokens(usage, provider)).toBe(totals(data.rows, ['input', 'output']).total)
+      expect(statsResultText(report)).toContain('输入 200 · 输出 30 · 缓存 800')
+      expect(view.sum.hitRate).toBe(0.8)
+    }
+  })
+
   test('Fable shares use the selected measure and the individual day, while the ring uses weighted period totals', () => {
     const c = new TokenCollector(now)
     const fable = 'claude-fable-5-2', opus = 'claude-opus-5-6'
@@ -108,7 +130,7 @@ describe('chart selection and three exclusive usage categories', () => {
     expect(chartData(report).issues).toContain('Claude Code 历史不完整（读取失败 1 项、跳过 2 条记录）')
   })
 
-  test('cache details split reads and writes before combining tiers, keep backends separate and preserve missing prices', () => {
+  test('cache details include hits only, preserving backend isolation and missing prices', () => {
     const c = new TokenCollector(now)
     const add = (key: string, read: number, write: number, longWrite: number) => c.add('claude', {
       key, model: 'claude-haiku-5-5', at: now, input: 1, read, write, longWrite, output: 10, reasoning: null,
@@ -123,12 +145,13 @@ describe('chart selection and three exclusive usage categories', () => {
     const split = cacheBreakdown(data.rows)
     expect(split).toHaveLength(3)
     const h = split[0]
-    expect(h).toMatchObject({ provider: 'claude', model: 'claude-haiku-5-5', hits: 201000, writes: 1100, requests: 2 })
-    expect(h.readUsd).toBeCloseTo((1000 * .01 + 200000 * .05) / 1e6, 12)
-    expect(h.writeUsd).toBeCloseTo((40 * .125 + 60 * .2 + 500 * .625 + 500) / 1e6, 12)
-    expect(h.usd).toBeCloseTo(h.readUsd! + h.writeUsd!, 12)
+    expect(h).toMatchObject({ provider: 'claude', model: 'claude-haiku-5-5', hits: 201000, requests: 2 })
+    expect(h.usd).toBeCloseTo((1000 * .01 + 200000 * .05) / 1e6, 12)
+    const inputs = data.rows.filter(r => r.provider === 'claude' && r.model === 'claude-haiku-5-5')
+    expect(totals(inputs, ['input']).total).toBe(1102)
+    expect(totals(inputs, ['input']).usd).toBeCloseTo((.1 + .5 + 40 * .125 + 60 * .2 + 500 * .625 + 500) / 1e6, 12)
     expect(h.hitRate).toBeCloseTo(201000 / (201000 + 1100 + 2), 12)
-    expect(split.at(-1)).toMatchObject({ hits: 12, writes: 9, readUsd: null, writeUsd: null, usd: null })
+    expect(split.at(-1)).toMatchObject({ hits: 12, usd: null })
     const state: Filters = { ...initialFilters(), scope: 'claude' }
     const html = details(chartView(data, state))
     expect(html).toContain('缓存明细')
@@ -147,12 +170,12 @@ describe('chart selection and three exclusive usage categories', () => {
     const report = fixture()
     const data = chartData(report)
     const row = data.rows.find(r => r.model === 'claude-opus-5-5')!
-    expect(row.tokens).toEqual({ input: 100, output: 20, cache: 2120 })
-    expect(row.costs!.cache).toBeCloseTo((2000 * 0.2 + 80 * 5 + 40 * 8) / 1e6, 12)
-    expect(row.costs!.input).toBeCloseTo(100 * 4 / 1e6, 12)
+    expect(row.tokens).toEqual({ input: 220, output: 20, cache: 2000 })
+    expect(row.costs!.cache).toBeCloseTo(2000 * .2 / 1e6, 12)
+    expect(row.costs!.input).toBeCloseTo((100 * 4 + 80 * 5 + 40 * 8) / 1e6, 12)
     expect(row.costs!.output).toBeCloseTo(20 * 20 / 1e6, 12)
-    expect(totals([row], ['cache'])).toMatchObject({ total: 2120, reasoning: null, hitRate: null })
-    expect(totals([row], ['input', 'output'])).toMatchObject({ total: 120, reasoning: 6, hitRate: null })
+    expect(totals([row], ['cache'])).toMatchObject({ total: 2000, reasoning: null, hitRate: null })
+    expect(totals([row], ['input', 'output'])).toMatchObject({ total: 240, reasoning: 6, hitRate: null })
     expect(totals([row], ['output']).total).toBe(20)
     const original = summarize(report.rows)
     const combined = totals(data.rows)
@@ -183,6 +206,7 @@ describe('chart selection and three exclusive usage categories', () => {
         expect(details(view).includes('<th>输入</th>')).toBe(visible.includes('input'))
         expect(details(view).includes('<th>输出</th>')).toBe(visible.includes('output'))
         expect(details(view).includes('<th>缓存</th>')).toBe(visible.includes('cache'))
+        expect(details(view)).not.toMatch(/<th>缓存写入|<th>缓存读取|<th>普通输入/)
         expect(details(view).includes('已记录推理')).toBe(visible.includes('output'))
       }
     }
@@ -207,7 +231,7 @@ describe('chart selection and three exclusive usage categories', () => {
     state = changeFilter(data, state, { type: 'kind', value: 'cache' })
     state = changeFilter(data, state, { type: 'scope', value: 'claude' })
     const view = testLevel('model', '模型分布', ['claude-opus-5-5', 'glm-5.3'])
-    expect(view.sum.total).toBe(233)
+    expect(view.sum.total).toBe(353)
     expect(modelChoices(view)).toContain('全部模型')
     expect(modelChoices(view)).not.toContain('gpt-6.3-astra')
     state = changeFilter(data, state, { type: 'model', value: 'glm-5.3' })

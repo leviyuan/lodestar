@@ -119,6 +119,7 @@ test('Codex model discovery reads every page, retries the same account and expos
         if (failure) throw failure
         if (method === 'account/read') {
           assert.deepEqual(params, { refreshToken: false })
+          if ('accountResult' in scenario) return scenario.accountResult
           return { account: scenario.signedOut ? null : { type: 'chatgpt' } }
         }
         assert.equal(method, 'model/list')
@@ -222,6 +223,11 @@ test('Codex model discovery reads every page, retries the same account and expos
       reset({ signedOut: true })
       await assert.rejects(fetchCodexModels('named-account'), error => error.code === 'CODEX_AUTH_MISSING' && error.accountConfirmed === false)
       assert.equal(count('model/list'), 0); assert.deepEqual(delays, []); assertClosed()
+      for (const accountResult of [undefined, {}, { account: {} }, { account: { type: ' ' } }]) {
+        reset({ accountResult })
+        await assert.rejects(fetchCodexModels('named-account'), error => error.message.includes('account/read 返回的账号状态无效'))
+        assert.equal(count('model/list'), 0); assertClosed()
+      }
       // Native Codex also reports no account when a saved login has expired for good.
       savedLogin = true
       reset({ signedOut: true })

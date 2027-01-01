@@ -95,6 +95,9 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     import { writeFileSync, unlinkSync } from 'node:fs'
     import { join } from 'node:path'
 
+    const logs = []
+    const log = await import('./src/log')
+    mock.module('./src/log', () => ({ ...log, logError: label => logs.push(label) }))
     const { sentTexts, sentCards } = await import('./src/feishu-test-mock')
     let modelBehavior = 'auth_missing'
     let modelCalls = 0
@@ -167,6 +170,7 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.equal(registry.getTokenSource('codex-sub').modelCatalogState.status, 'disabled')
     assert.equal(modelCalls, 0)
     assert.equal(usageCalls, 0)
+    assert.ok(!logs.some(label => label.startsWith('codex model catalog')))
     assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'),
       { state: 'network', reason: 'Codex 未安装；发送 codex-login 会自动安装并登录' })
@@ -198,12 +202,16 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     assert.equal(registry.getTokenSource('codex-sub').enabled, false)
     assert.deepEqual((await readAllAccountUsage()).map(row => row.label), ['OpenRouter'])
     assert.deepEqual(await actualUsage.readUsageForDisplay('default'), { state: 'no_credentials' })
+    await registry.refreshAllTokenSourceModels()
+    assert.equal(usageCalls, 0)
+    assert.ok(!logs.includes('codex model catalog authentication missing'))
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
     assert.equal(sentCards.length, 1)
 
     // 2b. A failed check is shown with its own reason, and signing in outside Lodestar is noticed on the next click.
     modelBehavior = 'probe_crash'
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
+    assert.ok(logs.includes('codex model catalog probe failed'))
     assert.match(sentTexts.at(-1), /当前不可用.*exited code=1[\\s\\S]*再点一次「启」/)
     modelBehavior = 'ok'
     await onTokenSourceEnable({ chatId: 'test-chat' }, 'codex-sub')
@@ -214,6 +222,7 @@ test('devices that never installed or never logged into Codex omit Codex·默认
     modelBehavior = 'auth_missing'
     await registry.refreshAllTokenSourceModels()
     assert.equal(registry.getTokenSource('codex-sub').enabled, false)
+    assert.equal(logs.filter(label => label === 'codex model catalog authentication missing').length, 1)
     usageCalls = 0
 
     // Non-credential config edits keep codex-sub disabled instead of resurrecting Codex·默认 MISS.

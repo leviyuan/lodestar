@@ -7,6 +7,7 @@
  */
 
 import type { CodexUsage } from '../codex-process'
+import { freshTurnInput } from '../codex-usage'
 import { agentProviderLabel, type AgentProvider } from '../agent-process'
 import { contextPercentSummary, contextTokenRatioLabel } from '../context-window'
 import { escapeInlineMarkdown } from './account-usage'
@@ -157,13 +158,9 @@ export function footerTokenDetailLine(
   usage: CodexUsage | null | undefined,
   provider: AgentProvider = 'codex',
 ): string {
-  const input = finiteOrUndefined(usage?.input_tokens)
   const cached = finiteOrUndefined(usage?.cache_read_input_tokens)
-  const created = finiteOrUndefined(usage?.cache_creation_input_tokens)
   const output = finiteOrUndefined(usage?.output_tokens)
-  const fresh = provider === 'codex'
-    ? input === undefined ? undefined : Math.max(0, input - (cached ?? 0))
-    : input === undefined && created === undefined ? undefined : (input ?? 0) + (created ?? 0)
+  const fresh = freshTurnInput(usage, provider)
   return `└ 入 ${compactFooterTokens(fresh ?? Number.NaN)} ｜ 缓 ${compactFooterTokens(cached ?? Number.NaN)} ｜ 出 ${compactFooterTokens(output ?? Number.NaN)}`
 }
 

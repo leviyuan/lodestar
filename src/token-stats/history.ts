@@ -6,12 +6,14 @@ import { AGENT_PROVIDERS, type AgentProvider } from '../agent-process'
 import { DSH_HOME_DIR } from '../paths'
 import { readAgyHistory } from './antigravity'
 import { digest, fileStamp, TokenArchive } from './archive'
+import { ClaudeSettlement } from './claude-settlement'
+import { EventCache, expireEventCache } from './event-cache'
 import type { TpmScope } from './group'
 import type { Catalog } from './openrouter'
 import { SessionRecords } from './records'
-import { TokenCollector, type SourceStatus, type TokenReport, type TokenSink } from './report'
+import { TokenCollector, type SourceStatus, type TokenEvent, type TokenReport, type TokenSink } from './report'
 import { SessionTpmBatch, type HistorySession } from './session-tpm'
-import { TpmCounter, type TpmScanResult } from './tpm'
+import { TPM_HISTORY_MS, TpmCounter, type TpmScanResult } from './tpm'
 
 export type HistoryRoots = Record<AgentProvider, string[]>
 export interface ScanProgress {
@@ -50,6 +52,7 @@ interface HistoryFile {
   path: string
   since: number
   owner?: HistorySession
+  older?: boolean
 }
 
 function historyFiles(roots: string[], provider: AgentProvider, start: number, status: SourceStatus,
@@ -88,6 +91,9 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
         }
         // 只跳过窗口开始前已停止写入的文件；旧会话跨月续接仍按每条请求的日期统计。
         if (start && statSync(path).mtimeMs < start) {
+          // 近期仍有活动的 Claude 主会话可能包含很早以前的子代理累计用量。
+          // 先留下路径，分组后只补读需要核对的文件，过期用量仍不进入窗口。
+          if (provider === 'claude') { files.push({ path, since, owner, older: true }); continue }
           if (provider !== 'agy') continue
           // SQLite 可能仅更新了 WAL，主库的 mtime 仍在窗口外。
           try {
@@ -112,6 +118,25 @@ function historyFiles(roots: string[], provider: AgentProvider, start: number, s
   // 能找到历史目录不等于本群记录还在。只有文件仍在且已过窗口才可以判定为零。
   if (missing) status.failed += missing.size
   return files
+}
+
+/** 同一个 Claude 会话的主文件和子代理必须一同复查。任何一个文件改变都会使整组缓存失效。 */
+function historyGroups(provider: AgentProvider, files: HistoryFile[]): HistoryFile[][] {
+  if (provider !== 'claude') return files.map(file => [file])
+  const groups = new Map<string, HistoryFile[]>()
+  for (const file of files) {
+    const id = historyOwner(provider, file.path)!
+    const group = groups.get(id) ?? []
+    group.push(file)
+    groups.set(id, group)
+  }
+  return [...groups.values()].filter(group => group.some(file => !file.older))
+}
+
+function groupStamp(provider: AgentProvider, files: HistoryFile[]): string {
+  if (provider !== 'claude') return fileStamp(files[0].path)
+  // 与旧版单文件索引隔离。首次升级重新核对 Claude，原有月汇总继续按请求指纹去重。
+  return digest('claude-settlement-v1:' + files.map(file => fileStamp(file.path)).sort().join(':'))
 }
 
 const BLOCK = 512 * 1024
@@ -157,8 +182,9 @@ function* decompress(fd: number, size: number) {
   }
 }
 
-function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collector: TokenSink): void {
-  const parser = new SessionRecords(provider, collector)
+function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collector: TokenSink,
+  settlement?: ClaudeSettlement): void {
+  const parser = new SessionRecords(provider, collector, settlement, basename(dirname(path)) === 'subagents')
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
     const stat = fstatSync(fd)
@@ -194,22 +220,24 @@ function readJsonl(path: string, provider: Exclude<AgentProvider, 'agy'>, collec
 
 export async function scanHistory(
   roots: HistoryRoots, asOf: number, progress?: (p: ScanProgress) => void, archiveDir?: string, prices?: Catalog,
+  cacheDir?: string,
 ): Promise<TokenReport> {
   const archive = archiveDir ? new TokenArchive(archiveDir) : undefined
   const collector = new TokenCollector(asOf, archive, prices)
-  return collectHistory(roots, collector, { archive, progress })
+  return collectHistory(roots, collector, { archive, progress, cacheDir })
 }
 
 /** 单聊同时统计本机和各会话。每个文件只读一次，归属只影响会话计数，不缩小本机范围。 */
 export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalog, scope?: TpmScope,
-  sessions?: TpmScope[]): Promise<TpmScanResult | null> {
+  sessions?: TpmScope[], cacheDir?: string): Promise<TpmScanResult | null> {
   const tpm = new TpmCounter(asOf)
   const batch = sessions?.length ? new SessionTpmBatch(sessions, asOf, prices) : undefined
-  const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices), { scope, batch })
+  const report = await collectHistory(roots, new TokenCollector(asOf, tpm, prices), { scope, batch, cacheDir })
   const sources = Object.values(report.sources)
   if (!sources.some(s => s.found)) return null
   const snapshot = tpm.snapshot(sources.some(s => s.failed || s.skipped))
   if (snapshot.partial && !snapshot.models.length) return null
+  if (report.cacheSaveFailed) snapshot.cacheSaveFailed = true
   snapshot.providers = AGENT_PROVIDERS.map(provider => {
     const source = report.sources[provider]
     const partial = source.failed > 0 || source.skipped > 0
@@ -223,35 +251,71 @@ export async function scanTpm(roots: HistoryRoots, asOf: number, prices?: Catalo
 
 async function collectHistory(
   roots: HistoryRoots, collector: TokenCollector,
-  { archive, progress, scope, batch }: {
-    archive?: TokenArchive; progress?: (p: ScanProgress) => void; scope?: TpmScope; batch?: SessionTpmBatch
+  { archive, progress, scope, batch, cacheDir }: {
+    archive?: TokenArchive; progress?: (p: ScanProgress) => void; scope?: TpmScope; batch?: SessionTpmBatch; cacheDir?: string
   },
 ): Promise<TokenReport> {
-  const jobs = AGENT_PROVIDERS.flatMap(provider =>
-    historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider], scope, batch)
-      .map(file => ({ provider, ...file })))
-  let lastUpdate = 0
-  for (const [done, { provider, path, since, owner }] of jobs.entries()) {
-    if (provider !== jobs[done - 1]?.provider || Date.now() - lastUpdate >= 750) {
-      progress?.({ provider, done, total: jobs.length, reused: archive?.status.reused })
+  if (cacheDir && !scope) expireEventCache(cacheDir, Date.now())
+  const jobs = AGENT_PROVIDERS.flatMap(provider => {
+    const files = historyFiles(roots[provider], provider, collector.start, collector.report.sources[provider], scope, batch)
+    return historyGroups(provider, files).map(group => ({ provider, group }))
+  })
+  const total = jobs.reduce((sum, job) => sum + job.group.length, 0)
+  let lastUpdate = 0, done = 0
+  for (const [i, { provider, group }] of jobs.entries()) {
+    if (provider !== jobs[i - 1]?.provider || Date.now() - lastUpdate >= 750) {
+      progress?.({ provider, done, total, reused: archive?.status.reused })
       lastUpdate = Date.now()
     }
+    done += group.length
+    const { since, owner } = group[0]
     const status = collector.report.sources[provider]
     const errors = status.failed + status.skipped
     try {
-      const stamp = archive && fileStamp(path)
-      if (stamp && archive!.reuse(stamp, provider)) {
-        status.files++
+      const stamp = (archive || cacheDir) ? groupStamp(provider, group) : undefined
+      const session = provider === 'claude' ? historyOwner(provider, group[0].path) : undefined
+      // 长期历史仍由日归档复用。只为面板可能请求的近期原件建立共享事件缓存。
+      const recent = collector.report.asOf - TPM_HISTORY_MS
+      const cache = cacheDir && stamp && (collector.start === recent || provider === 'agy'
+        || group.some(file => statSync(file.path).mtimeMs >= recent))
+        ? new EventCache(cacheDir, provider, session ?? group[0].path, stamp) : undefined
+      // 升级前只有日汇总的近期文件需要补建一次事件缓存，才能供下一次 hi 使用。
+      if (stamp && (!cache || cache.exists()) && archive?.reuse(stamp, provider, group.length)) {
+        status.files += group.length
         continue
       }
       collector.deferred = false
       collector.fileStart = since
-      const sink = batch && owner ? batch.sink(collector, owner) : collector
-      if (provider === 'agy') await readAgyHistory(path, sink)
-      else readJsonl(path, provider, sink)
-      status.files++
-      if (stamp && !collector.deferred && status.failed + status.skipped === errors && fileStamp(path) === stamp) {
-        archive!.complete(stamp)
+      const sink: TokenSink = batch && owner ? batch.sink(collector, owner) : collector
+      const saved = cache?.load(collector.report.asOf)
+      let adjustments: TokenEvent[] | undefined
+      if (saved) {
+        for (const [child, parent] of saved.parents) sink.subagent?.(child, parent)
+        for (const event of saved.events) sink.add(provider, event)
+        adjustments = saved.adjustments
+        status.files += group.length
+        if (archive) archive.status.reused += group.length
+      } else {
+        const reader = cache?.capture(sink) ?? sink
+        const settlement = session ? new ClaudeSettlement(session) : undefined
+        for (const { path } of group) {
+          try {
+            if (provider === 'agy') await readAgyHistory(path, reader)
+            else readJsonl(path, provider, reader, settlement)
+            status.files++
+          } catch { status.failed++ }
+        }
+        if (settlement?.hasCheckpoints) adjustments = settlement.adjustments()
+        if (settlement?.incomplete && status.failed + status.skipped === errors) status.skipped++
+      }
+      if (session && adjustments && status.failed + status.skipped === errors) {
+        const children = group.filter(f => basename(dirname(f.path)) === 'subagents').map(f => digest(basename(f.path)))
+        collector.settleClaude(session, children.sort(), adjustments, sink)
+      }
+      if (stamp && (archive || !saved) && !collector.deferred && status.failed + status.skipped === errors
+        && groupStamp(provider, group) === stamp) {
+        archive?.complete(stamp)
+        if (!saved) cache?.save(sink, adjustments)
       }
     } catch { status.failed++ }
     if (owner && status.failed + status.skipped !== errors) owner.partial = true

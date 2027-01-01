@@ -54,7 +54,7 @@ test('group TPM follows the same Claude stores as device statistics after switch
   const line = (id: string, tokens: number, at = asOf - 1000) => JSON.stringify({
     type: 'assistant', timestamp: at, requestId: id, message: {
       id, model: 'claude-opus-5-5', stop_reason: 'end_turn',
-      usage: { input_tokens: 1, cache_read_input_tokens: tokens - 6, cache_creation_input_tokens: 3, output_tokens: 2 },
+      usage: { input_tokens: tokens - 5, cache_read_input_tokens: 500, cache_creation_input_tokens: 3, output_tokens: 2 },
     },
   }) + '\n'
   try {
@@ -183,12 +183,13 @@ test('worker reads device history, including archives, subagents, multi-frame DS
     expect(agy.map(r => r.model)).toEqual(['gemini-4-carbon', 'claude-opus-5-5'])
     expect(summarize(agy)).toMatchObject({ total: 144, reasoning: 16, tokens: { input: 84, read: 24, write: 6, output: 30 } })
     expect(summarize(result.rows)).toMatchObject({ requests: 6, total: 314, unpriced: 0 })
-    // All events fall in one active minute. Compare each backend directly to the existing Token report.
+    // All events fall in one active minute. Compare to the report after excluding cache hits only.
     const tpm = await runScan({ kind: 'tpm', roots, asOf })
-    expect(tpm?.total[0]).toBe(summarize(result.rows).total)
+    expect(tpm?.total[0]).toBe(265)
+    expect(tpm?.total[0]).toBe(summarize(result.rows).fresh)
     expect(tpm?.providers).toHaveLength(4)
     for (const { provider, rates } of tpm!.providers!) {
-      expect(rates?.[0]).toBe(summarize(result.rows.filter(row => row.provider === provider)).total)
+      expect(rates?.[0]).toBe(summarize(result.rows.filter(row => row.provider === provider)).fresh)
     }
     expect(JSON.stringify(result)).not.toMatch(/secret|hidden|report metadata|history with space/)
   } finally { cleanup() }
@@ -248,13 +249,13 @@ test('group TPM selects native files by complete provider and session identity, 
     const result = await group.read()
     expect(result?.partial).toBe(false)
     // All four backends consumed tokens during the same minute after binding.
-    expect(result?.total).toEqual([284, 284, 284, 284])
+    expect(result?.total).toEqual([253, 253, 253, 253])
     // Antigravity's Opus calls belong to agy, not the Claude Code backend.
     expect(result?.providers).toEqual([
       { provider: 'codex', rates: [30, 30, 30, 30], partial: false },
       { provider: 'claude', rates: [90, 90, 90, 90], partial: false },
-      { provider: 'dsh', rates: [20, 20, 20, 20], partial: false },
-      { provider: 'agy', rates: [144, 144, 144, 144], partial: false },
+      { provider: 'dsh', rates: [13, 13, 13, 13], partial: false },
+      { provider: 'agy', rates: [120, 120, 120, 120], partial: false },
     ])
     expect(result?.models.map(m => m.model)).toEqual(['claude-sonnet-4-6', 'claude-opus-5-5', 'gemini-4-carbon', 'gpt-5.4', 'deepseek-flash'])
     expect(JSON.stringify(result)).not.toMatch(/own|same-dir|thread|message|pre-fork|chat|foreign/)
@@ -335,18 +336,18 @@ test('one device scan gives each session only its own ten-minute total, includin
     expect(scans).toBe(1)
     expect(a?.device).toEqual(b?.device)
     // The grandchild adds a second active minute. The ten-minute boundary only counts in longer windows.
-    expect(a?.device.total).toEqual([1704 / 2, 1784 / 3, 1784 / 3, 1784 / 3])
+    expect(a?.device.total).toEqual([1680 / 2, 1760 / 3, 1760 / 3, 1760 / 3])
     expect(a?.device.providers).toEqual([
       { provider: 'codex', rates: [1390 / 2, 1470 / 3, 1470 / 3, 1470 / 3], partial: false },
       { provider: 'claude', rates: [100 / 2, 100 / 3, 100 / 3, 100 / 3], partial: false },
       { provider: 'dsh', rates: [70 / 2, 70 / 3, 70 / 3, 70 / 3], partial: false },
-      { provider: 'agy', rates: [144 / 2, 144 / 3, 144 / 3, 144 / 3], partial: false },
+      { provider: 'agy', rates: [120 / 2, 120 / 3, 120 / 3, 120 / 3], partial: false },
     ])
     expect(a?.device.partial).toBe(false)
     expect('sessions' in a!.device).toBe(false)
     expect(running.map(s => a?.sessions.get(s))).toEqual([
       { rate: 90, partial: false }, { rate: 100, partial: false }, { rate: 0, partial: false },
-      { rate: 600 / 2, partial: false }, { rate: 70, partial: false }, { rate: 144, partial: false }, null,
+      { rate: 600 / 2, partial: false }, { rate: 70, partial: false }, { rate: 120, partial: false }, null,
     ])
     // A malformed child only makes its own session partial, and a missing child never becomes zero.
     writeFileSync(join(dir('projects/worktree/subagents'), 'agent-bad.jsonl'), '{"type":"assistant","usage":')

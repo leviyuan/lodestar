@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { modelPrice } from './pricing'
 import { SessionRecords } from './records'
 import { costParts, reportPeriod, summarize, TokenCollector } from './report'
+import { TpmCounter } from './tpm'
 
 const asOf = new Date(2026, 11, 31, 14).getTime()
 const today = new Date(2026, 11, 31).getTime()
@@ -10,6 +11,32 @@ const stamp = (time: number) => new Date(time).toISOString()
 const line = (value: unknown) => Buffer.from(JSON.stringify(value))
 
 describe('local session usage', () => {
+  test('Codex counts TTL-only writes exactly once when the next cumulative frame adds their aggregate', () => {
+    const account = (counter?: TpmCounter) => {
+      const c = new TokenCollector(asOf, counter)
+      const p = new SessionRecords('codex', c)
+      for (const n of [1, 2, 2]) {
+        const usage = {
+          input_tokens: n * 200, output_tokens: n * 15, cached_input_tokens: n * 140,
+          ...(n === 2 ? { cache_write_input_tokens: n * 40 } : {}),
+          cache_write_input_tokens_details: { ttl_12h_tokens: 10 * n, ttl_30m_tokens: 30 * n },
+          reasoning_output_tokens: n * 8,
+        }
+        p.line(line({ type: 'event_msg', timestamp: asOf, payload: { type: 'token_count',
+          info: { model: 'gpt-6.3-astra', total_token_usage: usage } } }))
+      }
+      p.finish()
+      return c.finish()
+    }
+    const report = account()
+    expect(summarize(report.rows)).toMatchObject({ total: 430, fresh: 150, requests: 2, reasoning: 16,
+      tokens: { input: 40, read: 280, write: 80, output: 30 } })
+    expect(report.rows[0].longWrite).toBe(20)
+    const tpm = new TpmCounter(asOf)
+    account(tpm)
+    expect(tpm.snapshot().total).toEqual([150, 150, 150, 150])
+  })
+
   test('30 local dates include the current day, across leap years and month boundaries', () => {
     const { days, start } = reportPeriod(new Date(2024, 2, 1, 0, 0, 1).getTime())
     expect(days).toHaveLength(30)

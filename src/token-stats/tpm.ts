@@ -4,7 +4,8 @@ import type { AgentProcessEventMap, AgentProvider } from '../agent-process'
 export const TPM_MINUTES = [10, 60, 24 * 60, 7 * 24 * 60] as const
 export const TPM_HISTORY_MS = TPM_MINUTES[3] * 60_000
 export const SESSION_TPM_MS = TPM_MINUTES[0] * 60_000
-export const DEVICE_TPM_WAIT_MS = 4_000
+// 冷扫描仍受整张单聊卡 20 秒期限约束，慢刷新按原有协议先回 ACK。
+export const DEVICE_TPM_WAIT_MS = 12_000
 export const GROUP_TPM_WAIT_MS = 2_000
 type WindowCounts = [number, number, number, number]
 export type TpmRates = WindowCounts
@@ -15,6 +16,9 @@ export interface TpmSnapshot {
   models: { model: string; rates: TpmRates }[]
   /** 按原生后端分别汇总。同名模型可跨后端，不能从模型榜推算。 */
   providers?: { provider: AgentProvider; rates: TpmRates | null; partial: boolean }[]
+  /** 展示窗口包含没有逐次时间的 Claude 会话结算差额。 */
+  claudeBalance?: boolean
+  cacheSaveFailed?: boolean
   /** 有历史读取失败或用量格式异常，仅汇总了可读记录。 */
   partial: boolean
 }
@@ -75,13 +79,15 @@ export class TpmCounter {
   private readonly total: WindowCounts = [0, 0, 0, 0]
   private readonly byModel = new Map<string, WindowCounts>()
   private readonly byProvider = new Map<AgentProvider, WindowCounts>()
+  private claudeBalance = false
 
   constructor(readonly asOf: number) {}
 
-  add(at: number, model: string, tokens: number, provider?: AgentProvider): void {
+  add(at: number, model: string, tokens: number, provider?: AgentProvider, adjustment = false): void {
     const age = this.asOf - at
     if (!(age >= 0 && age < TPM_HISTORY_MS) || !Number.isSafeInteger(tokens) || tokens <= 0) return
     const minute = Math.floor(age / 60_000)
+    if (adjustment && minute < TPM_MINUTES[2]) this.claudeBalance = true
     // asOf 固定，首次遇到该分钟时就能确定它属于哪些窗口。并发请求只累加用量。
     const first = !this.seenMinutes.has(minute)
     if (first) this.seenMinutes.add(minute)
@@ -118,6 +124,7 @@ export class TpmCounter {
       }
       return a.model.localeCompare(b.model)
     })
-    return { asOf: this.asOf, total: this.ratesFor(this.total), models, partial }
+    return { asOf: this.asOf, total: this.ratesFor(this.total), models, partial,
+      ...(this.claudeBalance ? { claudeBalance: true } : {}) }
   }
 }

@@ -158,19 +158,19 @@ test('the read-only TPM worker merges providers, uses a pre-window Codex baselin
     const files = readdirSync(dir)
     const result = await scan()
     expect(result).toEqual({
-      asOf, partial: false, total: [50 / 2, 70 / 3, 100 / 4, 100 / 4],
+      asOf, partial: false, total: [42 / 2, 54 / 3, 76 / 4, 76 / 4],
       providers: [
         { provider: 'codex', rates: [30 / 2, 30 / 3, 30 / 4, 30 / 4], partial: false },
         // The settled GPT call and the unpriced call both ran through Claude Code.
         // The open Claude block contributes exactly once to the longer windows.
-        { provider: 'claude', rates: [20 / 2, 40 / 3, 70 / 4, 70 / 4], partial: false },
+        { provider: 'claude', rates: [12 / 2, 24 / 3, 46 / 4, 46 / 4], partial: false },
         { provider: 'dsh', rates: null, partial: false },
         { provider: 'agy', rates: null, partial: false },
       ],
       models: [
-        { model: 'gpt-5.4', rates: [50 / 2, 50 / 3, 50 / 4, 50 / 4] },
-        { model: '未收录模型 1', rates: [0, 20 / 3, 20 / 4, 20 / 4] },
-        { model: 'claude-opus-5-5', rates: [0, 0, 30 / 4, 30 / 4] },
+        { model: 'gpt-5.4', rates: [42 / 2, 42 / 3, 42 / 4, 42 / 4] },
+        { model: '未收录模型 1', rates: [0, 12 / 3, 12 / 4, 12 / 4] },
+        { model: 'claude-opus-5-5', rates: [0, 0, 22 / 4, 22 / 4] },
       ],
     })
     expect(readdirSync(dir)).toEqual(files)
