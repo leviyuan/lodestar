@@ -432,6 +432,7 @@ export class Session {
   private readonly agentCards: AgentCards
   private readonly backgroundPanel = new SessionBackground({
     pendingSettings: task => this.proc?.pendingChildSettings?.(task.id, task.toolUseId),
+    notificationBatch: runId => this.proc?.notificationBatch?.(runId),
     reportFailure: error => this.reportBackgroundWriteFailure(error),
     evict: tasks => {
       this.backgroundTasks = this.backgroundTasks.filter(task => !tasks.has(task))
@@ -4828,7 +4829,7 @@ export class Session {
             && !this.bgResumeCardless
             && !this.manualContextCompactionPending
             && (
-              event === 'thinking_progress'
+              event === 'thinking_progress' && !this.backgroundPanel.reportBatch
               || event === 'can_use_tool'
               || ((event === 'assistant_text' || event === 'tool_use')
                 && !(payload as { parentToolUseId?: string | null } | undefined)?.parentToolUseId)
@@ -4887,12 +4888,24 @@ export class Session {
         return
       }
       const isUserBatch = this.pendingUserMessageCount > 0
+      if (!isUserBatch && p.provider === 'claude' && !this.manualContextCompactionPending && !this.bgResumeCardless) {
+        this.backgroundPanel.beginClaudeResume()
+      }
       // SDK 自发恢复轮:后台任务结算通知唤醒 SDK 合并结果,init 没有伴随
       // 用户消息。必须照样开卡,否则这一轮的全部正文会被 appendAssistant
       // 静默丢弃(2026-07-04 etmmo 终报告事故)。bgResumePending 只在
       // bg_task_settled 落在无活跃 turn 时置位,保证 probe/模型切换等
       // 无关的空 init 不受影响。
       const bgResume = !isUserBatch && this.bgResumePending
+      // Claude can dequeue several reports as separate init/result pairs
+      // and answer all of them together. Reserve no card number until the
+      // main thread actually speaks, calls a tool, or asks for permission.
+      if (bgResume && p.provider === 'claude' && !this.manualContextCompactionPending && !this.bgResumeCardless
+        && this.backgroundPanel.deferReportBatch(bgResume)) {
+        this.bgResumePending = false
+        this.unclaimedClaudeInit = true
+        return
+      }
       if (!isUserBatch && !bgResume) {
         if (p.provider === 'claude' && !this.manualContextCompactionPending && !this.bgResumeCardless) {
           this.unclaimedClaudeInit = true
@@ -4930,7 +4943,7 @@ export class Session {
       void (async () => {
         try {
           const opened = await this.openTurnCard(openOwner, userOpenId, isUserBatch ? 'user_message' : 'bg_task_resume',
-            { backgroundCompleted: bgResume === 'completed' })
+            { backgroundResume: bgResume || undefined })
           if (!isCurrent()) {
             if (opened && this.currentTurn === opened) {
               await this.closeTurnCard(`⚠️ ${this.backendLabel(p.provider)} 已退出`, {
@@ -5352,6 +5365,15 @@ export class Session {
       // Standalone cm has a dedicated watcher and status card. Its terminal
       // event is not a user reply, checkpoint, or cardless error notification.
       if (p.provider === 'codex' && result?.codexManualCompaction) return
+      if (p.provider === 'claude' && this.currentTurn?.trigger === 'bg_task_resume') {
+        this.backgroundPanel.confirmReportOrigin(this.currentTurn.cardId, result?.notificationRunId)
+        if (typeof result?.senderTaskId === 'string' && result.senderTaskId) {
+          this.backgroundPanel.markMessageSource(this.currentTurn.cardId, result.senderTaskId)
+        }
+      }
+      if (this.unclaimedClaudeInit && this.backgroundPanel.reportBatch && (result?.is_error || this.userInterrupted)) {
+        this.backgroundPanel.takeReports()
+      }
       this.unclaimedClaudeInit = false
       this.releaseUnconsumedSteering(p)
       const resumePersistenceError = this.persistResumableSessionId()
@@ -5533,19 +5555,23 @@ export class Session {
       const canTriggerClaudeResume = !pending
         && e.no_resume_turn !== true
         && (!trackedActive || trackedActive.isBackgrounded === true || trackedActive.type === 'subagent')
-      if (
-        p.provider === 'claude'
+      const wakes = p.provider === 'claude'
         && canTriggerClaudeResume
         && !this.currentTurn
         && !this.openingTurn
         && (this.initCount >= 1 || Boolean(p.sessionId || p.resumedSessionId))
-      ) {
+      if (wakes) {
         // A notification can wake Claude even if it belongs to an untracked
         // task. Don't call that a success, or mask a failure in the same batch.
         this.bgResumePending = trackedActive && e.status === 'completed' && this.bgResumePending !== 'update'
           ? 'completed' : 'update'
       }
-      this.onBackgroundTaskChanged({ id: e.task_id, interim: false })
+      const idleReport = wakes && !!trackedActive && !this.unclaimedClaudeInit
+      this.onBackgroundTaskChanged({
+        id: e.task_id, interim: false, wakes: idleReport,
+        queuedRun: p.provider === 'claude' && canTriggerClaudeResume && !idleReport && trackedActive?.isBackgrounded
+          ? e.run_id : undefined,
+      })
     })
     on('bg_tasks_level', ({ activeTaskIds }) => {
       if (p.provider !== 'claude') return
@@ -6174,7 +6200,7 @@ export class Session {
     owner: TurnOpenOwner,
     userOpenId: string,
     trigger: TurnState['trigger'],
-    opts: { initialFooter?: string; startThinking?: boolean; directStart?: boolean; startupAccount?: boolean; backgroundCompleted?: boolean } = {},
+    opts: { initialFooter?: string; startThinking?: boolean; directStart?: boolean; startupAccount?: boolean; backgroundResume?: 'completed' | 'update' } = {},
   ): Promise<TurnState | null> {
     if (!this.ownsTurnOpen(owner)) return null
     if (owner.proc?.provider === 'claude') {
@@ -6184,6 +6210,8 @@ export class Session {
     // init 前开了卡,SDK 会把结算通知并入该轮,标记留着只会误伤后续空 init。
     this.bgResumePending = false
     this.unclaimedClaudeInit = false
+    const resume = trigger === 'bg_task_resume' ? opts.backgroundResume ?? this.backgroundPanel.reportBatch : undefined
+    const reports = this.backgroundPanel.takeReports()
     const turn = ++this.turnCounter
     // Snapshot+clear pendingTurnInputs synchronously here so concurrent
     // pushes between snapshot and the await don't sneak into THIS turn's
@@ -6210,7 +6238,7 @@ export class Session {
       model: turnSelection.model ?? undefined,
       effort: turnSelection.effort ?? 'MISS',
       kind: trigger,
-      backgroundCompleted: opts.backgroundCompleted,
+      backgroundCompleted: resume === 'completed',
       userInputs,
       initialFooter,
       directStart: opts.directStart,
@@ -6317,7 +6345,7 @@ export class Session {
     })
     this.currentTurn = turnState
     this.backgroundPanel.observe(this.backgroundTasks, null)
-    this.backgroundPanel.open(turnState)
+    this.backgroundPanel.open(turnState, resume ? reports : undefined)
     if (this.backgroundTasks.length) this.paintBackground()
     // 同步当前会话的任务清单镜像；仅在开卡窗口内已收到 Task 工具更新时才建实时任务总览。
     sessionTools.carryTaskListIntoTurn(this, turnState)

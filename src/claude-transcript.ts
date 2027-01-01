@@ -35,8 +35,55 @@ export function claudeTranscriptPath(workDir: string, sessionId: string, options
   return join(claudeTranscriptDir(workDir, options), `${sessionId}.jsonl`)
 }
 
-const CHILD_TAIL_BYTES = 256 * 1024
+const TAIL_BYTES = 256 * 1024
 const NATIVE_ID = /^[a-zA-Z0-9_-]{1,128}$/
+
+async function tailLines(path: string): Promise<string[]> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || !stat.size) return []
+    const start = Math.max(0, stat.size - TAIL_BYTES)
+    const buffer = Buffer.alloc(stat.size - start)
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
+    const lines = buffer.toString('utf8', 0, bytesRead).split('\n')
+    return start ? lines.slice(1) : lines
+  } finally {
+    await file.close()
+  }
+}
+
+/** The SDK result names the last notification in a merged input. Walk
+ * only the directly linked notification parents in this main transcript.
+ * Replies, ordinary inputs, branches and missing records break the chain. */
+export async function readClaudeNotificationBatch(dir: string, sessionId: string, runId: string): Promise<string[]> {
+  if (!NATIVE_ID.test(sessionId) || !runId) return []
+  const notifications = new Map<string, { run: string; parent: string }>()
+  let anchor: string | undefined
+  for (const line of await tailLines(join(dir, `${sessionId}.jsonl`))) {
+    if (!line.includes('"task-notification"')) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (row?.sessionId !== sessionId || row.type !== 'user' || row.isSidechain || row.agentId
+      || row.origin?.kind !== 'task-notification' || row.origin.subkind
+      || typeof row.origin.runId !== 'string' || !row.origin.runId || typeof row.uuid !== 'string' || !row.uuid) continue
+    if (notifications.has(row.uuid)) return []
+    if (row.origin.runId === runId) {
+      if (anchor) return []
+      anchor = row.uuid
+    }
+    notifications.set(row.uuid, { run: row.origin.runId, parent: row.parentUuid })
+  }
+  const runs = new Set<string>()
+  while (anchor) {
+    const item = notifications.get(anchor)
+    if (!item) break
+    if (runs.has(item.run)) return []
+    runs.add(item.run)
+    anchor = item.parent
+  }
+  return [...runs]
+}
 
 /** The CLI appends api-request before the child gets its first response.
  * Only that child's own request/assistant rows carry the applied setting.
@@ -46,40 +93,30 @@ export async function readClaudeChildSettings(
 ): Promise<{ model?: string; effort: ClaudeReasoningEffort } | undefined> {
   if (!NATIVE_ID.test(sessionId) || !NATIVE_ID.test(agentId)) return
   const path = join(dir, sessionId, 'subagents', `agent-${agentId}.jsonl`)
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = await file.stat()
-    if (!stat.isFile() || !stat.size) return
-    const start = Math.max(0, stat.size - CHILD_TAIL_BYTES)
-    const buffer = Buffer.alloc(stat.size - start)
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, start)
-    const lines = buffer.toString('utf8', 0, bytesRead).split('\n')
-    for (let i = lines.length - 1; i >= (start ? 1 : 0); i--) {
-      const line = lines[i]
-      if (!line.includes('"api-request"') && !line.includes('"assistant"')) continue
-      let row
-      try { row = JSON.parse(line) } catch { continue } // concurrent append
-      if (row?.sessionId !== sessionId || row.agentId !== agentId) continue
-      const request = row.type === 'api-request'
-      if (!request && row.type !== 'assistant') continue
-      // A resumed worker appends to its previous file. The SDK's written_at
-      // and the request timestamp are both on the CLI's clock.
-      const exact = !request && assistantUuid && row.uuid === assistantUuid
-      if (!exact && !(typeof row.timestamp === 'string' && Date.parse(row.timestamp) >= startedAt)) continue
-      if (request && row.querySource && !String(row.querySource).startsWith('agent:')) continue
-      const model = request ? row.params?.model : row.message?.model
-      if (model === '<synthetic>') continue
-      const level = request ? row.params?.output_config?.effort : row.effort ?? row.perTurnEffort
-      if (isClaudeReasoningEffort(level)) {
-        return { effort: level, model: typeof model === 'string' ? model.trim() || undefined : undefined }
-      }
-      // A real request with no effort parameter uses the model default.
-      // Absence of a record or an unrecognized value cannot establish this.
-      if (request && level == null && typeof model === 'string' && model.trim()) {
-        return { model: model.trim(), effort: 'default' }
-      }
+  const lines = await tailLines(path)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (!line.includes('"api-request"') && !line.includes('"assistant"')) continue
+    let row
+    try { row = JSON.parse(line) } catch { continue } // concurrent append
+    if (row?.sessionId !== sessionId || row.agentId !== agentId) continue
+    const request = row.type === 'api-request'
+    if (!request && row.type !== 'assistant') continue
+    // A resumed worker appends to its previous file. The SDK's written_at
+    // and the request timestamp are both on the CLI's clock.
+    const exact = !request && assistantUuid && row.uuid === assistantUuid
+    if (!exact && !(typeof row.timestamp === 'string' && Date.parse(row.timestamp) >= startedAt)) continue
+    if (request && row.querySource && !String(row.querySource).startsWith('agent:')) continue
+    const model = request ? row.params?.model : row.message?.model
+    if (model === '<synthetic>') continue
+    const level = request ? row.params?.output_config?.effort : row.effort ?? row.perTurnEffort
+    if (isClaudeReasoningEffort(level)) {
+      return { effort: level, model: typeof model === 'string' ? model.trim() || undefined : undefined }
     }
-  } finally {
-    await file.close()
+    // A real request with no effort parameter uses the model default.
+    // Absence of a record or an unrecognized value cannot establish this.
+    if (request && level == null && typeof model === 'string' && model.trim()) {
+      return { model: model.trim(), effort: 'default' }
+    }
   }
 }

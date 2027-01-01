@@ -13,6 +13,7 @@ import {
   isAwaitedBgTask,
   backgroundTaskDetailCard,
   backgroundTaskPage,
+  backgroundTransferNote,
   backgroundTasksPanel,
   backgroundTaskSummary,
   emptyBgStore,
@@ -698,6 +699,16 @@ describe('主卡末尾的后台任务', () => {
     expect(panel.elements).toEqual(backgroundTasksPanel(original, 0).elements)
     const one = backgroundTasksPanel(original, 0, { background: 4, subagents: 0 })
     expect(one.header.title.content).toBe(counts([4, 1, 0], [0, 0, 2]).replace("<font color='blue'>4", "↪<font color='blue'>4"))
+  })
+
+  test('全部转走时灰色栏保留两类运行数字，无折叠列表和任何回调', () => {
+    const moved = { background: 3, subagents: 10 }
+    const note = backgroundTransferNote(moved)
+    expect(note.tag).toBe('column_set')
+    expect(note.background_style).toBe('grey-50')
+    expect(note.columns[0].elements[0].content).toBe(backgroundTasksPanel([], 0, moved).header.title.content)
+    expect(note.columns[0].elements[0].content).toContain("↪<font color='blue'>10</font>")
+    expect(JSON.stringify(note)).not.toMatch(/callback|behaviors|detail_id|button|查看其余|详情/)
   })
 
   test('未知的 SDK 状态仍有详情入口，不计为正在执行或完成', () => {

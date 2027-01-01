@@ -221,6 +221,8 @@ export interface AgentProcess extends EventEmitter {
   backgroundProcessCount?(): Promise<number | undefined>
   /** Claude: an already scheduled read of this specific child run, if any. */
   pendingChildSettings?(taskId: string, toolUseId?: string): Promise<void> | undefined
+  /** Claude can consume multiple consecutive task notifications in one answer. */
+  notificationBatch?(runId: string): Promise<string[]>
 }
 
 export interface AgentModel extends Omit<CodexModel, 'supportedReasoningEfforts' | 'defaultReasoningEffort'> {

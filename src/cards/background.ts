@@ -756,9 +756,16 @@ function stateTag(state: PanelState): string {
   return `<text_tag color='${COUNTER_COLOR[counter]}'>${row}</text_tag>`
 }
 
+export interface BackgroundRow {
+  task: BgTaskEntry
+  detailId: string
+  /** A native report received between turns, optionally matched to its next card. */
+  report?: 'received' | 'message' | number
+}
+
 /** Keep the task name prominent. The compact status line leaves the time
  * visible even when a narrow client has to wrap a long model name. */
-function backgroundTaskRow(task: BgTaskEntry, detailId: string, now: number): object {
+function backgroundTaskRow({ task, detailId, report }: BackgroundRow, now: number): object {
   const icon = agentCardTaskKindLabel(backgroundTaskKind(task))
   const title = shortLabel(singleLine(task.title) ?? singleLine(task.description) ?? '说明 MISS', 60)
   const state = panelState(task)
@@ -767,7 +774,9 @@ function backgroundTaskRow(task: BgTaskEntry, detailId: string, now: number): ob
     : TYPE_LABEL[task.type]
   const effort = task.type === 'subagent' ? taskEffortLabel(task) : ''
   const settings = effort ? `${model}/${shortLabel(effort, 16)}` : model
-  const meta = `${badge} <font color='grey'>${taskDuration(task, now)} · ${escapeInlineMarkdown(settings)}</font>`
+  const source = report === 'message' ? ' **本轮消息来源**'
+    : !isBgTerminal(task) || !report ? '' : report === 'received' ? ' **后台回报**' : ` **触发 #${report}**`
+  const meta = `${badge}${source} <font color='grey'>${taskDuration(task, now)} · ${escapeInlineMarkdown(settings)}</font>`
   // Default flex_mode, column weight, button type and auto width need no
   // JSON on every row. Even collapsed elements count against the page.
   return {
@@ -785,13 +794,6 @@ function backgroundTaskRow(task: BgTaskEntry, detailId: string, now: number): ob
       ] },
     ],
   }
-}
-
-type BackgroundRow = { task: BgTaskEntry, detailId: string }
-export interface TransferredTasks { background: number; subagents: number }
-
-function transferLabel({ background, subagents }: TransferredTasks): string {
-  return `↪ ⏳${background}　🤖${subagents}`
 }
 
 /** Reuse the same three buckets in the panel and in both message previews.
@@ -820,35 +822,53 @@ export function backgroundSummaryFields(items: readonly BackgroundRow[], offset:
   return previewFields(taskCounts(items), offset)
 }
 
-/** 先按整份列表统计和分组，再分页。只改变展示顺序，不改任务归属和详情按钮。 */
-export function backgroundTaskPage(
-  items: readonly BackgroundRow[],
-  now: number,
-  overflow?: { detailId: string | ((remaining: string[]) => string), limit: number },
-  transferred?: TransferredTasks,
-) {
-  const byState: Record<PanelState, BackgroundRow[]> = {
-    failed: [], unknown: [], pending: [], paused: [], running: [], killed: [], completed: [],
-  }
-  for (const item of items) byState[panelState(item.task)].push(item)
-  const counts = taskCounts(items)
+export interface TransferredTasks { background: number; subagents: number }
+
+/** The blue counters on a retired card are a snapshot. They don't add
+ * active tasks to its rows, pagination or callbacks. */
+function panelTitle(counts: ReturnType<typeof taskCounts>, moved?: TransferredTasks): string {
   const title = (['background', 'subagent'] as const).map(kind => {
-    // A mixed handoff marks the existing blue count, leaving the green
-    // and red counts in place without repeating the category labels.
-    const moved = kind === 'background' ? transferred?.background : transferred?.subagents
+    const transferred = kind === 'background' ? moved?.background : moved?.subagents
     const values = COUNTERS.map(state => {
-      const carried = state === 'running' ? moved : 0
+      const carried = state === 'running' ? transferred : 0
       return `${carried ? '↪' : ''}<font color='${COUNTER_COLOR[state]}'>${carried || counts[kind][state]}</font>`
     })
     const label = kind === 'background' ? '后台线程' : '子代理'
     return `${agentCardTaskKindLabel(kind)} ${label} ${values.join(' ')}`
   }).join('　')
+  // The last report can open a successor without transferring any live jobs.
+  return moved && !moved.background && !moved.subagents ? `↪ ${title}` : title
+}
+
+/** 先按整份列表统计和分组，再分页。只改变展示顺序，不改任务归属和详情按钮。 */
+export function backgroundTaskPage(
+  items: readonly BackgroundRow[],
+  now: number,
+  overflow?: { detailId: string | ((remaining: string[]) => string), limit: number },
+  moved?: TransferredTasks,
+) {
+  const byState: Record<PanelState, BackgroundRow[]> = {
+    failed: [], unknown: [], pending: [], paused: [], running: [], killed: [], completed: [],
+  }
+  // Surface actual wake-up reports before the usual groups, even on a
+  // page with many older failures. Preserve the original detail buttons.
+  const reports: BackgroundRow[] = []
+  for (const item of items) {
+    if (item.report === 'message' || typeof item.report === 'number' && isBgTerminal(item.task)) reports.push(item)
+    else byState[panelState(item.task)].push(item)
+  }
+  const counts = taskCounts(items)
+  const title = panelTitle(counts, moved)
   const { workload, taskStatus } = previewFields(counts)
   const preview = [sessionWorkloadLabel(workload), taskStatus].filter(Boolean).join(' ') || `✓${items.length}`
-  const ordered = PANEL_ORDER.flatMap(state => byState[state])
+  const ordered = reports.concat(PANEL_ORDER.flatMap(state => {
+    const group = byState[state]
+    if (!group.some(row => row.report === 'received')) return group
+    return [...group.filter(row => row.report === 'received'), ...group.filter(row => row.report !== 'received')]
+  }))
   const visible = ordered.slice(0, overflow?.limit)
   const remaining = ordered.slice(visible.length).map(item => item.detailId)
-  const elements = visible.map(({ task, detailId }) => backgroundTaskRow(task, detailId, now))
+  const elements = visible.map(row => backgroundTaskRow(row, now))
   if (overflow && remaining.length) {
     const id = typeof overflow.detailId === 'string' ? overflow.detailId : overflow.detailId(remaining)
     elements.push(detailButton(`查看其余 ${remaining.length} 项`, id, true))
@@ -862,15 +882,18 @@ export function backgroundTaskPage(
   return { panel, remaining, preview }
 }
 
-export function backgroundTasksPanel(items: readonly BackgroundRow[], now: number, transferred?: TransferredTasks) {
-  return backgroundTaskPage(items, now, undefined, transferred).panel
+export function backgroundTasksPanel(items: readonly BackgroundRow[], now: number, moved?: TransferredTasks) {
+  return backgroundTaskPage(items, now, undefined, moved).panel
 }
 
-/** 全部移交时只留一行数字，点开仍可查到这一批运行后来的结果。 */
-export function backgroundTransferNote(moved: TransferredTasks, detailId: string) {
+/** All tasks moved. Keep the same grey count strip without an empty
+ * expander, action, detail token or copy of the active task list. */
+export function backgroundTransferNote(moved: TransferredTasks) {
   return {
-    ...detailButton(transferLabel(moved), detailId, true),
-    element_id: ELEMENTS.backgroundTasks,
+    tag: 'column_set', element_id: ELEMENTS.backgroundTasks, flex_mode: 'none', background_style: 'grey-50',
+    columns: [{ tag: 'column', width: 'weighted', weight: 1, padding: '6px', elements: [
+      { tag: 'markdown', content: panelTitle(taskCounts([]), moved) },
+    ] }],
   }
 }
 

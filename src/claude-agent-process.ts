@@ -52,7 +52,7 @@ import { bgTaskTypeOf } from './cards/background'
 import { observeContextWindow } from './context-window-observe'
 import { acquireClaudeSessionLease, type ClaudeSessionLease } from './claude-session-lease'
 import { LauncherDiagnostics, spawnThroughLauncher, type ClaudeLauncher } from './claude-launcher'
-import { claudeTranscriptDir, claudeTranscriptPath, readClaudeChildSettings, type ClaudeTranscriptOptions } from './claude-transcript'
+import { claudeTranscriptDir, claudeTranscriptPath, readClaudeChildSettings, readClaudeNotificationBatch, type ClaudeTranscriptOptions } from './claude-transcript'
 
 /** 空闲进程结束输入后自行退出的等待上限；实测几毫秒，SessionEnd hook 等会更久。 */
 const IDLE_EXIT_GRACE_MS = 1_000
@@ -660,6 +660,8 @@ export interface BgTaskUpdatedEvent {
 export interface BgTaskSettledEvent {
   task_id: string
   tool_use_id?: string
+  /** Claude's opaque run identifier for matching a queued notification. */
+  run_id?: string
   status: 'completed' | 'failed' | 'stopped'
   summary?: string
   usage?: BgTaskUsage
@@ -1725,8 +1727,12 @@ export class ClaudeAgentProcess extends EventEmitter {
           }
           return
         }
+        const currentRun = this.latestTaskRuns.get(raw.task_id)
+        const reportRunId = typeof raw.run_id === 'string' && raw.run_id ? raw.run_id
+          : currentRun && raw.tool_use_id && currentRun.toolId === raw.tool_use_id ? currentRun.runId : undefined
         this.safeEmit('bg_task_settled', {
           task_id: raw.task_id,
+          ...(reportRunId ? { run_id: reportRunId } : {}),
           tool_use_id: typeof raw.tool_use_id === 'string' ? raw.tool_use_id : undefined,
           status: raw.status,
           summary: typeof raw.summary === 'string' ? raw.summary : undefined,
@@ -1767,6 +1773,12 @@ export class ClaudeAgentProcess extends EventEmitter {
     }
     logDiagnostic(fallback ? 'claude-agent-process: model refusal fallback' : 'claude-agent-process: model refusal without fallback')
     this.safeEmit('model_refusal', notice)
+  }
+
+  async notificationBatch(runId: string): Promise<string[]> {
+    if (!this.sessionId || !this.transcriptOptions) return []
+    const dir = claudeTranscriptDir(this.opts.workDir, this.transcriptOptions)
+    return readClaudeNotificationBatch(dir, this.sessionId, runId)
   }
 
   pendingChildSettings(taskId: string, toolUseId?: string): Promise<void> | undefined {
@@ -2157,7 +2169,14 @@ export class ClaudeAgentProcess extends EventEmitter {
       subtype: errors.length && subtype === 'success' ? 'claude_steering_failed' : subtype,
       is_error: errors.length > 0,
     }
+    // The harness stamps senderTaskId on an in-process child message.
+    // Pass only that association, never peer-supplied names, text or addresses.
+    const senderTaskId = raw.origin?.kind === 'peer' || raw.origin?.kind === 'observer'
+      ? raw.origin.senderTaskId : undefined
+    const notificationRunId = raw.origin?.kind === 'task-notification' ? raw.origin.runId : undefined
     this.safeEmit('result', {
+      ...(typeof senderTaskId === 'string' && senderTaskId ? { senderTaskId } : {}),
+      ...(typeof notificationRunId === 'string' && notificationRunId ? { notificationRunId } : {}),
       subtype: this.lastResult.subtype,
       is_error: this.lastResult.is_error,
       ...(this.lastResult.is_error ? {

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import * as cards from './cards'
-import { backgroundSummaryFields, backgroundTaskPage, carriesToNextCard, type TransferredTasks } from './cards/background'
+import { backgroundSummaryFields, backgroundTaskPage, carriesToNextCard, type BackgroundRow, type TransferredTasks } from './cards/background'
 import * as cardkit from './cardkit'
 import * as feishu from './feishu'
 import { formatChatFeishuError } from './feishu-errors'
@@ -14,17 +14,24 @@ const HISTORY_LIMIT = 128
 // The native request reader retries for 4.51 seconds. Don't let slow storage
 // keep a closed card around indefinitely or delay the conversation.
 const SETTINGS_GRACE_MS = 6_000
+// A task may be the last item on a closed card. Keep its write queue briefly
+// so Claude's following init can identify the task even if no jobs move.
+const RESUME_GRACE_MS = 30_000
 const token = () => randomBytes(16).toString('hex')
 
-interface Row {
-  task: cards.BgTaskEntry
-  detailId: string
+interface Row extends BackgroundRow {
   awaitingReport?: boolean
+  /** Internal-only correlation. A report received during the preceding
+   * reply may be consumed by a separate turn, or folded into that reply. */
+  queuedRun?: string
 }
 
 export interface TaskReport {
   id: string
   interim: boolean
+  /** A tracked task actually reported while Claude was idle. */
+  wakes?: boolean
+  queuedRun?: string
 }
 
 function isFinished({ task, awaitingReport }: Row): boolean {
@@ -41,6 +48,15 @@ interface Page {
   closed: boolean
   retained: boolean
   liveTitle?: string
+  /** Only this page received the message. Never copy this marker to a successor. */
+  messageSource?: string
+  reports?: Set<string>
+  runningAtInit?: Set<string>
+  confirmOrigin?: (runId?: string) => void
+  originPanel?: Promise<object | undefined>
+  batch?: 'completed' | 'update'
+  awaitingResume?: boolean
+  resumeTimer?: ReturnType<typeof setTimeout>
   summary?: {
     durationSec: number
     outputTokens?: number | null
@@ -52,6 +68,7 @@ interface Page {
 
 interface BackgroundHooks {
   pendingSettings?: (task: cards.BgTaskEntry) => Promise<void> | undefined
+  notificationBatch?: (runId: string) => Promise<string[]> | undefined
   evict?: (tasks: Set<cards.BgTaskEntry>) => void
   reportFailure?: (error: unknown) => Promise<void>
 }
@@ -62,7 +79,7 @@ interface BackgroundHooks {
 export class SessionBackground {
   private readonly latest = new Map<string, Row>()
   private readonly history = new Map<string, Row>()
-  private readonly more = new Map<string, string[]>()
+  private readonly more = new Map<string, { ids: string[]; finishedOnly: boolean }>()
   /** Only a message actually sent as this row's detail may be replaced. */
   private readonly detailMessages = new Map<string, string>()
   private disposed = false
@@ -99,6 +116,24 @@ export class SessionBackground {
       // the very same run. Only a real restart should get another button.
       if (row && (!cards.isBgTerminal(row.task) || cards.isBgTerminal(task) || task.waiting)) {
         const old = row.task
+        if (!cards.isBgTerminal(task)) {
+          row.report = undefined
+          row.queuedRun = undefined
+        } else if (report?.wakes && report.id === task.id && this.page?.rows.includes(row)) {
+          this.page.reports ??= new Set()
+          this.page.reports.add(row.detailId)
+          this.page.awaitingResume = true
+          row.report = 'received'
+          row.queuedRun = undefined
+          changed = true
+        } else if (report?.queuedRun && report.id === task.id) {
+          row.queuedRun = report.queuedRun
+          if (this.page?.rows.includes(row)) this.page.awaitingResume = true
+        }
+        // A shell can send the completed patch before the final notification.
+        // It has no subagent waiting state but still needs the same queue.
+        if (!turn && report?.interim && report.id === task.id && task.isBackgrounded
+          && this.page?.rows.includes(row)) this.page.awaitingResume = true
         if (!carriesToNextCard(old) && carriesToNextCard(task)) {
           // A late waiting correction or an interrupted child resuming can
           // restore a row skipped at the swap. Reuse its original button.
@@ -136,32 +171,127 @@ export class SessionBackground {
     return changed
   }
 
-  /** All page changes inherit only work still running at the swap.
+  /** Card delivery may take longer than the interval between two Claude
+   * notifications. Use the native boundary for autonomous turns only. */
+  beginClaudeResume(): void {
+    const page = this.page
+    if (page) page.runningAtInit = new Set(page.rows.filter(row => carriesToNextCard(row.task)).map(row => row.detailId))
+  }
+
+  /** Several notifications can produce zero-output SDK turns before one
+   * combined answer. Keep the batch on its source page, not on an empty init. */
+  deferReportBatch(status: 'completed' | 'update'): boolean {
+    const page = this.page
+    if (!page?.reports || page.reports.size < 2) return false
+    if (page.batch !== 'update') page.batch = status
+    return true
+  }
+
+  get reportBatch(): 'completed' | 'update' | undefined {
+    return this.page?.batch
+  }
+
+  /** Freeze receipt membership at the SDK boundary, before sendCard. A
+   * settlement during card creation cannot be the cause of that turn. */
+  takeReports(): ReadonlySet<string> | undefined {
+    const page = this.page
+    if (!page) return
+    const reports = page.reports
+    page.reports = undefined
+    page.batch = undefined
+    return reports
+  }
+
+  /** A Claude report starts at its init. Other changes use the visible swap.
    * Tasks first seen in the opening window belong to this new page. */
-  open(turn: TurnState): void {
+  open(turn: TurnState, reports?: ReadonlySet<string>): void {
     const previous = this.page
+    const autonomous = turn.trigger === 'bg_task_resume' && turn.provider === 'claude' && !turn.rotateCount
+    const runningAtInit = autonomous ? previous?.runningAtInit : undefined
     const pending = new Set(this.pending)
     const rows = [...this.latest.values()].filter(row => !pending.has(row) && carriesToNextCard(row.task))
+    const crossed = new Set(previous?.rows.filter(row => runningAtInit?.has(row.detailId) && !carriesToNextCard(row.task)))
+    for (const row of crossed) if (!pending.has(row)) rows.push(row)
     rows.push(...this.pending)
     this.pending = []
     this.page = { cardId: turn.cardId, rows, closed: false, retained: false }
+    if (rows.some(row => row.queuedRun)) this.page.awaitingResume = true
     if (previous) {
-      // Count only rows present on the old page at the swap. A task may
-      // finish while the new POST is in flight, or start in the opening window.
+      previous.confirmOrigin?.()
+      // Freeze the old page before the new POST. Later completions belong
+      // to the new page even when that POST takes a long time.
       if (!previous.writing) this.abandonHandoff(previous)
+      if (previous.resumeTimer) clearTimeout(previous.resumeTimer)
+      let identified = false
+      if (reports && turn.turnNo) {
+        for (const row of previous.rows) {
+          if (reports.has(row.detailId) && cards.isBgTerminal(row.task)) {
+            row.report = turn.turnNo
+            identified = true
+          }
+        }
+      }
       const finished: Row[] = []
       const moved = { background: 0, subagents: 0 }
       for (const row of previous.rows) {
-        if (!carriesToNextCard(row.task)) finished.push({ ...row })
+        if (!carriesToNextCard(row.task) && !crossed.has(row)) finished.push({ ...row })
         else if (row.task.type === 'subagent') moved.subagents++
         else moved.background++
       }
-      if ((moved.background || moved.subagents) && previous.inserted && !cardkit.isDisposed(previous.cardId)) {
+      const queued = autonomous && finished.some(row => row.queuedRun)
+      if ((identified || queued || moved.background || moved.subagents) && previous.inserted && !cardkit.isDisposed(previous.cardId)) {
         this.page.handoff = { from: previous, finished, moved }
         this.retiring.set(previous.cardId, previous)
+        if (queued && turn.turnNo) this.awaitOrigin(this.page, previous, finished, moved, turn.turnNo)
       } else if (previous.retained && !this.deferSettings(previous)) void cardkit.dispose(previous.cardId)
     }
     this.trimHistory()
+  }
+
+  /** The SDK may supply origin.runId only on result. Hand off immediately,
+   * then mark the confirmed run and any directly linked notifications. */
+  private awaitOrigin(page: Page, from: Page, finished: Row[], moved: TransferredTasks, turnNo: number): void {
+    from.originPanel = new Promise(resolve => {
+      const timer = setTimeout(() => page.confirmOrigin?.(), cardkit.RETAINED_CARD_TTL_MS)
+      timer.unref?.()
+      page.confirmOrigin = runId => {
+        clearTimeout(timer)
+        page.confirmOrigin = undefined
+        if (!runId) return resolve(undefined)
+        const candidates = finished.filter(row => row.queuedRun)
+        const confirm = (batch: string[]) => {
+          if (this.disposed || this.retiring.get(from.cardId) !== from) return resolve(undefined)
+          let matched = false
+          const confirmed = batch.includes(runId) ? new Set(batch) : new Set([runId])
+          for (const id of confirmed) {
+            const matches = candidates.filter(row => row.queuedRun === id)
+            if (matches.length !== 1) continue
+            matches[0].report = turnNo
+            matched = true
+          }
+          // Before the first PUT this mutates its pending snapshot directly.
+          resolve(matched && !page.handoff ? this.panel(finished, Date.now(), from, moved).panel : undefined)
+        }
+        const batch = candidates.length > 1 || finished.some(row => row.report === turnNo)
+          ? this.hooks.notificationBatch?.(runId) : undefined
+        if (!batch) return confirm([])
+        void batch.then(confirm, error => {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') logError('session: notification batch lookup failed', error)
+          confirm([])
+        })
+      }
+    })
+  }
+
+  confirmReportOrigin(cardId: string, runId?: string): void {
+    if (this.page?.cardId === cardId) this.page.confirmOrigin?.(runId)
+  }
+
+  markMessageSource(cardId: string, senderTaskId: string): void {
+    const page = this.page
+    if (!page || page.closed || page.cardId !== cardId) return
+    const senders = page.rows.filter(row => row.task.type === 'subagent' && row.task.id === senderTaskId)
+    if (senders.length === 1) page.messageSource = senders[0].detailId
   }
 
   private trimHistory(): void {
@@ -189,16 +319,15 @@ export class SessionBackground {
     }
   }
 
-  /** Freeze membership by run. The detail records continue receiving results
-   * even after the main card that supplied the button has been released. */
-  private rememberList(ids: string[]): string {
+  /** This is only used for the overflow of actual rows, never for transfers. */
+  private rememberList(ids: string[], finishedOnly: boolean): string {
     const id = token()
-    this.more.set(id, ids)
+    this.more.set(id, { ids, finishedOnly })
     if (this.more.size > HISTORY_LIMIT) this.more.delete(this.more.keys().next().value!)
     return id
   }
 
-  private panel(rows: Row[], now: number, owner: { moreId?: string }, moved?: TransferredTasks) {
+  private panel(rows: Row[], now: number, owner: { moreId?: string }, moved?: TransferredTasks, finishedOnly = !!moved) {
     if (rows.length <= ROWS_PER_PAGE) return backgroundTaskPage(rows, now, undefined, moved)
     return backgroundTaskPage(rows, now, {
       limit: ROWS_PER_PAGE,
@@ -206,8 +335,9 @@ export class SessionBackground {
         // A rejected reorder leaves the old button on screen. Its membership
         // must stay paired with that exact page, including during retries.
         const old = owner.moreId && this.more.get(owner.moreId)
-        if (old && old.length === remaining.length && old.every((id, i) => remaining[i] === id)) return owner.moreId!
-        owner.moreId = this.rememberList(remaining)
+        if (old && old.finishedOnly === finishedOnly && old.ids.length === remaining.length
+          && old.ids.every((id, i) => remaining[i] === id)) return owner.moreId!
+        owner.moreId = this.rememberList(remaining, finishedOnly)
         return owner.moreId
       },
     }, moved)
@@ -239,16 +369,20 @@ export class SessionBackground {
   }
 
   private moreCard(id: string): object {
-    const ids = this.more.get(id)
-    if (!ids) throw new Error('任务详情已过期')
-    const rows = ids.map(key => this.history.get(key)).filter((item): item is Row => !!item)
+    const list = this.more.get(id)
+    if (!list) throw new Error('任务详情已过期')
+    const { ids, finishedOnly } = list
+    // A parked agent may have resumed under the same detail token.
+    const available = ids.map(key => this.history.get(key)).filter((item): item is Row => !!item)
+    const rows = finishedOnly ? available.filter(row => !carriesToNextCard(row.task)) : available
+    if (available.length && !rows.length) throw new Error('这些任务已恢复执行，请查看最新主卡')
     if (!rows.length) throw new Error('任务详情已过期')
     return {
       schema: '2.0',
       config: { update_multi: true, summary: { content: '更多后台任务' } },
       body: { elements: [
-        { ...this.panel(rows, Date.now(), {}).panel, expanded: true },
-        ...(rows.length < ids.length ? [{ tag: 'markdown', content: `另有 ${ids.length - rows.length} 项详情已过期。` }] : []),
+        { ...this.panel(rows, Date.now(), {}, undefined, finishedOnly).panel, expanded: true },
+        ...(available.length < ids.length ? [{ tag: 'markdown', content: `另有 ${ids.length - available.length} 项详情已过期。` }] : []),
       ] },
     }
   }
@@ -288,8 +422,11 @@ export class SessionBackground {
   private async renderPage(turn: TurnState | null, clockOnly: boolean): Promise<boolean> {
     if (turn && this.page?.cardId !== turn.cardId) this.open(turn)
     const page = this.page
-    if (!page?.rows.length || cardkit.isDisposed(page.cardId)) return false
-    const { panel, preview } = this.panel(page.rows, Date.now(), page)
+    if (!page || cardkit.isDisposed(page.cardId)) return false
+    if (!page.rows.length) return page.handoff ? this.finishHandoff(page) : false
+    const rows = page.messageSource ? page.rows.map(row =>
+      row.detailId === page.messageSource && !row.report ? { ...row, report: 'message' as const } : row) : page.rows
+    const { panel, preview } = this.panel(rows, Date.now(), page)
     // Only a change of state/count takes over the running preview. A clock
     // tick, new effort or tool detail must not displace a more recent reply.
     if (page.liveTitle !== preview) {
@@ -317,13 +454,30 @@ export class SessionBackground {
         if (!landed) page.requested = undefined
         if (page.closed || this.page !== page) this.abandonHandoff(page)
         if (page.retained && this.page === page && page.rows.every(isFinished)) {
-          if (landed) {
+          if (landed && !this.waitForResume(page)) {
             this.page = undefined
             if (!this.deferSettings(page)) await cardkit.dispose(page.cardId)
-          } else cardkit.disposeLater(page.cardId)
+          } else if (!landed) cardkit.disposeLater(page.cardId)
         }
       }
     }
+  }
+
+  /** The card is already sealed. This never blocks another turn and never
+   * creates one. A user turn or a timeout simply releases the old queue. */
+  private waitForResume(page: Page): boolean {
+    if (!page.awaitingResume || this.disposed) return false
+    if (!page.resumeTimer) {
+      page.resumeTimer = setTimeout(() => {
+        page.awaitingResume = false
+        page.resumeTimer = undefined
+        if (this.page !== page || page.writing || !page.rows.every(isFinished)) return
+        this.page = undefined
+        if (!this.deferSettings(page)) void cardkit.dispose(page.cardId)
+      }, RESUME_GRACE_MS)
+      page.resumeTimer.unref?.()
+    }
+    return true
   }
 
   /** The last child can end before the CLI appends its first request.
@@ -376,7 +530,7 @@ export class SessionBackground {
     page.handoff = undefined
     const panel = finished.length
       ? this.panel(finished, Date.now(), from, moved).panel
-      : cards.backgroundTransferNote(moved, this.rememberList(from.rows.map(row => row.detailId)))
+      : cards.backgroundTransferNote(moved)
     try {
       return await this.retire(from, panel, true)
     } finally {
@@ -400,14 +554,25 @@ export class SessionBackground {
         from.retryPanel = panel
         from.rows = []
         from.requested = undefined
-      } else {
-        this.retiring.delete(from.cardId)
-        if (from.retained) {
-          if (updated || this.disposed) await cardkit.dispose(from.cardId)
-          else cardkit.disposeLater(from.cardId)
-        }
-      }
+      } else if (updated && from.originPanel && !this.disposed) {
+        const pending = from.originPanel
+        from.originPanel = undefined
+        void pending.then(async correction => {
+          if (this.retiring.get(from.cardId) !== from || this.disposed) return
+          if (!correction) return this.releaseRetired(from, true)
+          try { await this.retire(from, correction, true) }
+          finally { this.repairOnClose() }
+        }).catch(error => this.hooks.reportFailure?.(error))
+          .catch(error => logError('session: queued report update notice failed', error))
+      } else await this.releaseRetired(from, updated)
     }
+  }
+
+  private async releaseRetired(from: Page, updated: boolean): Promise<void> {
+    this.retiring.delete(from.cardId)
+    if (!from.retained) return
+    if (updated || this.disposed) await cardkit.dispose(from.cardId)
+    else cardkit.disposeLater(from.cardId)
   }
 
   private async write(page: Page, panel: object, clockOnly: boolean, turn: TurnState | null): Promise<boolean> {
@@ -439,6 +604,7 @@ export class SessionBackground {
   close(cardId: string, summary?: Page['summary']): void {
     const page = this.page?.cardId === cardId ? this.page : this.retiring.get(cardId)
     if (page) {
+      page.confirmOrigin?.()
       page.closed = true
       page.summary = summary
       if (!page.writing) this.abandonHandoff(page)
@@ -467,7 +633,7 @@ export class SessionBackground {
     }
     const page = this.page
     if (page?.cardId !== cardId || !page.closed) return false
-    if (page.rows.every(isFinished)) {
+    if (page.rows.every(isFinished) && !this.waitForResume(page)) {
       this.page = undefined
       return this.deferSettings(page)
     }
@@ -483,6 +649,8 @@ export class SessionBackground {
   }
 
   reset(): void {
+    this.page?.confirmOrigin?.()
+    if (this.page?.resumeTimer) clearTimeout(this.page.resumeTimer)
     for (const page of this.finishing) void cardkit.dispose(page.cardId)
     this.finishing.clear()
     for (const page of this.retiring.values()) {

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync, symlinkSync,
 import { delimiter, join, win32 } from 'node:path'
 import { beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as logModule from './log'
-import { readClaudeChildSettings } from './claude-transcript'
+import { readClaudeChildSettings, readClaudeNotificationBatch } from './claude-transcript'
 
 const {
   buildClaudeSpawnPath,
@@ -265,6 +265,34 @@ describe('Claude native initialization and shared writer ownership', () => {
         effort: { level: 'high' }, last_assistant_message: '已核对' })
       expect(updates).toEqual([{ reply: '已核对' }])
     } finally { await proc.kill(); sdk.spy.mockRestore(); d.cleanup() }
+  })
+
+  test('a merged Claude report accepts only directly linked notifications from the current main thread', async () => {
+    const d = directories()
+    const path = join(d.history, 'batch.jsonl')
+    mkdirSync(d.history, { recursive: true })
+    const note = (uuid: string, parentUuid: string, extra: object = {}) => JSON.stringify({
+      type: 'user', sessionId: 'batch', uuid, parentUuid, origin: { kind: 'task-notification', runId: 'run-' + uuid }, ...extra,
+    }) + '\n'
+    const batch = (id: string) => readClaudeNotificationBatch(d.history, 'batch', 'run-' + id)
+    try {
+      const chain = note('prior', 'none') + note('answer', 'prior', { type: 'assistant' })
+        + note('one', 'answer') + note('sibling', 'answer') + note('two', 'one') + note('three', 'two')
+      writeFileSync(path, chain + '{"type":')
+      expect(await batch('three')).toEqual(['run-three', 'run-two', 'run-one'])
+      expect(await batch('missing')).toEqual([])
+      expect(await readClaudeNotificationBatch(d.history, '../batch', 'run-one')).toEqual([])
+      for (const extra of [{ sessionId: 'other' }, { agentId: 'child' }, { isSidechain: true },
+        { origin: { kind: 'peer', runId: 'untrusted' } },
+        { origin: { kind: 'task-notification', subkind: 'external-event', runId: 'untrusted' } }]) {
+        writeFileSync(path, note('other', 'none', extra) + note('target', 'other'))
+        expect(await batch('target')).toEqual(['run-target'])
+      }
+      writeFileSync(path, note('one', 'two') + note('two', 'one'))
+      expect(await batch('two')).toEqual([])
+      writeFileSync(path, note('old', 'none') + 'x'.repeat(300_000) + '\n' + note('new', 'old'))
+      expect(await batch('new')).toEqual(['run-new'])
+    } finally { d.cleanup() }
   })
 
   test('only settings recorded by the current child count, and only an actual request can establish default', async () => {
@@ -2976,7 +3004,7 @@ describe('Claude SDK background task filtering and metadata forwarding', () => {
     sys('background_tasks_changed', { tasks: [] })
     expect(events.map(([name]) => name)).toEqual(['bg_task_started', 'bg_task_updated', 'bg_task_settled'])
     expect(events[1][1]).toEqual({ task_id: 'agent', patch: { status: 'completed', end_time: 45 } })
-    expect(events[2][1]).toEqual({ task_id: 'agent', tool_use_id: 'spawn', status: 'completed', summary: '构建通过', usage: undefined })
+    expect(events[2][1]).toEqual({ task_id: 'agent', tool_use_id: 'spawn', run_id: 'run-2', status: 'completed', summary: '构建通过', usage: undefined })
     expect(levels).toEqual([['agent'], ['agent'], []])
     await proc.kill()
   })
